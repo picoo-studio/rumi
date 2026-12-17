@@ -100,7 +100,6 @@ fn project_dependency(data: &Path, record: &mut TaskRecord) {
     if let Some((status, result)) =
         queued_dependency_projection(data, record.status.as_str(), &record.depends_on)
     {
-        record.dependency_blocked = status == TaskStatus::Paused;
         record.status = status;
         record.result = result;
     }
@@ -111,24 +110,20 @@ fn queued_dependency_projection(
     status: &str,
     depends_on: &[String],
 ) -> Option<(TaskStatus, String)> {
-    if status != TaskStatus::Queued.as_str() || depends_on.is_empty() {
+    if status != TaskStatus::Todo.as_str() || depends_on.is_empty() {
         return None;
     }
-    Some(match dependency_wait(data, depends_on)? {
-        // 前置终态失败：卡停止等待外部条件，归入 paused（阻塞细分由 result 说明）。
-        DependencyWait::Blocked(reason) => (TaskStatus::Paused, reason),
-        DependencyWait::Pending(reason) => (TaskStatus::Queued, reason),
-    })
+    // 前置未 done：本卡停在 todo 等待，result 写明等待哪张卡。
+    let DependencyWait::Pending(reason) = dependency_wait(data, depends_on)?;
+    Some((TaskStatus::Todo, reason))
 }
 
-/// 无任务记录的旧对话行：没有快照可读，按链 phase 归一显示状态。
+/// 无任务记录的旧对话行：没有快照可读，按链 phase 归一到三态显示。
 /// 有记录的卡一律读快照（写侧投影），不走这里。
 fn legacy_row_status(status: &str, result: &str) -> String {
-    match (status, result) {
-        ("error", rumi_core::protocol::STOPPED) => "cancelled".into(),
-        ("cleared" | "blocked" | "continue" | "handoff", _) => "paused".into(),
-        _ => status.to_string(),
-    }
+    TaskStatus::from_phase(status, result)
+        .map(|status| status.as_str().to_string())
+        .unwrap_or_else(|| status.to_string())
 }
 
 fn kind_str(k: TaskKind) -> &'static str {
@@ -245,7 +240,7 @@ mod tests {
             },
             jobs: vec!["card".into(), "current".into()],
             dispatch_id: "current-dispatch".into(),
-            status: TaskStatus::Queued,
+            status: TaskStatus::Todo,
             result: "Current snapshot".into(),
             ..Default::default()
         };
@@ -310,11 +305,11 @@ mod tests {
                 shown.job_id.as_str(),
                 shown.result.as_str()
             ),
-            ("queued", "current", "Current snapshot")
+            ("todo", "current", "Current snapshot")
         );
-        assert_eq!(load(&data, "card").unwrap().status, TaskStatus::Queued);
+        assert_eq!(load(&data, "card").unwrap().status, TaskStatus::Todo);
         assert_eq!(load(&data, "legacy").unwrap().status, TaskStatus::Done);
-        assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Queued);
+        assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Todo);
         assert_eq!(projected(&data, "legacy").unwrap().status, TaskStatus::Done);
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -324,7 +319,7 @@ mod tests {
         let data =
             std::env::temp_dir().join(format!("rumi-card-noscan-{}", rumi_core::protocol::nid()));
         // 旧链卡：快照已收口为 done，但 log/jobs 末行是 error。
-        // 读时重算会按末行把状态翻成 failed；统一读投影后必须仍是 done。
+        // 读时重算会按末行把状态翻回 todo；统一读投影后必须仍是 done。
         let record = TaskRecord {
             id: "card".into(),
             goal: "Settled".into(),
@@ -363,7 +358,7 @@ mod tests {
         let record = TaskRecord {
             id: "legacy-long".into(),
             goal: "Goal".into(),
-            status: TaskStatus::Running,
+            status: TaskStatus::Doing,
             events: vec![TaskStep {
                 n: 1,
                 title: "t".repeat(400),
@@ -388,7 +383,7 @@ mod tests {
                 &TaskRecord {
                     id: id.into(),
                     goal: format!("Goal for {id}"),
-                    status: TaskStatus::Running,
+                    status: TaskStatus::Doing,
                     scope: "room".into(),
                     ..Default::default()
                 },
@@ -429,104 +424,46 @@ mod tests {
             panic!("expected only card-a, built {} views", views.len());
         };
         // 单卡视图只建卡-a，job_id 取最新一行；状态读快照（写侧投影），
-        // 不再因 follow-up 的 error 行在读时把 Running 翻成 Failed。
+        // 不再因 follow-up 的 error 行在读时把 Doing 翻成 Todo。
         assert_eq!(card.job_id, "follow-up");
-        assert_eq!(card.status, "running");
+        assert_eq!(card.status, "doing");
         assert_eq!(
             card.status,
             board.iter().find(|row| row.id == card.id).unwrap().status
         );
         assert_eq!(
             projected(&data, "card-a").unwrap().status,
-            TaskStatus::Running
+            TaskStatus::Doing
         );
-        let is_running = |snapshot: &TaskRecord| snapshot.status == TaskStatus::Running;
+        let is_doing = |snapshot: &TaskRecord| snapshot.status == TaskStatus::Doing;
         assert_eq!(
-            projected_if(&data, "card-a", || None, is_running)
+            projected_if(&data, "card-a", || None, is_doing)
                 .unwrap()
                 .status,
-            TaskStatus::Running
+            TaskStatus::Doing
         );
-        assert!(projected_if(&data, "card-a", || None, |snapshot| !is_running(snapshot)).is_none());
+        assert!(projected_if(&data, "card-a", || None, |snapshot| !is_doing(snapshot)).is_none());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
-    fn single_card_projection_ignores_review_rows_for_legacy_status() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-card-projection-review-{}",
-            rumi_core::protocol::nid()
-        ));
-        save(
-            &data,
-            &TaskRecord {
-                id: "legacy-card".into(),
-                goal: "Legacy card".into(),
-                status: TaskStatus::Running,
-                scope: "room".into(),
-                source: TaskSource {
-                    from: "owner".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        ledger::persist_meta(
-            &data,
-            "legacy-card",
-            "owner",
-            "runner",
-            "inflight",
-            "Legacy card",
-            "",
-            1,
-            "",
-            "task",
-            "room",
-            "",
-        );
-        ledger::persist_meta(
-            &data,
-            "legacy-card-review",
-            "owner",
-            "runner",
-            "error",
-            "Review receipt",
-            "Review failed",
-            2,
-            "legacy-card",
-            "review",
-            "room",
-            "",
-        );
-
-        assert_eq!(
-            projected(&data, "legacy-card").unwrap().status,
-            TaskStatus::Running
-        );
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn single_card_projection_keeps_paused_legacy_snapshot_on_error_row() {
+    fn legacy_paused_snapshot_reads_as_todo_and_ignores_error_row() {
         let data = std::env::temp_dir().join(format!(
             "rumi-card-projection-legacy-paused-{}",
             rumi_core::protocol::nid()
         ));
-        save(
-            &data,
-            &TaskRecord {
-                id: "legacy-paused".into(),
-                goal: "Legacy paused".into(),
-                status: TaskStatus::Paused,
-                scope: "room".into(),
-                source: TaskSource {
-                    from: "owner".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+        std::fs::create_dir_all(data.join("log/task")).unwrap();
+        // 旧 8 态快照：paused 读盘映射回 todo 并附一行原因，不被 error 行重算。
+        std::fs::write(
+            data.join("log/task/legacy-paused.json"),
+            serde_json::json!({
+                "id": "legacy-paused",
+                "goal": "Legacy paused",
+                "status": "paused",
+                "scope": "room",
+                "source": {"from": "owner"}
+            })
+            .to_string(),
         )
         .unwrap();
         ledger::persist_meta(
@@ -544,10 +481,9 @@ mod tests {
             "",
         );
 
-        assert_eq!(
-            projected(&data, "legacy-paused").unwrap().status,
-            TaskStatus::Paused
-        );
+        let projected = projected(&data, "legacy-paused").unwrap();
+        assert_eq!(projected.status, TaskStatus::Todo);
+        assert!(projected.result.contains("原状态 paused"));
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -562,7 +498,7 @@ mod tests {
             &TaskRecord {
                 id: "legacy-a".into(),
                 goal: "Legacy A".into(),
-                status: TaskStatus::Running,
+                status: TaskStatus::Doing,
                 scope: "room".into(),
                 source: TaskSource {
                     from: "owner".into(),
@@ -588,7 +524,7 @@ mod tests {
         record.jobs.push("b-job".into());
         save(&data, &record).unwrap();
 
-        assert_eq!(projected(&data, "legacy-a").unwrap().status, TaskStatus::Running);
+        assert_eq!(projected(&data, "legacy-a").unwrap().status, TaskStatus::Doing);
         std::fs::remove_dir_all(&data).unwrap();
     }
 }
@@ -637,7 +573,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         runner: record.runner.clone(),
         execution_device: record.execution_device.clone(),
         context_bytes: None,
-        status: record.display_status().into(),
+        status: record.status.as_str().into(),
         result: crate::clip_ends(&record.result, 2000),
         delivery_result: delivery_preview(&record),
         created_ms: record.created_ms,
@@ -654,22 +590,18 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         goal: record.goal.clone(),
         scope_note: record.scope_note.clone(),
         no_go: record.no_go.clone(),
-        acceptance: record.acceptance.clone(),
-        acceptance_result: record.acceptance_result.clone(),
         external_links: record.external_links.clone(),
         cron: cron_of(&record.source.submission_id)
             .unwrap_or_default()
             .to_string(),
-        confirmation: record.confirmation.clone(),
     }
 }
 
 fn delivery_preview(record: &TaskRecord) -> String {
-    match record.status {
-        TaskStatus::Paused | TaskStatus::Failed => {
-            crate::clip_ends(record.current_delivery_result(), 4000)
-        }
-        _ => String::new(),
+    if record.has_delivery() {
+        crate::clip_ends(record.current_delivery_result(), 4000)
+    } else {
+        String::new()
     }
 }
 
@@ -718,11 +650,6 @@ fn view_in_repo_recs(
         .filter(|row| row.phase == "cleared")
         .map(|row| row.id.as_str())
         .collect();
-    let reviews: HashSet<_> = rows
-        .iter()
-        .filter(|row| row.kind == "review")
-        .map(|row| row.id.as_str())
-        .collect();
     // A persisted task is its own control boundary, even if its first job
     // references an older conversation or another task.
     let mut rows = rows.to_vec();
@@ -738,7 +665,7 @@ fn view_in_repo_recs(
             id: rec.id.clone(),
             from: rec.source.from.clone(),
             runner: rec.runner.clone(),
-            phase: rec.display_status().into(),
+            phase: rec.status.as_str().into(),
             task: rec.goal.clone(),
             result: rec.result.clone(),
             snippet: String::new(),
@@ -835,11 +762,8 @@ fn view_in_repo_recs(
             task.goal = rec.goal.clone();
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
-            task.acceptance = rec.acceptance.clone();
-            task.acceptance_result = rec.acceptance_result.clone();
             task.delivery_result = delivery_preview(rec);
             task.external_links = rec.external_links.clone();
-            task.confirmation = rec.confirmation.clone();
             task.execution_device = rec.execution_device.clone();
             if projected_records.is_none() {
                 task.context_bytes =
@@ -851,13 +775,6 @@ fn view_in_repo_recs(
                             .unwrap_or_else(|| ledger::context::measured_bytes(rec))
                     });
             }
-            if ledger::control::pending_confirmation(rec).is_some()
-                || rec.result.contains(WRITEBACK_ERROR_NOTE_PREFIX)
-                || rec.awaiting_receipt_review()
-            {
-                task.runner = rec.runner.clone();
-                task.result = crate::clip_ends(&rec.result, 2000);
-            }
             task.priority = rec.priority;
             task.created_ms = rec.created_ms;
             task.resources = rec.resources.clone();
@@ -865,33 +782,17 @@ fn view_in_repo_recs(
             // 快照即写侧投影：旧链卡与续派卡都直接回读落盘状态。
             task.status = rec.status.as_str().into();
             if !legacy {
-                task.status = rec.display_status().into();
                 task.runner.clone_from(&rec.runner);
                 task.result = crate::clip_ends(&rec.result, 2000);
-                if let Some(job) = rec
-                    .jobs
-                    .iter()
-                    .rev()
-                    .find(|job| !reviews.contains(job.as_str()))
-                {
+                if let Some(job) = rec.jobs.last() {
                     task.job_id.clone_from(job);
                 }
-            }
-            if legacy
-                && task.status == "paused"
-                && (rec.status == TaskStatus::Paused || task.result.is_empty())
-            {
-                task.result = crate::clip_ends(&rec.result, 2000);
             }
             // 依赖等待叠在快照状态之上。
             if let Some((status, reason)) =
                 queued_dependency_projection(data, &task.status, &rec.depends_on)
             {
-                task.status = if status == TaskStatus::Paused {
-                    "blocked".into()
-                } else {
-                    status.as_str().into()
-                };
+                task.status = status.as_str().into();
                 task.result = reason;
             }
         } else {
@@ -961,12 +862,9 @@ fn view_in_repo_recs(
             goal: String::new(),
             scope_note: String::new(),
             no_go: Vec::new(),
-            acceptance: Vec::new(),
-            acceptance_result: Vec::new(),
             delivery_result: String::new(),
             external_links: Vec::new(),
             cron: String::new(),
-            confirmation: None,
         });
     }
     tasks.sort_by(|a, b| {

@@ -86,11 +86,7 @@ pub(crate) fn input_version(
             id,
             json!({
                 "status": status, "deleted": rec.deleted, "runner": rec.runner,
-                "result": rec.result, "acceptance": rec.acceptance,
-                "acceptance_result": rec.acceptance_result,
-                "acceptance_stale": rec.acceptance_stale,
-                "verification_rejected_checks": rec.verification_rejected_checks,
-                "confirmation": rec.confirmation,
+                "result": rec.result,
                 "delivery_job": rec.delivery_job,
             }),
         );

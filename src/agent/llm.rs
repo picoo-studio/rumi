@@ -48,35 +48,10 @@ pub enum Ev {
         target: String,
         result: String,
     },
-    ReviewReceipt(ReviewReceipt),
     /// Structured tool lifecycle, separate from model-authored status text.
     Execution(rumi_core::protocol::ExecutionState),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewTool {
-    Read,
-    Search,
-}
-
-impl ReviewTool {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Search => "search",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewReceipt {
-    pub(crate) id: String,
-    pub(crate) tool: ReviewTool,
-    pub(crate) path: PathBuf,
-    pub(crate) search_pattern: Option<String>,
-    pub(crate) unfiltered_no_matches: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1790,8 +1765,6 @@ pub async fn run(
     drive_turn(Entry::Default, opts, tx, cancel).await
 }
 
-pub(crate) const RECEIPT_REVIEW: &str = "receipt-review";
-
 pub(crate) async fn resume(
     voice: &str,
     session: &str,
@@ -1880,13 +1853,7 @@ async fn drive_turn(
         let _ = tx.send(Ev::Status("正在接通中".into())).await;
     }
     if let Some(config) = gateway_config_for(opts.command_only)? {
-        if opts.kind == RECEIPT_REVIEW && !config.enable_rig_loop {
-            return Err("自动复核需要启用 Rig 循环".into());
-        }
         return run_gateway_turn(&opts, &tx, &mut cancel, config, session).await;
-    }
-    if opts.kind == RECEIPT_REVIEW {
-        return Err("自动复核需要配置 Rig 网关".into());
     }
     let started = Instant::now();
     let (key, cwd) = entry.engine_route(&opts);
@@ -2827,9 +2794,6 @@ fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
 }
 
 fn cli_rules(opts: &Opts) -> String {
-    if opts.kind == RECEIPT_REVIEW {
-        return String::new();
-    }
     execution_rules(
         &opts.rules_scope,
         &crate::prompts::system::executor_scope(&opts.runner),

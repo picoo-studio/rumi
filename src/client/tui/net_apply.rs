@@ -133,30 +133,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         | ServerMsg::RunnerDrainAck { .. } => {}
         // 计划回执只进执行端上下文；TUI 主循环已把它投进收件箱，这里不再重复提示。
         ServerMsg::PlanRejected { .. } => {}
-        ServerMsg::TaskAnswerWithdrawReceipt {
-            answer,
-            accepted,
-            error,
-        } => {
-            if ui.tasks.withdraw_receipt(&answer, accepted) {
-                ui.toast = if accepted {
-                    "上一次回复已撤回，旧链接已失效".into()
-                } else {
-                    error.unwrap_or_else(|| "撤回被拒绝，请刷新任务".into())
-                };
-            }
-        }
-        ServerMsg::TaskAnswerReceipt {
-            task_id,
-            question_id,
-            submission_id,
-            accepted,
-            error,
-            ..
-        } => {
-            ui.tasks
-                .answer_receipt(task_id, question_id, submission_id, accepted, error);
-        }
         ServerMsg::Tasks {
             tasks: records,
             pool,

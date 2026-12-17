@@ -214,7 +214,7 @@ pub(super) fn initial_job_dir(
     base_dir: &Path,
     data: &Path,
 ) -> Result<PathBuf, String> {
-    if job.rumi && job.edit && !job.review && !job.has_retired_adapter() {
+    if job.rumi && job.edit && !job.has_retired_adapter() {
         if job.is_command_task() && job.local_command(data)?.is_some() {
             return Ok(base_dir.to_owned());
         }

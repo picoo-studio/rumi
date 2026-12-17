@@ -40,13 +40,6 @@ impl TaskPublication {
         );
         let mut tasks = crate::ledger::task::view(&self.data, &rows, &self.person);
         for task in &mut tasks {
-            if task.status == "blocked"
-                && crate::ledger::task::load(&self.data, &task.id)
-                    .is_some_and(|record| record.awaiting_receipt_review())
-            {
-                task.queue_order = 0;
-                continue;
-            }
             if let Some(id) = self.active.get(&task.id) {
                 task.job_id = id.clone();
                 task.runner = self.jobs[id].runner.clone();
@@ -84,7 +77,7 @@ type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
 
 /// 已结案的卡：列表里只要摘要，详情按需再拉。
 fn ended_status(status: &str) -> bool {
-    matches!(status, "done" | "cancelled" | "failed" | "not_executed")
+    status == "done"
 }
 
 /// 压缩订阅的是新客户端：列表快照只带摘要。结案卡的详情字段（`steps` 一项就占历史卡的
@@ -95,8 +88,6 @@ fn slim_ended_detail(tasks: &mut [rumi_core::protocol::Task]) {
         task.goal.clear();
         task.scope_note.clear();
         task.no_go.clear();
-        task.acceptance.clear();
-        task.acceptance_result.clear();
     }
 }
 
@@ -241,21 +232,20 @@ mod tests {
                 "id": id, "job_id": id, "scope": "room", "from": "alice", "runner": "mac/rumi",
                 "title": "标题", "status": status, "result": "", "updated_ms": 1,
                 "goal": "目标全文", "scope_note": "范围", "no_go": ["不要动线上"],
-                "acceptance": ["构建通过"],
                 "steps": [{"n": 1, "title": "第一步"}]
             }))
             .unwrap()
         };
         let mut tasks = vec![
             task("done-card", "done"),
-            task("cancelled-card", "cancelled"),
-            task("running-card", "inflight"),
+            task("done-card-2", "done"),
+            task("running-card", "doing"),
         ];
         slim_ended_detail(&mut tasks);
 
         for ended in &tasks[..2] {
             assert!(ended.steps.is_empty(), "{} 不该带 steps", ended.id);
-            assert!(ended.goal.is_empty() && ended.acceptance.is_empty());
+            assert!(ended.goal.is_empty());
         }
         assert_eq!(tasks[2].steps.len(), 1);
         assert_eq!(tasks[2].goal, "目标全文");
@@ -371,7 +361,7 @@ mod tests {
         assert_eq!(live.resources, vec!["git".to_string()]);
 
         let orphan = tasks.iter().find(|task| task.id == "orphan-card").unwrap();
-        assert_eq!(orphan.status, "paused");
+        assert_eq!(orphan.status, "doing");
         assert_eq!(orphan.result, crate::ledger::task::ORPHAN_NOTE);
 
         std::fs::remove_dir_all(data).unwrap();
@@ -398,7 +388,7 @@ mod tests {
                 turns: Vec::new(),
             },
         };
-        // 第一份没有 job：卡会被 pause_orphan 落成 paused；最新一份带 job，内容不同。
+        // 第一份没有 job：卡会被 pause_orphan 落成 doing；最新一份带 job，内容不同。
         queue_task_publication(base());
         let mut latest = base();
         latest.jobs.insert(

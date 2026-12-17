@@ -181,7 +181,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         dictionary: dictionary::Dictionary::default(),
         note_links: note_inline_links(),
         tasks: tasks::State::default(),
-        term_links: term_links::State::default(),
         progress: progress::State::default(),
         mull: mull::State::default(),
         transcript_cache: transcript::Cache::default(),
@@ -189,10 +188,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let (link_tx, mut link_rx) = mpsc::channel(8);
     let link_bridge = match crate::client::term_uri::Bridge::start(link_tx) {
-        Ok(bridge) => {
-            ui.term_links.source = Some(bridge.source().into());
-            Some(bridge)
-        }
+        Ok(bridge) => Some(bridge),
         Err(error) => {
             crate::log_err(&opts.data, &format!("外部终端链接入口不可用: {error}"));
             ui.toast = "外部链接入口不可用；可用应用内单击与键盘".into();
@@ -305,10 +301,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 .bubbles
                 .iter()
                 .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
-        // 两个到点就重绘的 deadline 取最近的一个：term_links 的待确认回复、
-        // 空闲 Ctrl-C 的待确认退出。
+        // 到点就重绘的 deadline 取最近的一个：空闲 Ctrl-C 的待确认退出、
+        // 卡没在跑时攒着的追问静默窗口。
         let confirmation_wait = [
-            term_links::confirmation_wait(&ui),
             exit_confirm_wait(&ui),
             // 卡没在跑时攒着的追问：静默窗口到点就带上输入重启，连发只拉一次。
             task_followup::restart_wait(&ui),
@@ -387,7 +382,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         dirty = true;
         match note {
             Note::TermOpen(request) => {
-                term_links::handle_external_request(&mut ui, net_tx.as_ref(), request);
+                // 待决词条链路已删除：外部终端链接只回一句退役说明，不再作答。
+                if !request.reply.is_closed() {
+                    let _ = request
+                        .reply
+                        .send(Err(format!("待决链接已退役（任务 {}）", request.link.task)));
+                }
             }
             Note::Key(ev) => {
                 if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {

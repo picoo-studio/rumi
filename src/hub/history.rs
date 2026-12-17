@@ -10,12 +10,7 @@ impl Inner {
         use crate::ledger::task::TaskStatus;
 
         let status = match notice.status {
-            TaskStatus::Paused if notice.awaiting_verification => "已交付，待验收",
-            TaskStatus::Paused if notice.needs_orchestrator => "遇到阻塞",
-            TaskStatus::Paused => "已暂停",
-            TaskStatus::Failed => "执行失败",
-            TaskStatus::NotExecuted => "未执行",
-            TaskStatus::Done => "已验收",
+            TaskStatus::Done => "已完成",
             _ => return,
         };
         let owner = super::util::person_hint(&notice.owner);
@@ -529,14 +524,15 @@ mod tests {
                 from: "owner".into(),
                 ..TaskSource::default()
             },
-            status: TaskStatus::Running,
+            status: TaskStatus::Doing,
             ..TaskRecord::default()
         };
         task::save(&data, &card).unwrap();
-        card.status = TaskStatus::Paused;
-        card.needs_orchestrator = true;
+        // doing 是过程态：重复保存不发通知。
         card.updated_ms = now_ms();
         task::save(&data, &card).unwrap();
+        card.status = TaskStatus::Done;
+        card.updated_ms = now_ms();
         task::save(&data, &card).unwrap();
         let id = &card.id;
         let read_notice = move |mut socket: TcpStream| async move {
@@ -555,7 +551,7 @@ mod tests {
             .await
             .unwrap();
         owner = socket;
-        assert!(text.contains("遇到阻塞"));
+        assert!(text.contains("已完成"));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), read_notice(other))
                 .await

@@ -75,10 +75,6 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
     }
 }
 
-pub(crate) fn is_live_phase(phase: &str) -> bool {
-    matches!(phase, "queued" | "inflight" | "running" | "scheduled")
-}
-
 /// Task recovery also recognizes legacy continuation and handoff rows as unfinished.
 pub(crate) fn is_unfinished_task_phase(phase: &str) -> bool {
     matches!(
@@ -372,12 +368,9 @@ pub(crate) fn task_list(
                 goal: String::new(),
                 scope_note: String::new(),
                 no_go: Vec::new(),
-                acceptance: Vec::new(),
-                acceptance_result: Vec::new(),
                 delivery_result: String::new(),
                 external_links: Vec::new(),
                 cron: String::new(),
-                confirmation: None,
             },
         );
     }

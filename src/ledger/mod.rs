@@ -19,10 +19,12 @@ pub mod step_summary;
 pub mod task;
 pub mod task_fold;
 
-pub(crate) use cache::{enable as enable_cache, enable_with_history, HistoryReplay, TuiJobsCache};
+#[cfg(test)]
+pub(crate) use cache::enable as enable_cache;
+pub(crate) use cache::{enable_with_history, HistoryReplay, TuiJobsCache};
 pub(crate) use plan::{load_plan, save_plan};
 pub(crate) use run::{
-    find, format_ts, is_live_phase, is_unfinished_task_phase, job_results, job_root_sender,
+    find, format_ts, is_unfinished_task_phase, job_results, job_root_sender,
     local_day, pending_tasks, phase_name, root, task_list, Found,
 };
 pub use run::{persist_meta, query, JobQuery, JobRecord};

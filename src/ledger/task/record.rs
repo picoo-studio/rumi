@@ -8,7 +8,6 @@ pub const RETIRED_ADAPTER: &str =
     "旧版执行适配器已退出，未启动任务；请用独立执行器新建任务，原回执保留";
 
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
-pub(super) const VERIFY_MISSING_REASON: &str = "验收依据未逐条回报，不能标记完成";
 
 // Ignore retired data in saved records without accepting it on new requests.
 fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
@@ -24,27 +23,18 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-/// 任务生命周期状态。
+/// 任务生命周期状态：卡 ＝ 目标 ＋ TODO ＋ 一次收尾判断，只有三态。
 ///
-/// 状态收敛：旧 `blocked` 与 `paused` 语义重复（都是「已停止、可续跑、等待外部条件」），
-/// 合并为 `Paused`。阻塞细分（待决问题／回执补验／编排升级）不再各占一个状态，
-/// 改由上下文字段派生（见 [`TaskRecord::is_blocked`]／[`TaskRecord::display_status`]）。
-/// 旧账本里的 `"blocked"` 经 serde alias 迁移读成 `Paused`，原文不丢、可读不变。
+/// `todo` 待派发／待处理，`doing` 执行中（含崩溃失联停留），`done` 收尾判断通过。
+/// 旧 8 态按设计映射读入：planned/queued→todo，running→doing，done→done，
+/// paused/failed/not_executed/cancelled→todo 并附一行原因（见 [`parse_saved`]）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     #[default]
-    Planned,
-    Queued,
-    Running,
-    /// 可续跑（含 hub 重启后失联、验收补验、旧 blocked 迁移）。
-    #[serde(alias = "blocked")]
-    Paused,
+    Todo,
+    Doing,
     Done,
-    Failed,
-    NotExecuted,
-    /// 用户停止，不可续跑。
-    Cancelled,
 }
 
 pub fn audit_submission(submission_id: &str) -> bool {
@@ -52,80 +42,50 @@ pub fn audit_submission(submission_id: &str) -> bool {
 }
 
 impl TaskStatus {
+    /// 规范名与旧状态名都收：旧名按设计映射到三态，便于既有筛选与依赖注记平滑迁移。
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        // 旧状态名 blocked 作为 paused 的别名仍可筛选，便于既有调用方平滑迁移。
-        if name == "blocked" {
-            return Some(Self::Paused);
-        }
-        [
-            Self::Planned,
-            Self::Queued,
-            Self::Running,
-            Self::Paused,
-            Self::Done,
-            Self::Failed,
-            Self::NotExecuted,
-            Self::Cancelled,
-        ]
-        .into_iter()
-        .find(|status| status.as_str() == name)
+        Some(match name {
+            "todo" | "planned" | "queued" | "paused" | "blocked" | "failed" | "not_executed"
+            | "cancelled" => Self::Todo,
+            "doing" | "running" | "inflight" => Self::Doing,
+            "done" | "accepted" => Self::Done,
+            _ => return None,
+        })
     }
 
-    /// 全部规范状态名（收敛后 8 个），供只读枚举与 schema 使用。
-    pub fn all() -> [Self; 8] {
-        [
-            Self::Planned,
-            Self::Queued,
-            Self::Running,
-            Self::Paused,
-            Self::Done,
-            Self::Failed,
-            Self::NotExecuted,
-            Self::Cancelled,
-        ]
+    /// 全部规范状态名（三态），供只读枚举与 schema 使用。
+    pub fn all() -> [Self; 3] {
+        [Self::Todo, Self::Doing, Self::Done]
     }
 
-    /// 已结案，不再进默认任务视图。执行失败或未执行的卡仍需处理。
+    /// 已结案，不再进默认任务视图。
     pub(crate) fn is_closed(self) -> bool {
-        matches!(self, Self::Done | Self::Cancelled)
+        matches!(self, Self::Done)
     }
 
-    /// 执行已结束，不等于任务已结案。
+    /// 执行已结束且任务结案；todo/doing 都仍待处理。
     pub(crate) fn is_execution_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Done | Self::Failed | Self::NotExecuted | Self::Cancelled
-        )
+        matches!(self, Self::Done)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Planned => "planned",
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Paused => "paused",
+            Self::Todo => "todo",
+            Self::Doing => "doing",
             Self::Done => "done",
-            Self::Failed => "failed",
-            Self::NotExecuted => "not_executed",
-            Self::Cancelled => "cancelled",
         }
     }
 
     /// job 阶段 → 任务状态；清理执行不等于删除任务。
+    /// 崩溃失联（断线取消）停留在 doing，由重派或人工处理；其余停止回 todo。
     pub fn from_phase(phase: &str, result: &str) -> Option<Self> {
         Some(match phase {
-            "queued" => Self::Queued,
-            "inflight" | "running" | "continue" | "handoff" => Self::Running,
-            // 旧 blocked 阶段并入 paused；阻塞细分由上下文派生。
-            "blocked" => Self::Paused,
+            "queued" | "planned" => Self::Todo,
+            "inflight" | "running" | "continue" | "handoff" => Self::Doing,
             "done" | "accepted" => Self::Done,
-            "error" if result == rumi_core::protocol::STOPPED => Self::Cancelled,
-            "error" if result == "断线取消" => Self::Paused,
-            "paused" | "cleared" => Self::Paused,
-            "cancelled" => Self::Cancelled,
-            "planned" => Self::Planned,
-            "error" | "failed" => Self::Failed,
-            "not_executed" => Self::NotExecuted,
+            "error" if result == "断线取消" => Self::Doing,
+            "blocked" | "paused" | "cleared" | "cancelled" | "error" | "failed"
+            | "not_executed" => Self::Todo,
             _ => return None,
         })
     }
@@ -321,10 +281,7 @@ pub struct TaskSource {
 pub struct RequirementUpdate {
     pub source: String,
     pub text: String,
-    pub acceptance: String,
 }
-
-pub use rumi_core::protocol::AcceptanceResult;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -336,7 +293,6 @@ pub struct PendingContinuation {
     pub watch: Option<String>,
     pub edit: bool,
     pub rumi: bool,
-    pub review_of: String,
     pub submission_id: String,
     pub to: Option<String>,
 }
@@ -362,9 +318,6 @@ pub struct TaskRecord {
     pub original_request: String,
     pub requirement_updates: Vec<RequirementUpdate>,
     pub pending: Vec<PendingContinuation>,
-    pub confirmation: Option<rumi_core::protocol::TaskConfirmation>,
-    #[serde(default, deserialize_with = "checkpoint_or_default")]
-    pub(crate) checkpoint: TaskCheckpoint,
     #[serde(flatten)]
     pub(crate) historical_fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -388,10 +341,6 @@ pub struct TaskRecord {
     /// 范围与落点（计划元数据）。`scope` 字段是 room/dm。
     pub scope_note: String,
     pub no_go: Vec<String>,
-    pub acceptance: Vec<String>,
-    pub acceptance_result: Vec<AcceptanceResult>,
-    /// 塞种子后旧结论仍保留可核对，但已不覆盖新要求：标 stale，下一次 verify 清掉。
-    pub acceptance_stale: bool,
     #[serde(
         default,
         deserialize_with = "deserialize_saved_dispatch",
@@ -400,8 +349,6 @@ pub struct TaskRecord {
     pub(crate) dispatch_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) dispatch_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) delivery_dispatch_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) artifact_write: Option<ArtifactWrite>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -414,25 +361,9 @@ pub struct TaskRecord {
     pub commit_files: Vec<String>,
     /// Commit message/title reported with the commit marker.
     pub commit_message: String,
-    /// A missing/malformed verification report gets one repair per execution chain.
-    pub verification_repair_attempted: bool,
-    /// Last job id that triggered verification-repair downgrade/escalation.
-    pub verification_repair_job: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub verification_rejected_ms: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) verification_rejected_checks: Vec<String>,
-    /// Consecutive completion-gate failures in current repair loop.
-    pub verification_repair_failures: u32,
-    /// Escalated to orchestrator after repeated missing verification.
-    pub needs_orchestrator: bool,
-    /// 只读投影标记：前置任务终态失败导致本卡停止等待。不落盘，仅由
-    /// [`crate::ledger::task::projection`] 在投影视图上置位，使派生显示归入 blocked。
-    #[serde(skip)]
-    pub(crate) dependency_blocked: bool,
-    /// 提出人人工确认结案：由人工拍板，不再卡在逐项证据或当前回执门禁。
-    #[serde(default)]
-    pub owner_closed: bool,
+    /// 连续收尾判断「未完成」次数：第 4 次仍判未完成时强制收尾，剩余差距写进 result。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub finalize_failures: u32,
     pub refs: Vec<String>,
     /// Sources stay executable and readable; only their list projection is superseded.
     pub merged_from: Vec<String>,
@@ -475,26 +406,13 @@ impl TaskRecord {
             .is_some_and(|spec| spec.executor.is_some())
     }
 
-    pub(crate) fn begin_dispatch(&mut self, dispatch_id: String) {
-        self.dispatch_id = dispatch_id;
-        self.acceptance_result.clear();
-        self.acceptance_stale = false;
-        self.commit_sha.clear();
-        self.commit_files.clear();
-        self.commit_message.clear();
-        self.artifact_write = None;
-        self.owner_closed = false;
-        reset_verification_repair(self);
-    }
-
-    pub(crate) fn has_current_delivery(&self) -> bool {
-        !self.delivery_job.is_empty()
-            && !self.delivery_result.trim().is_empty()
-            && self.delivery_dispatch_id == self.dispatch_id
+    /// 有可回读的回执：回执落盘不为复核，为出问题时能翻。
+    pub(crate) fn has_delivery(&self) -> bool {
+        !self.delivery_job.is_empty() && !self.delivery_result.trim().is_empty()
     }
 
     pub(crate) fn receipt_ref(&self) -> Option<rumi_core::protocol::TaskReceiptRef> {
-        (!self.dispatch_id.is_empty() && self.has_current_delivery()).then(|| {
+        (!self.dispatch_id.is_empty() && self.has_delivery()).then(|| {
             rumi_core::protocol::TaskReceiptRef {
                 dispatch_id: self.dispatch_id.clone(),
                 receipt_id: self.delivery_job.clone(),
@@ -502,174 +420,32 @@ impl TaskRecord {
         })
     }
 
-    /// 已交付、验收未全通过：等一轮只读复核（参考结论），或等提出人
-    /// 回答结案确认。纯由当前状态派生，不依赖补验回环标记；
-    /// 其他待决问题（预检等）不算此列。
-    pub(crate) fn awaiting_receipt_review(&self) -> bool {
-        !self.dispatch_id.is_empty()
-            && self.has_current_delivery()
-            && !self.acceptance.is_empty()
-            && self.status == TaskStatus::Paused
-            && acceptance_error(&self.acceptance, &self.completion_evidence()).is_some()
-            && crate::ledger::control::pending_confirmation(self)
-                .map_or(true, |_| is_closure_confirmation(self))
-    }
-
-    pub(crate) fn receipt_review_notice(&self) -> String {
-        crate::prompts::review::receipt_review_notice(&self.id)
-    }
-
-    /// 派生「阻塞」判定：账本状态收敛后只存 `Paused`，阻塞细分由上下文字段推导——
-    /// 待决问题、回执补验、编排升级、前置终态失败四者任一成立即为阻塞。终态卡不派生阻塞。
-    pub(crate) fn is_blocked(&self) -> bool {
-        !self.status.is_execution_terminal()
-            && (crate::ledger::control::pending_confirmation(self).is_some()
-                || self.awaiting_receipt_review()
-                || self.needs_orchestrator
-                || self.dependency_blocked)
-    }
-
-    /// 展示／线协议状态：阻塞上下文派生为 `blocked` 标签（TUI 分组、通知沿用），
-    /// 其余直接用账本状态。账本落盘仍是收敛后的 8 态，不写 `blocked`。
-    pub(crate) fn display_status(&self) -> &'static str {
-        if self.is_blocked() {
-            "blocked"
-        } else {
-            self.status.as_str()
-        }
-    }
-
-    /// 机器完成定论：复用单一完成判据 [`completion_error`]，给出「完成／未完成＋原因」，
-    /// 未完成时附终止条件，不做无限 blocked 循环。只读，不改快照。
-    pub(crate) fn completion_verdict(&self) -> CompletionVerdict {
-        completion_verdict(self)
-    }
-
-    /// 单一完成判据里「结论过期」的唯一定义：塞种子/续派把旧结论标 stale，
-    /// 但已结案（Done）卡以快照为权威，残留 stale 不再推翻结案（见 completion_error）。
-    pub(crate) fn acceptance_outdated(&self) -> bool {
-        self.acceptance_stale && self.status != TaskStatus::Done
-    }
-
-    /// 完成判据的证据视图：未结案卡的过期结论按未核验计（保留原文以便检出未约定项），
-    /// 其余原样保留。门禁只认这一份证据，不再各自读 stale/repair 标记。
-    pub(crate) fn completion_evidence(&self) -> Vec<AcceptanceResult> {
-        if self.acceptance_outdated() {
-            self.acceptance_result
-                .iter()
-                .map(|result| AcceptanceResult {
-                    text: result.text.clone(),
-                    result: "unverified".into(),
-                    evidence: String::new(),
-                    step: result.step,
-                })
-                .collect()
-        } else {
-            self.acceptance_result.clone()
-        }
-    }
-
-    pub(crate) fn has_verified_failure(&self) -> bool {
-        !self.acceptance_outdated()
-            && self
-                .acceptance_result
-                .iter()
-                .any(|result| result.result == "fail" && !result.evidence.trim().is_empty())
-    }
-
-    pub(crate) fn current_acceptance_checks(&self) -> Vec<AcceptanceResult> {
-        let results = if self.acceptance_outdated() {
-            &[][..]
-        } else {
-            &self.acceptance_result
-        };
-        rumi_core::protocol::acceptance_checks(&self.acceptance, results)
-    }
-
-    pub(crate) fn verification_gap_summary(&self) -> String {
-        let gaps = self
-            .current_acceptance_checks()
-            .iter()
-            .filter(|result| result.result != "pass")
-            .map(AcceptanceResult::display)
-            .collect::<Vec<_>>();
-        if gaps.is_empty() {
-            completion_error(self)
-                .unwrap_or("验收项已通过，但任务仍有未完成步骤")
-                .into()
-        } else {
-            gaps.join("\n")
-        }
-    }
-
     pub(crate) fn current_delivery_result(&self) -> &str {
-        if self.dispatch_id.is_empty() || self.has_current_delivery() {
-            &self.delivery_result
-        } else {
-            ""
-        }
+        &self.delivery_result
     }
 
     pub(crate) fn delivery_state(&self) -> serde_json::Value {
-        let verdict = self.completion_verdict();
         serde_json::json!({
             "artifact_written": self.artifact_write,
             "dispatch_id": (!self.dispatch_id.is_empty()).then_some(&self.dispatch_id),
             "receipt": self.receipt_ref(),
-            "execution_delivered": (self.has_current_delivery()
-                || self.dispatch_id.is_empty() && !self.delivery_job.is_empty())
-                .then_some(&self.delivery_job),
-            // 交付状态枚举（只读筛选口径）：none=未派单 / awaiting=已派单待回执 / delivered=已有当前回执。
+            "execution_delivered": self.has_delivery().then_some(&self.delivery_job),
+            // 交付状态枚举（只读筛选口径）：none=未派单 / awaiting=已派单待回执 / delivered=已有回执。
             "delivery": self.delivery_label(),
-            // 权威完成定论（完成／未完成＋原因＋终止条件）。下面两个布尔是它的兼容投影。
-            "completion": verdict.to_json(),
-            "acceptance_passed": self
-                .acceptance
-                .iter()
-                .any(|check| !normalize_check(check).is_empty())
-                && verdict.complete,
-            "gate_released": self.status == TaskStatus::Done && verdict.complete,
-            // 未约定依据只提示不关门：点名回报里多出来的项，供提出人核对或补写验收项。
-            "undeclared_results": self
-                .acceptance_result
-                .iter()
-                .filter(|result| {
-                    !self
-                        .acceptance
-                        .iter()
-                        .any(|check| normalize_check(check) == normalize_check(&result.text))
-                })
-                .map(|result| result.text.clone())
-                .collect::<Vec<_>>(),
+            // 完成定论来自收尾判断：done 即完成，其余仍在 todo/doing。
+            "completion": { "complete": self.status == TaskStatus::Done },
         })
     }
 
     /// 交付状态三态枚举，供只读枚举按交付状态筛任务。
     pub(crate) fn delivery_label(&self) -> &'static str {
-        if self.has_current_delivery()
-            || (self.dispatch_id.is_empty() && !self.delivery_job.is_empty())
-        {
+        if self.has_delivery() {
             "delivered"
         } else if !self.dispatch_id.is_empty() {
             "awaiting"
         } else {
             "none"
         }
-    }
-
-    pub(crate) fn verification_return(&self) -> Option<serde_json::Value> {
-        (!self.verification_repair_job.is_empty()).then(|| {
-            serde_json::json!({
-                "id": format!("verify:{}", self.verification_repair_job),
-                "job_id": self.verification_repair_job,
-                "checks": self.verification_rejected_checks,
-                "receipt": self.receipt_ref(),
-                "details": self.current_acceptance_checks()
-                    .into_iter()
-                    .filter(|result| result.result != "pass")
-                    .collect::<Vec<_>>(),
-            })
-        })
     }
 
     pub(super) fn observe_artifact_write(&mut self, event: &ToolEvent) {
@@ -692,24 +468,8 @@ impl TaskRecord {
     }
 }
 
-fn is_zero(value: &u64) -> bool {
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub(crate) struct TaskCheckpoint {
-    pub acceptance: String,
-    pub verified: Vec<String>,
-    pub pending: Vec<String>,
-    pub evidence: Vec<String>,
-}
-
-fn checkpoint_or_default<'de, D>(deserializer: D) -> Result<TaskCheckpoint, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -719,8 +479,6 @@ struct CommitReceipt {
     files: Vec<String>,
     message: String,
 }
-
-pub(super) const WRITEBACK_ERROR_NOTE_PREFIX: &str = "证据回写失败：";
 
 fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
     let marker = result
@@ -756,7 +514,8 @@ pub(crate) fn apply_commit_receipt_from_result(rec: &mut TaskRecord, result: &st
     }
 }
 
-pub fn confirmation_step(rec: &TaskRecord) -> u32 {
+/// 当前活动步骤序号：cursor 指向的步骤，或第一个运行中／待跑步骤，兜底最后一步。
+pub fn active_step_n(rec: &TaskRecord) -> u32 {
     rec.steps
         .iter()
         .find(|step| step.n == rec.cursor)
@@ -772,46 +531,6 @@ pub fn confirmation_step(rec: &TaskRecord) -> u32 {
         })
         .or_else(|| rec.steps.last())
         .map_or(1, |step| step.n)
-}
-
-pub fn bind_confirmation(rec: &mut TaskRecord) {
-    let step = confirmation_step(rec);
-    if rec.steps.is_empty() {
-        rec.steps.push(TaskStep {
-            n: step,
-            title: rec.title.clone(),
-            status: StepStatus::Running,
-            ..Default::default()
-        });
-        rec.cursor = step;
-    }
-    if let Some(confirmation) = &mut rec.confirmation {
-        if confirmation.step == 0 {
-            confirmation.step = step;
-        }
-    }
-}
-
-/// 与回答、续接待办在同一快照提交，后续问题不能覆盖原步骤的决策。
-pub fn archive_confirmation(rec: &mut TaskRecord) {
-    if !rec
-        .confirmation
-        .as_ref()
-        .is_some_and(|c| c.answer.is_some())
-    {
-        return;
-    }
-    bind_confirmation(rec);
-    let confirmation = rec.confirmation.as_ref().unwrap();
-    if let Some(step) = rec.steps.iter_mut().find(|s| s.n == confirmation.step) {
-        if !step
-            .confirmations
-            .iter()
-            .any(|c| c.question.id == confirmation.question.id)
-        {
-            step.confirmations.push(confirmation.clone());
-        }
-    }
 }
 
 /// 旧自动收口标记：完成且确实没活干。历史上塞在 `archived` 里，现在仅用于
@@ -847,30 +566,18 @@ impl TaskRecord {
     }
 }
 
-/// 「确实没活干」：完成、步骤全 done/skipped、验收为空或逐条通过。
-///
-/// 完成口径复用单一判据的前瞻视图 [`completion_gate_error`]：待决问题、逐条验收
-/// 依据与证据都由它判，这里不另立一套。收口看的是「证据是否真的齐了」，不是快照
-/// 是否已 Done——否则残留补验标记/缺证据的 Done 卡会被误收口。判据是完成情况，不看时长。
+/// 「确实没活干」：收尾判断通过（Done）且步骤全 done/skipped。
 fn done_no_work_left(rec: &TaskRecord) -> bool {
     rec.status == TaskStatus::Done
         && !rec
             .steps
             .iter()
             .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
-        && completion_gate_error(rec).is_none()
 }
 
-/// 是否该自动收口：完成且确实没活干，或已取消。
-///
-/// 取消的卡不看步骤与验收：剩下的步骤永远不会做，没验收完的事项也不会再有结论。
-/// failed / blocked 仍要人看，一律不收口。
+/// 是否该自动收口：完成且确实没活干。todo/doing 仍要人看，一律不收口。
 fn should_auto_close(rec: &TaskRecord) -> bool {
-    match rec.status {
-        TaskStatus::Done => done_no_work_left(rec),
-        TaskStatus::Cancelled => true,
-        _ => false,
-    }
+    rec.status == TaskStatus::Done && done_no_work_left(rec)
 }
 
 /// 保存路径上按完成情况收口：满足条件置 `auto_closed`，条件消失（续跑、追加要求、换终态）就撤。
@@ -928,19 +635,89 @@ pub(crate) fn migrate_legacy(rec: &mut TaskRecord) {
     }
 }
 
-pub fn answer_withdrawn(rec: &TaskRecord, submission_id: &str) -> bool {
-    !submission_id.is_empty()
-        && rec
-            .confirmation
-            .iter()
-            .chain(rec.steps.iter().flat_map(|step| &step.confirmations))
-            .any(|confirmation| {
-                confirmation.withdrawn
-                    && confirmation
-                        .answer
-                        .as_ref()
-                        .is_some_and(|answer| answer.submission_id == submission_id)
-            })
+/// 读盘入口：新格式直接解析；旧 8 态快照按设计第六节映射到三态，
+/// paused/failed/not_executed/cancelled 附一行原因。历史快照（版本存档）不经过这里，不删不改。
+/// 已移除的顶层字段由 `historical_fields` flatten 原样留底。
+pub(crate) fn parse_saved(bytes: &[u8]) -> Option<TaskRecord> {
+    if let Ok(mut rec) = serde_json::from_slice::<TaskRecord>(bytes) {
+        migrate_legacy(&mut rec);
+        return Some(rec);
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    migrate_status_value(&mut value)?;
+    let mut rec: TaskRecord = serde_json::from_value(value).ok()?;
+    migrate_legacy(&mut rec);
+    Some(rec)
+}
+
+/// 旧状态名 → 三态（设计第六节）。返回旧名供附注原因；已是三态返回 None。
+fn legacy_status_mapped(old: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match old {
+        "planned" | "queued" => Some(("todo", None)),
+        "running" => Some(("doing", None)),
+        "done" => Some(("done", None)),
+        "paused" | "blocked" => Some((
+            "todo",
+            Some("原状态 paused：执行已停止，回到 todo 待重派或人工处理"),
+        )),
+        "failed" => Some(("todo", Some("原状态 failed：上次执行失败，回到 todo 待重派"))),
+        "not_executed" => Some((
+            "todo",
+            Some("原状态 not_executed：未执行，回到 todo 待重新派发"),
+        )),
+        "cancelled" => Some((
+            "todo",
+            Some("原状态 cancelled：已停止，回到 todo 待重派或人工处理"),
+        )),
+        _ => None,
+    }
+}
+
+fn migrate_status_value(value: &mut serde_json::Value) -> Option<()> {
+    let old = value.get("status")?.as_str()?.to_string();
+    let (new, reason) = legacy_status_mapped(&old)?;
+    value["status"] = serde_json::Value::String(new.to_string());
+    // 旧需求更新里的验收文字并入需求正文，不丢内容。
+    if let Some(updates) = value
+        .get_mut("requirement_updates")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for update in updates {
+            let acceptance = update
+                .get("acceptance")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !acceptance.is_empty() {
+                let text = update
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !text.contains(&acceptance) {
+                    update["text"] = serde_json::Value::String(format!(
+                        "{text}\n（原验收要求：{acceptance}）"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(reason) = reason {
+        let result = value
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        // 幂等：同一原因只附一次。
+        if !result.contains(reason) {
+            let merged = if result.trim().is_empty() {
+                reason.to_string()
+            } else {
+                format!("{result}\n{reason}")
+            };
+            value["result"] = serde_json::Value::String(merged);
+        }
+    }
+    Some(())
 }
 
 /// hub 留档时的一次 job 快照。
@@ -956,7 +733,6 @@ pub struct JobEvent<'a> {
     pub goal: Option<&'a str>,
     pub result: &'a str,
     pub kind: &'a str,
-    pub review: bool,
     pub scope: &'a str,
     pub submission_id: &'a str,
     pub dispatch_id: &'a str,

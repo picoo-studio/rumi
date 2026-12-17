@@ -9,13 +9,11 @@
 //!   `还差：`（还没做的）。三段任一为空就不写。
 //! - 幂等：清单的键是归一化后的正文（去空白、去项目符号），同一事实重复写回不新增行。
 //! - `steps` 里 done/skipped 的项移进清单，不再留在步骤里。
-//! - 只对长卡生效（有计划步骤、有验收清单、或已经按三段式写过）；简单问答卡不动。
+//! - 只对长卡生效（有计划步骤、或已经按三段式写过）；简单问答卡不动。
 //!
 //! 折写本身是纯内存动作，不单独落盘。
 
 use std::collections::HashSet;
-
-use rumi_core::protocol::TaskConfirmation;
 
 use super::task::{normalize_check, StepStatus, TaskRecord, TaskStep};
 
@@ -41,13 +39,10 @@ pub struct FoldReport {
     pub steps_moved: usize,
 }
 
-/// 该不该折写。简单问答卡（无步骤、无验收、也没按三段式写过）保持原样，
+/// 该不该折写。简单问答卡（无步骤、也没按三段式写过）保持原样，
 /// 免得把「结论：已完成」这类短文套上小标题。
 pub fn applies(rec: &TaskRecord, previous: &str) -> bool {
-    !rec.steps.is_empty()
-        || !rec.acceptance.is_empty()
-        || has_done_section(previous)
-        || has_done_section(&rec.result)
+    !rec.steps.is_empty() || has_done_section(previous) || has_done_section(&rec.result)
 }
 
 /// 卡片结论行：折写过的卡取「本轮」段，没折过的就是整段正文。
@@ -86,32 +81,18 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
             added += 1;
         }
     }
-    // 3) 提交回执与验收结论：这两样落点最硬，模型没写也补上。
+    // 3) 提交回执：落点最硬，模型没写也补上。
     if let Some(fact) = commit_fact(rec) {
         if push_fact(&mut facts, &mut keys, &fact) {
             added += 1;
         }
     }
-    for result in &rec.acceptance_result {
-        if result.result != "pass" || result.evidence.trim().is_empty() {
-            continue;
-        }
-        let fact = format!(
-            "核对「{}」通过：{}",
-            one_line(&result.text),
-            one_line(&result.evidence)
-        );
-        if push_fact(&mut facts, &mut keys, &fact) {
-            added += 1;
-        }
-    }
-    // 4) 做完的步骤进清单，steps 只留没做的。带未答决策的步骤留着，不然卡片上看不到问题。
+    // 4) 做完的步骤进清单，steps 只留没做的。
     let mut kept: Vec<TaskStep> = Vec::new();
     let mut moved: Vec<u32> = Vec::new();
     for step in std::mem::take(&mut rec.steps) {
         let settled = matches!(step.status, StepStatus::Done | StepStatus::Skipped);
-        let pending_decision = step.confirmations.iter().any(TaskConfirmation::is_pending);
-        if !settled || pending_decision {
+        if !settled {
             kept.push(step);
             continue;
         }
@@ -122,12 +103,6 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
     }
     rec.steps = kept;
     if !moved.is_empty() {
-        // 步骤号被移走后，验收结论里的步骤引用清零：留着会让下一次 verify 报「步骤不存在」。
-        for result in &mut rec.acceptance_result {
-            if moved.contains(&result.step) {
-                result.step = 0;
-            }
-        }
         rec.cursor = rec
             .steps
             .iter()

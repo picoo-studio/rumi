@@ -125,12 +125,9 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
             ),
             scope_note: String::new(),
             no_go: Vec::new(),
-            acceptance: Vec::new(),
-            acceptance_result: Vec::new(),
             delivery_result: String::new(),
             external_links: Vec::new(),
             cron: c.id.clone(),
-            confirmation: None,
         })
         .collect()
 }

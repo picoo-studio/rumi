@@ -1,8 +1,8 @@
 //! `rumi_reach`：名册、探活、派单、远端命令。
 //!
 //! 本文件只管参数面与校验，怎么走由 `crate::reach` 决定；人工通道 `rumi channel reach` 共用同一入口。
-//! assign 不自己建卡：转交 `rumi_task create`（acceptance／dispatch 必填、权限走 permissions.task.allow），
-//! 派单只有一条建卡路径。
+//! assign 不自己建卡：转交 `rumi_task create`（dispatch 可选、旧 acceptance 并入目标正文，
+//! 权限走 permissions.task.allow），派单只有一条建卡路径。
 
 use std::time::Duration;
 

@@ -137,9 +137,9 @@ pub(crate) struct ChatConfig {
     pub shell_timeout_secs: u64,
     #[serde(default = "default_shell_timeout_max_secs")]
     pub shell_timeout_max_secs: u64,
-    /// 建卡目标字数的提醒线（R-任务卡）：0 ＝ 关闭该条检查，缺省取
-    /// `ledger::task::DEFAULT_CARD_GOAL_MAX_CHARS`，不在这里另写一个数。
-    /// 建卡时由 `ledger::task::card_goal_max_chars` 读同一个值，改完对下一张卡生效。
+    /// 遗留配置位：建卡尺寸软警告已随验收链路删除，账本不再读这个值。
+    /// 字段保留只为兼容 `rumi.config.json` 的 runtime 节与旧 `llm.json` 解析
+    /// （`config::Runtime::apply` 仍会写它），不再产生任何门禁或警告。
     #[serde(default = "default_card_goal_max_chars")]
     pub card_goal_max_chars: u64,
 }
@@ -276,12 +276,6 @@ const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "full";
 pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 0;
 
 impl ChatConfig {
-    /// 建卡目标字数提醒线；0 ＝ 关闭该条检查。建卡侧经
-    /// `ledger::task::card_goal_max_chars` 读同一路径取这个值。
-    pub(crate) fn card_goal_max_chars(&self) -> usize {
-        usize::try_from(self.card_goal_max_chars).unwrap_or(usize::MAX)
-    }
-
     /// 规则笔记开场注入的形态与范围；未知形态用全文。
     pub(crate) fn rule_notes_opts(&self) -> crate::agent::rule_notes::RenderOpts {
         use crate::agent::rule_notes::{Mode, RenderOpts};
@@ -340,8 +334,10 @@ fn default_shell_timeout_max_secs() -> u64 {
     crate::agent::shell_timeout::DEFAULT_SHELL_TIMEOUT_MAX_SECS
 }
 
+/// 遗留默认值（原 `ledger::task::DEFAULT_CARD_GOAL_MAX_CHARS`）：尺寸门禁已删，
+/// 这里只为旧配置文件保留可解析的缺省值。
 fn default_card_goal_max_chars() -> u64 {
-    u64::try_from(crate::ledger::task::DEFAULT_CARD_GOAL_MAX_CHARS).unwrap_or(u64::MAX)
+    4000
 }
 
 impl Default for ChatConfig {

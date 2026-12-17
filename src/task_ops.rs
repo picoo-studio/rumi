@@ -5,10 +5,7 @@
 
 use std::path::Path;
 
-use crate::ledger::{
-    control::pending_confirmation,
-    task::{self, StepStatus},
-};
+use crate::ledger::task::{self, StepStatus};
 use rumi_core::protocol::ClientMsg;
 
 fn execution_label(rec: &task::TaskRecord) -> String {
@@ -29,7 +26,7 @@ fn execution_label(rec: &task::TaskRecord) -> String {
     }
 }
 
-/// 进度视图：状态取自 `status`／待确认，细节取自计划步骤。
+/// 进度视图：状态取自三态 `status`，细节取自计划步骤。
 ///
 /// 任务卡不另存进度，由系统按已有步骤汇总。
 struct ProgressView {
@@ -39,21 +36,10 @@ struct ProgressView {
 }
 
 fn progress_view(rec: &task::TaskRecord) -> ProgressView {
-    let status = if pending_confirmation(rec).is_some() {
-        "等回答"
-    } else if rec.is_blocked() {
-        "阻塞"
-    } else {
-        match rec.status {
-            task::TaskStatus::Planned => "待开始",
-            task::TaskStatus::Queued => "排队",
-            task::TaskStatus::Running => "在跑",
-            task::TaskStatus::Paused => "暂停",
-            task::TaskStatus::Done => "完成",
-            task::TaskStatus::Failed => "失败",
-            task::TaskStatus::Cancelled => "已取消",
-            task::TaskStatus::NotExecuted => "未执行",
-        }
+    let status = match rec.status {
+        task::TaskStatus::Todo => "待开始",
+        task::TaskStatus::Doing => "在跑",
+        task::TaskStatus::Done => "完成",
     }
     .to_string();
     let steps = task::display_steps(rec);
@@ -110,9 +96,8 @@ pub(crate) struct BoardRow {
 
 #[derive(serde::Serialize, Default)]
 pub(crate) struct Board {
-    need_answer: Vec<BoardRow>,
+    todo: Vec<BoardRow>,
     running: Vec<BoardRow>,
-    pending_acceptance: Vec<BoardRow>,
     done: Vec<BoardRow>,
 }
 
@@ -159,22 +144,17 @@ pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
             continue;
         }
         let row = board_row(&rec);
-        if pending_confirmation(&rec).is_some() {
-            board.need_answer.push(row);
-            continue;
-        }
         match rec.status {
-            task::TaskStatus::Queued | task::TaskStatus::Running => board.running.push(row),
+            // 已自动收口的旧卡（取消/失败映射回 todo）不再上待办区。
+            task::TaskStatus::Todo => {
+                if !rec.closed_off() {
+                    board.todo.push(row);
+                }
+            }
+            task::TaskStatus::Doing => board.running.push(row),
             task::TaskStatus::Done => {
                 if board.done.len() < done_limit {
                     board.done.push(row);
-                }
-            }
-            // 待验收区只收真有验收门槛、且还没收口的卡：acceptance 为空即无门禁，
-            // 没有可验的项；已取消/已收口的卡不会再有验收结论，落进来只会一直挂着。
-            _ => {
-                if !rec.closed_off() && !rec.acceptance.is_empty() {
-                    board.pending_acceptance.push(row);
                 }
             }
         }
@@ -222,18 +202,10 @@ pub(crate) enum CardCommand<'a> {
         runner: &'a str,
         note: Option<&'a str>,
     },
-    Verify,
-    Close,
 }
 
 pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String> {
     let text = text.trim();
-    if text == "/verify" {
-        return Ok(Some(CardCommand::Verify));
-    }
-    if text == "/close" || text == "/结案" {
-        return Ok(Some(CardCommand::Close));
-    }
     if let Some(args) = text
         .strip_prefix("/reassign")
         .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -253,7 +225,7 @@ pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String
 #[cfg(test)]
 #[test]
 fn ordinary_followups_are_not_task_commands() {
-    for text in ["验收", "补验", "复核验收", "请把这张卡交给worker来做"] {
+    for text in ["验收", "补验", "复核验收", "请把这张卡交给worker来做", "/verify", "/close"] {
         assert!(card_command(text).unwrap().is_none(), "{text}");
     }
 }
@@ -326,14 +298,12 @@ pub(crate) fn continue_request(
         Some(link) => (link.kind, link.r#ref, link.open),
         None => (THREAD_KIND.into(), String::new(), String::new()),
     };
-    let mut text = text.to_string();
-    crate::ledger::control::append_return_reference(&mut text, record);
     Ok(ContinueRequest {
         task_id: record.id.clone(),
         kind,
         session_id,
         open,
-        text,
+        text: text.to_string(),
         previous: record.result.clone(),
     })
 }

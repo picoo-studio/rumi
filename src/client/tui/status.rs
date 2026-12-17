@@ -4,16 +4,10 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use rumi_core::protocol::{Scope, TaskAction};
+use rumi_core::protocol::TaskAction;
 
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
-
-pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &rumi_core::protocol::Task> {
-    ui.tasks.records().iter().filter(|task| {
-        task.scope == Scope::Room && super::task_view::pending_confirmation(task).is_some()
-    })
-}
 
 fn selected_toggle_label(ui: &UiState) -> &'static str {
     let Some(task) = ui.tasks.selected_task() else {
@@ -22,7 +16,6 @@ fn selected_toggle_label(ui: &UiState) -> &'static str {
     match super::task_view::toggle_action(task) {
         Ok(TaskAction::Pause) => "暂停",
         Ok(TaskAction::Resume) => "继续",
-        Ok(TaskAction::Start) if task.status == "cancelled" => "重启",
         Ok(TaskAction::Start) => "启动",
         Err((label, _)) => label,
         _ => "不可用",
@@ -42,9 +35,6 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let tasks = ui.tasks.page == super::tasks::Page::Tasks;
-    let pending_count = pending_tasks(ui).count();
-    let pending = format!("待决 {pending_count}");
-    let pending_shortcut = ui.input.is_empty() && ui.images.is_empty();
     let delete_confirm = tasks
         && ui
             .tasks
@@ -52,17 +42,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             .is_some_and(|id| ui.tasks.delete_confirm_for(id));
     if !ui.toast.is_empty() && !delete_confirm {
         if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && !ui.busy {
-            let actions: Vec<(&str, &str)> = if pending_count > 0 && pending_shortcut {
-                vec![("g", &pending)]
-            } else {
-                Vec::new()
-            };
-            let labels: Vec<&str> = if pending_count > 0 && !pending_shortcut {
-                vec![&pending]
-            } else {
-                Vec::new()
-            };
-            let mut line = shortcuts(ui, cols, &labels, &actions);
+            let mut line = shortcuts(ui, cols, &[], &[]);
             let remaining = cols.saturating_sub(line.width() + 3);
             if remaining > 0 {
                 line.spans.push(Span::styled(
@@ -113,15 +93,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         labels.push(l);
     }
     let mut actions = Vec::new();
-    if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && link.is_none() {
-        if pending_count > 0 {
-            if pending_shortcut {
-                actions.push(("g", pending.as_str()));
-            } else {
-                labels.insert(0, pending.as_str());
-            }
-        }
-    }
     if detail_chat {
         actions.push(("esc", "回详情"));
         if completing {

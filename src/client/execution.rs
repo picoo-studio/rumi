@@ -24,7 +24,6 @@ pub(super) struct JobReq {
     pub(super) transcript: Vec<rumi_core::protocol::Line>,
     pub(super) edit: bool,
     pub(super) rumi: bool,
-    pub(super) review: bool,
     pub(super) reissue: bool,
     pub(super) voice: String,
     /// Hub 按执行器选择的职责正文。
@@ -68,7 +67,6 @@ impl JobReq {
             mut transcript,
             edit,
             rumi,
-            review,
             voice,
             prior: _,
             duty,
@@ -115,7 +113,6 @@ impl JobReq {
             transcript,
             edit,
             rumi,
-            review,
             reissue: false,
             voice,
             duty,
@@ -214,10 +211,6 @@ pub(super) async fn run_plain(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    if job.review {
-        finish(&net, &job, Err(LEGACY_REVIEW_RETIRED.into())).await;
-        return;
-    }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
@@ -270,10 +263,6 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    if job.review {
-        finish(&net, &job, Err(LEGACY_REVIEW_RETIRED.into())).await;
-        return;
-    }
     let cwd = if job.cron && job.edit && job.context_state.is_none() && seat_can_edit {
         match crate::repo_policy::prepare_task_worktree(&cwd, &job.job_id) {
             Ok(dir) => dir,
@@ -533,7 +522,7 @@ mod tests {
         ]);
         let mut job = job(
             "改一行 README",
-            json!([{"from": crate::ledger::context::STATE_FROM, "text": r#"{"id":"card-1","acceptance":[]}"#}]),
+            json!([{"from": crate::ledger::context::STATE_FROM, "text": r#"{"id":"card-1"}"#}]),
         );
         job.voice = "sample-worker".into();
         job.rumi = true;
@@ -636,8 +625,6 @@ async fn run_rumi_turn(
         drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await;
     finish_with_diag(net, job, res, gateway_diag).await;
 }
-
-const LEGACY_REVIEW_RETIRED: &str = "旧自动复审已退役；请在原任务卡显式补验";
 
 fn resolve_rumi_tool_access(
     job: &JobReq,
@@ -954,7 +941,7 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
     let state = match state {
         Ok(state) => state,
         Err(error) => {
-            eprintln!("任务验收上下文解析失败：{error}");
+            eprintln!("任务上下文解析失败：{error}");
             return;
         }
     };

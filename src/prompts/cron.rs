@@ -58,12 +58,6 @@ pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
             out.push('\n');
         }
     }
-    if !card.acceptance.is_empty() {
-        out.push_str("验收：\n");
-        for a in &card.acceptance {
-            out.push_str(&format!("- {a}\n"));
-        }
-    }
     out
 }
 

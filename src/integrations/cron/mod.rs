@@ -101,7 +101,6 @@ pub struct CardTemplate {
     pub scope_note: String,
     pub no_go: Vec<String>,
     pub decisions: Vec<Decision>,
-    pub acceptance: Vec<String>,
     pub steps: Vec<CardStep>,
 }
 

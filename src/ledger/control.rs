@@ -1,10 +1,10 @@
-//! 任务控制（P3）：暂停 / 停止 / 启动 / 续跑的状态判定与续跑 prompt。
+//! 任务控制：暂停 / 停止 / 启动 / 续跑 / 删除的状态判定与记录落盘。
 //!
-//! - pause：取消当前 job，任务记 paused，cursor 不变，可续跑。
-//! - stop：任务记 cancelled，不自动续跑，可显式 start 重启。
-//! - start：planned / 未派发的 queued / paused / blocked / cancelled 启动；保留进度。
-//! - resume：从 cursor（第一个未完成步骤）接着跑，不重做已完成步骤。
-//! - delete：planned 可直接删除；其他仅限已结束、已暂停或阻塞且没有存活 job 的任务。
+//! 三态（todo/doing/done）下：
+//! - pause：取消当前 job，卡回 todo 并记 pause_req，cursor 不变，可续跑。
+//! - stop：取消当前 job，卡回 todo，清空续接待办，不自动续跑，可显式 start 重启。
+//! - start / resume：重新入队（todo），保留进度；resume 从 cursor 接着跑。
+//! - delete：软删，仅限不在执行中的任务。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
 
@@ -12,291 +12,21 @@ use std::path::Path;
 
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
 pub use rumi_core::protocol::same_requester_identity;
-use rumi_core::protocol::{TaskAction, TaskConfirmation};
-
-/// 未回答且未撤回的确认才算待决；视图、门闩与完成校验共用。
-pub fn pending_confirmation(rec: &TaskRecord) -> Option<&TaskConfirmation> {
-    rec.confirmation
-        .as_ref()
-        .filter(|confirmation| confirmation.is_pending())
-}
-
-/// 返回 true 表示同一提交已接收；纯校验供 Hub 和原子保存入口共用。
-pub fn check_answer(
-    rec: &TaskRecord,
-    who: &str,
-    answer: &rumi_core::protocol::TaskAnswer,
-) -> Result<bool, rumi_core::protocol::TaskAnswerError> {
-    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
-    if rec.id != answer.task_id || !same_requester_identity(&rec.source.from, who) {
-        return Err("只能由原任务提出人回答".into());
-    }
-    if rec.deleted || rec.status == TaskStatus::Cancelled {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Processed,
-            message: "该问题已处理，任务已删除或停止".into(),
-        });
-    }
-
-    let confirmation = open_confirmation(rec, answer)?;
-    if confirmation.withdrawn {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Processed,
-            message: "该回复已撤回，旧链接已失效".into(),
-        });
-    }
-    if let Some(previous) = &confirmation.answer {
-        return if previous == answer {
-            Ok(true)
-        } else {
-            Err(TaskAnswerError {
-                kind: TaskAnswerRejection::Processed,
-                message: "该问题已处理，本次问题已经提交，不能重复回答".into(),
-            })
-        };
-    }
-    if pending_confirmation(rec).is_none() {
-        return Err("任务不处于待决状态".into());
-    }
-    validate_answer_payload(confirmation, answer)?;
-    Ok(false)
-}
-
-fn reconcile_blocked_pending(rec: &mut TaskRecord, rows: &[super::JobRecord]) -> Option<String> {
-    if rec.pending.is_empty() || pending_confirmation(rec).is_none() {
-        return None;
-    }
-    let mut blocker = None;
-    rec.pending.retain(|pending| {
-        let Some(row) = rows.iter().find(|row| row.id == pending.parent) else {
-            return false;
-        };
-        let alive = super::is_live_phase(&row.phase)
-            && !matches!(
-                row.result.as_str(),
-                rumi_core::protocol::STOPPED | "断线取消"
-            );
-        if alive && blocker.is_none() {
-            blocker = Some(row.id.clone());
-        }
-        alive
-    });
-    blocker
-}
-
-fn open_confirmation<'a>(
-    rec: &'a TaskRecord,
-    answer: &rumi_core::protocol::TaskAnswer,
-) -> Result<&'a rumi_core::protocol::TaskConfirmation, rumi_core::protocol::TaskAnswerError> {
-    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
-    let confirmation = rec.confirmation.as_ref().ok_or_else(|| TaskAnswerError {
-        kind: TaskAnswerRejection::Processed,
-        message: "该问题已处理，任务没有待决问题".into(),
-    })?;
-    if confirmation.question.id != answer.question_id
-        || confirmation.question.version != answer.version
-    {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Updated,
-            message: "问题已更新，旧链接已过期，请刷新任务".into(),
-        });
-    }
-    Ok(confirmation)
-}
-
-fn validate_answer_payload(
-    confirmation: &rumi_core::protocol::TaskConfirmation,
-    answer: &rumi_core::protocol::TaskAnswer,
-) -> Result<(), rumi_core::protocol::TaskAnswerError> {
-    if answer.submission_id.trim().is_empty() || answer.submission_id.len() > 128 {
-        return Err("提交ID不能为空或过长".into());
-    }
-    if answer
-        .submission_id
-        .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX)
-    {
-        return Err("提交ID不能使用系统续跑前缀".into());
-    }
-    if answer.text.len() > 16_000
-        || (!answer.text.trim().is_empty() && !confirmation.question.allow_input)
-        || answer.choice.as_ref().is_some_and(|id| {
-            !confirmation
-                .question
-                .options
-                .iter()
-                .any(|option| &option.id == id)
-        })
-        || (answer.choice.is_none() && answer.text.trim().is_empty())
-    {
-        return Err("回答须选择有效选项或填写允许的文本（最多16000字节）".into());
-    }
-    Ok(())
-}
-
-/// 回答与续接待办一起原子保存；重试只有完全相同的提交可复用回执。
-pub fn answer(
-    data: &Path,
-    who: &str,
-    answer: &rumi_core::protocol::TaskAnswer,
-    continuation: task::PendingContinuation,
-) -> Result<bool, rumi_core::protocol::TaskAnswerError> {
-    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
-    let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
-    if check_answer(&rec, who, answer)? {
-        return Ok(false);
-    }
-    let rows = super::query(
-        data,
-        &super::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    if let Some(job_id) = reconcile_blocked_pending(&mut rec, &rows) {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Rejected,
-            message: format!("原任务仍在执行或排队，不能回答（job_id={job_id}）"),
-        });
-    }
-    // 结案确认：由提出人拍板即收口，不进续跑队列。选「结案」走人工结案
-    // 权威入口；选「继续处理」保持暂停，留给人工跟进或重新指派。
-    if task::is_closure_confirmation(&rec) {
-        rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
-        task::archive_confirmation(&mut rec);
-        rec.updated_ms = rumi_core::protocol::now_ms();
-        let close = answer.choice.as_deref() == Some(task::CLOSURE_OPTION_CLOSE);
-        if !close {
-            rec.pending.clear();
-            rec.status = TaskStatus::Paused;
-            rec.result = super::task_fold::with_note(
-                &rec.result,
-                "提出人选择继续处理：暂不结案，卡片保持暂停，可人工跟进或重新指派。",
-            );
-        }
-        task::save(data, &rec).map_err(|error| {
-            let message = format!("确认回答保存失败：{error}");
-            crate::log_err(data, &message);
-            message
-        })?;
-        task::append_log(
-            data,
-            &rec.id,
-            "confirmation:answer",
-            None,
-            "",
-            &answer.submission_id,
-        );
-        if close {
-            task::confirm_owner_closure(data, &rec.id, who).map_err(|error| {
-                rumi_core::protocol::TaskAnswerError {
-                    kind: rumi_core::protocol::TaskAnswerRejection::Rejected,
-                    message: error,
-                }
-            })?;
-        }
-        return Ok(true);
-    }
-    rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
-    rec.pending.push(continuation);
-    task::archive_confirmation(&mut rec);
-    rec.status = TaskStatus::Queued;
-    rec.updated_ms = rumi_core::protocol::now_ms();
-    task::save(data, &rec).map_err(|error| {
-        let message = format!("确认回答保存失败：{error}");
-        crate::log_err(data, &message);
-        message
-    })?;
-    task::append_log(
-        data,
-        &rec.id,
-        "confirmation:answer",
-        None,
-        "",
-        &answer.submission_id,
-    );
-    Ok(true)
-}
-
-/// 解除待决时复用原执行链的进度与验收；旧快照也由调度器通过此入口恢复。
-pub(crate) fn settle_answered_confirmation(
-    rec: &mut TaskRecord,
-    rows: &[super::JobRecord],
-) -> Result<bool, String> {
-    if rec.deleted
-        || !matches!(rec.status, TaskStatus::Paused | TaskStatus::Planned)
-        || !rec
-            .confirmation
-            .as_ref()
-            .is_some_and(TaskConfirmation::has_active_answer)
-    {
-        return Ok(false);
-    }
-    // 结案确认的回答在 answer() 里同步收口；这里只兜底两次保存之间崩溃的恢复。
-    if task::is_closure_confirmation(rec) {
-        let close = rec
-            .confirmation
-            .as_ref()
-            .and_then(|confirmation| confirmation.answer.as_ref())
-            .is_some_and(|answer| answer.choice.as_deref() == Some(task::CLOSURE_OPTION_CLOSE));
-        if close {
-            task::apply_owner_closure(rec, "提出人确认结案（待决回答恢复）：由人工拍板，不要求逐项证据。");
-        } else {
-            rec.pending.clear();
-            rec.status = TaskStatus::Paused;
-        }
-        rec.updated_ms = rumi_core::protocol::now_ms();
-        return Ok(true);
-    }
-    let last = rec
-        .jobs
-        .iter()
-        .rev()
-        .find_map(|id| {
-            rows.iter()
-                .find(|row| row.id == *id && row.kind != "review")
-        })
-        .ok_or("已答待决任务的执行链不完整")?;
-    let steps_done = rec
-        .steps
-        .iter()
-        .all(|step| matches!(step.status, StepStatus::Done | StepStatus::Skipped));
-    if steps_done
-        && matches!(last.phase.as_str(), "done" | "accepted")
-        && task::completion_error(rec).is_none()
-    {
-        rec.status = TaskStatus::Done;
-        rec.cursor = 0;
-        rec.pending.clear();
-    } else {
-        rec.pending.clear();
-        rec.status = TaskStatus::Paused;
-        rec.result = super::task_fold::with_note(
-            &rec.result,
-            "待决已解除，已停止自动续跑；如需继续请在工作台手动点击「继续」或「启动」。",
-        );
-    }
-    rec.updated_ms = rumi_core::protocol::now_ms();
-    Ok(true)
-}
+use rumi_core::protocol::TaskAction;
 
 /// 某状态下能不能做这个动作。`alive` = hub 内存里还有这条任务的 job。
 pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'static str> {
-    if status == "not_executed" && action != TaskAction::Delete {
-        return Err("原操作未执行，任务已结束；前置条件变化后请新建任务");
-    }
-    let ended = matches!(status, "done" | "accepted" | "cancelled" | "cleared");
+    let state = TaskStatus::from_name(status);
     match action {
         TaskAction::Stop => {
-            if status == "cancelled" {
-                Err("任务已停止")
-            } else if matches!(status, "accepted" | "cleared") {
-                Err("任务已结束")
+            if state == Some(TaskStatus::Done) {
+                Err("任务已完成")
             } else {
                 Ok(())
             }
         }
         TaskAction::Pause => {
-            if alive && matches!(status, "inflight" | "running" | "queued") {
+            if alive && state != Some(TaskStatus::Done) {
                 Ok(())
             } else {
                 Err("只能暂停正在执行或排队的任务")
@@ -307,85 +37,35 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                 Err(
                     "任务当前在执行或排队，不能 start；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
-            } else if matches!(
-                status,
-                "planned" | "queued" | "paused" | "blocked" | "cancelled"
-            ) {
-                Ok(())
             } else {
-                Err("只能启动待开始、已暂停、阻塞或已取消的任务")
+                Ok(())
             }
         }
         TaskAction::Delete => {
-            if alive
-                || !matches!(
-                    status,
-                    "done"
-                        | "accepted"
-                        | "error"
-                        | "cancelled"
-                        | "failed"
-                        | "not_executed"
-                        | "cleared"
-                        | "paused"
-                        | "blocked"
-                        | "planned"
-                )
-            {
+            // 没有活 job 就算已停止（含失联停留的 doing 卡），可删。
+            if alive {
                 Err("先暂停或结束任务再删除")
             } else {
                 Ok(())
             }
         }
         TaskAction::Resume => {
-            if status == "cancelled" {
-                Err("任务已停止，请用 start 显式重启")
-            } else if alive {
+            if alive {
                 Err(
                     "任务当前在执行或排队，不能 resume；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
-            } else if ended && !matches!(status, "done" | "accepted") {
-                Err("任务已结束")
-            } else if matches!(
-                status,
-                "paused"
-                    | "blocked"
-                    | "error"
-                    | "failed"
-                    | "done"
-                    | "accepted"
-                    | "inflight"
-                    | "queued"
-                    | "planned"
-            ) {
-                Ok(())
             } else {
-                Err("只能继续未验收的已停止任务")
+                Ok(())
             }
         }
     }
 }
 
 /// 续跑 prompt。有步骤：已完成摘要 + 从第 N 步开始 + 来源引用；没有步骤：旧的「目标＋上次结果」。
-pub fn resume_prompt(_task_id: &str, goal: &str, last: &str, rec: Option<&TaskRecord>) -> String {
-    let mut text = crate::prompts::task::resume_prompt(goal, last);
-    if let Some(rec) = rec {
-        append_return_reference(&mut text, rec);
-    }
-    text
+pub fn resume_prompt(_task_id: &str, goal: &str, last: &str, _rec: Option<&TaskRecord>) -> String {
+    crate::prompts::task::resume_prompt(goal, last)
 }
 
-pub(crate) fn append_return_reference(text: &mut String, rec: &TaskRecord) {
-    if let Some(reference) = rec.verification_return() {
-        crate::prompts::task::append_verification_return_reference(text, &reference);
-    } else if rec.status == TaskStatus::Done {
-        let reference = serde_json::json!({
-            "id": format!("reopen:{}", rec.id),
-            "checks": rec.acceptance,
-        });
-        crate::prompts::task::append_reopen_checks_reference(text, &reference);
-    }
-}
 /// 步骤标记：✓ 完成 ● 运行中 ○ 待跑 ✗ 失败 – 跳过。
 pub fn mark(status: StepStatus) -> &'static str {
     match status {
@@ -407,7 +87,7 @@ pub fn verb(action: TaskAction) -> &'static str {
     }
 }
 
-/// 记一次控制动作：状态与暂停原因落盘 + 过程记录，暂停后的取消回执不得覆盖原因。
+/// 记一次控制动作：状态与原因落盘 + 过程记录。
 /// `note` 只在 stop 时有意义：结案理由写进 result 的说明段，保留原有清单；不传就保持原结果。
 pub fn record(
     data: &Path,
@@ -430,13 +110,13 @@ pub fn record(
         match action {
             TaskAction::Pause => {
                 rec.pause_req = true;
-                rec.status = TaskStatus::Paused;
+                rec.status = TaskStatus::Todo;
                 rec.result =
                     super::task_fold::with_note(&rec.result, &format!("{who} 手动暂停，可续跑"));
             }
             TaskAction::Stop => {
                 rec.pause_req = false;
-                rec.status = TaskStatus::Cancelled;
+                rec.status = TaskStatus::Todo;
                 rec.pending.clear();
                 if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
                     rec.result = super::task_fold::with_note(&rec.result, note);
@@ -444,16 +124,8 @@ pub fn record(
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
-                rec.acceptance_result.clear();
-                task::reset_verification_repair(rec);
-                // 重新执行使上一轮结案确认失效。
-                if task::is_closure_confirmation(rec) {
-                    rec.confirmation = None;
-                }
-                rec.needs_orchestrator = false;
-                if rec.status != TaskStatus::Running {
-                    rec.status = TaskStatus::Queued;
-                }
+                rec.finalize_failures = 0;
+                rec.status = TaskStatus::Todo;
             }
             TaskAction::Delete => {
                 rec.pause_req = false;

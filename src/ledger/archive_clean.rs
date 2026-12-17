@@ -69,26 +69,14 @@ fn last_phases(data: &Path) -> HashMap<String, String> {
     out
 }
 
-/// 能否清理；不能时给原因。
-pub fn eligible(rec: &TaskRecord, phases: &HashMap<String, String>) -> Result<(), &'static str> {
+/// 能否清理；不能时给原因。未结案（todo/doing）的卡不清理。
+pub fn eligible(rec: &TaskRecord, _phases: &HashMap<String, String>) -> Result<(), &'static str> {
     if rec.deleted {
         return Err("已删除");
     }
     match rec.status {
-        TaskStatus::Running | TaskStatus::Queued | TaskStatus::Planned => return Err("进行中"),
-        TaskStatus::Paused => return Err("已暂停"),
-        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::NotExecuted => {
-        }
-    }
-    if rec.status == TaskStatus::Done && !rec.acceptance.is_empty() && !rec.owner_closed {
-        let last = rec
-            .jobs
-            .last()
-            .map(String::as_str)
-            .unwrap_or(rec.id.as_str());
-        if phases.get(last).map(String::as_str) != Some("accepted") {
-            return Err("未验收");
-        }
+        TaskStatus::Todo | TaskStatus::Doing => return Err("进行中"),
+        TaskStatus::Done => {}
     }
     Ok(())
 }
@@ -404,10 +392,6 @@ pub fn builtin(from: &str, now: i64) -> CronDef {
                 "不归档运行中、暂停、卡住或未验收的任务".into(),
                 "校验不过不移除".into(),
             ],
-            acceptance: vec![
-                "回执写明归档目录、条目数与索引校验结果".into(),
-                "移除的每一条都能在归档索引里按 sha256 复核".into(),
-            ],
             steps: vec![
                 CardStep {
                     n: 1,
@@ -474,7 +458,6 @@ mod tests {
         assert!(def.machine.is_empty(), "内置模板不写死机器名，缺省即本机");
         assert!(!def.card.title.trim().is_empty());
         assert!(!def.card.goal.trim().is_empty());
-        assert!(!def.card.acceptance.is_empty());
         assert!(def.card.steps.iter().any(|step| step.dry));
         assert!(def.card.steps.iter().any(|step| !step.dry));
     }
@@ -490,7 +473,6 @@ mod tests {
         let rec = TaskRecord {
             id: "card".into(),
             status: TaskStatus::Done,
-            acceptance: vec!["核对结果".into()],
             ..Default::default()
         };
         std::fs::write(
@@ -498,7 +480,7 @@ mod tests {
             "1\tcard\towner\\\talias\taccepted\terror\tgoal\tresult\n",
         )
         .unwrap();
-        assert_eq!(eligible(&rec, &last_phases(&data)), Err("未验收"));
+        assert_eq!(eligible(&rec, &last_phases(&data)), Ok(()));
 
         std::fs::write(
             &path,

@@ -2,15 +2,15 @@
 
 use crate::ledger::step_summary::outcome;
 use crate::ledger::task::TaskStatus;
-use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskConfirmation, TaskStep};
+use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
+/// 三态：doing=运行中、todo=待开始、done=已结束；旧状态名按 from_name 映射。
 pub(super) fn group(status: &str) -> usize {
-    match status {
-        "blocked" => 0,
-        "inflight" | "running" | "tool-wait" | "waiting" => 1,
-        "queued" | "planned" | "scheduled" | "paused" => 2,
-        _ => 3,
+    match TaskStatus::from_name(status) {
+        Some(TaskStatus::Doing) => 0,
+        Some(TaskStatus::Done) => 2,
+        _ => 1,
     }
 }
 
@@ -43,42 +43,23 @@ impl Filter {
     }
 }
 
-/// 列表行的一列状态字符：待决=等人拍板、运行中=实心、待开始=空心、已结束=叉。
+/// 列表行的一列状态字符：运行中=实心、待开始=空心、已结束=叉。
 /// Tasks 与 Cron 共用，保证两段列表同列同形。
 pub(super) fn list_glyph(status: &str) -> char {
     match group(status) {
-        0 => '?',
-        1 => '●',
-        2 => '○',
+        0 => '●',
+        1 => '○',
         _ => '×',
     }
 }
 
-pub(super) fn pending_confirmation(task: &Task) -> Option<&TaskConfirmation> {
-    task.confirmation
-        .as_ref()
-        .filter(|confirmation| task.status == "blocked" && confirmation.is_pending())
-}
-
-/// 只影响列表归类；真实执行状态仍用于进度和控制动作。
-pub(super) fn list_status(task: &Task) -> &str {
-    if task.status == "blocked" && pending_confirmation(task).is_none() {
-        "paused"
-    } else if task.title.starts_with("[WIP]") && task.status == "queued" {
-        "planned"
-    } else {
-        &task.status
-    }
-}
-
-/// 已结束的任务不再占任务列表：完成、停止、失败都已在收尾时落成 `P-` 日记。
-/// 暂停、阻塞都还要接着处理，仍留在活跃列表里。
+/// 已结束的任务不再占任务列表：done 已在收尾时落成 `P-` 日记。
+/// todo/doing 都还要接着处理，仍留在活跃列表里。
 pub(super) fn ended(status: &str) -> bool {
-    status == "accepted"
-        || TaskStatus::from_name(status).is_some_and(TaskStatus::is_execution_terminal)
+    TaskStatus::from_name(status) == Some(TaskStatus::Done)
 }
 
-pub(super) const GROUPS: [&str; 4] = ["待决", "运行中", "待开始", "已结束"];
+pub(super) const GROUPS: [&str; 3] = ["运行中", "待开始", "已结束"];
 
 /// 列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,14 +131,6 @@ pub(super) enum Detail {
     /// 一节链接行：文本已拼好（同笔记页 `› <标签>`），样式是 mention + 下划线。
     StepsStart,
     Step(StepStatus, String),
-    AnswerSubmit,
-    /// 待决选项行：颜色区分、点击直接作答（仍走 Enter 确认护栏）。
-    AnswerOption {
-        index: usize,
-        label: String,
-        cost: String,
-        is_default: bool,
-    },
     Blank,
 }
 
@@ -183,7 +156,7 @@ pub(super) fn external_link_label(link: &rumi_core::protocol::TaskExternalLink) 
 
 fn execution_stopped(task: &Task) -> bool {
     TaskStatus::from_phase(&task.status, &task.result)
-        .is_some_and(|status| status.is_execution_terminal() || status == TaskStatus::Paused)
+        .is_some_and(TaskStatus::is_execution_terminal)
 }
 
 fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
@@ -282,7 +255,7 @@ fn normalize_goal_markdown(text: &str) -> String {
 }
 
 fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
-    if task.status != "queued" {
+    if TaskStatus::from_name(&task.status) != Some(TaskStatus::Todo) {
         return Vec::new();
     }
     let mut targets = Vec::new();
@@ -318,49 +291,6 @@ fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
 fn step_progress_text(line: &str) -> Option<String> {
     let text = super::net_apply::normalize_step_progress_text(line);
     (!text.is_empty()).then(|| text.to_string())
-}
-
-fn decision(out: &mut Vec<Detail>, confirmation: &rumi_core::protocol::TaskConfirmation) {
-    if let Some(answer) = &confirmation.answer {
-        out.push(Detail::Meta(
-            if confirmation.withdrawn {
-                "  决策 · 已撤回（旧链接已失效）"
-            } else {
-                "  决策 · 已提交"
-            }
-            .into(),
-        ));
-        out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
-        if let Some(option) = confirmation
-            .question
-            .options
-            .iter()
-            .find(|option| answer.choice.as_ref() == Some(&option.id))
-        {
-            out.push(Detail::Body(format!("  已选：{}", option.label)));
-        }
-        if !answer.text.is_empty() {
-            out.push(Detail::Body(format!("  回答：{}", answer.text)));
-        }
-    } else {
-        let title = confirmation.question.title.trim();
-        out.push(Detail::Meta(if title.is_empty() {
-            "  待决策".into()
-        } else {
-            format!("  待决策 · {title}")
-        }));
-        out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
-        for (index, option) in confirmation.question.options.iter().enumerate() {
-            out.push(Detail::AnswerOption {
-                index,
-                label: option.label.trim().to_string(),
-                cost: option.cost.trim().to_string(),
-                is_default: confirmation.question.default_option.as_deref()
-                    == Some(option.id.as_str()),
-            });
-        }
-        out.push(Detail::AnswerSubmit);
-    }
 }
 
 fn without_title<'a>(text: &'a str, title: &str) -> &'a str {
@@ -435,14 +365,6 @@ fn goal(out: &mut Vec<Detail>, title: &str, text: &str) {
     }
 }
 
-fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
-    let tail = text.strip_prefix("[来源 ")?;
-    let (head, body) = tail.split_once("] ")?;
-    let (id, round) = head.rsplit_once(" 第 ")?;
-    let round = round.strip_suffix(" 轮")?.parse::<u32>().ok()?;
-    (!id.trim().is_empty() && round > 0).then(|| ((id.to_string(), round), body.to_string()))
-}
-
 /// 追问落地后上一轮的结论已经不作数：这一段只留一行说明，等这一轮的结论写回来。
 const SUPERSEDED_RESULT: &str = "上一轮结论已作废，等这一轮结束再更新";
 
@@ -462,9 +384,9 @@ fn append_result(out: &mut Vec<Detail>, result: &str, superseded: bool) {
 
 /// 结论段判据：卡上挂着一条「新增要求」（追问），而这一轮还没结出结论。
 ///
-/// 只看轮次事实——卡上有没有更晚的追问、这一轮是否已经结束；`done`／`failed`／
-/// `cancelled` 三种终态才算这一轮的结论写回来了。不从结论文本反推：追问正文里
-/// 写什么都不影响判据。没有追问的卡直接返回 false，结论段渲染逐字节不变。
+/// 只看轮次事实——卡上有没有更晚的追问、这一轮是否已经结束；三态下只有 `done`
+/// 才算这一轮的结论写回来了。不从结论文本反推：追问正文里写什么都不影响判据。
+/// 没有追问的卡直接返回 false，结论段渲染逐字节不变。
 fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
     if task.result.trim().is_empty() {
         return false;
@@ -475,15 +397,7 @@ fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
     {
         return false;
     }
-    !matches!(
-        crate::ledger::task::TaskStatus::from_phase(&task.status, &task.result),
-        Some(
-            crate::ledger::task::TaskStatus::Done
-                | crate::ledger::task::TaskStatus::Failed
-                | crate::ledger::task::TaskStatus::Cancelled
-                | crate::ledger::task::TaskStatus::NotExecuted
-        )
-    )
+    TaskStatus::from_phase(&task.status, &task.result) != Some(TaskStatus::Done)
 }
 
 pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
@@ -521,53 +435,16 @@ pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
     out
 }
 
-/// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
+/// 目标置顶，进展归入步骤。
 pub(super) fn detail(
     task: &Task,
     steps: &[TaskStep],
     live: Option<&str>,
     _updated: &str,
 ) -> Vec<Detail> {
-    let paused = task.status == "paused";
-    let pause_note = paused.then(|| {
-        format!(
-            "已暂停：{}",
-            match task.result.trim() {
-                "" | rumi_core::protocol::STOPPED => "原因未记录",
-                reason => reason,
-            }
-        )
-    });
-    let mut live = pause_note.as_deref().or(live.filter(|x| !x.is_empty()));
+    let mut live = live.filter(|x| !x.is_empty());
     let active_running = active_running_step_index(task, steps);
-    let progress = |text: &str| {
-        let text = format!("  {text}");
-        if paused {
-            Detail::Meta(text)
-        } else {
-            Detail::Progress(text)
-        }
-    };
-    let target = task
-        .confirmation
-        .as_ref()
-        .map(|c| c.step)
-        .filter(|n| *n > 0)
-        .or_else(|| steps.iter().find(|s| s.n == task.cursor).map(|s| s.n))
-        .or_else(|| {
-            steps
-                .iter()
-                .find(|s| s.status == StepStatus::Running)
-                .map(|s| s.n)
-        })
-        .or_else(|| {
-            steps
-                .iter()
-                .find(|s| s.status == StepStatus::Pending)
-                .map(|s| s.n)
-        })
-        .or_else(|| steps.last().map(|s| s.n));
-    let target_visible = true;
+    let progress = |text: &str| Detail::Progress(format!("  {text}"));
     let title = flat_title(&task.title);
     let mut out = Vec::new();
     let display_title = if task.status.trim().is_empty() {
@@ -577,85 +454,15 @@ pub(super) fn detail(
     };
     out.push(Detail::Title(display_title));
     goal(&mut out, &title, task.goal.trim());
-    let additions: Vec<_> = out
-        .iter()
-        .filter_map(|line| match line {
-            Detail::Addition {
-                job_id,
-                round,
-                text,
-                last,
-                ..
-            } => Some((job_id.clone(), *round, text.clone(), *last)),
-            _ => None,
-        })
-        .collect();
-    if !additions.is_empty() {
-        let mut outputs = std::collections::HashMap::new();
-        for check in &task.acceptance {
-            if let Some((key, value)) = parse_update_check(check) {
-                outputs.entry(key).or_insert(value);
-            }
-        }
-        out.retain(|line| !matches!(line, Detail::Addition { .. }));
-        for (id, round, input, last) in additions {
-            let output = outputs.remove(&(id.clone(), round)).unwrap_or_default();
-            if input.trim().is_empty() && output.trim().is_empty() {
-                continue;
-            }
-            out.push(Detail::Addition {
-                source: id.clone(),
-                job_id: id,
-                round,
-                text: input,
-                last,
-            });
-            if !output.trim().is_empty() {
-                out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
-            }
-        }
-    }
     out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
-    if matches!(
-        task.status.as_str(),
-        "blocked" | "paused" | "failed" | "error"
-    ) && !task.delivery_result.trim().is_empty()
+    // 回执可回读：执行已结束（含暂停回 todo）且原报告与结论不同时，单独列出执行者原报告。
+    if !task.delivery_result.trim().is_empty()
+        && task.delivery_result.trim() != task.result.trim()
+        && TaskStatus::from_name(&task.status) != Some(TaskStatus::Doing)
     {
         out.push(Detail::Blank);
-        out.push(Detail::Head("已交付 · 执行者原报告（未必通过验收）".into()));
+        out.push(Detail::Head("已交付 · 执行者原报告".into()));
         out.push(Detail::Markdown(task.delivery_result.clone()));
-    }
-    if !task.acceptance.is_empty() {
-        let mut lines = Vec::new();
-        let mut done = 0;
-        let mut failed = 0;
-        let mut unverified = 0;
-        for result in
-            rumi_core::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
-                .iter()
-                .filter(|result| visible_step_line(&result.text))
-        {
-            let passed = result.result == "pass";
-            if passed {
-                done += 1;
-            } else if result.result == "fail" {
-                failed += 1;
-            } else {
-                unverified += 1;
-            }
-            lines.push(format!(
-                "- [{}] {}",
-                if passed { "x" } else { " " },
-                result.text
-            ));
-            lines.push(format!("  - {}；{}", result.label(), result.evidence));
-        }
-        let total = lines.iter().filter(|line| line.starts_with("- [")).count();
-        out.push(Detail::Blank);
-        out.push(Detail::Markdown(format!(
-            "### 验收：通过 {done}/{total} · 未通过 {failed} · 未验证 {unverified}\n{}",
-            lines.join("\n")
-        )));
     }
     if !task.no_go.is_empty() || !task.scope_note.is_empty() {
         let mut lines = Vec::new();
@@ -669,23 +476,7 @@ pub(super) fn detail(
             lines.join("\n")
         )));
     }
-    if matches!(task.status.as_str(), "blocked" | "failed" | "error") {
-        let pending = pending_confirmation(task);
-        let notice = if let Some(confirmation) = pending {
-            format!("待决：{}", confirmation.question.prompt.trim())
-        } else {
-            let reason = task
-                .result
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty() && visible_step_line(line))
-                .unwrap_or("原因未记录");
-            format!("阻塞：{}", reason.strip_prefix("卡点：").unwrap_or(reason))
-        };
-        out.push(Detail::Blank);
-        out.push(Detail::Head(notice));
-    }
-    if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
+    if !steps.is_empty() || live.is_some() {
         let now = rumi_core::protocol::now_ms();
         out.push(Detail::Blank);
         out.push(Detail::StepsStart);
@@ -768,20 +559,6 @@ pub(super) fn detail(
                     Detail::Meta(format!("  {line}"))
                 });
             }
-            for confirmation in &s.confirmations {
-                if !task
-                    .confirmation
-                    .as_ref()
-                    .is_some_and(|active| active.question.id == confirmation.question.id)
-                {
-                    decision(&mut out, confirmation);
-                }
-            }
-            if target == Some(s.n) {
-                if let Some(confirmation) = &task.confirmation {
-                    decision(&mut out, confirmation);
-                }
-            }
         }
         if let Some(live) = live {
             let live_running = !execution_stopped(task);
@@ -816,23 +593,6 @@ pub(super) fn detail(
                 }
             }
         }
-        // 无步骤的卡（简单卡）：待决直接渲染，不依赖步骤定位。
-        if steps.is_empty() {
-            if let Some(confirmation) = &task.confirmation {
-                decision(&mut out, confirmation);
-            }
-        }
-    }
-    if !target_visible {
-        if let Some(confirmation) = &task.confirmation {
-            if steps.iter().any(|s| Some(s.n) == target) {
-                out.push(Detail::Head(format!(
-                    "决策（第 {} 步已折叠）",
-                    confirmation.step
-                )));
-            }
-            decision(&mut out, confirmation);
-        }
     }
     let superseded = superseded_by_addition(task, &out);
     append_result(&mut out, &task.result, superseded);
@@ -864,23 +624,18 @@ pub(super) fn detail(
     out
 }
 
-/// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。
+/// 空格：doing→暂停；todo→启动（没跑过）或继续（跑过）；done→不可用。
 pub(super) fn toggle_action(task: &Task) -> Result<TaskAction, (&'static str, &'static str)> {
     if super::cron::is_booking(&task.id) {
         return Err(("预约只读", "预约行只读，Enter 查看定时"));
     }
-    if task.status != "cancelled"
-        && task
-            .confirmation
-            .as_ref()
-            .is_some_and(TaskConfirmation::is_pending)
-    {
-        return Err(("先答待决策", "请先回答步骤中的待决策（i 编辑）"));
-    }
-    match task.status.as_str() {
-        "inflight" | "running" | "tool-wait" | "waiting" => Ok(TaskAction::Pause),
-        "paused" | "blocked" => Ok(TaskAction::Resume),
-        "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
+    match TaskStatus::from_name(&task.status) {
+        Some(TaskStatus::Doing) => Ok(TaskAction::Pause),
+        Some(TaskStatus::Todo) => Ok(if task.jobs.is_empty() && task.cursor == 0 {
+            TaskAction::Start
+        } else {
+            TaskAction::Resume
+        }),
         _ => Err(("不可用", "任务已结束，没有可暂停或继续的")),
     }
 }
@@ -907,79 +662,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_live_confirmation_places_a_blocked_card_in_the_decision_group() {
-        let mut task = card("目标");
-        task.status = "blocked".into();
-        assert_ne!(group(list_status(&task)), group("blocked"));
-        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-            step: 0,
-            question: Default::default(),
-            answer: None,
-            withdrawn: false,
-        });
-        assert_eq!(group(list_status(&task)), group("blocked"));
-        task.confirmation.as_mut().unwrap().withdrawn = true;
-        assert_ne!(group(list_status(&task)), group("blocked"));
+    fn legacy_status_names_map_into_three_groups() {
+        assert_eq!(group("blocked"), group("todo"));
+        assert_eq!(group("paused"), group("todo"));
+        assert_eq!(group("failed"), group("todo"));
+        assert_eq!(group("running"), group("doing"));
+        assert_eq!(group("inflight"), group("doing"));
+        assert_eq!(group("accepted"), group("done"));
+        assert_eq!(GROUPS[group("doing")], "运行中");
+        assert_eq!(GROUPS[group("todo")], "待开始");
+        assert_eq!(GROUPS[group("done")], "已结束");
     }
 
-    /// 待决详情要列出可点选项：默认项带 ▸ 标记，cost 原样保留。
     #[test]
-    fn pending_decision_lists_options_with_default_marked() {
+    fn space_toggles_between_pause_and_restart() {
         let mut task = card("目标");
-        task.status = "blocked".into();
-        task.steps = vec![serde_json::from_value(serde_json::json!({
-            "n": 1, "title": "执行", "status": "done", "summary": ""
-        }))
-        .expect("step")];
-        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-            step: 1,
-            question: rumi_core::protocol::TaskQuestion {
-                id: "q1".into(),
-                version: "v1".into(),
-                title: "结案确认".into(),
-                prompt: "执行已收口，是否结案？".into(),
-                options: vec![
-                    rumi_core::protocol::TaskOption {
-                        id: "close".into(),
-                        label: "结案".into(),
-                        ..Default::default()
-                    },
-                    rumi_core::protocol::TaskOption {
-                        id: "continue".into(),
-                        label: "继续处理".into(),
-                        cost: "重新派单".into(),
-                        ..Default::default()
-                    },
-                ],
-                default_option: Some("close".into()),
-                ..Default::default()
-            },
-            answer: None,
-            withdrawn: false,
-        });
-        let out = detail(&task, &task.steps, None, "");
-        assert!(
-            out.iter()
-                .any(|row| matches!(row, Detail::Meta(text) if text == "  待决策 · 结案确认")),
-            "{out:?}"
-        );
-        let options: Vec<_> = out
-            .iter()
-            .filter_map(|row| match row {
-                Detail::AnswerOption {
-                    index,
-                    label,
-                    cost,
-                    is_default,
-                } => Some((*index, label.as_str(), cost.as_str(), *is_default)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            options,
-            vec![(0, "结案", "", true), (1, "继续处理", "重新派单", false)]
-        );
-        assert!(out.iter().any(|row| matches!(row, Detail::AnswerSubmit)));
+        task.status = "doing".into();
+        assert_eq!(toggle_action(&task), Ok(TaskAction::Pause));
+        task.status = "todo".into();
+        assert_eq!(toggle_action(&task), Ok(TaskAction::Start));
+        task.jobs.push("job-0".into());
+        assert_eq!(toggle_action(&task), Ok(TaskAction::Resume));
+        task.status = "done".into();
+        assert!(toggle_action(&task).is_err());
     }
 
     #[test]
@@ -1052,40 +757,24 @@ mod tests {
         task
     }
 
+    /// 执行结束但还没收尾的卡：执行者原报告单独可回读，不与结论混在一起。
     #[test]
-    fn blocked_delivery_shows_executor_report_and_partial_acceptance_separately() {
-        let mut task = card_with("blocked", "验收未齐", "核对产物");
+    fn settled_delivery_shows_executor_report_separately() {
+        let mut task = card_with("todo", "卡点：缺构建回执", "核对产物");
         task.delivery_result = "执行者报告".into();
-        task.acceptance = vec!["核对源码".into(), "验证构建".into()];
-        task.acceptance_result = vec![
-            rumi_core::protocol::AcceptanceResult {
-                text: "核对源码".into(),
-                result: "pass".into(),
-                evidence: "search [receipt]".into(),
-                step: 0,
-            },
-            rumi_core::protocol::AcceptanceResult {
-                text: "验证构建".into(),
-                result: "unverified".into(),
-                evidence: "缺独立构建回执".into(),
-                step: 0,
-            },
-        ];
         let rows = detail(&task, &[], None, "");
         assert!(rows
             .iter()
             .any(|row| matches!(row, Detail::Markdown(text) if text == "执行者报告")));
-        assert!(rows.iter().any(|row| matches!(row, Detail::Markdown(text)
-            if text.contains("通过 1/2") && text.contains("缺独立构建回执"))));
         assert!(rows
             .iter()
-            .any(|row| matches!(row, Detail::Head(text) if text == "阻塞：验收未齐")));
+            .any(|row| matches!(row, Detail::Result(text) if text == "卡点：缺构建回执")));
     }
 
     /// 追问落地后旧结论不再显示：结论段换成一行作废说明，等这一轮结束再更新。
     #[test]
     fn followup_hides_previous_conclusion() {
-        for status in ["planned", "queued", "running", "blocked", "paused"] {
+        for status in ["todo", "doing", "planned", "queued", "running", "paused"] {
             let out = detail(
                 &card_with(status, "上一轮的结论", FOLLOWED_UP),
                 &[],
@@ -1108,7 +797,7 @@ mod tests {
     /// 这一轮结束、结论写回来了：照旧显示新结论，不留作废说明。
     #[test]
     fn conclusion_after_followup_is_shown_as_before() {
-        for status in ["done", "failed", "cancelled", "not_executed"] {
+        for status in ["done", "accepted"] {
             let out = detail(
                 &card_with(status, "这一轮的结论", FOLLOWED_UP),
                 &[],

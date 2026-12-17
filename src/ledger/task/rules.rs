@@ -1,15 +1,16 @@
-//! Requirements, plan mapping and acceptance policy.
+//! Requirements, plan mapping and dispatch validation.
+//!
+//! 卡 = 目标 + TODO + 一次收尾判断（见 P-Rumi-任务机制极简化设计）。
+//! 逐项验收、完成门禁、待决确认与尺寸软警告已删除；这里只保留
+//! 需求追加、计划映射与派单坐标校验。
 
 use std::collections::HashSet;
 
 use super::*;
 use crate::ledger;
 
-/// 验收项比对口径：忽略普通与全角空白、全角半角差异、尾部标点。
-///
-/// 写入（[`apply_acceptance_results`]）与门禁（[`completion_error`]）必须共用这一口径；
-/// 两边各写一套时，措辞差一个标点就会出现「写得进但过不了门」——验收项原文一旦
-/// 与回报文本不逐字相等，完成就被静默降级成暂停。
+/// 文本比对口径：忽略普通与全角空白、全角半角差异、尾部标点。
+/// 折写清单的幂等键用它归一化，措辞差一个标点不算两条事实。
 pub(crate) fn normalize_check(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -41,165 +42,6 @@ pub(crate) fn normalize_check(text: &str) -> String {
     out
 }
 
-pub(super) fn literal_delivery_results(
-    rec: &TaskRecord,
-    ev: &JobEvent,
-) -> Option<Vec<AcceptanceResult>> {
-    let strict = !rec.dispatch_id.is_empty();
-    if rec.acceptance.is_empty()
-        || !rec.acceptance_result.is_empty()
-        || rec.acceptance_outdated()
-        || ev.result.trim().is_empty()
-        || if strict {
-            !rec.has_current_delivery()
-        } else {
-            rec.kind != TaskKind::Simple || !rec.steps.is_empty()
-        }
-    {
-        return None;
-    }
-    let checks = rec
-        .acceptance
-        .iter()
-        .map(|check| literal_delivery_check(check, ev.runner, ev.id, ev.result, strict));
-    if strict {
-        Some(checks.flatten().collect())
-    } else {
-        checks.collect()
-    }
-}
-
-fn literal_delivery_check(
-    check: &str,
-    runner: &str,
-    job_id: &str,
-    delivery: &str,
-    strict: bool,
-) -> Option<AcceptanceResult> {
-    let check_body = check.trim();
-    let (needle, correct_runner) = if let Some(needle) = check_body
-        .strip_prefix("执行器回执中包含字符串「")
-        .or_else(|| check_body.strip_prefix("执行器返回实际回执，且回执中包含字符串「"))
-    {
-        (needle, true)
-    } else {
-        let (name, needle) = check_body.split_once(" 执行器回执中包含字符串「")?;
-        let target = rumi_core::protocol::device_agent_parts(runner);
-        let actual = target.as_ref().map_or(runner, |(_, _, name)| name);
-        (needle, name.eq_ignore_ascii_case(actual))
-    };
-    let needle = needle.strip_suffix('」')?;
-    if needle.trim().is_empty() || needle.contains(['「', '」']) || !strict && !correct_runner {
-        return None;
-    }
-    let (result, observed) = if !correct_runner {
-        ("fail", "执行者与验收项指定的执行者不一致，不能核对")
-    } else if delivery.contains(needle) {
-        ("pass", "包含")
-    } else {
-        ("fail", "未包含")
-    };
-    Some(AcceptanceResult {
-        text: check.to_string(),
-        result: result.into(),
-        evidence: format!("Hub 核对执行回执 {job_id}（{runner}）：{observed}字符串 {needle:?}。"),
-        step: 0,
-    })
-}
-
-fn reconcile_literal_checks(rec: &TaskRecord, results: &mut [AcceptanceResult]) {
-    for check in &rec.acceptance {
-        let Some(mut observed) = literal_delivery_check(
-            check,
-            &rec.runner,
-            &rec.delivery_job,
-            &rec.delivery_result,
-            true,
-        ) else {
-            continue;
-        };
-        if let Some(result) = results.iter_mut().find(|result| result.text == *check) {
-            observed.step = result.step;
-            *result = observed;
-        }
-    }
-}
-
-pub(super) fn fill_delivery_checks(
-    rec: &TaskRecord,
-    results: &mut Vec<AcceptanceResult>,
-) -> Vec<String> {
-    if rec.acceptance_outdated() || !rec.has_current_delivery() {
-        return Vec::new();
-    }
-    let mut checked = Vec::new();
-    for check in &rec.acceptance {
-        let normalized = normalize_check(check);
-        let existing = results
-            .iter_mut()
-            .find(|result| normalize_check(&result.text) == normalized);
-        if existing
-            .as_ref()
-            .is_some_and(|result| result.result != "unverified")
-        {
-            continue;
-        }
-        let Some(evidence) =
-            rumi_core::protocol::delivery_check_evidence(check, &rec.delivery_result)
-        else {
-            continue;
-        };
-        let result = AcceptanceResult {
-            text: check.clone(),
-            result: "pass".into(),
-            evidence: format!("Hub 核对执行回执 {}：{evidence}", rec.delivery_job),
-            step: existing.as_ref().map_or(0, |result| result.step),
-        };
-        if let Some(existing) = existing {
-            *existing = result;
-        } else {
-            results.push(result);
-        }
-        checked.push(check.clone());
-    }
-    checked
-}
-
-pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for (index, check) in checks.iter().enumerate() {
-        let normalized = normalize_check(check);
-        let text = normalized.trim_matches([
-            '.', ',', ';', ':', '!', '?', '"', '\'', '「', '」', '“', '”',
-        ]);
-        if matches!(
-            text.to_ascii_lowercase().as_str(),
-            "" | "完成"
-                | "已完成"
-                | "任务已完成"
-                | "符合要求"
-                | "满足要求"
-                | "按要求完成"
-                | "文件已生成"
-                | "产物已生成"
-                | "验收通过"
-                | "通过"
-                | "done"
-                | "completed"
-        ) {
-            return Err(format!(
-                "第 {} 条 acceptance「{}」不是可观察判据；请写明核对对象和可见的通过条件",
-                index + 1,
-                check
-            ));
-        }
-        if !seen.insert(normalized) {
-            return Err(format!("第 {} 条 acceptance「{}」重复", index + 1, check));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_dispatch_spec(
     spec: &rumi_core::protocol::TaskDispatchSpec,
 ) -> Result<(), String> {
@@ -225,291 +67,9 @@ pub(crate) fn validate_dispatch_spec(
             ));
         }
     }
-    super::ledger_targets(&spec.output.reference)?;
     Ok(())
 }
 
-/// 前瞻完成判据：只按当前证据判「能否结案」，不看快照是否已 Done。
-/// 补验/重开（save_verification）与步骤核对判的是新证据而非旧结案，用这一份。
-pub(crate) fn completion_gate_error(rec: &TaskRecord) -> Option<&'static str> {
-    if rec.status == TaskStatus::NotExecuted {
-        return Some("前置条件不成立，原操作未执行，不计为验收通过");
-    }
-    if !rec.pending.is_empty() || ledger::control::pending_confirmation(rec).is_some() {
-        return Some("任务仍有待执行内容或待决问题，不能标记完成");
-    }
-    // 提出人人工确认结案即收口：由人拍板，不再要求逐项证据、补验或当前回执。
-    if rec.owner_closed {
-        return None;
-    }
-    if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
-        return Some("缺少当前派单批次的有效回执，不能标记完成");
-    }
-    // 建卡时就没有验收项的派单：有效回执本身即收口依据。未结案卡的过期结论由
-    // completion_evidence 折成未核验；补验回环靠「退回时结论必不通过」的不变量挡住，
-    // 这里不再独立读 acceptance_stale / verification_repair_* 标记。
-    acceptance_error(&rec.acceptance, &rec.completion_evidence())
-}
-
-/// 单一完成判据（权威读侧）：已结案（Done）卡以快照状态为权威——残留的
-/// acceptance_stale / verification_repair_* 标记与旧协议缺项不 retroactively 推翻
-/// 已成立的结案；其余状态走前瞻判据。全账本只有这一处决定「卡是否完成」。
-pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
-    if rec.status == TaskStatus::Done {
-        return None;
-    }
-    completion_gate_error(rec)
-}
-
-/// 机器完成定论：对「目标是否达成」给出明确结论（完成／未完成＋原因），
-/// 未完成时附终止条件。复用单一完成判据 [`completion_error`]，不另立标准。
-///
-/// `terminal` 表示自动流程已终止（不再自动补验／续跑）：升级编排（补验熔断）、
-/// 未执行、用户停止都属于此类——机器据此给出定论，而不是让卡无限 blocked 循环。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletionVerdict {
-    pub complete: bool,
-    pub reason: String,
-    pub terminal: bool,
-    pub termination: Option<String>,
-}
-
-impl CompletionVerdict {
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "complete": self.complete,
-            "reason": self.reason,
-            "terminal": self.terminal,
-            "termination": self.termination,
-        })
-    }
-}
-
-/// 计算完成定论。只读，不改快照。
-pub(crate) fn completion_verdict(rec: &TaskRecord) -> CompletionVerdict {
-    if completion_error(rec).is_none() {
-        let reason = if rec.owner_closed {
-            "提出人人工确认结案，完成判据满足"
-        } else if rec.status == TaskStatus::Done {
-            "任务已结案，完成判据满足"
-        } else {
-            "完成判据满足，可结案"
-        };
-        return CompletionVerdict {
-            complete: true,
-            reason: reason.into(),
-            terminal: true,
-            termination: None,
-        };
-    }
-    let reason = rec.verification_gap_summary();
-    let (terminal, termination) = if rec.status == TaskStatus::NotExecuted {
-        (
-            true,
-            "原操作未执行，任务已结束；前置条件变化后请新建任务（不支持 start/续跑）".into(),
-        )
-    } else if rec.status == TaskStatus::Cancelled {
-        (
-            true,
-            "用户已停止，不再自动续跑；可用 start 显式重启".into(),
-        )
-    } else if crate::ledger::control::pending_confirmation(rec).is_some() {
-        (
-            false,
-            "等待提出人拍板待决问题；结案确认回答后自动结案或继续处理".into(),
-        )
-    } else if rec.awaiting_receipt_review() {
-        (
-            false,
-            "等待只读复核（结论仅供参考，不拦截结案）；提出人可随时确认结案".into(),
-        )
-    } else if rec.status == TaskStatus::Failed {
-        (
-            false,
-            "执行失败，可 start 重启；前置条件不成立时请新建任务".into(),
-        )
-    } else if rec.dependency_blocked {
-        (
-            false,
-            "前置任务终态失败，本卡停止等待；需重新指派或新建任务解除依赖".into(),
-        )
-    } else {
-        (
-            false,
-            "任务尚未结案：续跑并逐条回报验收证据后用 verify 结案".into(),
-        )
-    };
-    CompletionVerdict {
-        complete: false,
-        reason,
-        terminal,
-        termination: Some(termination),
-    }
-}
-
-/// 验收结果枚举（只读筛选口径）：none=无验收项 / passed=逐条通过 /
-/// failed=有明确失败项 / unverified=有验收项但未全部通过（缺项／未核验／过期）。
-pub(crate) fn acceptance_label(rec: &TaskRecord) -> &'static str {
-    if rec
-        .acceptance
-        .iter()
-        .all(|check| normalize_check(check).is_empty())
-    {
-        return "none";
-    }
-    let evidence = rec.completion_evidence();
-    if evidence.iter().any(|result| result.result == "fail") {
-        return "failed";
-    }
-    if acceptance_error(&rec.acceptance, &evidence).is_none() {
-        return "passed";
-    }
-    "unverified"
-}
-
-pub(super) fn acceptance_error(
-    checks: &[String],
-    results: &[AcceptanceResult],
-) -> Option<&'static str> {
-    let checks: Vec<String> = checks
-        .iter()
-        .map(|check| normalize_check(check))
-        .filter(|check| !check.is_empty())
-        .collect();
-    if checks.is_empty() {
-        return None;
-    }
-    for check in &checks {
-        if let Some(error) = acceptance_item_error(check, results) {
-            return Some(error);
-        }
-    }
-    // 未约定依据只提示、不关门：回报多写一条不该让整张卡永远结不了案。
-    // 多出来的项留在 acceptance_result 里，读侧由 delivery_state 点名。
-    None
-}
-
-fn acceptance_item_error(check: &str, results: &[AcceptanceResult]) -> Option<&'static str> {
-    let mut hits = results
-        .iter()
-        .filter(|result| normalize_check(&result.text) == check);
-    let Some(result) = hits.next() else {
-        return Some(VERIFY_MISSING_REASON);
-    };
-    if hits.next().is_some() {
-        return Some("验收依据重复回报，不能标记完成");
-    }
-    if result.result != "pass" || result.evidence.trim().is_empty() {
-        return Some("验收依据未通过或缺少证据，不能标记完成");
-    }
-    None
-}
-
-/// 结案确认（方向 B）：执行回执收口后验收未全通过时，在卡上挂待决，
-/// 由提出人一次拍板（结案／继续处理）。机器复核结论只作参考，不拦截结案。
-pub(crate) const CLOSURE_OPTION_CLOSE: &str = "close";
-pub(crate) const CLOSURE_OPTION_CONTINUE: &str = "continue";
-
-pub(crate) fn closure_question_id(task_id: &str) -> String {
-    format!("close:{task_id}")
-}
-
-pub(crate) fn is_closure_confirmation(rec: &TaskRecord) -> bool {
-    rec.confirmation
-        .as_ref()
-        .is_some_and(|confirmation| confirmation.question.id == closure_question_id(&rec.id))
-}
-
-/// 挂（或刷新）结案确认待决。问题正文格式化列出未通过的验收项与参考证据，
-/// 选项颜色/点击由 TUI 按 TaskQuestion 渲染；账本状态保持 Paused，
-/// 展示层由待决派生为 blocked。
-pub(crate) fn raise_closure_confirmation(rec: &mut TaskRecord, reason: &str) {
-    seed_acceptance_draft(rec);
-    let items: Vec<String> = rec
-        .current_acceptance_checks()
-        .iter()
-        .filter(|check| check.result != "pass")
-        .map(|check| {
-            let evidence = check.evidence.trim();
-            if evidence.is_empty() {
-                format!("- {}〔{}〕", check.text, check.result)
-            } else {
-                format!(
-                    "- {}〔{}〕{}",
-                    check.text,
-                    check.result,
-                    crate::clip_head(evidence, 200)
-                )
-            }
-        })
-        .collect();
-    let detail = if items.is_empty() {
-        "尚无逐项验收结论。".to_string()
-    } else {
-        items.join("\n")
-    };
-    let prompt = format!(
-        "执行已收口，尚未结案：{reason}\n{detail}\n机器复核结论仅供参考；请拍板是否结案。"
-    );
-    archive_confirmation(rec);
-    rec.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-        withdrawn: false,
-        step: 0,
-        question: rumi_core::protocol::TaskQuestion {
-            id: closure_question_id(&rec.id),
-            version: format!("{}:{}", rec.id, rumi_core::protocol::now_ms()),
-            title: "结案确认".into(),
-            prompt,
-            options: vec![
-                rumi_core::protocol::TaskOption {
-                    id: CLOSURE_OPTION_CLOSE.into(),
-                    label: "结案（确认完成）".into(),
-                    ..Default::default()
-                },
-                rumi_core::protocol::TaskOption {
-                    id: CLOSURE_OPTION_CONTINUE.into(),
-                    label: "继续处理（暂不结案）".into(),
-                    cost: "保持暂停，人工跟进".into(),
-                    ..Default::default()
-                },
-            ],
-            default_option: Some(CLOSURE_OPTION_CLOSE.into()),
-            allow_input: true,
-            ..Default::default()
-        },
-        answer: None,
-    });
-    bind_closure_confirmation(rec);
-    rec.status = TaskStatus::Paused;
-}
-
-/// 结案确认不新建执行步骤：只挂在现有步骤（或第 1 步）上，
-/// 避免凭空多出的 Running 步骤挡住「验收一过就结案」。
-fn bind_closure_confirmation(rec: &mut TaskRecord) {
-    let step = confirmation_step(rec);
-    if let Some(confirmation) = &mut rec.confirmation {
-        confirmation.step = step;
-    }
-}
-
-pub(crate) fn reset_verification_repair(rec: &mut TaskRecord) {
-    rec.verification_repair_attempted = false;
-    rec.verification_repair_job.clear();
-    rec.verification_rejected_ms = 0;
-    rec.verification_rejected_checks.clear();
-    rec.verification_repair_failures = 0;
-    rec.needs_orchestrator = false;
-}
-
-pub(super) fn seed_acceptance_draft(rec: &mut TaskRecord) {
-    if rec.acceptance.is_empty() {
-        return;
-    }
-    rec.acceptance_result =
-        rumi_core::protocol::acceptance_checks(&rec.acceptance, &rec.acceptance_result);
-}
-
-/// 任务目标的硬上限：种子每次都追加，不加闸会自己吃光任务线的上下文预算。
 pub const GOAL_MAX_BYTES: usize = 16 * ledger::context::BYTES_PER_KB as usize;
 
 fn has_requirement(rec: &TaskRecord, text: &str) -> bool {
@@ -518,118 +78,14 @@ fn has_requirement(rec: &TaskRecord, text: &str) -> bool {
         .any(|existing| existing.text.split_whitespace().eq(text.split_whitespace()))
 }
 
-/// 建卡尺寸门禁的判据（口径见 R-任务卡）：只回警告，不拒绝。
-///
-/// 目标字数这条不是常量：默认值只有这一份，运行期可由 `llm.json` 的
-/// `card_goal_max_chars` 覆盖（0 ＝ 关闭该条检查），`scripts/task-audit.py` 也取这个默认。
-pub const DEFAULT_CARD_GOAL_MAX_CHARS: usize = 4000;
-pub const CARD_ACCEPTANCE_MAX: usize = 5;
-pub const CARD_STEPS_MAX: usize = 6;
-
-/// 读 `data/llm.json` 里的 `card_goal_max_chars`：文件缺失、格式错、类型不对一律回落默认值。
-/// 建卡时才读，改完配置对下一张卡生效，不用重启。
-pub fn card_goal_max_chars(data: &Path) -> usize {
-    // 优先 rumi.config.json 的 runtime 节，其次 llm.json 的同名字段，最后内置默认。
-    if let Some(chars) =
-        crate::config::runtime(data).and_then(|runtime| runtime.card_goal_max_chars)
-    {
-        return usize::try_from(chars).unwrap_or(usize::MAX);
-    }
-    let Ok(bytes) = std::fs::read(data.join("llm.json")) else {
-        return DEFAULT_CARD_GOAL_MAX_CHARS;
-    };
-    // 整份配置读得通就用配置里的值（网关也读这份，口径一致）；读不通再宽松取这一个字段。
-    if let Ok(config) = serde_json::from_slice::<crate::agent::model_gateway::ChatConfig>(&bytes) {
-        return config.card_goal_max_chars();
-    }
-    match serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|config| {
-            config
-                .get("card_goal_max_chars")
-                .and_then(serde_json::Value::as_u64)
-        }) {
-        Some(chars) => usize::try_from(chars).unwrap_or(usize::MAX),
-        None => DEFAULT_CARD_GOAL_MAX_CHARS,
-    }
-}
-
-/// 标题里的并列动宾段数：按「并」「和」「＋」切开后，还剩内容的段数。
-fn parallel_clauses(title: &str) -> usize {
-    title
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .split(['并', '和', '＋', '+'])
-        .map(str::trim)
-        .filter(|part| part.chars().count() >= 2)
-        .count()
-}
-
-/// 建卡尺寸检查：命中任一条就回一行「建议拆：{超了哪条}」，全都合格返回 None。
-///
-/// 四条都是机械判定，不估工作量：误报只多一行提示，漏报才会让卡越滚越大。
-pub fn split_suggestion(
-    title: &str,
-    goal: &str,
-    acceptance: usize,
-    steps: usize,
-    goal_max_chars: usize,
-) -> Option<String> {
-    let mut hits: Vec<String> = Vec::new();
-    let goal_chars = goal.trim().chars().count();
-    // 0 ＝ 关闭这条检查，不能落成「任何字数都超」。
-    if goal_max_chars > 0 && goal_chars > goal_max_chars {
-        hits.push(format!("目标 {goal_chars} 字 >{goal_max_chars}"));
-    }
-    if acceptance == 0 {
-        hits.push("验收 0 项，请补门禁".to_string());
-    } else if acceptance > CARD_ACCEPTANCE_MAX {
-        hits.push(format!("验收 {acceptance} 项 >{CARD_ACCEPTANCE_MAX}"));
-    }
-    if steps > CARD_STEPS_MAX {
-        hits.push(format!("步骤 {steps} 项 >{CARD_STEPS_MAX}"));
-    }
-    let clauses = parallel_clauses(title);
-    if clauses >= 2 {
-        hits.push(format!("标题含 {clauses} 个并列动宾"));
-    }
-    if hits.is_empty() {
-        return None;
-    }
-    Some(format!("建议拆：{}", hits.join("；")))
-}
-
-/// 建卡回执用的尺寸提醒：读刚落盘的记录算一遍，命中就回一行。
-pub fn create_split_warning(data: &Path, task_id: &str) -> Option<String> {
-    let rec = load(data, task_id)?;
-    let title = rec.title.trim();
-    let title = if title.is_empty() {
-        rec.goal.trim()
-    } else {
-        title
-    };
-    split_suggestion(
-        title,
-        &rec.goal,
-        rec.acceptance.len(),
-        display_steps(&rec).len(),
-        card_goal_max_chars(data),
-    )
-}
-
 pub fn merge_requirement(
     data: &Path,
     task_id: &str,
     update: RequirementUpdate,
 ) -> Result<TaskRecord, String> {
     let mut rec = load(data, task_id).ok_or("续派任务记录不存在")?;
-    if rec.deleted || matches!(rec.status, TaskStatus::Cancelled | TaskStatus::NotExecuted) {
-        return Err("不能续派已删除或停止的任务".into());
-    }
-    if rec.awaiting_receipt_review() {
-        return Err(rec.receipt_review_notice());
+    if rec.deleted {
+        return Err("不能续派已删除的任务".into());
     }
     if update.text.trim().is_empty() {
         return Err("续派新增要求不能为空".into());
@@ -651,17 +107,11 @@ pub fn merge_requirement(
         ));
     }
     rec.goal.push_str(&addition);
-    if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
-        rec.acceptance.push(update.acceptance.clone());
-    }
-    // 旧结论不清空：清空会把已结案任务打回 planned 并逼它重跑验收，只标 stale。
-    if !rec.acceptance_result.is_empty() {
-        rec.acceptance_stale = true;
-    }
-    reset_verification_repair(&mut rec);
     rec.priority = rec.priority.max(infer_priority(&update.text));
+    // 追加要求后已结案的卡回到 todo：新要求要重新执行与收尾判断。
     if rec.status == TaskStatus::Done {
-        rec.status = TaskStatus::Planned;
+        rec.status = TaskStatus::Todo;
+        rec.finalize_failures = 0;
     }
     rec.requirement_updates.push(update);
     rec.updated_ms = rumi_core::protocol::now_ms();
@@ -669,7 +119,7 @@ pub fn merge_requirement(
     Ok(rec)
 }
 
-/// 执行途中收到的补充（线索、证据、口径）：只追加需求更新，不动 goal、不动验收。
+/// 执行途中收到的补充（线索、证据、口径）：只追加需求更新，不动 goal。
 /// 与 `merge_requirement` 分工：改目标的走那条，纯补充走这条。
 /// 之所以要落卡：执行端只在 job 存活期间接追问，卡片一结一轮就暂停，
 /// 下一轮的模型只看得到卡，看不到上一轮 job 里的追问。
@@ -679,8 +129,8 @@ pub fn record_requirement(
     update: RequirementUpdate,
 ) -> Result<TaskRecord, String> {
     let mut rec = load(data, task_id).ok_or("任务记录不存在")?;
-    if rec.deleted || rec.status == TaskStatus::Cancelled {
-        return Err("不能向已删除或停止的任务追加补充".into());
+    if rec.deleted {
+        return Err("不能向已删除的任务追加补充".into());
     }
     if update.text.trim().is_empty() {
         return Err("补充内容不能为空".into());
@@ -688,28 +138,22 @@ pub fn record_requirement(
     if has_requirement(&rec, &update.text) {
         return Ok(rec);
     }
-    if !rec.acceptance_result.is_empty() {
-        rec.acceptance_stale = true;
-    }
     rec.requirement_updates.push(update);
     rec.updated_ms = rumi_core::protocol::now_ms();
     save(data, &rec).map_err(|error| format!("补充保存失败：{error}"))?;
     Ok(rec)
 }
 
-/// plan 压栈时的「塞种子」入口：在续派基础上拒掉不该被改写意图的状态。
-/// 直接续跑（resume）不走这里，否则失败的任务就无法续跑了。
+/// plan 压栈时的「塞种子」入口：在续派基础上拒掉已删除的卡。
+/// 直接续跑（resume）不走这里，否则停止的任务就无法续跑了。
 pub fn seed_requirement(
     data: &Path,
     task_id: &str,
     update: RequirementUpdate,
 ) -> Result<TaskRecord, String> {
     let rec = load(data, task_id).ok_or("目标任务记录不存在")?;
-    if rec.is_blocked() {
-        return Err("任务在等回答，塞种子会盖掉待确认问题".into());
-    }
-    if rec.status == TaskStatus::Failed {
-        return Err("任务已失败，先看失败原因再另开任务".into());
+    if rec.deleted {
+        return Err("任务已删除，不能塞种子".into());
     }
     merge_requirement(data, task_id, update)
 }
@@ -936,16 +380,11 @@ pub fn steps_from_plan(
                 } else {
                     job_id.to_string()
                 },
-                confirmations: prev
-                    .filter(|s| s.n == n)
-                    .map(|s| s.confirmations.clone())
-                    .unwrap_or_default(),
             }
         })
         .collect();
     for prev in old {
-        if (prev.status == StepStatus::Done || !prev.confirmations.is_empty())
-            && !steps.iter().any(|s| s.n == prev.n)
+        if prev.status == StepStatus::Done && !steps.iter().any(|s| s.n == prev.n)
         {
             steps.push(prev.clone());
             if prev.status == StepStatus::Done {
@@ -969,11 +408,8 @@ pub fn steps_from_plan(
         .map_or(0, |s| s.n);
     (steps, cursor, kept)
 }
-
+/// TODO 项数不设上限（设计第二节）；只校验 ID/序号/标题/摘要的格式。
 pub(crate) fn validate_plan_items(items: &[Todo]) -> Result<(), String> {
-    if items.len() > 32 {
-        return Err("任务计划最多 32 步".into());
-    }
     let mut ids = HashSet::new();
     let mut numbers = HashSet::new();
     let mut running = None;
@@ -1003,362 +439,4 @@ pub(crate) fn validate_plan_items(items: &[Todo]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub fn validate_plan_results(
-    data: &Path,
-    job_id: &str,
-    items: Option<&[Todo]>,
-    meta: Option<&rumi_core::protocol::PlanMeta>,
-) -> Result<(), String> {
-    let _ = items;
-    if let Some(meta) = meta {
-        if meta.acceptance_result.is_some() {
-            return Err("验收结论请用 rumi_task.verify 写入，计划只保留待验清单".into());
-        }
-        validate_observable_checks(&meta.acceptance)?;
-        if !meta.acceptance.is_empty()
-            && owner(data, job_id)
-                .and_then(|id| load(data, &id))
-                .is_some_and(|rec| rec.dispatch_spec.is_some() && rec.acceptance != meta.acceptance)
-        {
-            return Err("派单验收项由建卡方确定；执行者不能通过计划改写".into());
-        }
-    }
-    Ok(())
-}
-
-/// 写入任务的官方验收结论，供完成门禁使用。空列表表示清除已有结论。
-#[cfg(test)]
-pub fn apply_acceptance_results(
-    data: &Path,
-    task_id: &str,
-    results: Vec<AcceptanceResult>,
-) -> Result<TaskRecord, String> {
-    apply_verified_results(data, task_id, results, None, None)
-}
-
-pub(crate) fn apply_verified_results(
-    data: &Path,
-    task_id: &str,
-    mut results: Vec<rumi_core::protocol::AcceptanceResult>,
-    hub_rechecker: Option<&str>,
-    receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
-) -> Result<TaskRecord, String> {
-    rumi_core::protocol::validate_acceptance_results(&results)?;
-    let rec = load(data, task_id).ok_or("找不到任务记录")?;
-    if rec.status == TaskStatus::NotExecuted {
-        return Err("原操作未执行，无交付可验收".into());
-    }
-    if !rec.dispatch_id.is_empty() {
-        return apply_receipt_verification(data, rec, results, receipt, hub_rechecker);
-    }
-    map_verification_results(&rec, &mut results)?;
-    if !results.is_empty() {
-        fill_delivery_checks(&rec, &mut results);
-    }
-    fill_readonly_checks(data, &rec, &mut results);
-    save_verification(data, rec, results, hub_rechecker)
-}
-
-fn map_verification_results(
-    rec: &TaskRecord,
-    results: &mut [AcceptanceResult],
-) -> Result<(), String> {
-    let checks: Vec<_> = rec
-        .acceptance
-        .iter()
-        .map(|check| normalize_check(check))
-        .collect();
-    if checks.is_empty() && !results.is_empty() {
-        return Err("核对结果包含未约定验收项：该卡验收 0 项，请先为原卡补写验收项".into());
-    }
-    let mut seen = std::collections::HashSet::new();
-    for result in results {
-        let normalized = normalize_check(&result.text);
-        let Some(index) = checks.iter().position(|check| check == &normalized) else {
-            let acceptance_preview = rec
-                .acceptance
-                .iter()
-                .take(5)
-                .map(std::string::String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(format!(
-                "核对结果包含未约定验收项：{}\n该卡验收项原文清单（最多 5 条）：\n{}",
-                result.text, acceptance_preview
-            ));
-        };
-        if !seen.insert(index) {
-            return Err(format!("核对结果重复：{}", rec.acceptance[index]));
-        }
-        if !rec.dispatch_id.is_empty() {
-            result.text = rec.acceptance[index].clone();
-        }
-        if rec.steps.is_empty() {
-            result.step = 0;
-        } else if result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step) {
-            return Err("核对结果关联的步骤不存在".into());
-        }
-    }
-    Ok(())
-}
-
-fn apply_receipt_verification(
-    data: &Path,
-    rec: TaskRecord,
-    mut updates: Vec<AcceptanceResult>,
-    receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
-    hub_rechecker: Option<&str>,
-) -> Result<TaskRecord, String> {
-    // 提出人提交空结论＝人工确认结案：由人拍板即收口，不要求逐项证据或当前回执。
-    if updates.is_empty() {
-        if let Some(who) = hub_rechecker {
-            return confirm_owner_closure(data, &rec.id, who);
-        }
-        return Err("请至少提交一项验收结论；空列表不会清除本轮证据".into());
-    }
-    let current = rec.receipt_ref().ok_or_else(|| {
-        format!(
-            "缺少当前派单批次的有效回执，不能验收；待核验原文：{}\n可由提出人确认结案（verify 提交空结论）",
-            rec.acceptance.join("；")
-        )
-    })?;
-    if receipt != Some(&current) {
-        return Err(
-            "验收回执引用缺失或已失效；请用 show 读取 delivery_state.receipt 后补验".into(),
-        );
-    }
-    if rec.deleted || rec.archive_moved() || rec.status == TaskStatus::Cancelled {
-        return Err("任务已停止、删除或归档，不能验收".into());
-    }
-    if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
-        return Err("当前任务仍在排队或执行；请等本轮回执后再验收".into());
-    }
-    validate_observable_checks(&rec.acceptance)?;
-    if rec.acceptance.is_empty() {
-        return Err("任务没有可核对的验收项；请提出人确认结案（verify 提交空结论）".into());
-    }
-    map_verification_results(&rec, &mut updates)?;
-    let mut results = rec.current_acceptance_checks();
-    for update in updates {
-        let item = results
-            .iter_mut()
-            .find(|item| item.text == update.text)
-            .ok_or_else(|| format!("验收项已变更：{}", update.text))?;
-        *item = update;
-    }
-    fill_delivery_checks(&rec, &mut results);
-    fill_readonly_checks(data, &rec, &mut results);
-    reconcile_literal_checks(&rec, &mut results);
-    if results == rec.acceptance_result && !rec.acceptance_outdated() {
-        return Ok(rec);
-    }
-    save_verification(data, rec, results, None)
-}
-
-/// 人工结案的字段收口（单一权威）：confirm_owner_closure 与待决回答恢复共用。
-pub(crate) fn apply_owner_closure(rec: &mut TaskRecord, note: &str) {
-    rec.owner_closed = true;
-    rec.acceptance_stale = false;
-    reset_verification_repair(rec);
-    rec.pending.clear();
-    rec.status = TaskStatus::Done;
-    rec.cursor = 0;
-    rec.result = ledger::task_fold::with_note(&rec.result, note);
-}
-
-/// 提出人人工确认结案：由人拍板即收口。用于验收写不进、无人能独立复核、
-/// 回执为空，或派单本就没有验收项的卡——不要求逐项证据或当前回执。
-pub(crate) fn confirm_owner_closure(
-    data: &Path,
-    task_id: &str,
-    who: &str,
-) -> Result<TaskRecord, String> {
-    let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
-    if rec.deleted || rec.archive_moved() || rec.status == TaskStatus::Cancelled {
-        return Err("任务已停止、删除或归档，不能结案".into());
-    }
-    if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
-        return Err("当前任务仍在排队或执行；请等本轮回执后再结案".into());
-    }
-    let note = format!("提出人 {who} 确认结案：由人工拍板，不要求逐项证据。");
-    apply_owner_closure(&mut rec, &note);
-    rec.updated_ms = rumi_core::protocol::now_ms();
-    save(data, &rec).map_err(|error| format!("结案保存失败：{error}"))?;
-    append_log(data, &rec.id, "control:close", None, &rec.id, &note);
-    Ok(rec)
-}
-
-/// 「全程只读」这类否定性验收：核对系统自己记下的工具事件，不要求复核方
-/// 证明一件它看不到的事。有写入记录判 fail，无写入判 pass；完全没有事件
-/// 记录时不臆断，留待人工。只补 unverified/缺项，不覆盖已有明确结论。
-pub(crate) fn fill_readonly_checks(
-    data: &Path,
-    rec: &TaskRecord,
-    results: &mut Vec<AcceptanceResult>,
-) {
-    if rec.acceptance_outdated() {
-        return;
-    }
-    let readonly: Vec<&String> = rec
-        .acceptance
-        .iter()
-        .filter(|check| check.contains("只读"))
-        .collect();
-    if readonly.is_empty() {
-        return;
-    }
-    let mut events = Vec::new();
-    for job in rec.jobs.iter().map(String::as_str).chain([rec.id.as_str(), rec.delivery_job.as_str()]) {
-        if !job.is_empty() {
-            events.extend(read_tool_events(data, job));
-        }
-    }
-    if events.is_empty() {
-        return;
-    }
-    let writes: Vec<&ToolEvent> = events.iter().filter(|event| event.is_write_action()).collect();
-    for check in readonly {
-        let normalized = normalize_check(check);
-        let existing = results
-            .iter_mut()
-            .find(|result| normalize_check(&result.text) == normalized);
-        if existing
-            .as_ref()
-            .is_some_and(|result| result.result != "unverified")
-        {
-            continue;
-        }
-        let (result, evidence) = if writes.is_empty() {
-            (
-                "pass",
-                format!(
-                    "Hub 核对系统工具事件记录（{} 条）：无写入类动作（写入文件/修改文件/笔记写入）。",
-                    events.len()
-                ),
-            )
-        } else {
-            let sample = writes
-                .iter()
-                .take(3)
-                .map(|event| format!("{} {}", event.action, event.target))
-                .collect::<Vec<_>>()
-                .join("；");
-            (
-                "fail",
-                format!(
-                    "Hub 核对系统工具事件记录：发现 {} 处写入动作，如 {sample}。",
-                    writes.len()
-                ),
-            )
-        };
-        let row = AcceptanceResult {
-            text: check.clone(),
-            result: result.into(),
-            evidence,
-            step: existing.as_ref().map_or(0, |result| result.step),
-        };
-        match existing {
-            Some(existing) => *existing = row,
-            None => results.push(row),
-        }
-    }
-}
-
-fn save_verification(
-    data: &Path,
-    mut rec: TaskRecord,
-    results: Vec<AcceptanceResult>,
-    rechecker: Option<&str>,
-) -> Result<TaskRecord, String> {
-    rec.acceptance_result = results;
-    rec.acceptance_stale = false;
-    reset_verification_repair(&mut rec);
-    let now = rumi_core::protocol::now_ms();
-    update_step_checks(&mut rec, now);
-    // 验收补齐后结案确认自动失效：问题已被通过结论解决，不再拦结案。
-    if is_closure_confirmation(&rec)
-        && rec.pending.is_empty()
-        && acceptance_error(&rec.acceptance, &rec.acceptance_result).is_none()
-    {
-        archive_confirmation(&mut rec);
-        rec.confirmation = None;
-    }
-    let returned = if rec.status == TaskStatus::Done || !rec.acceptance.is_empty() {
-        completion_gate_error(&rec).map(|reason| {
-            if !matches!(rec.status, TaskStatus::Running | TaskStatus::Queued) {
-                // 验收未全通过不再进补验回环：挂结案确认待决，由提出人拍板；
-                // 机器复核结论只作参考，不拦截结案。
-                rec.status = TaskStatus::Paused;
-                raise_closure_confirmation(&mut rec, reason);
-            }
-            let job_id = if rec.delivery_job.is_empty() {
-                rec.id.clone()
-            } else {
-                rec.delivery_job.clone()
-            };
-            let note = format!("尚未结案：{reason}；已挂结案确认，等待提出人拍板（结案或继续处理）。");
-            rec.result = ledger::task_fold::with_note(&rec.result, &note);
-            (job_id, note)
-        })
-    } else {
-        None
-    };
-    let settled = settle_after_verify(&mut rec);
-    if rec.status == TaskStatus::Done && !rec.dispatch_id.is_empty() && settled.is_some() {
-        rec.result = ledger::task_fold::with_note(&rec.result, &rec.delivery_result);
-    }
-    rec.updated_ms = now;
-    save(data, &rec).map_err(|error| format!("验收结论保存失败：{error}"))?;
-    append_log(
-        data,
-        &rec.id,
-        "verify",
-        None,
-        &rec.id,
-        &format!(
-            "验收结论 {} 项；任务状态 {}{}",
-            rec.acceptance_result.len(),
-            rec.status.as_str(),
-            rechecker.map_or_else(String::new, |who| format!("；Hub 补验者 {who}"))
-        ),
-    );
-    if let Some(note) = settled {
-        append_log(data, &rec.id, "verify", None, &rec.id, note);
-    }
-    if let Some((job_id, note)) = returned {
-        append_log(data, &rec.id, "verify", None, &job_id, &note);
-    }
-    Ok(rec)
-}
-
-/// 验收一过就结案：口径是「干完就显示已完成」，而不是等人再确认一句。
-///
-/// 只在卡片确实没有活干时生效——有验收清单、结论已覆盖全部验收项、步骤全
-/// done/skipped。执行中的卡片不在这里收口：那一轮由 job 终态投影决定，抢跑
-/// 之后紧接着的 queued 事件会把 done 改回去。没有验收清单的卡片也不自动结案，
-/// 否则任何「步骤都点完了」的暂停卡都会被当成完成。
-fn settle_after_verify(rec: &mut TaskRecord) -> Option<&'static str> {
-    if !matches!(rec.status, TaskStatus::Paused | TaskStatus::Planned) {
-        return None;
-    }
-    if rec.acceptance.is_empty() || rec.acceptance_result.is_empty() {
-        return None;
-    }
-    if rec
-        .steps
-        .iter()
-        .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
-    {
-        return None;
-    }
-    if completion_error(rec).is_some() {
-        return None;
-    }
-    rec.status = TaskStatus::Done;
-    if rec.kind == TaskKind::Simple {
-        rec.cursor = 0;
-    }
-    Some("验收全部通过且步骤已清空，自动结案为已完成")
 }

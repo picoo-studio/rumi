@@ -42,6 +42,7 @@ fn scratch_inner(tag: &str) -> Inner {
         local_job_tx,
         local_job_cancels: HashMap::new(),
         mulling: HashMap::new(),
+        finalizing: HashSet::new(),
         loop_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         loop_backlog: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         loop_subscribers: HashSet::new(),
@@ -1012,7 +1013,6 @@ fn missing_local_adapter_rejects_create_but_does_not_gate_a_connected_executor()
         resources: vec![],
         depends_on: vec![],
         from: "smc".into(),
-        acceptance: vec!["回执包含字符串「合成结果」".into()],
         dispatch: test_dispatch(),
     };
     let error = hub.task_tool_local(request()).unwrap_err();
@@ -1061,7 +1061,7 @@ async fn adapter_removed_after_enqueue_is_reported_without_running() {
     assert!(message.contains("未配置 adapter"), "{message}");
     assert!(!hub.jobs.contains_key(&id));
     let card = crate::ledger::task::load(&hub.data, &id).unwrap();
-    assert_eq!(card.status, crate::ledger::task::TaskStatus::Paused);
+    assert_eq!(card.status, crate::ledger::task::TaskStatus::Todo);
     assert!(card.result.contains("未配置 adapter"), "{}", card.result);
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
@@ -1129,7 +1129,6 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
         resources: vec![],
         depends_on: vec![],
         from: "smc".into(),
-        acceptance: vec!["执行器回执中包含字符串「hello; not a shell」".into()],
         dispatch: test_dispatch(),
     };
     let invalid = hub
@@ -1145,7 +1144,8 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     assert_eq!(phase, Phase::Done);
     assert_eq!(message, "hello; not a shell");
     let card = crate::ledger::task::load(&hub.data, id).unwrap();
-    assert_eq!(card.status, crate::ledger::task::TaskStatus::Done);
+    // 执行 done 停 doing：无模型配置时收尾推理不会自动结案。
+    assert_eq!(card.status, crate::ledger::task::TaskStatus::Doing);
     assert!(
         card.result.contains("hello; not a shell"),
         "{}",
@@ -1217,7 +1217,6 @@ async def execute(task, report):
                 resources: vec![],
                 depends_on,
                 from: "smc".into(),
-                acceptance: vec![format!("执行器回执中包含字符串「{label}」")],
                 dispatch: test_dispatch(),
             })
             .unwrap();
@@ -1240,6 +1239,10 @@ async def execute(task, report):
     tokio::time::timeout(Duration::from_secs(30), async {
         while terminal.len() < 25 {
             let event = rx.recv().await.unwrap();
+            // 收尾推理回灌不在本压测范围：跳过，避免无模型补差续派干扰隔离断言。
+            if matches!(event, LocalJobEvent::Finalize { .. }) {
+                continue;
+            }
             if let LocalJobEvent::Prog {
                 job_id,
                 phase: Phase::Done | Phase::Error,
@@ -1261,7 +1264,7 @@ async def execute(task, report):
         for id in [parent, child] {
             assert_eq!(
                 task::load(&hub.data, &id).unwrap().status,
-                task::TaskStatus::Done
+                task::TaskStatus::Doing
             );
         }
     }
@@ -1356,8 +1359,7 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
         Some("等待执行席位，将自动派发")
     );
     let card = task::load(&inner.data, &id).unwrap();
-    assert_eq!(card.status, TaskStatus::Queued);
-    assert!(card.confirmation.is_none());
+    assert_eq!(card.status, TaskStatus::Todo);
 
     inner
         .clients
@@ -1382,109 +1384,6 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
     inner.scheduling = false;
     inner.schedule();
     assert!(inner.jobs[&id].life == Life::Inflight);
-}
-
-#[test]
-fn retires_only_legacy_queue_confirmations_without_inventing_a_job() {
-    use crate::ledger::task::{self, TaskRecord, TaskStatus};
-    use rumi_core::protocol::{TaskConfirmation, TaskOption, TaskQuestion};
-
-    let mut inner = scratch_inner("retire-offline-confirmations");
-    let mut flags = AskFlags::task(None);
-    flags.task = true;
-    let queued = inner
-        .assign_checked(RUMI, Scope::Room, "smc", None, "执行任务".into(), flags)
-        .unwrap();
-    for (id, legacy, expected) in [
-        (queued.as_str(), true, TaskStatus::Queued),
-        ("missing", true, TaskStatus::Paused),
-        ("permission", false, TaskStatus::Paused),
-    ] {
-        let mut record = task::load(&inner.data, id).unwrap_or_else(|| TaskRecord {
-            id: id.into(),
-            ..Default::default()
-        });
-        record.status = TaskStatus::Paused;
-        record.result = "阻塞原因\n\n已保留的进度".into();
-        record.confirmation = Some(TaskConfirmation {
-            answer: None,
-            withdrawn: false,
-            step: 0,
-            question: TaskQuestion {
-                id: id.into(),
-                title: if legacy {
-                    "离线排队超时"
-                } else {
-                    "请授权"
-                }
-                .into(),
-                allow_input: !legacy,
-                options: ["continue_wait", "cancel"]
-                    .map(|id| TaskOption {
-                        id: id.into(),
-                        ..Default::default()
-                    })
-                    .to_vec(),
-                ..Default::default()
-            },
-        });
-        task::save(&inner.data, &record).unwrap();
-        // save() 补齐创建时间；以落盘快照为基线比较。
-        let record = task::load(&inner.data, id).unwrap();
-        super::super::scheduler::retire_offline_confirmations(&inner.data, &inner.jobs).unwrap();
-        let updated = task::load(&inner.data, id).unwrap();
-        assert_eq!(updated.status, expected);
-        assert!(updated.result.ends_with("已保留的进度"));
-        if legacy {
-            assert!(updated.confirmation.is_none());
-        } else {
-            assert_eq!(updated, record);
-        }
-    }
-    assert_eq!(inner.jobs.len(), 1);
-    assert!(inner.jobs.contains_key(&queued));
-}
-
-#[test]
-fn recovery_leaves_withdrawn_answers_and_pauses_orphaned_active_answers() {
-    use crate::ledger::task::{self, TaskRecord, TaskStatus};
-    use rumi_core::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
-
-    let mut inner = scratch_inner("recover-active-confirmation");
-    let make_record = |id: &str, withdrawn| TaskRecord {
-        id: id.into(),
-        status: TaskStatus::Queued,
-        confirmation: Some(TaskConfirmation {
-            withdrawn,
-            step: 0,
-            question: TaskQuestion {
-                id: "question".into(),
-                ..Default::default()
-            },
-            answer: Some(TaskAnswer {
-                task_id: id.into(),
-                question_id: "question".into(),
-                submission_id: "submission".into(),
-                ..Default::default()
-            }),
-        }),
-        ..Default::default()
-    };
-    let active = make_record("active", false);
-    let withdrawn = make_record("withdrawn", true);
-    task::save(&inner.data, &active).unwrap();
-    task::save(&inner.data, &withdrawn).unwrap();
-    // save() 补齐创建时间；以落盘快照为基线比较。
-    let withdrawn = task::load(&inner.data, &withdrawn.id).unwrap();
-
-    assert!(inner.settle_answered_confirmations());
-    let recovered = task::load(&inner.data, &active.id).unwrap();
-    assert_eq!(recovered.status, TaskStatus::Paused);
-    assert!(recovered.result.contains("执行链不完整"));
-    assert_eq!(recovered.confirmation, active.confirmation);
-    assert_eq!(task::load(&inner.data, &withdrawn.id), Some(withdrawn));
-    assert!(inner.jobs.is_empty());
-    assert!(!inner.settle_answered_confirmations());
 }
 
 fn active_chat(inner: &mut Inner) -> String {
@@ -1646,7 +1545,7 @@ async fn completed_chat_proposes_private_loop_then_approved_match_creates_only_a
     );
     let cards = crate::ledger::task::list(&hub.data);
     assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0].status, crate::ledger::task::TaskStatus::Planned);
+    assert_eq!(cards[0].status, crate::ledger::task::TaskStatus::Todo);
     assert_eq!(cards[0].goal, "生成回执链的最小回归测试");
     assert_eq!(cards[0].source.submission_id, next);
     assert!(hub.jobs.is_empty(), "a Loop must not execute its draft");
@@ -2295,7 +2194,7 @@ fn cron_for_test(inner: &mut Inner, tag: &str) -> crate::integrations::cron::Cro
         },
         ..Default::default()
     };
-    def.card.acceptance = vec!["包含巡检结果".into()];
+    def.card.goal = "包含巡检结果".into();
     crate::integrations::cron::save(&inner.data.join("log"), &def).unwrap();
     def
 }
@@ -2449,14 +2348,15 @@ fn cron_paused_task_closes_run_and_next_due_fires() {
         &inner.data,
         &TaskRecord {
             id: "paused-card".into(),
-            status: TaskStatus::Paused,
+            status: TaskStatus::Todo,
+            pause_req: true,
             result: "重启后失联，暂停等待人工核对".into(),
             ..Default::default()
         },
     )
     .unwrap();
 
-    // paused 是可收口状态；收口前 busy 成立，下一到期轮按 skip 会被跳过（缺陷基线）。
+    // 手动暂停（todo+pause_req）是可收口状态；收口前 busy 成立，下一到期轮按 skip 会被跳过（缺陷基线）。
     let rec = task::load(&inner.data, "paused-card").unwrap();
     assert_eq!(
         crate::hub::cron::run_status(&rec),
@@ -2715,7 +2615,7 @@ fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source
 }
 
 #[test]
-fn cron_follows_latest_verified_task_and_resumes_after_cancellation() {
+fn cron_follows_latest_task_and_resumes_after_closure() {
     use crate::integrations::cron::{self, RunStatus, Watch};
     use crate::ledger::task::{self, TaskRecord, TaskStatus};
 
@@ -2779,7 +2679,7 @@ fn cron_follows_latest_verified_task_and_resumes_after_cancellation() {
     let first = tick(&mut inner);
     finish(&mut inner, &first, checked.clone());
     let dispatch = tick(&mut inner);
-    create(&mut inner, &dispatch, "first-card", TaskStatus::Paused);
+    create(&mut inner, &dispatch, "first-card", TaskStatus::Todo);
 
     let observed = tick(&mut inner);
     assert!(inner.jobs[&observed.job_id]
@@ -2789,7 +2689,7 @@ fn cron_follows_latest_verified_task_and_resumes_after_cancellation() {
         &mut inner,
         &observed,
         json!({
-            "kind":"blocked", "reason":"独立验收失败", "evidence":"回读当前回执",
+            "kind":"blocked", "reason":"前置未就绪", "evidence":"回读当前回执",
             "next_step":"等待发起人决定"
         }),
     );
@@ -2797,11 +2697,12 @@ fn cron_follows_latest_verified_task_and_resumes_after_cancellation() {
     assert_eq!(skipped.status, RunStatus::NoChange);
     assert!(skipped.job_id.is_empty() && inner.jobs.is_empty());
 
+    // 前置卡结案（done）改变输入快照，触发下一轮跟进重新派发。
     let mut old = task::load(&data, "first-card").unwrap();
-    old.status = TaskStatus::Cancelled;
+    old.status = TaskStatus::Done;
     task::save(&data, &old).unwrap();
     let resumed = tick(&mut inner);
-    create(&mut inner, &resumed, "second-card", TaskStatus::Queued);
+    create(&mut inner, &resumed, "second-card", TaskStatus::Todo);
     let next = tick(&mut inner);
     assert!(inner.jobs[&next.job_id]
         .text
@@ -2953,7 +2854,6 @@ fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Valu
             resources: Vec::new(),
             depends_on: Vec::new(),
             from: "smc".into(),
-            acceptance: vec!["回读常量原文".into()],
             dispatch: test_dispatch(),
         })
         .expect("工具建卡应成功")
@@ -2981,7 +2881,7 @@ fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
     inner.on_client(host, plan(json!([item])));
     let record = crate::ledger::task::load(&inner.data, id).unwrap();
     assert_eq!(record.steps.len(), 1);
-    assert_eq!(record.steps[0].title, "核对：回读样本");
+    assert_eq!(record.steps[0].title, "回读样本");
 
     inner.on_client(host, plan(json!([item, item])));
     assert_eq!(
@@ -2996,7 +2896,7 @@ fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
 }
 
 #[test]
-fn restart_pauses_an_interrupted_dispatch_without_replaying_it() {
+fn restart_keeps_interrupted_dispatch_doing_without_replaying_it() {
     use crate::ledger::task::{self, TaskStatus};
 
     let mut inner = scratch_inner("restart-active-dispatch");
@@ -3009,23 +2909,22 @@ fn restart_pauses_an_interrupted_dispatch_without_replaying_it() {
     inner.archive(&job, "inflight", "");
     assert_eq!(
         task::load(&inner.data, id).unwrap().status,
-        TaskStatus::Running
+        TaskStatus::Doing
     );
 
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
     assert!(inner.reconcile_running_task_liveness(None, now_ms()));
-    let paused = task::load(&inner.data, id).unwrap();
-    assert_eq!(paused.status, TaskStatus::Paused);
-    assert_eq!(paused.acceptance, ["回读常量原文"]);
-    assert!(paused.result.contains(task::EXECUTION_LOST_NOTE));
+    let lost = task::load(&inner.data, id).unwrap();
+    // 崩溃失联不引入新状态：停在 doing，等重派或人工处理。
+    assert_eq!(lost.status, TaskStatus::Doing);
+    assert!(lost.result.contains(task::EXECUTION_LOST_NOTE));
     assert!(inner.jobs.is_empty());
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-#[test]
-fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
+#[tokio::test]
+async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     use crate::ledger::task::{self, TaskStatus};
-    use rumi_core::protocol::AcceptanceResult;
 
     let mut inner = scratch_inner("restart-delivered-dispatch");
     let created = create(&mut inner, "核对样本第一行", None);
@@ -3050,32 +2949,23 @@ fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     delivered.dispatch_spec.as_mut().unwrap().executor = Some("retired-v1".into());
     task::save(&inner.data, &delivered).unwrap();
     let receipt = delivered.receipt_ref().unwrap();
-    assert_eq!(delivered.status, TaskStatus::Paused);
+    // 执行 done 停 doing；回执已落盘可回读。
+    assert_eq!(delivered.status, TaskStatus::Doing);
+    assert_eq!(delivered.current_delivery_result(), "样本第一行原文");
 
     std::fs::write(&queue_path, stale_queue).unwrap();
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
     assert!(inner.jobs.is_empty());
     assert_eq!(std::fs::read_to_string(&queue_path).unwrap(), "[]");
-    let verified = inner
-        .verify_task(
-            "smc",
-            id,
-            vec![AcceptanceResult {
-                text: "回读常量原文".into(),
-                result: "pass".into(),
-                evidence: "独立回读核对：样本第一行原文".into(),
-                step: 0,
-            }],
-            Some(receipt),
-        )
-        .unwrap();
-    assert_eq!(verified.status, TaskStatus::Done);
-    assert_eq!(verified.current_delivery_result(), "样本第一行原文");
+    // 已落盘的交付不重派：重启后回执仍可回读。
+    let after = task::load(&inner.data, id).unwrap();
+    assert_eq!(after.receipt_ref(), Some(receipt));
+    assert_eq!(after.current_delivery_result(), "样本第一行原文");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
 #[test]
-fn restart_pauses_only_tasks_with_a_retired_adapter() {
+fn restart_stops_only_tasks_with_a_retired_adapter() {
     use crate::ledger::task::{self, TaskStatus, RETIRED_ADAPTER};
 
     let mut inner = scratch_inner("restart-retired-adapter");
@@ -3096,7 +2986,7 @@ fn restart_pauses_only_tasks_with_a_retired_adapter() {
     assert!(!inner.jobs.contains_key(id));
     assert!(inner.jobs.contains_key(current_id));
     let card = task::load(&inner.data, id).unwrap();
-    assert_eq!(card.status, TaskStatus::Paused);
+    assert_eq!(card.status, TaskStatus::Todo);
     assert!(card.result.starts_with("原执行进度"));
     assert!(card.result.ends_with(RETIRED_ADAPTER));
     assert_eq!(
@@ -3133,7 +3023,7 @@ fn resuming_a_pinned_local_command_uses_the_same_executor_without_a_remote_seat(
         .to_owned();
     hub.jobs.clear();
     let mut record = task::load(&hub.data, &id).unwrap();
-    record.status = TaskStatus::Paused;
+    record.status = TaskStatus::Todo;
     record.runner = "beta".into();
     record.execution_device = "fixture-mac".into();
     task::save(&hub.data, &record).unwrap();
@@ -3148,11 +3038,6 @@ fn resuming_a_pinned_local_command_uses_the_same_executor_without_a_remote_seat(
     assert!(matches!(request, Some(ServerMsg::Job { voice, .. }) if voice == "beta"));
     assert!(hub.runner_host("*/other-mac/beta").is_none());
     assert!(hub.runner_host("other/fixture-mac/beta").is_none());
-    record.runner = resumed.runner.clone();
-    hub.editor = Some("beta".into());
-    assert!(hub
-        .ensure_independent_verify_allowed("beta", &record)
-        .is_err());
 
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
@@ -3190,7 +3075,6 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
             resources: Vec::new(),
             depends_on: Vec::new(),
             from: "smc".into(),
-            acceptance: vec!["回读常量原文".into()],
             dispatch: test_dispatch(),
         })
         .unwrap();
@@ -3262,9 +3146,7 @@ fn retired_review_queue_is_not_replayed_or_projected_over_delivery() {
     let mut record = task::load(&inner.data, &id).unwrap();
     record.result = "原执行回执".into();
     record.delivery_result = record.result.clone();
-    let acceptance = record.acceptance.clone();
     let review_id = "legacy-review";
-    record.jobs.push(review_id.into());
     task::save(&inner.data, &record).unwrap();
     let mut review = serde_json::to_value(&inner.jobs[&id]).unwrap();
     review["id"] = json!(review_id);
@@ -3285,11 +3167,10 @@ fn retired_review_queue_is_not_replayed_or_projected_over_delivery() {
         assert!(queue.contains_key(&ordinary));
     }
     let record = task::load(&inner.data, &id).unwrap();
-    assert_eq!(record.status, TaskStatus::Paused);
+    assert_eq!(record.status, TaskStatus::Todo);
     assert_eq!(record.runner, "rumi");
     assert_eq!(record.result, "原执行回执");
     assert_eq!(record.delivery_result, "原执行回执");
-    assert_eq!(record.acceptance, acceptance);
     let rows = crate::ledger::query(
         &inner.data,
         &crate::ledger::JobQuery {
@@ -3302,7 +3183,6 @@ fn retired_review_queue_is_not_replayed_or_projected_over_delivery() {
     assert_eq!(card.job_id, id);
     assert_eq!(card.runner, "rumi");
     assert_eq!(card.result, "原执行回执");
-    assert!(card.jobs.iter().any(|job| job == review_id));
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -3335,7 +3215,6 @@ fn plain_handoff_text_does_not_reassign_and_explicit_note_reaches_new_runner() {
         .reassign_task("smc", id, "workerone", Some("沿用原证据"))
         .unwrap();
     let record = task::load(&inner.data, id).unwrap();
-    assert_eq!(record.acceptance, before.acceptance);
     assert!(record
         .requirement_updates
         .iter()
@@ -3386,15 +3265,8 @@ fn card_reassign_command_never_creates_an_original_runner_continuation() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-#[test]
-fn receipt_review_runs_once_without_reopening_delivery() {
-    for (automatic, partial) in [(true, false), (true, true), (false, true)] {
-        run_receipt_review_without_reopening_delivery(automatic, partial);
-    }
-}
-
 #[tokio::test]
-async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
+async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
     use crate::{agent::tools::task::TaskToolRequest, ledger::task};
 
     let mut inner = scratch_inner("fanout-dispatch");
@@ -3414,7 +3286,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
                 resources,
                 depends_on,
                 from: "smc".into(),
-                acceptance: vec![format!("执行器回执中包含字符串「{label}」")],
                 dispatch: test_dispatch(),
             })
             .unwrap();
@@ -3468,8 +3339,13 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
     );
     inner.jobs.remove(&failed).unwrap();
     let mut record = task::load(&inner.data, &failed).unwrap();
-    record.status = task::TaskStatus::Cancelled;
+    record.status = task::TaskStatus::Todo;
     task::save(&inner.data, &record).unwrap();
+    // 失败收口的 job 行落 error：三态下失败卡回 todo 但不自动重派。
+    crate::ledger::persist_meta(
+        &inner.data, &failed, "smc", "workerone", "error", "failed-marker", "执行失败",
+        now_ms(), "", "managed_task", "room", "",
+    );
 
     let dispatched = |runner: &Outbox| {
         runner
@@ -3510,12 +3386,20 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
     }
     assert!(tasks
         .iter()
-        .any(|t| t.id == blocked && t.status == "blocked" && t.queue_order == 0));
+        .any(|t| t.id == blocked && t.status == "todo" && t.result.contains("等待依赖")));
 
+    // 收尾判断判完成才把卡置 done，依赖据此放行；这里直接回灌一次 done 判定。
+    let close = |inner: &mut Inner, id: &str| {
+        inner.on_local_job_event(LocalJobEvent::Finalize {
+            task_id: id.to_string(),
+            output: Ok(r#"{"done":true,"gaps":[]}"#.into()),
+        });
+    };
     inner.finish_inflight("workerone", &left, Phase::Done, "left-marker".into(), None);
+    // 执行 done 停 doing；资源席位释放后 exclusive 立即派发。
     assert_eq!(
         task::load(&inner.data, &left).unwrap().status,
-        task::TaskStatus::Done
+        task::TaskStatus::Doing
     );
     assert_eq!(dispatched(&two), [exclusive]);
     assert!(dispatched(&three).is_empty());
@@ -3526,6 +3410,10 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
         "right-marker".into(),
         None,
     );
+    close(&mut inner, &left);
+    close(&mut inner, &right);
+    inner.scheduling = false;
+    inner.schedule();
     assert_eq!(dispatched(&three), [join.clone()]);
     inner.finish_inflight(
         "workerthree",
@@ -3534,713 +3422,12 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
         "join-marker".into(),
         None,
     );
+    close(&mut inner, &join);
+    inner.scheduling = false;
+    inner.schedule();
     assert_eq!(dispatched(&one), [tail]);
     assert!(inner.jobs[&blocked].life == Life::Queued);
     std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn manual_verification_dispatches_downstream_without_another_event() {
-    use crate::{agent::tools::task::TaskToolRequest, ledger::task};
-    use rumi_core::protocol::AcceptanceResult;
-
-    let mut inner = scratch_inner("verify-releases-dependency");
-    inner
-        .clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    inner.agents.insert("workerone".into());
-    let parent = create(&mut inner, "核对前置文档", None);
-    let parent = parent["task_id"].as_str().unwrap();
-    inner.jobs.get_mut(parent).unwrap().life = Life::Inflight;
-    inner.finish_inflight(HUB_CHAT_HOST, parent, Phase::Done, "执行回执".into(), None);
-    let delivered = task::load(&inner.data, parent).unwrap();
-    assert_eq!(delivered.status, task::TaskStatus::Paused);
-
-    let child = inner
-        .task_tool_local(TaskToolRequest::Create {
-            text: "只在前卡通过后读取下一份文档".into(),
-            runner: "workerone".into(),
-            to: None,
-            priority: 0,
-            resources: vec![],
-            depends_on: vec![parent.into()],
-            from: "smc".into(),
-            acceptance: vec!["回读文档原文".into()],
-            dispatch: test_dispatch(),
-        })
-        .unwrap();
-    let child = child["task_id"].as_str().unwrap();
-    inner.scheduling = false;
-    inner.schedule();
-    assert!(inner.jobs[child].life == Life::Queued);
-    // 空结论对提出人是确认结案；对原执行器仍被自验禁令拦下，不会释放依赖。
-    assert!(inner.verify_task("rumi", parent, vec![], None).is_err());
-    assert!(inner.jobs[child].life == Life::Queued);
-    let accepted = inner
-        .verify_task(
-            "smc",
-            parent,
-            vec![AcceptanceResult {
-                text: "回读常量原文".into(),
-                result: "pass".into(),
-                evidence: "独立回读夹具，原文一致".into(),
-                step: 0,
-            }],
-            delivered.receipt_ref(),
-        )
-        .unwrap();
-    assert_eq!(accepted.status, task::TaskStatus::Done);
-    assert!(inner.jobs[child].life == Life::Inflight);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn owner_close_card_command_settles_a_delivered_card() {
-    use crate::ledger::task;
-    let mut inner = scratch_inner("owner-close-card");
-    let id = create(&mut inner, "核对前置文档", None)["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    inner.jobs.get_mut(&id).unwrap().life = Life::Inflight;
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "执行回执".into(), None);
-    assert_eq!(
-        task::load(&inner.data, &id).unwrap().status,
-        task::TaskStatus::Paused
-    );
-    inner.continue_task("smc", &id, "/close").unwrap();
-    let closed = task::load(&inner.data, &id).unwrap();
-    assert_eq!(closed.status, task::TaskStatus::Done);
-    assert!(closed.owner_closed);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn designated_receipt_reviewer_may_write_acceptance() {
-    use crate::ledger::task;
-    use rumi_core::protocol::AcceptanceResult;
-    let mut inner = scratch_inner("reviewer-write");
-    let id = create(&mut inner, "核对前置文档", None)["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let mut review_job = inner.jobs[&id].clone();
-    inner.jobs.get_mut(&id).unwrap().life = Life::Inflight;
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "执行回执".into(), None);
-    let delivered = task::load(&inner.data, &id).unwrap();
-    // 挂一个本卡回执复核 job，发起人既不是主人也不是原执行器。
-    review_job.id = format!("{id}-review");
-    review_job.asker = "outsider".into();
-    review_job.receipt_review = Some(super::super::types::ReceiptReview {
-        task_id: id.clone(),
-        receipt: delivered.receipt_ref().unwrap(),
-        checks: delivered.acceptance.clone(),
-        evidence: Vec::new(),
-        checked: Vec::new(),
-    });
-    inner.jobs.insert(review_job.id.clone(), review_job);
-    // 指定复核方有权写验收，不再被「无权写入本卡验收结论」拦下。
-    assert!(inner
-        .ensure_independent_verify_allowed("outsider", &delivered)
-        .is_ok());
-    let verified = inner
-        .verify_task(
-            "outsider",
-            &id,
-            vec![AcceptanceResult {
-                text: "回读常量原文".into(),
-                result: "pass".into(),
-                evidence: "独立回读夹具，原文一致".into(),
-                step: 0,
-            }],
-            delivered.receipt_ref(),
-        )
-        .unwrap();
-    assert_eq!(verified.status, task::TaskStatus::Done);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
-async fn ledger_receipt_review_closes_only_when_every_target_is_corroborated() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    for variant in ["complete", "missing", "different"] {
-        let mut inner = scratch_inner("ledger-receipt-review");
-        let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-        inner.local_job_tx = events;
-        let cancelled = create(&mut inner, "旧卡", None)["task_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let blocked = create(&mut inner, "保留卡", None)["task_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        for (id, status) in [
-            (&cancelled, TaskStatus::Cancelled),
-            (&blocked, TaskStatus::Paused),
-        ] {
-            let mut record = task::load(&inner.data, id).unwrap();
-            record.status = status;
-            task::save(&inner.data, &record).unwrap();
-            inner.jobs.remove(id);
-        }
-        inner
-            .clients
-            .insert("workerone".into(), super::super::outbox::Outbox::new());
-        inner.agents.insert("workerone".into());
-        let mut spec = test_dispatch().unwrap();
-        spec.output.reference = format!("ledger:{cancelled},{blocked}");
-        let check = format!("ledger:{cancelled}=cancelled,{blocked}=blocked");
-        let request = |acceptance| crate::agent::tools::task::TaskToolRequest::Create {
-            text: "批量任务状态处置".into(),
-            runner: "workerone".into(),
-            to: None,
-            priority: 0,
-            resources: Vec::new(),
-            depends_on: Vec::new(),
-            from: "smc".into(),
-            acceptance,
-            dispatch: Some(spec.clone()),
-        };
-        assert!(inner
-            .task_tool_local(request(vec![format!("ledger:{cancelled}=cancelled")]))
-            .unwrap_err()
-            .contains("未覆盖"));
-        let created = inner.task_tool_local(request(vec![check])).unwrap();
-        let id = created["task_id"].as_str().unwrap();
-        let job = inner.jobs.get_mut(id).unwrap();
-        job.host = "workerone".into();
-        job.life = Life::Inflight;
-        let mut rows = vec![json!({"task_id": cancelled, "status": "cancelled"})];
-        if variant != "missing" {
-            rows.push(json!({"task_id": blocked, "status": "blocked"}));
-        }
-        inner.finish_inflight(
-            "workerone",
-            id,
-            Phase::Done,
-            json!({"task_statuses": rows}).to_string(),
-            None,
-        );
-        let before = task::load(&inner.data, id).unwrap();
-        assert_eq!(before.status, TaskStatus::Paused);
-        assert!(before.depends_on.is_empty());
-        assert_eq!(inner.jobs.len(), 1);
-        if variant == "different" {
-            let mut record = task::load(&inner.data, &blocked).unwrap();
-            record.status = TaskStatus::Done;
-            task::save(&inner.data, &record).unwrap();
-        }
-        assert!(inner.continue_task("smc", id, "/verify").is_ok());
-        assert_eq!(inner.jobs.len(), 1);
-        let review = inner.jobs.values().next().unwrap();
-        let review_id = review.id.clone();
-        if review.life == Life::Queued {
-            inner.launch(&review_id);
-        }
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), incoming.recv())
-            .await
-            .expect("账本复核不依赖模型")
-            .unwrap();
-        assert!(
-            matches!(&event, LocalJobEvent::Prog { job_id, phase: Phase::Done, .. }
-            if job_id == &review_id)
-        );
-        inner.on_local_job_event(event);
-        let after = task::load(&inner.data, id).unwrap();
-        let row = &after.acceptance_result[0];
-        match variant {
-            "complete" => {
-                assert_eq!(after.status, TaskStatus::Done);
-                assert_eq!(row.result, "pass");
-                assert!(row.evidence.contains(&cancelled) && row.evidence.contains(&blocked));
-            }
-            "missing" => {
-                assert_eq!(after.status, TaskStatus::Paused);
-                assert_eq!(row.result, "unverified");
-                assert!(row.evidence.contains("未报告预期状态"));
-            }
-            _ => {
-                assert_eq!(after.status, TaskStatus::Paused);
-                assert_eq!(row.result, "unverified");
-                assert!(row.evidence.contains("账本状态为 done"));
-            }
-        }
-        assert!(inner.jobs.is_empty());
-        assert_eq!(after.jobs, before.jobs);
-        assert_eq!(after.receipt_ref(), before.receipt_ref());
-        std::fs::remove_dir_all(&inner.data).unwrap();
-    }
-}
-
-fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool) {
-    use crate::ledger::task::{self, TaskStatus};
-    let mut inner = scratch_inner("card-receipt-recheck");
-    let rig_config = r#"{"enable_rig_loop":true}"#;
-    if automatic {
-        std::fs::write(inner.data.join("llm.json"), rig_config).unwrap();
-    }
-    inner
-        .clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    inner.agents.insert("workerone".into());
-    let id = create(&mut inner, "独立复核样本", None)["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let output = inner.data.join("output");
-    std::fs::create_dir(&output).unwrap();
-    let source = output.join("source");
-    std::fs::write(&source, "const SAMPLE: u8 = 17;\n").unwrap();
-    let mut record = task::load(&inner.data, &id).unwrap();
-    record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
-    if partial {
-        record.acceptance.push("cargo test 通过".into());
-        record.acceptance.push("另一项待核对".into());
-        record.acceptance.push("确认对应交付物".into());
-        record
-            .acceptance
-            .push("全仓搜索 old_api 结果为 0 处".into());
-        record
-            .acceptance
-            .push("全仓搜索 other_api 结果为 0 处".into());
-    }
-    task::save(&inner.data, &record).unwrap();
-    inner
-        .continue_task("smc", &id, "/reassign workerone")
-        .unwrap();
-    let job = inner.jobs.values_mut().next().unwrap();
-    job.host = "workerone".into();
-    job.life = Life::Inflight;
-    let delivered = job.id.clone();
-    inner.finish_inflight(
-        "workerone",
-        &delivered,
-        Phase::Done,
-        "执行回执".into(),
-        None,
-    );
-    let before = task::load(&inner.data, &id).unwrap();
-    assert_eq!(before.status, TaskStatus::Paused);
-    assert_eq!(inner.jobs.len(), usize::from(automatic));
-    assert!(inner.continue_task("guest", &id, "/verify").is_err());
-    if !automatic {
-        assert!(inner
-            .continue_task("smc", &id, "/verify")
-            .unwrap_err()
-            .contains("Rig"));
-        inner
-            .verify_task(
-                "smc",
-                &id,
-                vec![rumi_core::protocol::AcceptanceResult {
-                    text: "全仓搜索 other_api 结果为 0 处".into(),
-                    result: "fail".into(),
-                    evidence: "上轮独立检索仍有匹配".into(),
-                    step: 0,
-                }],
-                before.receipt_ref(),
-            )
-            .unwrap();
-        std::fs::write(inner.data.join("llm.json"), rig_config).unwrap();
-    }
-    for text in ["/verify", "/verify"] {
-        assert!(inner
-            .continue_task("smc", &id, text)
-            .unwrap()
-            .contains("独立复核"));
-    }
-    assert_eq!(inner.jobs.len(), 1);
-    let review = inner.jobs.values().next().unwrap();
-    assert_eq!(review.runner, RUMI);
-    assert!(review.chat && !review.edit && !review.task && review.parent.is_empty());
-    assert!(review.receipt_review.is_some());
-    assert!(review.text.contains(&delivered));
-    assert!(task::owner(&inner.data, &review.id).is_none());
-    let after = task::load(&inner.data, &id).unwrap();
-    assert_eq!(after.receipt_ref(), before.receipt_ref());
-    assert_eq!(after.jobs, before.jobs);
-    assert_eq!(after.status, TaskStatus::Paused);
-    let review_id = review.id.clone();
-    let review = inner.jobs.get_mut(&review_id).unwrap();
-    review.host = HUB_CHAT_HOST.into();
-    review.life = Life::Inflight;
-    inner.on_local_job_event(LocalJobEvent::ReviewReceipt {
-        job_id: review_id.clone(),
-        receipt: crate::agent::llm::ReviewReceipt {
-            id: "local-search".into(),
-            tool: crate::agent::llm::ReviewTool::Search,
-            path: source.canonicalize().unwrap(),
-            search_pattern: Some("SAMPLE".into()),
-            unfiltered_no_matches: false,
-        },
-    });
-    let mut results = vec![json!({
-        "text":"回读常量原文", "result":"pass", "receipt_id":"local-search",
-        "evidence":"检索到预期常量"
-    })];
-    if partial {
-        inner.on_local_job_event(LocalJobEvent::ReviewReceipt {
-            job_id: review_id.clone(),
-            receipt: crate::agent::llm::ReviewReceipt {
-                id: "outside-output".into(),
-                tool: crate::agent::llm::ReviewTool::Read,
-                path: inner.data.canonicalize().unwrap().join("unrelated"),
-                search_pattern: None,
-                unfiltered_no_matches: false,
-            },
-        });
-        inner.on_local_job_event(LocalJobEvent::ReviewReceipt {
-            job_id: review_id.clone(),
-            receipt: crate::agent::llm::ReviewReceipt {
-                id: "empty-search".into(),
-                tool: crate::agent::llm::ReviewTool::Search,
-                path: output.canonicalize().unwrap(),
-                search_pattern: Some("old_api".into()),
-                unfiltered_no_matches: true,
-            },
-        });
-        results.push(json!({
-            "text":"cargo test 通过", "result":"pass", "receipt_id":"local-search",
-            "evidence":"执行者声称测试通过"
-        }));
-        results.push(json!({
-            "text":"另一项待核对", "result":"pass", "receipt_id":"foreign",
-            "evidence":"未登记的回执"
-        }));
-        results.push(json!({
-            "text":"确认对应交付物", "result":"pass", "receipt_id":"outside-output",
-            "evidence":"同一轮读取的无关产物"
-        }));
-        for text in [
-            "全仓搜索 old_api 结果为 0 处",
-            "全仓搜索 other_api 结果为 0 处",
-        ] {
-            results.push(json!({
-                "text":text, "result":"pass", "receipt_id":"empty-search",
-                "evidence":"没有匹配项"
-            }));
-        }
-    }
-    inner.on_job_prog(
-        HUB_CHAT_HOST,
-        review_id,
-        Phase::Done,
-        json!(results).to_string(),
-        None,
-    );
-    let settled = task::load(&inner.data, &id).unwrap();
-    assert_eq!(
-        settled.status,
-        if partial {
-            TaskStatus::Paused
-        } else {
-            TaskStatus::Done
-        }
-    );
-    assert_eq!(settled.acceptance_result[0].result, "pass");
-    assert!(settled.acceptance_result[0]
-        .evidence
-        .contains("search [local-search]"));
-    if partial {
-        // 方向 B：复核不再按回执归属／措辞设门禁；有本轮登记回执即采信。
-        assert_eq!(settled.acceptance_result[1].result, "pass");
-        assert_eq!(settled.acceptance_result[2].result, "unverified");
-        assert!(settled.acceptance_result[2].evidence.contains("本轮成功"));
-        assert_eq!(settled.acceptance_result[3].result, "pass");
-        assert_eq!(settled.acceptance_result[4].result, "pass");
-        if automatic {
-            assert_eq!(settled.acceptance_result[5].result, "pass");
-        } else {
-            assert_eq!(settled.acceptance_result[5].result, "fail");
-            assert_eq!(
-                settled.acceptance_result[5].evidence,
-                "上轮独立检索仍有匹配"
-            );
-        }
-        assert!(settled.verification_gap_summary().contains("另一项待核对"));
-        assert!(!settled.verification_gap_summary().contains("回读常量原文"));
-        // 不再进补验回环：挂结案确认，交提出人拍板。
-        let confirmation = settled.confirmation.as_ref().expect("结案确认");
-        assert!(confirmation.is_pending());
-        assert_eq!(confirmation.question.id, task::closure_question_id(&id));
-
-        let receipt = settled.receipt_ref();
-        let supply = |check: &str, evidence: &str| rumi_core::protocol::AcceptanceResult {
-            text: check.into(),
-            result: "pass".into(),
-            evidence: evidence.into(),
-            step: 0,
-        };
-        // 空结论对提出人是确认结案；原执行器自验仍被拦下。
-        assert!(inner
-            .verify_task("workerone", &id, Vec::new(), receipt.clone())
-            .is_err());
-        assert!(inner
-            .verify_task(
-                "smc",
-                &id,
-                vec![
-                    supply("cargo test 通过", "同一版本测试 2 项通过"),
-                    supply("cargo test 通过。", "同一版本测试 2 项通过"),
-                ],
-                receipt.clone(),
-            )
-            .unwrap_err()
-            .contains("重复"));
-        let still_blocked = inner
-            .verify_task(
-                "smc",
-                &id,
-                vec![supply("cargo test 通过", "同一版本测试 2 项通过")],
-                receipt.clone(),
-            )
-            .unwrap();
-        assert_eq!(still_blocked.status, TaskStatus::Paused);
-        assert_eq!(
-            still_blocked.acceptance_result[0],
-            settled.acceptance_result[0]
-        );
-        let done = inner
-            .verify_task(
-                "smc",
-                &id,
-                vec![
-                    supply("另一项待核对", "核对第二行，内容一致"),
-                    supply("确认对应交付物", "确认交付路径为 output/source"),
-                    supply("全仓搜索 other_api 结果为 0 处", "独立检索交付根目录无结果"),
-                ],
-                receipt,
-            )
-            .unwrap();
-        assert_eq!(done.status, TaskStatus::Done);
-        assert_eq!(done.result, "执行回执");
-        assert_eq!(
-            done.acceptance_result[1],
-            still_blocked.acceptance_result[1]
-        );
-        assert_eq!(done.jobs, before.jobs);
-    }
-    assert_eq!(settled.jobs, before.jobs);
-    assert_eq!(settled.receipt_ref(), before.receipt_ref());
-    assert!(inner.jobs.is_empty());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn receipt_review_cannot_pass_without_readback_or_on_changed_checks() {
-    use crate::ledger::task::{self, TaskStatus};
-    for stale in [false, true] {
-        let mut inner = scratch_inner(if stale {
-            "review-stale"
-        } else {
-            "review-no-read"
-        });
-        inner
-            .clients
-            .insert("workerone".into(), super::super::outbox::Outbox::new());
-        inner.agents.insert("workerone".into());
-        let id = create(&mut inner, "只读复核保护样本", None)["task_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let output = inner.data.join("output");
-        std::fs::create_dir(&output).unwrap();
-        std::fs::write(inner.data.join("llm.json"), r#"{"enable_rig_loop":true}"#).unwrap();
-        let mut record = task::load(&inner.data, &id).unwrap();
-        record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
-        task::save(&inner.data, &record).unwrap();
-        inner
-            .continue_task("smc", &id, "/reassign workerone")
-            .unwrap();
-        let job = inner.jobs.values_mut().next().unwrap();
-        job.host = "workerone".into();
-        job.life = Life::Inflight;
-        let delivered = job.id.clone();
-        inner.finish_inflight(
-            "workerone",
-            &delivered,
-            Phase::Done,
-            "执行回执".into(),
-            None,
-        );
-        let review = inner.jobs.values_mut().next().unwrap();
-        review.host = HUB_CHAT_HOST.into();
-        review.life = Life::Inflight;
-        let review_id = review.id.clone();
-        if stale {
-            let mut record = task::load(&inner.data, &id).unwrap();
-            record.acceptance.push("新增验收项".into());
-            task::save(&inner.data, &record).unwrap();
-            inner.on_task_event(
-                HUB_CHAT_HOST,
-                &review_id,
-                "读取文件",
-                "fixture/output",
-                "完成",
-            );
-        }
-        inner.finish_inflight(
-            HUB_CHAT_HOST,
-            &review_id,
-            Phase::Done,
-            json!([{"text":"回读常量原文","result":"pass","evidence":"fixture/output:1"}])
-                .to_string(),
-            None,
-        );
-        let record = task::load(&inner.data, &id).unwrap();
-        assert_eq!(record.status, TaskStatus::Paused);
-        assert!(record
-            .acceptance_result
-            .iter()
-            .all(|item| item.result == "unverified"));
-        assert!(inner.jobs.is_empty());
-        std::fs::remove_dir_all(&inner.data).unwrap();
-    }
-}
-
-#[test]
-fn unavailable_reviewer_hands_the_card_to_owner_closure() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    let mut inner = scratch_inner("workerone-partial-review");
-    inner
-        .clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    inner.agents.insert("workerone".into());
-    let id = create(&mut inner, "复核 Workerone 交付", None)["task_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let output = inner.data.join("output");
-    std::fs::create_dir(&output).unwrap();
-    std::fs::write(inner.data.join("llm.json"), r#"{"enable_rig_loop":true}"#).unwrap();
-    let mut task = task::load(&inner.data, &id).unwrap();
-    task.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
-    task.acceptance = ["核对两个文件的内容", "cargo test 全部通过"]
-        .map(str::to_owned)
-        .to_vec();
-    task::save(&inner.data, &task).unwrap();
-    inner
-        .continue_task("smc", &id, "/reassign workerone")
-        .unwrap();
-    let job = inner.jobs.values_mut().next().unwrap();
-    job.host = "workerone".into();
-    job.life = Life::Inflight;
-    let delivery = job.id.clone();
-    inner.finish_inflight(
-        "workerone",
-        &delivery,
-        Phase::Done,
-        "Workerone 原回执".into(),
-        None,
-    );
-    let delivered = task::load(&inner.data, &id).unwrap();
-    let review = inner.jobs.values_mut().next().unwrap();
-    review.host = HUB_CHAT_HOST.into();
-    review.life = Life::Inflight;
-    let review_id = review.id.clone();
-    inner.finish_inflight(
-        HUB_CHAT_HOST,
-        &review_id,
-        Phase::Error,
-        "复核网关不可用".into(),
-        None,
-    );
-    let card = task::load(&inner.data, &id).unwrap();
-    assert_eq!(card.status, TaskStatus::Paused);
-    assert_eq!(card.receipt_ref(), delivered.receipt_ref());
-    assert_eq!(card.jobs, delivered.jobs);
-    assert_eq!(card.delivery_result, delivered.delivery_result);
-    // 方向 B：复核失败不再进补验回环，挂结案确认交提出人拍板。
-    let confirmation = card.confirmation.as_ref().expect("结案确认");
-    assert!(confirmation.is_pending());
-    assert_eq!(confirmation.question.id, task::closure_question_id(&id));
-    assert!(card.result.contains("复核网关不可用"));
-    assert!(inner.jobs.is_empty());
-    // 回答「结案」即收口，不需要逐项证据。
-    let answer = rumi_core::protocol::TaskAnswer {
-        task_id: id.clone(),
-        question_id: confirmation.question.id.clone(),
-        version: confirmation.question.version.clone(),
-        submission_id: "close-answer-1".into(),
-        choice: Some(task::CLOSURE_OPTION_CLOSE.into()),
-        text: String::new(),
-    };
-    // 走 Hub 的 TaskAnswer 入口（TUI 点击同路）：结案确认不进续跑队列。
-    inner.answer_task("smc", &answer).unwrap();
-    let closed = task::load(&inner.data, &id).unwrap();
-    assert_eq!(closed.status, TaskStatus::Done);
-    assert!(closed.owner_closed);
-    assert!(inner.jobs.is_empty());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    for (case, expected) in [
-        ("missing-output", "Hub 找不到本地交付物"),
-        ("no-permission", "会话权限未放行 read 或 search"),
-        ("no-rig", "未配置或启用 Rig"),
-    ] {
-        let mut inner = scratch_inner(case);
-        inner
-            .clients
-            .insert("workerone".into(), super::super::outbox::Outbox::new());
-        inner.agents.insert("workerone".into());
-        let id = create(&mut inner, "复核路由样本", None)["task_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let output = inner.data.join("output");
-        if case != "missing-output" {
-            std::fs::create_dir(&output).unwrap();
-        }
-        if case != "no-rig" {
-            std::fs::write(inner.data.join("llm.json"), r#"{"enable_rig_loop":true}"#).unwrap();
-        }
-        if case == "no-permission" {
-            std::fs::write(
-                inner.data.join(crate::config::CONFIG_FILE),
-                r#"{"permissions":{"session":{"allow":["rumi_task"]}}}"#,
-            )
-            .unwrap();
-        }
-        let mut record = task::load(&inner.data, &id).unwrap();
-        record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
-        task::save(&inner.data, &record).unwrap();
-        inner
-            .continue_task("smc", &id, "/reassign workerone")
-            .unwrap();
-        let job = inner.jobs.values_mut().next().unwrap();
-        job.host = "workerone".into();
-        job.life = Life::Inflight;
-        let delivered = job.id.clone();
-        inner.finish_inflight(
-            "workerone",
-            &delivered,
-            Phase::Done,
-            "原执行回执".into(),
-            None,
-        );
-        let card = task::load(&inner.data, &id).unwrap();
-        assert_eq!(card.delivery_job, delivered);
-        assert_eq!(card.delivery_result, "原执行回执");
-        assert_eq!(card.status, TaskStatus::Paused);
-        assert!(card.result.contains(expected), "{case}: {}", card.result);
-        assert!(inner.jobs.is_empty(), "{case}");
-        assert!(
-            inner.room.iter().any(|entry| matches!(entry,
-                Hist::Prog { job_id, text, .. }
-                    if job_id == &delivered && text.contains(expected)
-            )),
-            "{case}"
-        );
-        std::fs::remove_dir_all(&inner.data).unwrap();
-    }
 }
 
 #[tokio::test]
@@ -4271,7 +3458,7 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
     let before = crate::ledger::task::load(&inner.data, id).unwrap();
     assert_eq!(before.delivery_result, output);
-    assert_eq!(before.status.as_str(), "paused");
+    assert_eq!(before.status.as_str(), "doing");
 
     let history_path = inner.data.join("hist.json");
     let mut snapshot: Value =
@@ -4337,12 +3524,12 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
 }
 
 #[tokio::test]
-async fn silent_create_validates_checks_and_persists_them_with_the_card() {
-    let mut inner = scratch_inner("silent-create-acceptance");
+async fn silent_create_validates_dispatch_and_persists_the_card() {
+    let mut inner = scratch_inner("silent-create-dispatch");
     let outbox = super::super::outbox::Outbox::new();
     inner.clients.insert("silent".into(), outbox.clone());
     inner.silent.insert("silent".into());
-    let create = |acceptance, dispatch| {
+    let create = |dispatch| {
         let msg = ClientMsg::TaskCreate {
             text: "生成清单".into(),
             runner: "rumi".into(),
@@ -4350,20 +3537,12 @@ async fn silent_create_validates_checks_and_persists_them_with_the_card() {
             priority: 0,
             resources: vec![],
             depends_on: vec![],
-            acceptance,
             dispatch,
         };
         serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap()
     };
-    inner.on_dispatch("silent", create(vec!["已完成".into()], test_dispatch()));
-    let bad = outbox.inner.lock().unwrap().q.pop_front().unwrap();
-    let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut bad.frame.as_ref()).await;
-    assert!(matches!(reply, Ok(ServerMsg::Err { message })
-        if message.contains("不是可观察判据")));
-    assert!(inner.jobs.is_empty());
-    let acceptance = vec!["out.csv 首行为 id,name".into()];
+    // 坐标不明确仍拒绝建卡；dispatch 本身可选，缺坐标不再报错。
     for (spec, field) in [
-        (None, "缺 dispatch"),
         (
             {
                 let mut spec = test_dispatch().unwrap();
@@ -4381,17 +3560,16 @@ async fn silent_create_validates_checks_and_persists_them_with_the_card() {
             "output.subject",
         ),
     ] {
-        inner.on_dispatch("silent", create(acceptance.clone(), spec));
+        inner.on_dispatch("silent", create(spec));
         let bad = outbox.inner.lock().unwrap().q.pop_front().unwrap();
         let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut bad.frame.as_ref()).await;
         assert!(matches!(reply, Ok(ServerMsg::Err { message }) if message.contains(field)));
         assert!(inner.jobs.is_empty());
         assert!(crate::ledger::task::matching(&inner.data, |_| true).is_empty());
     }
-    inner.on_dispatch("silent", create(acceptance.clone(), test_dispatch()));
+    inner.on_dispatch("silent", create(test_dispatch()));
     let job = inner.jobs.values().next().unwrap();
     let card = crate::ledger::task::load(&inner.data, &job.id).unwrap();
-    assert_eq!(card.acceptance, acceptance);
     assert_eq!(card.dispatch_spec, test_dispatch());
     let frames = std::mem::take(&mut outbox.inner.lock().unwrap().q);
     let mut created = None;
@@ -4412,194 +3590,13 @@ async fn silent_create_validates_checks_and_persists_them_with_the_card() {
     assert_eq!(created["job_id"], job.id);
     assert_eq!(created["runner"], card.runner);
     assert_eq!(created["phase"], "created");
-    assert_eq!(created["status"], "queued");
+    assert_eq!(created["status"], "todo");
+    // 无坐标建卡：Some(None) 也落卡，dispatch_spec 为空。
+    inner.on_dispatch("silent", create(None));
+    assert_eq!(inner.jobs.len(), 2);
+    let cardless = crate::ledger::task::matching(&inner.data, |card| card.dispatch_spec.is_none());
+    assert_eq!(cardless.len(), 1);
     let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-#[test]
-fn queued_acceptance_update_applies_to_the_first_job_and_its_delivery() {
-    use crate::agent::tools::task::TaskToolRequest;
-    use crate::ledger::task::{self, TaskStatus};
-
-    let mut inner = scratch_inner("workerone-text-delivery");
-    inner
-        .clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    inner.agents.insert("workerone".into());
-    let acceptance = "Workerone 执行器回执中包含字符串「hi」";
-    let created = inner
-        .task_tool_local(TaskToolRequest::Create {
-            text: "只回复 hi".into(),
-            runner: "workerone".into(),
-            to: None,
-            priority: 0,
-            resources: vec![],
-            depends_on: vec![],
-            from: "smc".into(),
-            acceptance: vec!["Workerone 执行器回执中包含字符串「bye」".into()],
-            dispatch: test_dispatch(),
-        })
-        .unwrap();
-    let id = created["task_id"].as_str().unwrap();
-    let update = |from: &str| TaskToolRequest::Update {
-        task_id: id.into(),
-        priority: None,
-        resources: None,
-        depends_on: None,
-        acceptance: Some(vec![acceptance.into()]),
-        from: from.into(),
-    };
-    assert!(inner.task_tool_local(update("workerone")).is_err());
-    let reply = inner.task_tool_local(update("smc")).unwrap();
-    assert!(reply["note"].as_str().unwrap().contains("立即生效"));
-    let card = task::load(&inner.data, id).unwrap();
-    assert_eq!(card.status, TaskStatus::Queued);
-    assert_eq!(card.acceptance, [acceptance]);
-    let (_, Some(ServerMsg::Job { transcript, .. })) = inner.job_request(id).unwrap().unwrap()
-    else {
-        panic!("执行器应收到更新后的任务卡");
-    };
-    let state = transcript
-        .iter()
-        .find(|line| line.from == crate::ledger::context::STATE_FROM)
-        .unwrap();
-    let state: Value = serde_json::from_str(&state.text).unwrap();
-    assert_eq!(state["acceptance"], json!([acceptance]));
-
-    let job = inner.jobs.get_mut(id).unwrap();
-    job.host = "workerone".into();
-    job.life = Life::Inflight;
-    let error = inner.task_tool_local(update("smc")).unwrap_err();
-    assert!(error.contains("正在执行"), "{error}");
-    inner.remember_job(id, "inflight", "");
-    inner.finish_inflight("workerone", id, Phase::Done, "hi".into(), None);
-
-    let card = task::load(&inner.data, id).unwrap();
-    assert_eq!(card.status, TaskStatus::Done);
-    assert_eq!(card.jobs, [id]);
-    assert_eq!(card.delivery_job, id);
-    assert_eq!(card.delivery_result, "hi");
-    assert_eq!(card.acceptance_result[0].text, acceptance);
-    assert_eq!(card.acceptance_result[0].result, "pass");
-    assert!(card.verification_return().is_none());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn planned_card_without_steps_uses_current_receipt_instead_of_a_plan_gate() {
-    use crate::ledger::task::{self, TaskKind, TaskStatus};
-
-    let literal = "Workerone 执行器回执中包含字符串「alpha」";
-    let paired = "回执含 `alpha` 和 `beta`";
-    for (case, output, checks, expected) in [
-        (
-            "pass",
-            "alpha beta",
-            vec![literal, paired],
-            vec!["pass", "pass"],
-        ),
-        (
-            "mixed",
-            "alpha beta",
-            vec![literal, "cargo test 通过", paired],
-            vec!["pass", "unverified", "pass"],
-        ),
-        ("fail", "beta", vec![literal], vec!["fail"]),
-        ("empty", " ", vec![literal], vec![]),
-    ] {
-        let mut inner = scratch_inner(case);
-        inner
-            .clients
-            .insert("workerone".into(), super::super::outbox::Outbox::new());
-        inner.agents.insert("workerone".into());
-        let created = inner
-            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
-                text: "回报本次执行结果".into(),
-                runner: "workerone".into(),
-                to: None,
-                priority: 0,
-                resources: vec![],
-                depends_on: vec![],
-                from: "smc".into(),
-                acceptance: checks.into_iter().map(str::to_string).collect(),
-                dispatch: test_dispatch(),
-            })
-            .unwrap();
-        let id = created["task_id"].as_str().unwrap();
-        let job = inner.jobs.get_mut(id).unwrap();
-        job.host = "workerone".into();
-        job.life = Life::Inflight;
-        inner.remember_job(id, "inflight", "");
-        let mut card = task::load(&inner.data, id).unwrap();
-        card.kind = TaskKind::Planned;
-        assert!(card.steps.is_empty());
-        task::save(&inner.data, &card).unwrap();
-
-        inner.finish_inflight("workerone", id, Phase::Done, output.into(), None);
-        let card = task::load(&inner.data, id).unwrap();
-        assert_eq!(card.status == TaskStatus::Done, case == "pass", "{case}");
-        assert_eq!(
-            card.acceptance_result
-                .iter()
-                .map(|result| result.result.as_str())
-                .collect::<Vec<_>>(),
-            expected,
-            "{case}"
-        );
-        if case == "empty" {
-            assert!(card.receipt_ref().is_none());
-            assert!(card.result.contains("执行未返回交付回执"));
-        } else {
-            assert_eq!(card.delivery_result, output);
-        }
-        assert!(inner.jobs.is_empty(), "{case}");
-        std::fs::remove_dir_all(&inner.data).unwrap();
-    }
-}
-
-#[test]
-fn checked_unmet_precondition_ends_without_delivery_or_verification() {
-    use crate::ledger::task::{self, TaskStatus};
-    for (case, event, structured, expected) in [
-        ("checked", Some("执行"), true, TaskStatus::NotExecuted),
-        ("unproven", None, true, TaskStatus::Failed),
-        ("edited", Some("修改"), true, TaskStatus::Failed),
-        ("plain-report", Some("检索"), false, TaskStatus::Paused),
-    ] {
-        let mut inner = scratch_inner(case);
-        let created = create(&mut inner, "先确认唯一命中，否则不覆盖", None);
-        let id = created["task_id"].as_str().unwrap();
-        let job = inner.jobs.get_mut(id).unwrap();
-        job.host = HUB_CHAT_HOST.into();
-        job.life = Life::Inflight;
-        let job = job.clone();
-        inner.archive(&job, "inflight", "");
-        if let Some(action) = event {
-            task::record_tool_event(&inner.data, id, action, "notes", "完成", "rumi").unwrap();
-        }
-        let report = if structured {
-            json!({"kind":"not_executed","reason":"不满足唯一匹配","evidence":"笔记目录查询命中 0 篇"}).to_string()
-        } else {
-            "未执行：查询命中 0 篇".into()
-        };
-        inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, report, None);
-        let card = task::projected(&inner.data, id).unwrap();
-        assert_eq!(card.status, expected, "{case}: {}", card.result);
-        assert!(inner.jobs.is_empty(), "{case}");
-        assert_eq!(card.delivery_state()["gate_released"], false);
-        if expected == TaskStatus::NotExecuted {
-            assert!(card.receipt_ref().is_none());
-            assert!(card.verification_return().is_none());
-            assert!(card.result.contains("查询命中 0 篇"));
-            assert!(inner
-                .continue_task("smc", id, "继续")
-                .unwrap_err()
-                .contains("已结束"));
-            assert!(matches!(crate::ledger::find(&inner.data, id),
-                crate::ledger::Found::One(row) if row.phase == "not_executed"));
-        }
-        std::fs::remove_dir_all(&inner.data).unwrap();
-    }
 }
 
 #[test]
@@ -4620,10 +3617,10 @@ fn archive_keeps_folded_steps_and_queue_metadata_in_the_same_snapshot() {
     let mut job = inner.jobs[id].clone();
     job.priority = 42;
     let returned = inner
-        .archive_card(&job, "paused", "等待用户确认", true, None)
+        .archive_card(&job, "paused", "等待用户确认", true)
         .unwrap();
     let saved = task::load(&inner.data, id).unwrap();
-    assert_eq!(saved.status, TaskStatus::Paused);
+    assert_eq!(saved.status, TaskStatus::Todo);
     assert_eq!(saved.priority, 42);
     assert!(saved.steps.is_empty());
     assert!(saved.result.contains("核对完成的范围"));
@@ -4632,11 +3629,11 @@ fn archive_keeps_folded_steps_and_queue_metadata_in_the_same_snapshot() {
 }
 
 #[test]
-fn cancelled_card_can_start_from_snapshot_when_history_is_missing() {
+fn todo_card_can_start_from_snapshot_when_history_is_missing() {
     use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
     use rumi_core::protocol::TaskAction;
     let mut inner = scratch_inner("restart-card-snapshot");
-    let id = "cancelled-card";
+    let id = "todo-card";
     task::save(
         &inner.data,
         &TaskRecord {
@@ -4648,7 +3645,7 @@ fn cancelled_card_can_start_from_snapshot_when_history_is_missing() {
                 from: "smc".into(),
                 ..Default::default()
             },
-            status: TaskStatus::Cancelled,
+            status: TaskStatus::Todo,
             jobs: vec!["missing-job".into()],
             ..Default::default()
         },
@@ -4668,230 +3665,13 @@ fn cancelled_card_can_start_from_snapshot_when_history_is_missing() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-#[test]
-fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
-    use crate::ledger::task::{self, TaskStatus};
-    use rumi_core::protocol::AcceptanceResult;
-
-    let mut inner = scratch_inner("dispatch-receipt-epoch");
-    inner
-        .clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    inner.agents.insert("workerone".into());
-    let created = create(&mut inner, "逐条核对原文", None);
-    let id = created["task_id"].as_str().unwrap();
-    let check = "回读常量原文";
-    let pass = vec![AcceptanceResult {
-        text: check.into(),
-        result: "pass".into(),
-        evidence: "独立核对新版本第 1 行".into(),
-        step: 0,
-    }];
-    assert!(inner
-        .verify_task("smc", id, pass.clone(), None)
-        .unwrap_err()
-        .contains(check));
-    let job = inner.jobs.get_mut(id).unwrap();
-    job.host = HUB_CHAT_HOST.into();
-    job.life = Life::Inflight;
-    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, "旧版本回执".into(), None);
-    let original = task::load(&inner.data, id).unwrap().receipt_ref().unwrap();
-    let stale_index = [crate::ledger::JobRecord {
-        id: id.into(),
-        phase: "inflight".into(),
-        ..match crate::ledger::find(&inner.data, id) {
-            crate::ledger::Found::One(row) => row,
-            _ => panic!("missing completed job"),
-        }
-    }];
-    assert_eq!(
-        task::view(&inner.data, &stale_index, "smc")[0].status,
-        "blocked"
-    );
-    assert!(inner
-        .reassign_task("smc", id, "workerone", None)
-        .unwrap_err()
-        .contains("原执行不重跑"));
-    assert!(inner
-        .control_task("smc", id, rumi_core::protocol::TaskAction::Start, None)
-        .unwrap_err()
-        .contains("原执行不重跑"));
-    assert!(inner
-        .continue_task("smc", id, "继续")
-        .unwrap_err()
-        .contains("原执行不重跑"));
-    let failed_original = vec![AcceptanceResult {
-        result: "fail".into(),
-        evidence: "独立回读：旧版本实际不匹配".into(),
-        ..pass[0].clone()
-    }];
-    inner
-        .verify_task("smc", id, failed_original, Some(original.clone()))
-        .unwrap();
-    inner
-        .reassign_task("smc", id, "workerone", Some("只修复第 1 行的不匹配"))
-        .unwrap();
-    let queued = task::load(&inner.data, id).unwrap();
-    assert!(queued.receipt_ref().is_none());
-    assert!(queued.current_delivery_result().is_empty());
-    assert_ne!(queued.dispatch_id, original.dispatch_id);
-    assert_eq!(
-        crate::task_ops::resolve_task_id(&inner.data, &queued.dispatch_id).as_deref(),
-        Some(id)
-    );
-    assert!(inner
-        .verify_task("smc", id, pass.clone(), Some(original.clone()))
-        .is_err());
-
-    let job = inner.jobs.values_mut().next().unwrap();
-    let new_job = job.id.clone();
-    job.host = "workerone".into();
-    job.life = Life::Inflight;
-    inner.finish_inflight(
-        "workerone",
-        &new_job,
-        Phase::Done,
-        "新版本回执".into(),
-        None,
-    );
-    let pending = task::load(&inner.data, id).unwrap();
-    assert_eq!(pending.status, TaskStatus::Paused);
-    let current = pending.receipt_ref().unwrap();
-    assert_eq!(current.receipt_id, new_job);
-    assert!(inner
-        .verify_task("smc", id, pass.clone(), Some(original))
-        .unwrap_err()
-        .contains("失效"));
-    let failed = vec![AcceptanceResult {
-        result: "fail".into(),
-        evidence: "第 1 行不匹配".into(),
-        ..pass[0].clone()
-    }];
-    let returned = inner
-        .verify_task("smc", id, failed, Some(current.clone()))
-        .unwrap();
-    assert_eq!(returned.status, TaskStatus::Paused);
-    // 方向 B：失败复核不再进补验回环，挂结案确认交提出人拍板。
-    let confirmation = returned.confirmation.as_ref().expect("结案确认");
-    assert!(confirmation.is_pending());
-    assert!(confirmation.question.prompt.contains(check));
-    let done = inner
-        .verify_task("smc", id, pass.clone(), Some(current.clone()))
-        .unwrap();
-    assert_eq!(done.status, TaskStatus::Done);
-    let entries = task::read_log(&inner.data, id).len();
-    inner.finish_inflight("workerone", &new_job, Phase::Done, "重复回执".into(), None);
-    let replay = inner.verify_task("smc", id, pass, Some(current)).unwrap();
-    assert_eq!(replay.updated_ms, done.updated_ms);
-    assert_eq!(replay.current_delivery_result(), "新版本回执");
-    assert_eq!(task::read_log(&inner.data, id).len(), entries);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn rejected_receipt_can_return_to_same_executor_only_with_repair_instructions() {
-    use crate::ledger::task::{self, TaskStatus};
-    use rumi_core::protocol::AcceptanceResult;
-
-    let mut hub = scratch_inner("same-executor-repair");
-    hub.clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    hub.agents.insert("workerone".into());
-    let created = create(&mut hub, "核对产物", None);
-    let id = created["task_id"].as_str().unwrap();
-    hub.reassign_task("smc", id, "workerone", None).unwrap();
-    let job = hub.jobs.values_mut().next().unwrap();
-    job.host = "workerone".into();
-    job.life = Life::Inflight;
-    let job_id = job.id.clone();
-    hub.finish_inflight("workerone", &job_id, Phase::Done, "旧交付".into(), None);
-    let receipt = task::load(&hub.data, id).unwrap().receipt_ref().unwrap();
-    let note = "修正产物，不要重复原操作";
-    assert!(hub
-        .reassign_task("smc", id, "workerone", Some(note))
-        .is_err());
-    hub.verify_task(
-        "smc",
-        id,
-        vec![AcceptanceResult {
-            text: "回读常量原文".into(),
-            result: "fail".into(),
-            evidence: "独立核对发现实际值不匹配".into(),
-            step: 0,
-        }],
-        Some(receipt.clone()),
-    )
-    .unwrap();
-    assert!(hub.reassign_task("smc", id, "workerone", None).is_err());
-    hub.reassign_task("smc", id, "workerone", Some(note))
-        .unwrap();
-    let record = task::load(&hub.data, id).unwrap();
-    assert_eq!(record.status, TaskStatus::Queued);
-    assert_eq!(record.runner, "workerone");
-    assert_ne!(record.dispatch_id, receipt.dispatch_id);
-    assert!(record.receipt_ref().is_none());
-    assert_eq!(hub.jobs.len(), 1);
-    assert!(hub.jobs.values().next().unwrap().text.contains(note));
-    assert!(hub
-        .reassign_task("smc", id, "workerone", Some(note))
-        .is_err());
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[test]
-fn verification_cannot_override_a_failed_literal_receipt_check() {
-    use crate::ledger::task::{self, TaskStatus};
-    let mut inner = scratch_inner("verify-literal-receipt");
-    let check = "执行器回执中包含字符串「hi」";
-    let created = inner
-        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
-            text: "回执包含问候词".into(),
-            runner: "rumi".into(),
-            to: None,
-            priority: 0,
-            resources: vec![],
-            depends_on: vec![],
-            from: "smc".into(),
-            acceptance: vec![check.into()],
-            dispatch: test_dispatch(),
-        })
-        .unwrap();
-    let id = created["task_id"].as_str().unwrap();
-    let job = inner.jobs.get_mut(id).unwrap();
-    job.host = HUB_CHAT_HOST.into();
-    job.life = Life::Inflight;
-    inner.remember_job(id, "inflight", "");
-    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, "bye".into(), None);
-    let receipt = task::load(&inner.data, id).unwrap().receipt_ref().unwrap();
-    let after = inner
-        .verify_task(
-            "smc",
-            id,
-            vec![rumi_core::protocol::AcceptanceResult {
-                text: check.into(),
-                result: "pass".into(),
-                evidence: "口头称符合".into(),
-                step: 0,
-            }],
-            Some(receipt),
-        )
-        .unwrap();
-    assert_eq!(after.status, TaskStatus::Paused);
-    assert_eq!(after.acceptance_result[0].result, "fail");
-    let confirmation = after.confirmation.as_ref().expect("结案确认");
-    assert!(confirmation.is_pending());
-    assert!(confirmation.question.prompt.contains(check));
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn code_worker_receipts_never_dispatch_another_execution_job() {
-    let check = "点检实物标签上的序列号";
-    for (verified, phase, output) in [
-        (true, Phase::Done, "序列号是 SN-42"),
-        (true, Phase::Done, "@verify-worker 序列号是 SN-43"),
-        (false, Phase::Done, "序列号待核对"),
-        (false, Phase::Error, "扫码器离线"),
+#[tokio::test]
+async fn code_worker_receipts_never_dispatch_another_execution_job() {
+    for (phase, output) in [
+        (Phase::Done, "序列号是 SN-42"),
+        (Phase::Done, "@verify-worker 序列号是 SN-43"),
+        (Phase::Done, "序列号待核对"),
+        (Phase::Error, "扫码器离线"),
     ] {
         let mut inner = scratch_inner("workerone-direct-report");
         inner
@@ -4913,7 +3693,6 @@ fn code_worker_receipts_never_dispatch_another_execution_job() {
                 resources: vec![],
                 depends_on: vec![],
                 from: "smc".into(),
-                acceptance: vec![check.into()],
                 dispatch: test_dispatch(),
             })
             .unwrap();
@@ -4923,54 +3702,26 @@ fn code_worker_receipts_never_dispatch_another_execution_job() {
         job.life = Life::Inflight;
         inner.remember_job(id, "inflight", "");
         inner.finish_inflight("workerone", id, phase, output.into(), None);
-        if verified {
-            let receipt = crate::ledger::task::load(&inner.data, id)
-                .unwrap()
-                .receipt_ref();
-            inner
-                .verify_task(
-                    "smc",
-                    id,
-                    vec![rumi_core::protocol::AcceptanceResult {
-                        text: check.into(),
-                        result: "pass".into(),
-                        evidence: "人工点检实物标签".into(),
-                        step: 0,
-                    }],
-                    receipt,
-                )
-                .unwrap();
-        }
 
         let card = crate::ledger::task::load(&inner.data, id).unwrap();
         assert_eq!(card.jobs, [id]);
+        // 执行回执不再另挂复核/验证 job：收口后 hub 里没有别的执行项。
         assert!(inner.jobs.is_empty());
-        let expected = match (verified, phase) {
-            (true, _) => {
-                assert_eq!(card.status.as_str(), "done");
-                "Hub 找不到本地交付物"
-            }
-            (false, Phase::Done) => {
-                assert_eq!(card.status.as_str(), "paused");
-                "Hub 找不到本地交付物"
-            }
-            (false, _) => {
-                assert_ne!(card.status.as_str(), "done");
-                output
-            }
-        };
         if phase == Phase::Done {
+            // 执行 done 停 doing，等收尾判断；回执原样落盘。
+            assert_eq!(card.status.as_str(), "doing");
             assert_eq!(card.delivery_job, id);
             assert_eq!(card.delivery_result, output);
+        } else {
+            assert_eq!(card.status.as_str(), "todo");
         }
-        let reported_phase = Phase::Error;
         assert!(
             inner.room.iter().any(|entry| matches!(entry,
-                Hist::Prog { job_id, runner, phase, text, .. }
-                    if job_id == id && runner == "workerone" && text.contains(expected)
-                        && *phase == reported_phase
+                Hist::Prog { job_id, runner, phase: reported, text, .. }
+                    if job_id == id && runner == "workerone" && text.contains(output)
+                        && *reported == phase
             )),
-            "missing report for {id}: {expected}"
+            "missing report for {id}: {output}"
         );
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
@@ -5127,7 +3878,7 @@ fn direct_mention_reply_does_not_use_old_tool_events_as_evidence() {
 }
 
 #[test]
-fn chat_task_claim_publishes_only_verified_receipts() {
+fn chat_task_claim_publishes_only_current_receipts() {
     let mut inner = scratch_inner("chat-task-claim");
     let created = create(&mut inner, "核对常量原文并汇报结论", None);
     let card_id = created["task_id"].as_str().unwrap();
@@ -5139,9 +3890,9 @@ fn chat_task_claim_publishes_only_verified_receipts() {
     let show_target = format!("show {card_id}");
     let check = "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。";
     let queued = format!(
-        "任务回执：本轮建卡 {card_id}（queued）。括号内为账本状态；建卡不代表执行器已接单。"
+        "任务回执：本轮建卡 {card_id}（todo）。括号内为账本状态；建卡不代表执行器已接单。"
     );
-    let checked = format!("任务回执：账本显示 {card_id}（queued）；本轮未确认新建或重新派发。");
+    let checked = format!("任务回执：账本显示 {card_id}（todo）；本轮未确认新建或重新派发。");
     for (answer, event, expected) in [
         ("卡已建已派。", None, Some(check)),
         ("不用重复派——**实施已经在跑了**。", None, Some(check)),
@@ -5224,7 +3975,7 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
     let mut cards = [first, last];
     cards.sort_unstable();
     let [a, b] = cards;
-    let states = format!("{a}（queued）、{b}（queued）");
+    let states = format!("{a}（todo）、{b}（todo）");
     let handoff = session_handoff_reply(last);
     let extra_prose = format!("已派单：{last}。先看库存报表。后续看任务通知。");
     let unverified = session_handoff_reply(&format!("{last}、{}", rumi_core::protocol::nid()));
@@ -5504,76 +4255,6 @@ async fn private_turn_details_follow_the_terminal_frame_only_to_its_participants
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
-#[tokio::test]
-async fn rejected_card_accepts_hub_readback_in_cli_verify_receipt() {
-    let mut inner = scratch_inner("rejected-completion");
-    let created = create(&mut inner, "核对常量原文并汇报结论", None);
-    let task_id = created["task_id"].as_str().unwrap();
-    let job = inner.jobs.values_mut().next().unwrap();
-    let id = job.id.clone();
-    job.host = HUB_CHAT_HOST.into();
-    job.life = Life::Inflight;
-    inner.finish_inflight(
-        HUB_CHAT_HOST,
-        &id,
-        Phase::Done,
-        "结论：常量原文一致。".into(),
-        None,
-    );
-    let mut record = crate::ledger::task::load(&inner.data, task_id).unwrap();
-    assert_eq!(record.status.as_str(), "paused");
-    assert!(matches!(crate::ledger::find(&inner.data, &id),
-        crate::ledger::Found::One(row) if row.phase == "blocked"));
-    assert!(
-        matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
-        if text.contains("本轮未结案") && text.contains("blocked") && text.contains("Rumi 是原执行器"))
-    );
-    let confirmation = record.confirmation.as_ref().expect("结案确认");
-    assert!(confirmation.is_pending());
-    assert!(confirmation.question.prompt.contains("回读常量原文"));
-    record.runner = "workerone".into();
-    crate::ledger::task::save(&inner.data, &record).unwrap();
-    let sample = inner.data.join("sample");
-    std::fs::write(&sample, "const SAMPLE: u8 = 17;\n").unwrap();
-    let readback = std::fs::read_to_string(sample).unwrap();
-    let results = vec![rumi_core::protocol::AcceptanceResult {
-        text: "回读常量原文".into(),
-        result: "pass".into(),
-        evidence: format!("sample:1 回读：{readback}"),
-        step: 0,
-    }];
-    assert!(inner
-        .verify_task("workerone", task_id, results.clone(), record.receipt_ref())
-        .unwrap_err()
-        .contains("独立验收方"));
-    let outbox = super::super::outbox::Outbox::new();
-    inner.clients.insert("silent".into(), outbox.clone());
-    inner.clients.insert("guest".into(), outbox.clone());
-    let verify = |from: Option<&str>| ClientMsg::TaskVerify {
-        id: task_id.into(),
-        acceptance_result: results.clone(),
-        receipt: record.receipt_ref(),
-        from: from.map(str::to_owned),
-    };
-    inner.on_client("guest", verify(Some("smc")));
-    inner.on_dispatch("silent", verify(None));
-    for expected in ["权限拒绝", "缺少 --from"] {
-        let frame = outbox.inner.lock().unwrap().q.pop_front().unwrap();
-        let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut frame.frame.as_ref()).await;
-        assert!(matches!(reply, Ok(ServerMsg::Err { message }) if message.contains(expected)));
-    }
-    inner.on_dispatch("silent", verify(Some(" smc ")));
-    let receipt = outbox.inner.lock().unwrap().q.pop_front().unwrap();
-    let receipt = rumi_core::wire::read_msg::<ServerMsg>(&mut receipt.frame.as_ref()).await;
-    let shown = crate::ledger::task::projected(&inner.data, task_id).unwrap();
-    assert_eq!(shown.status.as_str(), "done");
-    assert!(
-        matches!(receipt, Ok(ServerMsg::Sys { tag, task_id: id, .. })
-        if id == task_id && tag == format!("{}done", rumi_core::protocol::TASK_VERIFY_RECEIPT))
-    );
-    let _ = std::fs::remove_dir_all(&inner.data);
-}
-
 /// 场景矩阵·断线回排：执行者接通时，失联的在途卡自动回排队、留 requeue_lost 痕，
 /// 新 job 还在排队时下一轮活性核对不再动这张卡。
 #[test]
@@ -5600,12 +4281,12 @@ fn lost_inflight_card_requeues_to_connected_runner() {
     inner.archive(&job, "inflight", "");
     assert_eq!(
         task::load(&inner.data, id).unwrap().status,
-        TaskStatus::Running
+        TaskStatus::Doing
     );
 
     assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
     let requeued = task::load(&inner.data, id).unwrap();
-    assert_eq!(requeued.status, TaskStatus::Queued);
+    assert_eq!(requeued.status, TaskStatus::Todo);
     assert!(
         requeued.result.contains("已自动回到排队"),
         "{}",
@@ -5629,14 +4310,14 @@ fn lost_inflight_card_requeues_to_connected_runner() {
     assert!(!inner.reconcile_running_task_liveness(None, now_ms() + 400_000));
     assert_eq!(
         task::load(&inner.data, id).unwrap().status,
-        TaskStatus::Queued
+        TaskStatus::Todo
     );
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
-/// 场景矩阵·断线回排：已回排队 2 次的卡再失联就留在暂停，不再自动烧第三轮。
+/// 场景矩阵·断线回排：已回排队 2 次的卡再失联就留在 doing，不再自动烧第三轮。
 #[test]
-fn lost_card_stays_paused_after_two_requeues() {
+fn lost_card_stays_doing_after_two_requeues() {
     use crate::ledger::task::{self, TaskStatus};
 
     let mut inner = scratch_inner("lost-requeue-cap");
@@ -5663,7 +4344,7 @@ fn lost_card_stays_paused_after_two_requeues() {
 
     assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
     let stayed = task::load(&inner.data, id).unwrap();
-    assert_eq!(stayed.status, TaskStatus::Paused);
+    assert_eq!(stayed.status, TaskStatus::Doing);
     assert!(stayed.result.contains("未自动排队"), "{}", stayed.result);
     assert!(inner.jobs.is_empty(), "到上限后不该再派新 job");
     assert_eq!(
@@ -5687,14 +4368,14 @@ fn manually_paused_card_keeps_its_pause_note_when_lost() {
     inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
     inner.save_queue().unwrap();
     let mut card = task::load(&inner.data, id).unwrap();
-    card.status = TaskStatus::Paused;
+    card.status = TaskStatus::Todo;
     card.pause_req = true;
     card.result = "手动暂停：等我回来".into();
     task::save(&inner.data, &card).unwrap();
 
     assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
     let after = task::load(&inner.data, id).unwrap();
-    assert_eq!(after.status, TaskStatus::Paused);
+    assert_eq!(after.status, TaskStatus::Todo);
     assert_eq!(after.result, "手动暂停：等我回来");
     assert!(after.pause_req);
     assert!(inner.jobs.is_empty());
@@ -5728,26 +4409,22 @@ fn concluded_card_is_not_requeued_after_loss() {
     inner.save_queue().unwrap();
     inner.archive(&job, "inflight", "");
     let mut card = task::load(&inner.data, id).unwrap();
-    card.acceptance_result = vec![rumi_core::protocol::AcceptanceResult {
-        text: "回读常量原文".into(),
-        result: "pass".into(),
-        evidence: "独立回读一致".into(),
-        step: 0,
-    }];
+    // 卡上已有可核对结论（非失联说明）：失联不重跑。
+    card.result = "已有结论：常量原文一致".into();
     task::save(&inner.data, &card).unwrap();
 
     assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
     let after = task::load(&inner.data, id).unwrap();
-    assert_eq!(after.status, TaskStatus::Paused);
+    assert_eq!(after.status, TaskStatus::Doing);
     assert!(after.result.contains("卡上已有结论"), "{}", after.result);
     assert!(inner.jobs.is_empty(), "有结论的卡不该自动重跑");
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
-/// 场景矩阵·依赖阻塞：前置失败时排队 job 不派发、卡投影为阻塞；重启重载队列后
-/// 闸门仍在；显式清空依赖后卡与 job 同步放行并立即派发。
-#[test]
-fn failed_dependency_blocks_dispatch_until_update_clears_it() {
+/// 场景矩阵·依赖阻塞：前置未 done 时排队 job 不派发、卡投影写明等待哪张卡；重启重载
+/// 队列后闸门仍在；显式清空依赖后卡与 job 同步放行并立即派发。
+#[tokio::test]
+async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
     use crate::agent::tools::task::TaskToolRequest;
     use crate::ledger::task::{self, TaskStatus};
 
@@ -5755,22 +4432,21 @@ fn failed_dependency_blocks_dispatch_until_update_clears_it() {
     let outbox = super::super::outbox::Outbox::new();
     inner.clients.insert("workerone".into(), outbox.clone());
     inner.agents.insert("workerone".into());
-    let parent = create(&mut inner, "前置失败样本", None);
+    let parent = create(&mut inner, "前置未完成样本", None);
     let parent = parent["task_id"].as_str().unwrap();
     inner.jobs.remove(parent);
     let mut record = task::load(&inner.data, parent).unwrap();
-    record.status = TaskStatus::Failed;
+    record.status = TaskStatus::Todo;
     task::save(&inner.data, &record).unwrap();
     let child = inner
         .task_tool_local(TaskToolRequest::Create {
-            text: "依赖失败后不得开跑".into(),
+            text: "依赖未结案不得开跑".into(),
             runner: "workerone".into(),
             to: None,
             priority: 0,
             resources: Vec::new(),
             depends_on: vec![parent.into()],
             from: "smc".into(),
-            acceptance: vec!["回读常量原文".into()],
             dispatch: test_dispatch(),
         })
         .unwrap();
@@ -5788,14 +4464,14 @@ fn failed_dependency_blocks_dispatch_until_update_clears_it() {
     inner.schedule();
     assert!(inner.jobs[child].life == Life::Queued);
     assert!(
-        inner.jobs[child].status.contains("已阻塞"),
+        inner.jobs[child].status.contains("等待依赖"),
         "{}",
         inner.jobs[child].status
     );
     assert!(inner.jobs[child].status.contains(parent));
     let shown = task::projected(&inner.data, child).unwrap();
-    assert_eq!(shown.status, TaskStatus::Paused);
-    assert!(shown.result.contains("未成功结束"), "{}", shown.result);
+    assert_eq!(shown.status, TaskStatus::Todo);
+    assert!(shown.result.contains("等待依赖"), "{}", shown.result);
     assert!(!dispatched(&outbox));
 
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
@@ -5804,7 +4480,7 @@ fn failed_dependency_blocks_dispatch_until_update_clears_it() {
     assert!(!dispatched(&outbox), "重启后依赖闸门不能失效");
 
     inner
-        .update_task("smc", child, None, None, Some(Vec::new()), None)
+        .update_task("smc", child, None, None, Some(Vec::new()))
         .unwrap();
     inner.schedule();
     assert!(inner.jobs[child].life == Life::Inflight);
@@ -5825,14 +4501,13 @@ fn tool_create_writes_no_relay_line_in_room() {
     assert_eq!(out["dispatch_id"], card.dispatch_id);
     assert_eq!(out["runner"], card.runner);
     assert_eq!(out["phase"], "created");
-    assert_eq!(out["status"], "queued");
+    assert_eq!(out["status"], "todo");
     assert!(out.get("job_id").is_none());
     assert!(
         card.original_request.contains("只查这一处留白"),
         "卡面应存住目标：{}",
         card.original_request
     );
-    assert_eq!(card.acceptance, vec!["回读常量原文".to_string()]);
 
     let job = inner
         .jobs
@@ -5892,7 +4567,7 @@ fn measure_structured_dependency_dispatch() {
                     ..Default::default()
                 },
                 status: if i == 0 {
-                    task::TaskStatus::Paused
+                    task::TaskStatus::Todo
                 } else {
                     task::TaskStatus::Done
                 },
@@ -5914,7 +4589,6 @@ fn measure_structured_dependency_dispatch() {
                 resources: vec![],
                 depends_on: vec!["fixture-0".into()],
                 from: "smc".into(),
-                acceptance: vec!["回读夹具原文".into()],
                 dispatch: test_dispatch(),
             })
             .unwrap();
@@ -5946,8 +4620,8 @@ async fn measure_fanout_dispatch_with_subscriber() {
     .unwrap();
     for (id, status) in [
         ("parent-done", task::TaskStatus::Done),
-        ("parent-wait", task::TaskStatus::Paused),
-        ("parent-fail", task::TaskStatus::Failed),
+        ("parent-wait", task::TaskStatus::Todo),
+        ("parent-fail", task::TaskStatus::Todo),
     ] {
         task::save(
             &inner.data,
@@ -5988,7 +4662,6 @@ async fn measure_fanout_dispatch_with_subscriber() {
                 resources: vec![],
                 depends_on: deps,
                 from: "smc".into(),
-                acceptance: vec!["核对输入标记".into()],
                 dispatch: test_dispatch(),
             })
             .unwrap();
@@ -6053,7 +4726,6 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
             "dependency",
             "version",
             "output",
-            "checks",
             "resource",
             "priority",
         ] {
@@ -6081,12 +4753,6 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
                         vec![]
                     },
                     from: "smc".into(),
-                    acceptance: vec![if change == "checks" {
-                        "回读常量第二行"
-                    } else {
-                        "回读常量原文"
-                    }
-                    .into()],
                     dispatch: Some(spec),
                 })
                 .unwrap();

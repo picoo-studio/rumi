@@ -146,10 +146,6 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
     if ui.mull.open {
         return;
     }
-    if term_links::confirmation_pending(ui) {
-        ui.toast = "请先按 Enter 确认或 Esc 取消".into();
-        return;
-    }
     if super::progress::open(ui) {
         ui.toast = match content {
             Err(error) => error,
@@ -158,24 +154,9 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
         return;
     }
     if !chat_input_active(ui) {
-        if ui.tasks.answer_focus.is_none() && super::task_followup::focused(ui) {
+        if super::task_followup::focused(ui) {
             super::task_followup::paste(ui, content);
-            return;
         }
-        if tasks::task_focused(ui) {
-            match content {
-                Ok(clipboard::Content::Text(text)) => tasks::answer_paste(ui, &text),
-                Ok(clipboard::Content::Image(_)) => ui.toast = "确认回答只接受文本".into(),
-                Err(error) => ui.toast = error,
-            }
-        }
-        return;
-    }
-    if term_links::drawer_open(ui) {
-        ui.toast = match content {
-            Err(error) => error,
-            Ok(_) => "待决抽屉只读；Esc 返回输入".into(),
-        };
         return;
     }
     match content {
@@ -353,7 +334,6 @@ pub(super) fn handle_key(
             super::mull::mouse(&mut ui.mull, mouse, net_tx);
             false
         }
-        Event::Mouse(_) if term_links::confirmation_pending(ui) => false,
         Event::Mouse(mouse) if super::progress::open(ui) => {
             if matches!(
                 mouse.kind,
@@ -365,23 +345,6 @@ pub(super) fn handle_key(
                     KeyCode::Down
                 };
                 super::progress::key(ui, KeyEvent::new(code, KeyModifiers::NONE));
-            }
-            false
-        }
-        Event::Mouse(mouse) if term_links::drawer_open(ui) => {
-            match mouse.kind {
-                MouseEventKind::Up(MouseButton::Left) => {
-                    term_links::click(ui, net_tx, mouse.column, mouse.row);
-                }
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let code = if mouse.kind == MouseEventKind::ScrollUp {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    };
-                    term_links::key(ui, KeyEvent::new(code, KeyModifiers::NONE), net_tx);
-                }
-                _ => {}
             }
             false
         }
@@ -414,8 +377,7 @@ pub(super) fn handle_key(
                     }
                     if !moved
                         && (super::progress::click(ui, mouse.column, mouse.row)
-                            || tasks::click(ui, net_tx, mouse.column, mouse.row)
-                            || term_links::click(ui, net_tx, mouse.column, mouse.row))
+                            || tasks::click(ui, net_tx, mouse.column, mouse.row))
                     {
                         return false;
                     }
@@ -439,19 +401,14 @@ pub(super) fn handle_key(
         }
         Event::Resize(_, _) => false,
         Event::Paste(text)
-            if ui.mull.open
-                || term_links::confirmation_pending(ui)
-                || term_links::drawer_open(ui)
-                || super::progress::open(ui) =>
+            if ui.mull.open || super::progress::open(ui) =>
         {
             apply_paste(ui, Ok(clipboard::Content::Text(text)));
             false
         }
         Event::Paste(text) if !chat_input_active(ui) => {
-            if ui.tasks.answer_focus.is_none() && super::task_followup::focused(ui) {
+            if super::task_followup::focused(ui) {
                 super::task_followup::paste(ui, Ok(clipboard::Content::Text(text)));
-            } else {
-                tasks::answer_paste(ui, &text);
             }
             false
         }
@@ -487,10 +444,7 @@ fn copy_selection(ui: &mut UiState) {
 }
 
 fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) -> bool {
-    if term_links::confirmation_pending(ui)
-        || term_links::drawer_open(ui)
-        || super::progress::open(ui)
-    {
+    if super::progress::open(ui) {
         return false;
     }
     if let Some(text) = selected_chat_text(ui) {
@@ -498,13 +452,7 @@ fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) ->
         return true;
     }
     if !chat_input_active(ui) {
-        // 详情页的两个草稿输入也要能复制：确认回答优先（模态在上），其次追问草稿。
-        if let Some(text) = tasks::answer_copy_text(ui) {
-            if !text.is_empty() {
-                copy(ui, text, "已复制回答内容");
-            }
-            return true;
-        }
+        // 详情页的追问草稿也要能复制。
         if super::task_followup::focused(ui) {
             let text = ui
                 .tasks
@@ -558,16 +506,7 @@ fn room_key_tracked(
     if ui.tasks.page == tasks::Page::Tasks && tasks::reassign_key(ui, key, net_tx) {
         return false;
     }
-    if term_links::confirmation_key(ui, key, net_tx) {
-        return false;
-    }
     if super::progress::key(ui, key) {
-        return false;
-    }
-    if term_links::key(ui, key, net_tx) {
-        return false;
-    }
-    if tasks::withdraw_key(ui, key, net_tx) {
         return false;
     }
 
@@ -579,9 +518,6 @@ fn room_key_tracked(
         let note_chat = tasks::notes_chat_mode(ui);
         // 底栏「更多操作」要先吃 Alt：否则 Alt+字会被追问行当文本收下。
         if tasks::task_focused(ui) && tasks::alt_hints_key(ui, key) {
-            return false;
-        }
-        if tasks::task_focused(ui) && tasks::answer_key_event(ui, key, net_tx) {
             return false;
         }
         if tasks::task_focused(ui)

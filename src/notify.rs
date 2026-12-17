@@ -49,7 +49,7 @@ impl Hook {
     }
 
     fn enabled(&self) -> bool {
-        self.subscribes("confirmation") || self.subscribes("task_status")
+        self.subscribes("task_status")
     }
 }
 
@@ -99,12 +99,6 @@ fn config(data: &Path) -> Result<Config, String> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct OptionText {
-    id: String,
-    text: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Event {
     task_id: String,
     created_ms: u64,
@@ -116,69 +110,20 @@ struct Event {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum EventKind {
-    Confirmation {
-        title: String,
-        question: String,
-        options: Vec<OptionText>,
-        question_id: String,
-        version: String,
-        runner: String,
-    },
     TaskStatus {
         status: TaskStatus,
         dispatch_id: String,
-        awaiting_verification: bool,
-        #[serde(default)]
-        needs_orchestrator: bool,
     },
 }
 
 impl Event {
-    fn confirmation(rec: &TaskRecord) -> Option<Self> {
-        if rec.deleted || rec.closed_off() {
-            return None;
-        }
-        let confirmation = crate::ledger::control::pending_confirmation(rec)?;
-        let question = &confirmation.question;
-        if question.id.is_empty()
-            || question.version.is_empty()
-            || question.prompt.trim().is_empty()
-        {
-            return None;
-        }
-        Some(Self {
-            task_id: rec.id.clone(),
-            created_ms: rec.updated_ms,
-            hub: String::new(),
-            kind: EventKind::Confirmation {
-                title: rec.title.clone(),
-                question: question.prompt.clone(),
-                options: question
-                    .options
-                    .iter()
-                    .map(|option| OptionText {
-                        id: option.id.clone(),
-                        text: option.label.clone(),
-                    })
-                    .collect(),
-                question_id: question.id.clone(),
-                version: question.version.clone(),
-                runner: rec.runner.clone(),
-            },
-        })
-    }
-
     fn task_status(rec: &TaskRecord, previous: Option<TaskStatus>) -> Option<Self> {
         if previous == Some(rec.status) || rec.deleted || rec.archive_moved() {
             return None;
         }
-        match rec.status {
-            TaskStatus::Done if rec.auto_closed() => {}
-            TaskStatus::Paused if crate::ledger::control::pending_confirmation(rec).is_some() => {
-                return None;
-            }
-            TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NotExecuted => {}
-            _ => return None,
+        // 只有结案（done）才发状态通知；todo/doing 是过程态，不打扰订阅方。
+        if rec.status != TaskStatus::Done {
+            return None;
         }
         Some(Self {
             task_id: rec.id.clone(),
@@ -187,27 +132,18 @@ impl Event {
             kind: EventKind::TaskStatus {
                 status: rec.status,
                 dispatch_id: rec.dispatch_id.clone(),
-                awaiting_verification: rec.awaiting_receipt_review(),
-                needs_orchestrator: rec.needs_orchestrator,
             },
         })
     }
 
     fn name(&self) -> &'static str {
         match self.kind {
-            EventKind::Confirmation { .. } => "confirmation",
             EventKind::TaskStatus { .. } => "task_status",
         }
     }
 
     fn outbox_key(&self, hook: &str) -> serde_json::Result<Vec<u8>> {
         match &self.kind {
-            // Preserve the key for existing confirmation outbox entries.
-            EventKind::Confirmation {
-                question_id,
-                version,
-                ..
-            } => serde_json::to_vec(&(&self.task_id, question_id, version, hook)),
             EventKind::TaskStatus {
                 status,
                 dispatch_id,
@@ -420,8 +356,6 @@ pub(crate) struct TaskNotice {
     pub(crate) owner: String,
     pub(crate) task_id: String,
     pub(crate) status: TaskStatus,
-    pub(crate) awaiting_verification: bool,
-    pub(crate) needs_orchestrator: bool,
     pub(crate) created_ms: u64,
 }
 
@@ -478,32 +412,20 @@ pub(crate) fn saved(data: &Path, rec: &TaskRecord, previous: Option<TaskStatus>)
     if let Some(sub) = subscribers.get(data) {
         let status_event = Event::task_status(rec, previous);
         if let (Some(desktop), Some(event)) = (&sub.desktop, &status_event) {
-            if let EventKind::TaskStatus {
-                status,
-                awaiting_verification,
-                needs_orchestrator,
-                ..
-            } = event.kind
+            let EventKind::TaskStatus { status, .. } = event.kind;
+            if desktop
+                .send(TaskNotice {
+                    owner: rec.source.from.clone(),
+                    task_id: event.task_id.clone(),
+                    status,
+                    created_ms: event.created_ms,
+                })
+                .is_err()
             {
-                if desktop
-                    .send(TaskNotice {
-                        owner: rec.source.from.clone(),
-                        task_id: event.task_id.clone(),
-                        status,
-                        awaiting_verification,
-                        needs_orchestrator,
-                        created_ms: event.created_ms,
-                    })
-                    .is_err()
-                {
-                    crate::log_err(data, "任务状态未送达桌面通知队列");
-                }
+                crate::log_err(data, "任务状态未送达桌面通知队列");
             }
         }
-        for event in [Event::confirmation(rec), status_event]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(event) = status_event {
             if sub.sender.send(event).is_err() {
                 crate::log_err(data, "出站通知后台线程已退出，事件未入队");
             }
@@ -558,7 +480,6 @@ fn run_worker(data: &Path, stop: &AtomicBool, receiver: mpsc::Receiver<Event>) -
         client().map_err(|_| io::Error::other("无法建立出站通知 HTTP 客户端"))?
     };
     let mut hub = None;
-    let mut recovery = true;
     let mut previous_error = String::new();
     loop {
         let mut events = Vec::new();
@@ -583,24 +504,13 @@ fn run_worker(data: &Path, stop: &AtomicBool, receiver: mpsc::Receiver<Event>) -
                     crate::log_err(data, &error);
                     previous_error = error;
                 }
-                recovery = true;
                 continue;
             }
         };
         if !config.hooks.iter().any(Hook::enabled) {
-            recovery = true;
             continue;
         }
         let hub = hub.get_or_insert_with(|| crate::client::device::stable_device(data));
-        let confirmations = config
-            .hooks
-            .iter()
-            .any(|hook| hook.subscribes("confirmation"));
-        if recovery && confirmations {
-            let records = crate::ledger::task::matching(data, |_| true);
-            events.extend(records.iter().filter_map(Event::confirmation));
-        }
-        recovery = !confirmations;
         for mut event in events {
             event.hub = hub.clone();
             if let Err(error) = enqueue(data, &event, &config, None) {
@@ -635,12 +545,7 @@ struct Status {
     hook: String,
     task_id: String,
     event: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    question_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    task_status: Option<TaskStatus>,
+    task_status: TaskStatus,
     attempts: u32,
     state: String,
     next_ms: u64,
@@ -659,21 +564,12 @@ fn status(data: &Path) -> io::Result<Vec<Status>> {
         .take(20)
         .map(|delivery| {
             let event = delivery.payload.name();
-            let (question_id, version, task_status) = match delivery.payload.kind {
-                EventKind::Confirmation {
-                    question_id,
-                    version,
-                    ..
-                } => (Some(question_id), Some(version), None),
-                EventKind::TaskStatus { status, .. } => (None, None, Some(status)),
-            };
+            let EventKind::TaskStatus { status, .. } = delivery.payload.kind;
             Status {
                 hook: delivery.hook,
                 task_id: delivery.payload.task_id,
                 event,
-                question_id,
-                version,
-                task_status,
+                task_status: status,
                 attempts: delivery.attempts,
                 state: delivery.state,
                 next_ms: delivery.next_ms,
@@ -685,8 +581,7 @@ fn status(data: &Path) -> io::Result<Vec<Status>> {
 }
 
 pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    const TEST_USAGE: &str =
-        "用法：rumi notify test [--name NAME] [--event confirmation|task_status]";
+    const TEST_USAGE: &str = "用法：rumi notify test [--name NAME] [--event task_status]";
     let data = crate::cli::data_dir(None);
     match args.first().map(String::as_str) {
         Some("status") if args.len() == 1 => {
@@ -710,7 +605,7 @@ pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     [flag, value]
                         if flag == "--event"
                             && topic.is_none()
-                            && matches!(value.as_str(), "confirmation" | "task_status") =>
+                            && value.as_str() == "task_status" =>
                     {
                         topic = Some(value.as_str());
                     }
@@ -719,22 +614,9 @@ pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Err
             }
             let config = config(&data)?;
             let id = rumi_core::protocol::nid();
-            let kind = if topic == Some("task_status") {
-                EventKind::TaskStatus {
-                    status: TaskStatus::Paused,
-                    dispatch_id: id.clone(),
-                    awaiting_verification: true,
-                    needs_orchestrator: false,
-                }
-            } else {
-                EventKind::Confirmation {
-                    title: "出站通知测试".into(),
-                    question: "这是一条测试通知，无需回答。".into(),
-                    options: Vec::new(),
-                    question_id: id.clone(),
-                    version: "1".into(),
-                    runner: String::new(),
-                }
+            let kind = EventKind::TaskStatus {
+                status: TaskStatus::Done,
+                dispatch_id: id.clone(),
             };
             let event = Event {
                 task_id: format!("notify-test-{id}"),
@@ -802,7 +684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saved_task_pushes_block_and_verified_completion_once() {
+    async fn saved_task_pushes_done_completion_once() {
         let data = std::env::temp_dir().join(format!("rumi-notify-{}", rumi_core::protocol::nid()));
         std::fs::create_dir(&data).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -832,92 +714,46 @@ mod tests {
         let mut record = TaskRecord {
             id: "card-1".into(),
             title: "not sent to webhook".into(),
-            status: TaskStatus::Running,
+            status: TaskStatus::Doing,
             dispatch_id: "dispatch-1".into(),
-            acceptance: vec!["check".into()],
             updated_ms: 1,
             ..TaskRecord::default()
         };
         task::save(&data, &record).unwrap();
-        record.status = TaskStatus::Paused;
-        record.delivery_dispatch_id = record.dispatch_id.clone();
-        record.delivery_job = "receipt-1".into();
-        record.delivery_result = "not sent to webhook".into();
-        record.verification_repair_attempted = true;
+        // doing 是过程态：重复保存不打扰订阅方。
         record.updated_ms = 2;
         task::save(&data, &record).unwrap();
+        record.status = TaskStatus::Done;
         record.updated_ms = 3;
         task::save(&data, &record).unwrap();
-        let mut unverified = record.clone();
-        unverified.id = "unverified-card".into();
-        unverified.status = TaskStatus::Done;
-        task::save(&data, &unverified).unwrap();
-        record.status = TaskStatus::Done;
-        record.updated_ms = 5;
-        record.verification_repair_attempted = false;
-        record.acceptance_result = vec![rumi_core::protocol::AcceptanceResult {
-            text: "check".into(),
-            result: "pass".into(),
-            evidence: "confirmed".into(),
-            step: 0,
-        }];
+        record.updated_ms = 4;
         task::save(&data, &record).unwrap();
-        assert!(task::load(&data, &record.id).unwrap().auto_closed());
         service.shutdown().await;
         let mut service = start(data.clone(), None).unwrap();
 
-        let mut payloads = Vec::new();
-        for _ in 0..2 {
-            payloads.push(
-                tokio::time::timeout(Duration::from_secs(5), received.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-        payloads.sort_by_key(|payload| payload["created_ms"].as_u64().unwrap());
-        for (payload, (status, at, awaiting)) in payloads
-            .iter()
-            .zip([("paused", 2, true), ("done", 5, false)])
-        {
-            assert_eq!(
-                *payload,
-                json!({
-                    "event": "task_status",
-                    "task_id": "card-1",
-                    "status": status,
-                    "dispatch_id": "dispatch-1",
-                    "awaiting_verification": awaiting,
-                    "needs_orchestrator": false,
-                    "created_ms": at,
-                    "hub": payload["hub"],
-                })
-            );
-        }
+        let payload = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "event": "task_status",
+                "task_id": "card-1",
+                "status": "done",
+                "dispatch_id": "dispatch-1",
+                "created_ms": 3,
+                "hub": payload["hub"],
+            })
+        );
         service.shutdown().await;
         let delivered = status(&data).unwrap();
-        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered.len(), 1);
         assert!(!data.join("notify").exists());
         assert!(delivered.iter().all(|row| row.state == "delivered"));
         assert!(received.try_recv().is_err());
         server.abort();
         std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn existing_confirmation_payload_and_dedup_key_are_unchanged() {
-        let old = json!({
-            "event": "confirmation", "task_id": "card-1", "title": "Title",
-            "question": "Proceed?", "options": [{"id":"yes","text":"Yes"}],
-            "question_id": "q", "version": "7", "runner": "runner",
-            "created_ms": 42, "hub": "hub",
-        });
-        let event: Event = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(
-            event.outbox_key("bridge").unwrap(),
-            br#"["card-1","q","7","bridge"]"#
-        );
-        assert_eq!(serde_json::to_value(event).unwrap(), old);
     }
 
     /// 合并文件的 notify 节生效。

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, RUMI};
 
+use crate::ledger::task::TaskStatus;
 use crate::presentation::links::{DictLink, LinkKind};
 
 use super::{paint, Kind, UiState};
@@ -55,12 +56,8 @@ pub(super) struct State {
     pub(super) notes: super::notes::State,
     pub(super) hits: Vec<(Rect, Action)>,
     external_links: Vec<(Rect, String)>,
-    answers: HashMap<(String, String), AnswerDraft>,
     /// 最近删除：hub 只在用户翻这一档时下发，平时为空。
     deleted: Vec<Task>,
-    last_answer: Option<rumi_core::protocol::TaskAnswer>,
-    withdrawing: bool,
-    pub(super) answer_focus: Option<(String, String, usize)>,
     /// 详情页底部追问行的草稿：只在这一页用，常驻且默认聚焦。
     pub(super) followup: Option<super::task_followup::Draft>,
     /// 卡上没有运行体时攒着的追问：静默窗口到了合一次带上输入重启。
@@ -123,19 +120,6 @@ struct ReassignForm {
     choice: usize,
 }
 
-#[derive(Default, Clone)]
-struct AnswerDraft {
-    choice: Option<String>,
-    text: String,
-    cursor: usize,
-    submission: Option<rumi_core::protocol::TaskAnswer>,
-    sent_ms: Option<u64>,
-    accepted: bool,
-    error: String,
-}
-
-const ANSWER_WAIT_MS: u64 = 15_000;
-
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     #[default]
@@ -175,16 +159,6 @@ struct DetailLayoutKey {
     expanded_thinking: bool,
     /// 事件面板开着时详情整块替换，缓存也得跟着失效。
     events_open: bool,
-    focus: Option<usize>,
-    draft_choice: Option<String>,
-    draft_text: String,
-    draft_cursor: usize,
-    draft_accepted: bool,
-    draft_error: String,
-    submit_phase: u8,
-    question_id: Option<String>,
-    question_option_ids: Vec<String>,
-    question_allow_input: bool,
 }
 
 #[derive(Clone)]
@@ -193,8 +167,6 @@ struct DetailLayoutCache {
     detail: Vec<super::task_view::Detail>,
     title_lines: Vec<Line<'static>>,
     body_lines: Vec<Line<'static>>,
-    answer_hits: Vec<(usize, usize, Action)>,
-    focused_row: Option<usize>,
     goal_toggle: bool,
     thinking_toggle: bool,
 }
@@ -205,10 +177,6 @@ pub(super) enum Action {
     NoteFilter(super::notes::Filter),
     NoteGroup(Option<String>),
     Select(String),
-    AnswerChoice(usize),
-    AnswerInput,
-    AnswerSubmit,
-    AnswerOpen,
     /// 详情页底部追问行：点一下回到输入态。
     FollowupInput,
     ReassignPick(usize),
@@ -220,8 +188,6 @@ pub(super) enum Action {
     JumpCron(String),
     /// 笔记正文里的 AVG 式链接：按目标类型跳转或打开。
     DictLink(DictLink),
-    /// 笔记正文与任务详情里列出的待决选项：点了直接作答（仍要 Enter 确认）。
-    NoteAnswer(super::term_links::TermTarget),
     /// 定时详情 footer：停用/继续当前项。
     CronToggle,
 }
@@ -257,7 +223,7 @@ impl State {
         let mut tabs = vec![Filter::Active];
         if records
             .iter()
-            .any(|task| Filter::Ended.matches(super::task_view::list_status(task)))
+            .any(|task| Filter::Ended.matches(&task.status))
         {
             tabs.push(Filter::Ended);
         }
@@ -273,7 +239,7 @@ impl State {
             return self.deleted.iter().any(|deleted| deleted.id == task.id);
         }
         self.pending_filter
-            .matches(super::task_view::list_status(task))
+            .matches(&task.status)
             && !self.deleted.iter().any(|deleted| deleted.id == task.id)
     }
 
@@ -297,7 +263,7 @@ impl State {
             .collect();
         let statuses: Vec<&str> = visible
             .iter()
-            .map(|index| super::task_view::list_status(records[*index]))
+            .map(|index| records[*index].status.as_str())
             .collect();
         let (rows, _) = super::task_view::list_rows(&statuses);
         let mut out = Vec::new();
@@ -318,55 +284,6 @@ impl State {
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
-        for task in &records {
-            if let Some(confirmation) = &task.confirmation {
-                let key = (task.id.clone(), confirmation.question.id.clone());
-                let replaced = self.records.iter().any(|previous| {
-                    previous.id == task.id
-                        && previous.confirmation.as_ref().is_some_and(|previous| {
-                            previous.question.id == confirmation.question.id
-                                && previous.question.version != confirmation.question.version
-                        })
-                });
-                if replaced {
-                    self.answers.remove(&key);
-                    if self
-                        .answer_focus
-                        .as_ref()
-                        .is_some_and(|(id, question, _)| id == &key.0 && question == &key.1)
-                    {
-                        self.answer_focus = None;
-                    }
-                }
-                if let Some(answer) = &confirmation.answer {
-                    let draft = self
-                        .answers
-                        .entry((task.id.clone(), confirmation.question.id.clone()))
-                        .or_default();
-                    draft.choice = answer.choice.clone();
-                    draft.text = answer.text.clone();
-                    draft.submission = Some(answer.clone());
-                    draft.accepted = true;
-                    draft.sent_ms = None;
-                    draft.error.clear();
-                }
-            }
-        }
-        if self
-            .answer_focus
-            .as_ref()
-            .is_some_and(|(id, question_id, _)| {
-                !records.iter().any(|task| {
-                    &task.id == id
-                        && task.confirmation.as_ref().is_some_and(|confirmation| {
-                            &confirmation.question.id == question_id
-                                && confirmation.answer.is_none()
-                        })
-                })
-            })
-        {
-            self.answer_focus = None;
-        }
         self.records = records;
         self.records.sort_by(Self::task_order);
         if self
@@ -476,9 +393,9 @@ impl State {
     }
 
     fn task_order(a: &Task, b: &Task) -> std::cmp::Ordering {
-        let group = |task: &Task| super::task_view::group(super::task_view::list_status(task));
+        let group = |task: &Task| super::task_view::group(&task.status);
         group(a).cmp(&group(b)).then_with(|| {
-            if group(a) == super::task_view::group("running") {
+            if group(a) == super::task_view::group("doing") {
                 b.priority
                     .cmp(&a.priority)
                     .then_with(|| a.created_ms.cmp(&b.created_ms))
@@ -499,129 +416,6 @@ impl State {
 
     pub(super) fn records(&self) -> &[Task] {
         &self.records
-    }
-
-    /// 词条点击：写入或复用同一提交草稿。
-    pub(super) fn begin_term_answer(
-        &mut self,
-        task_id: &str,
-        question_id: &str,
-        version: &str,
-        option_id: &str,
-    ) -> Result<rumi_core::protocol::TaskAnswer, String> {
-        let key = (task_id.to_string(), question_id.to_string());
-        let draft = self.answers.entry(key).or_default();
-        if draft.accepted {
-            return Err("该问题已处理".into());
-        }
-        if draft
-            .sent_ms
-            .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
-        {
-            if let Some(answer) = draft.submission.clone() {
-                return Ok(answer);
-            }
-        }
-        if let Some(answer) = draft.submission.clone() {
-            if answer.version == version && answer.choice.as_deref() == Some(option_id) {
-                return Ok(answer);
-            }
-            if draft.sent_ms.is_some() {
-                return Err("回答结果未知，请稍后再试".into());
-            }
-        }
-        draft.choice = Some(option_id.to_string());
-        draft.error.clear();
-        let answer = rumi_core::protocol::TaskAnswer {
-            task_id: task_id.to_string(),
-            question_id: question_id.to_string(),
-            version: version.to_string(),
-            submission_id: rumi_core::protocol::nid(),
-            choice: Some(option_id.to_string()),
-            text: String::new(),
-        };
-        draft.submission = Some(answer.clone());
-        Ok(answer)
-    }
-
-    pub(super) fn mark_term_answer_sent(&mut self, task_id: &str, question_id: &str) {
-        if let Some(draft) = self
-            .answers
-            .get_mut(&(task_id.to_string(), question_id.to_string()))
-        {
-            draft.sent_ms = Some(rumi_core::protocol::now_ms());
-            draft.error.clear();
-            self.last_answer = draft.submission.clone();
-            self.withdrawing = false;
-        }
-    }
-
-    pub(super) fn withdraw_receipt(
-        &mut self,
-        answer: &rumi_core::protocol::TaskAnswer,
-        accepted: bool,
-    ) -> bool {
-        if self.last_answer.as_ref() != Some(answer) || !self.withdrawing {
-            return false;
-        }
-        self.withdrawing = false;
-        if accepted {
-            self.last_answer = None;
-        }
-        true
-    }
-
-    pub(super) fn clear_term_answer_submission(&mut self, task_id: &str, question_id: &str) {
-        if let Some(draft) = self
-            .answers
-            .get_mut(&(task_id.to_string(), question_id.to_string()))
-        {
-            draft.sent_ms = None;
-            draft.submission = None;
-            draft.error = "回答没发出去，请重试".into();
-        }
-    }
-
-    pub(super) fn answer_receipt(
-        &mut self,
-        task_id: String,
-        question_id: String,
-        submission_id: String,
-        accepted: bool,
-        error: Option<String>,
-    ) {
-        let key = (task_id, question_id);
-        let Some(draft) = self.answers.get_mut(&key) else {
-            return;
-        };
-        if !draft
-            .submission
-            .as_ref()
-            .is_some_and(|answer| answer.submission_id == submission_id)
-        {
-            return;
-        }
-        // 已收到权威成功后，较早的失败回执不能撤销成功。
-        if draft.accepted {
-            return;
-        }
-        draft.sent_ms = None;
-        draft.accepted = accepted;
-        draft.error = error.unwrap_or_default();
-        if accepted
-            && self
-                .answer_focus
-                .as_ref()
-                .is_some_and(|(id, question_id, _)| id == &key.0 && question_id == &key.1)
-        {
-            self.answer_focus = None;
-        }
-        if !accepted {
-            draft.submission = None;
-            if draft.error.is_empty() {
-                draft.error = "提交被拒绝，请刷新后重试".into();
-            }
-        }
     }
 
     pub(super) fn delete_confirm_for(&self, selected: &str) -> bool {
@@ -659,19 +453,9 @@ fn sanitize_detail_title(raw: &str, task: &Task) -> String {
     }
 }
 
-/// 终态：已结束、不会再自己动的任务。blocked 仍等人，不算。
+/// 终态：已结束、不会再自己动的任务。三态下只有 done（旧名 accepted 等由 from_name 收）。
 fn finished(status: &str) -> bool {
-    matches!(
-        status,
-        "done"
-            | "accepted"
-            | "error"
-            | "cancelled"
-            | "canceled"
-            | "stopped"
-            | "cleared"
-            | "not_executed"
-    )
+    TaskStatus::from_name(status) == Some(TaskStatus::Done)
 }
 
 /// 列表行：选中=正文色加粗；未选未完成=mist；未选已完成=dim（同提示文字）。
@@ -685,11 +469,10 @@ fn row_style(palette: &crate::client::theme::Palette, selected: bool, status: &s
     }
 }
 
-/// 状态字符配色：待决=gold、运行中=accent、其余=dim；选中行跟随加粗。
+/// 状态字符配色：运行中=accent、其余=dim；选中行跟随加粗。
 fn glyph_style(palette: &crate::client::theme::Palette, status: &str, selected: bool) -> Style {
     let color = match super::task_view::group(status) {
-        0 => palette.gold,
-        1 => palette.accent,
+        0 => palette.accent,
         _ => palette.dim,
     };
     let style = Style::default().fg(color);
@@ -697,23 +480,6 @@ fn glyph_style(palette: &crate::client::theme::Palette, status: &str, selected: 
         style.add_modifier(Modifier::BOLD)
     } else {
         style
-    }
-}
-
-fn submit_phase(draft: &AnswerDraft) -> u8 {
-    if draft.accepted {
-        1
-    } else if draft
-        .sent_ms
-        .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
-    {
-        2
-    } else if draft.submission.is_some() {
-        3
-    } else if !draft.error.is_empty() {
-        4
-    } else {
-        0
     }
 }
 
@@ -998,8 +764,6 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         draw_tasks(frame, ui, areas[2], &records);
         if ui.tasks.reassign.is_some() {
             draw_reassign(frame, ui, areas[2]);
-        } else if ui.tasks.answer_focus.is_some() {
-            draw_answer_modal(frame, ui, areas[2]);
         }
         return None;
     }
@@ -1284,7 +1048,7 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
 }
 
 fn assignee_is_missing(task: &Task) -> bool {
-    if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
+    if TaskStatus::from_name(&task.status) == Some(TaskStatus::Done) {
         return false;
     }
     task.result.contains(crate::ledger::task::MISSING_ASSIGNEE)
@@ -1336,11 +1100,11 @@ pub(super) fn begin_reassign(ui: &mut UiState) {
         ui.toast = "预约行只读，不能改派".into();
         return;
     }
-    if matches!(status.as_str(), "done" | "accepted" | "cleared") {
+    if TaskStatus::from_name(&status) == Some(TaskStatus::Done) {
         ui.toast = "已完成的任务不能改派".into();
         return;
     }
-    if matches!(status.as_str(), "inflight" | "running" | "tool-wait") {
+    if TaskStatus::from_name(&status) == Some(TaskStatus::Doing) {
         ui.toast = "请先停止任务再改派".into();
         return;
     }
@@ -1405,129 +1169,6 @@ fn submit_reassign(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     } else {
         "改派请求没发出去，请检查连接".into()
     };
-}
-
-fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let Some((task_id, question_id, focus)) = ui.tasks.answer_focus.clone() else {
-        return;
-    };
-    let Some(task) = ui.tasks.records.iter().find(|task| task.id == task_id) else {
-        ui.tasks.answer_focus = None;
-        return;
-    };
-    let Some(confirmation) = task
-        .confirmation
-        .as_ref()
-        .filter(|c| c.question.id == question_id)
-    else {
-        ui.tasks.answer_focus = None;
-        return;
-    };
-    ui.tasks.hits.clear();
-    ui.transcript_size = (0, 0);
-    ui.selectable_lines.clear();
-    frame.render_widget(Clear, area);
-    let width = area.width.min(84).max(1);
-    let height = area
-        .height
-        .min((confirmation.question.options.len() as u16 + 8).max(10));
-    let dialog = Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    };
-    let block = Block::default().borders(Borders::ALL).title("回答任务追问");
-    let inner = block.inner(dialog);
-    frame.render_widget(block, dialog);
-    let question = &confirmation.question;
-    let parts = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-    let title = format!("{} · {}", task.title, question.title);
-    frame.render_widget(
-        Paragraph::new(vec![Line::raw(title), Line::raw(question.prompt.as_str())])
-            .wrap(ratatui::widgets::Wrap { trim: true }),
-        parts[0],
-    );
-    let key = (task_id.clone(), question_id.clone());
-    let draft = ui.tasks.answers.get(&key).cloned().unwrap_or_default();
-    let mut options = Vec::new();
-    for (index, option) in question.options.iter().enumerate() {
-        let selected = draft.choice.as_deref() == Some(option.id.as_str());
-        let active = focus == index;
-        let row = options.len() as u16;
-        options.push(Line::styled(
-            format!(
-                "{} {}. {}",
-                if selected { "●" } else { "○" },
-                index + 1,
-                option.label
-            ),
-            row_style(&ui.palette, active, ""),
-        ));
-        ui.tasks.hits.push((
-            Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1),
-            Action::AnswerChoice(index),
-        ));
-    }
-    let input_index = question.options.len();
-    if question.allow_input {
-        let mut text = draft.text.clone();
-        if draft.submission.is_none() {
-            let byte = text
-                .char_indices()
-                .nth(draft.cursor)
-                .map_or(text.len(), |(i, _)| i);
-            text.insert_str(byte, "▏");
-        }
-        let row = options.len() as u16;
-        options.push(Line::styled(
-            format!("输入：{text}"),
-            row_style(&ui.palette, focus == input_index, ""),
-        ));
-        ui.tasks.hits.push((
-            Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1),
-            Action::AnswerInput,
-        ));
-    }
-    frame.render_widget(
-        Paragraph::new(options).wrap(ratatui::widgets::Wrap { trim: true }),
-        parts[1],
-    );
-    let submit = if draft.accepted {
-        "已提交 · 回答已接收（不代表任务完成）".to_string()
-    } else if draft
-        .sent_ms
-        .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
-    {
-        "提交中 · 等待回执".to_string()
-    } else if draft.submission.is_some() {
-        format!(
-            "重试同一回答 · {}",
-            if draft.error.is_empty() {
-                "未收到回执，回答已保留"
-            } else {
-                &draft.error
-            }
-        )
-    } else if !draft.error.is_empty() {
-        format!("提交回答 · {}", draft.error)
-    } else {
-        "提交回答".to_string()
-    };
-    frame.render_widget(
-        Paragraph::new(submit.clone()).style(Style::default().fg(if draft.error.is_empty() {
-            ui.palette.accent
-        } else {
-            ui.palette.err
-        })),
-        parts[2],
-    );
-    ui.tasks.hits.push((parts[2], Action::AnswerSubmit));
 }
 
 fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
@@ -1637,7 +1278,6 @@ pub(super) fn notes_detail_chat(ui: &UiState) -> bool {
 pub(super) fn detail_chat_input_active(ui: &UiState) -> bool {
     notes_chat_mode(ui)
         && ui.tasks.reassign.is_none()
-        && ui.tasks.answer_focus.is_none()
         && !super::task_followup::focused(ui)
 }
 
@@ -1677,7 +1317,6 @@ pub(super) fn select_note(ui: &mut UiState, name: &str) {
     ui.tasks.notes.reveal(&stored);
     ui.tasks.notes.selected = Some(stored);
     ui.tasks.detail_scroll = 0;
-    ui.tasks.answer_focus = None;
     ui.tasks.delete_confirm = None;
 }
 
@@ -1689,7 +1328,6 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
     ui.tasks.focus = ListFocus::Cron;
     ui.tasks.cron.selected = Some(id.to_string());
     ui.tasks.cron.detail_scroll = 0;
-    ui.tasks.answer_focus = None;
 }
 
 /// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器，
@@ -1812,7 +1450,6 @@ fn select_task_row(ui: &mut UiState, id: String) {
     ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id);
     ui.tasks.detail_scroll = 0;
-    ui.tasks.answer_focus = None;
     ui.tasks.delete_confirm = None;
     ui.tasks.expanded_goal = None;
     ui.tasks.goal_toggle = false;
@@ -2243,20 +1880,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         format!("  {name}"),
                         Style::default().fg(ui.palette.dim),
                     )];
-                    if *name == super::task_view::GROUPS[super::task_view::group("blocked")] {
-                        let count = records
-                            .iter()
-                            .filter(|task| {
-                                super::task_view::group(super::task_view::list_status(task))
-                                    == super::task_view::group("blocked")
-                            })
-                            .count();
-                        spans.push(Span::styled(
-                            format!(" {count}"),
-                            Style::default().fg(ui.palette.dim),
-                        ));
-                    }
-                    if *name == super::task_view::GROUPS[super::task_view::group("inflight")] {
+                    if *name == super::task_view::GROUPS[super::task_view::group("doing")] {
                         spans.push(Span::raw(" "));
                         spans.extend(super::activity::pool_spans(ui));
                     }
@@ -2268,14 +1892,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             let selected =
                 ui.tasks.focus == ListFocus::Tasks && Some(&task.id) == ui.tasks.selected.as_ref();
             let mark = if selected { "› " } else { "  " };
-            let glyph = super::task_view::list_glyph(super::task_view::list_status(task));
+            let glyph = super::task_view::list_glyph(&task.status);
             let width = list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
             let mut suffix = Vec::new();
             if background_lane(task) {
                 suffix.push("后台".to_string());
-            }
-            if task.status == "blocked" && super::task_view::pending_confirmation(task).is_none() {
-                suffix.push("阻塞".to_string());
             }
             // 排队序号放在标题之后，正文起点才能与 Cron / Notes 同列。
             if task.queue_order > 0 {
@@ -2454,7 +2075,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let updated = crate::ledger::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id)
         .or_else(|| {
-            (task.status == "queued"
+            (task.status == "todo"
                 && rumi_core::protocol::is_device_agent_target(&task.runner)
                 && !task.result.is_empty())
             .then(|| task.result.clone())
@@ -2466,23 +2087,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     .then(|| task.result.clone())
             })
         });
-    let mut task_display = (*task).clone();
-    if let Some(confirmation) = &mut task_display.confirmation {
-        if let Some(draft) = ui
-            .tasks
-            .answers
-            .get(&(task.id.clone(), confirmation.question.id.clone()))
-            .filter(|draft| draft.accepted)
-        {
-            confirmation.answer = draft.submission.clone();
-        }
-    }
-    let mut detail = super::task_view::detail(
-        &task_display,
-        &task_display.steps,
-        live.as_deref(),
-        &updated,
-    );
+    let mut detail = super::task_view::detail(task, &task.steps, live.as_deref(), &updated);
     let mut top_fields: Vec<super::task_view::Detail> = Vec::new();
     // 后台 lane 的条目用独立会话，不占聊天上下文，这里标出来。
     if background_lane(task) {
@@ -2539,66 +2144,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
         return;
     }
-    let draft = task
-        .confirmation
-        .as_ref()
-        .map(|confirmation| {
-            ui.tasks
-                .answers
-                .get(&(task.id.clone(), confirmation.question.id.clone()))
-                .cloned()
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    let question = task
-        .confirmation
-        .as_ref()
-        .map(|confirmation| &confirmation.question);
-    // 底部只留真动作（回答/重试回答）。展示态切换与导航不再占这一行：
-    // 展开推理走 t、回对话走 tab，状态栏都有提示。没有动作时连 footer 行都不切。
-    let mut controls: Vec<(Action, &'static str)> = Vec::new();
-    let answering = ui
-        .tasks
-        .answer_focus
-        .as_ref()
-        .is_some_and(|(id, question_id, _)| {
-            question.is_some_and(|q| id == &task.id && question_id == &q.id)
-        });
-    let pending = task
-        .confirmation
-        .as_ref()
-        .is_some_and(|c| c.answer.is_none());
-    if pending && !answering {
-        controls.push((Action::AnswerOpen, "回答"));
-        if draft.submission.is_some() && !draft.accepted {
-            controls.push((Action::AnswerSubmit, "重试回答"));
-        }
-    }
-    // 底部追问底栏：行数跟着草稿折行与控件走，多行向上撑开、底部不动。
+    // 底部追问底栏：行数跟着草稿折行走，多行向上撑开、底部不动。
     // 草稿在这里补齐：有选中卡就有一行占位，按 i 才进输入。
+    // 控制动作（暂停/继续/启动/删除）走空格与 d 键，状态栏有提示，不占 footer。
     super::task_followup::ensure(ui);
     let followup_cols = paint::detail_inner(detail_column).width.max(1);
-    let band = super::task_followup::band_rows(ui, followup_cols, !controls.is_empty());
+    let band = super::task_followup::band_rows(ui, followup_cols, false);
     let (column, followup_strip) = super::task_followup::reserve(detail_column, band);
-    // 四行都切出来时，可点控件改由底栏自己画，footer 不再单切一行；
-    // 区域太矮切不出底栏就退回今天的口径：正文优先，控件仍占正文底部一行。
-    let shell = super::detail::Shell::open(
-        frame,
-        column,
-        followup_strip.is_none() && !controls.is_empty(),
-    );
-    let footer = shell.footer;
+    let shell = super::detail::Shell::open(frame, column, false);
     let detail_area = shell.body;
     let width = detail_area.width.max(1) as usize;
     let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
     let expanded_thinking = ui.tasks.expanded_thinking.as_ref() == Some(&task.id);
-    let focus = ui
-        .tasks
-        .answer_focus
-        .as_ref()
-        .and_then(|(id, question_id, focus)| {
-            (id == &task.id && question.is_some_and(|q| question_id == &q.id)).then_some(*focus)
-        });
     let key = DetailLayoutKey {
         task_id: task.id.clone(),
         width,
@@ -2607,23 +2164,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         expanded_goal: expanded,
         expanded_thinking,
         events_open,
-        focus,
-        draft_choice: draft.choice.clone(),
-        draft_text: draft.text.clone(),
-        draft_cursor: draft.cursor,
-        draft_accepted: draft.accepted,
-        draft_error: draft.error.clone(),
-        submit_phase: submit_phase(&draft),
-        question_id: question.map(|q| q.id.clone()),
-        question_option_ids: question
-            .map(|q| q.options.iter().map(|option| option.id.clone()).collect())
-            .unwrap_or_default(),
-        question_allow_input: question.is_some_and(|q| q.allow_input),
     };
     let mut title_lines: Vec<Line<'static>> = Vec::new();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut answer_hits: Vec<(usize, usize, Action)> = Vec::new();
-    let mut focused_row: Option<usize> = None;
     let mut goal_toggle = false;
     let mut thinking_toggle = false;
     let mut cache_used = false;
@@ -2632,8 +2175,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ui.tasks.detail_cache_hits = ui.tasks.detail_cache_hits.saturating_add(1);
             title_lines = cache.title_lines.clone();
             lines = cache.body_lines.clone();
-            answer_hits = cache.answer_hits.clone();
-            focused_row = cache.focused_row;
             goal_toggle = cache.goal_toggle;
             thinking_toggle = cache.thinking_toggle;
             cache_used = true;
@@ -2655,8 +2196,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     ui.tasks.detail_cache_incremental_appends.saturating_add(1);
                 title_lines = cache.title_lines.clone();
                 lines = cache.body_lines.clone();
-                answer_hits = cache.answer_hits.clone();
-                focused_row = cache.focused_row;
                 goal_toggle = cache.goal_toggle;
                 thinking_toggle = cache.thinking_toggle;
                 cache_used = true;
@@ -2666,8 +2205,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if !cache_used {
         ui.tasks.detail_cache_full_builds = ui.tasks.detail_cache_full_builds.saturating_add(1);
         let mut all_lines: Vec<Line<'static>> = Vec::new();
-        let mut all_answer_hits = Vec::new();
-        let mut all_focused_row = None;
         let goal_last = detail
             .iter()
             .rposition(|row| matches!(row, super::task_view::Detail::Goal(_)));
@@ -2699,8 +2236,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             active = index;
                         }
                         super::task_view::Detail::Meta(_)
-                        | super::task_view::Detail::Body(_)
-                        | super::task_view::Detail::AnswerSubmit => {}
+                        | super::task_view::Detail::Body(_) => {}
                         _ => break,
                     }
                 }
@@ -2742,68 +2278,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ));
                 continue;
             }
-            if let Detail::AnswerOption {
-                index,
-                label,
-                cost,
-                is_default,
-            } = line
-            {
-                let start = all_lines.len();
-                let confirmation = task.confirmation.as_ref().filter(|c| c.is_pending());
-                let option = confirmation.and_then(|c| c.question.options.get(*index));
-                let selected =
-                    option.is_some_and(|option| draft.choice.as_deref() == Some(option.id.as_str()));
-                let marker = if selected {
-                    "● "
-                } else if *is_default {
-                    "▸ "
-                } else {
-                    "· "
-                };
-                let mut spans = Vec::new();
-                if in_steps {
-                    let lead = if current_step_last { "  " } else { "│ " };
-                    spans.push(Span::styled(
-                        format!("{lead}{}", " ".repeat(dot_column - 2)),
-                        Style::default().fg(ui.palette.dim),
-                    ));
-                } else {
-                    spans.push(Span::raw("  "));
-                }
-                spans.push(Span::styled(
-                    format!("{marker}{label}"),
-                    super::term_links::option_style(ui, false, *is_default),
-                ));
-                if !cost.is_empty() {
-                    spans.push(Span::styled(
-                        format!("（{cost}）"),
-                        Style::default().fg(ui.palette.dim),
-                    ));
-                }
-                all_lines.extend(
-                    paint::wrap_spans(spans, width.max(1))
-                        .into_iter()
-                        .map(Line::from),
-                );
-                if let (Some(confirmation), Some(option)) = (confirmation, option) {
-                    all_answer_hits.push((
-                        start,
-                        all_lines.len(),
-                        Action::NoteAnswer(super::term_links::TermTarget {
-                            task_id: task.id.clone(),
-                            question_id: confirmation.question.id.clone(),
-                            version: confirmation.question.version.clone(),
-                            kind: super::term_links::TermKind::Option,
-                            option_id: Some(option.id.clone()),
-                            explanation_id: None,
-                            task_title: task.title.clone(),
-                            question_title: confirmation.question.title.clone(),
-                        }),
-                    ));
-                }
-                continue;
-            }
             if let Detail::Goal(text) | Detail::Markdown(text) | Detail::Result(text) = line {
                 for line in super::markdown::paint_markdown(
                     ui,
@@ -2822,9 +2296,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 continue;
             }
-            // 详情行不再自带动作（Choice/AnswerInput 两行已随未接上的作答入口删除），
-            // 显式标注类型：没有赋值点时推断不出第二个分量。
-            let action: Option<(Action, usize)> = None;
             let rendered;
             let (text, mut style) = match line {
                 Detail::StepsStart => {
@@ -2862,42 +2333,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 Detail::Goal(_)
                 | Detail::Markdown(_)
                 | Detail::Result(_)
-                | Detail::Addition { .. }
-                | Detail::AnswerOption { .. } => {
+                | Detail::Addition { .. } => {
                     unreachable!()
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-                Detail::AnswerSubmit => {
-                    // 正文只留状态，不留按钮：作答入口统一在底部操作区。
-                    let waiting = draft.sent_ms.is_some_and(|sent| {
-                        rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
-                    });
-                    let failed = !draft.error.is_empty();
-                    if draft.accepted {
-                        rendered = "已提交 · 回答已接收（不代表任务完成）".to_string();
-                    } else if waiting {
-                        rendered = "提交中 · 等待回执".to_string();
-                    } else if draft.submission.is_some() {
-                        rendered = if failed {
-                            format!("提交失败：{}", draft.error)
-                        } else {
-                            "未收到回执，回答已保留".to_string()
-                        };
-                    } else if failed {
-                        rendered = format!("提交失败：{}", draft.error);
-                    } else {
-                        continue;
-                    }
-                    (
-                        &rendered,
-                        Style::default().fg(if failed {
-                            ui.palette.err
-                        } else {
-                            ui.palette.dim
-                        }),
-                    )
-                }
             };
             if active_step_row == Some(index) {
                 style = style.fg(ui.palette.accent);
@@ -2942,10 +2382,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             body.strip_prefix("· ").unwrap_or(body)
                         );
                     }
-                    Detail::AnswerSubmit => {
-                        let lead = if current_step_last { "  " } else { "│ " };
-                        text = format!("{lead}{}  {text}", " ".repeat(dot_column - 2));
-                    }
                     _ => {}
                 }
             }
@@ -2960,7 +2396,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             {
                 text = crate::ledger::step_summary::elide(&text, width);
             }
-            let start = all_lines.len();
             let indent = match line {
                 Detail::Step(..) => text.split_once(". ").map_or(0, |(prefix, _)| {
                     unicode_width::UnicodeWidthStr::width(prefix) + 2
@@ -2975,16 +2410,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 {
                     dot_column + 2
                 }
-                Detail::AnswerSubmit if in_steps => dot_column + 2,
                 _ => 0,
             };
             let indent = indent.min(width.saturating_sub(1));
-            if let Some((_, index)) = &action {
-                if focus.is_some_and(|focused| *index == focused) {
-                    style = style.add_modifier(Modifier::REVERSED);
-                    all_focused_row = Some(all_lines.len());
-                }
-            }
             let rendered_lines =
                 text.lines()
                     .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
@@ -3031,7 +2459,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                                     if in_steps && !current_step_last { 2 } else { 0 }
                                 ))
                             );
-                        if (step_content || (in_steps && action.is_some())) && indent >= 2 {
+                        if step_content && indent >= 2 {
                             continuation.truncate(continuation.len() - 2);
                             continuation.push_str("  ");
                         }
@@ -3089,9 +2517,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if Some(index) == goal_last {
                 goal_end = all_lines.len();
             }
-            if let Some((action, _)) = action {
-                all_answer_hits.push((start, all_lines.len(), action));
-            }
         }
         let _goal_rows = goal_end.saturating_sub(goal_start);
         let title_height = title_end.min(detail_area.height as usize);
@@ -3107,29 +2532,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         goal_toggle = false;
         let mut built_title = all_lines;
         let built_body = built_title.split_off(title_end);
-        let built_hits = all_answer_hits
-            .into_iter()
-            .filter_map(|(start, end, action)| {
-                let start = start.saturating_sub(title_end);
-                let end = end.saturating_sub(title_end);
-                (start < end).then_some((start, end, action))
-            })
-            .collect::<Vec<_>>();
-        let built_focus = all_focused_row.map(|row| row.saturating_sub(title_end));
         let cache = DetailLayoutCache {
             key: key.clone(),
             detail: detail.clone(),
             title_lines: built_title,
             body_lines: built_body,
-            answer_hits: built_hits,
-            focused_row: built_focus,
             goal_toggle,
             thinking_toggle,
         };
         title_lines = cache.title_lines.clone();
         lines = cache.body_lines.clone();
-        answer_hits = cache.answer_hits.clone();
-        focused_row = cache.focused_row;
         ui.tasks.detail_cache = Some(cache);
     }
     ui.tasks.goal_toggle = goal_toggle;
@@ -3168,51 +2580,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     let inline_hits = inline_link_hits(ui, &lines, note_line_start, shell.body.width as usize);
     let mut scroll = ui.tasks.detail_scroll;
-    let painted = shell.paint(frame, ui, &mut scroll, title_lines, lines, focused_row);
+    let painted = shell.paint(frame, ui, &mut scroll, title_lines, lines, None);
     ui.tasks.detail_scroll = scroll;
-    if let Some(footer) = footer {
-        super::detail::footer_controls(frame, ui, footer, &controls);
-    }
     if let Some(strip) = followup_strip {
-        // 详情列底栏：空一行 → 上线 → 追问输入 → 下线 → 可点控件。
+        // 详情列底栏：空一行 → 上线 → 追问输入 → 下线。
         // 两条线与输入行都套 `detail_inner`，跟正文左右同宽（线不再顶到列两头）；
         // 整条带先 Clear 一遍，留白那几列才不会留着上一帧的线。
         frame.render_widget(Clear, strip);
         let rows = super::task_followup::rows(
             strip,
             super::task_followup::input_rows(ui, followup_cols),
-            !controls.is_empty(),
+            false,
         );
         super::detail::rule(frame, ui, paint::detail_inner(rows.rule_top));
         super::task_followup::draw(frame, ui, rows.input, followup_cols);
         super::detail::rule(frame, ui, paint::detail_inner(rows.rule_bottom));
-        if !controls.is_empty() {
-            super::detail::footer_controls(
-                frame,
-                ui,
-                paint::detail_inner(rows.controls),
-                &controls,
-            );
-        }
         ui.tasks.hits.push((rows.input, Action::FollowupInput));
     }
     let height = painted.body.height as usize;
-    for (start, end, action) in answer_hits {
-        let start = start.max(painted.start);
-        let end = end.min(painted.start.saturating_add(height));
-        if start < end {
-            let y = start - painted.start;
-            ui.tasks.hits.push((
-                Rect {
-                    x: painted.body.x,
-                    y: painted.body.y + y as u16,
-                    width: painted.body.width,
-                    height: (end - start) as u16,
-                },
-                action,
-            ));
-        }
-    }
     for (line, sub, col, cells, link) in inline_hits {
         let Some(&first) = painted.row_of.get(line) else {
             continue;
@@ -3324,382 +2709,6 @@ fn fullscreen_detail_column(content: Rect) -> Rect {
         width,
         ..content
     }
-}
-
-fn answer_key(ui: &UiState) -> Option<(String, String)> {
-    let task = ui.tasks.selected_task()?;
-    let confirmation = task.confirmation.as_ref()?;
-    let key = (task.id.clone(), confirmation.question.id.clone());
-    if confirmation.answer.is_some()
-        || ui
-            .tasks
-            .answers
-            .get(&key)
-            .is_some_and(|draft| draft.accepted)
-    {
-        return None;
-    }
-    Some(key)
-}
-
-fn focus_answer(ui: &mut UiState, index: usize) {
-    let Some(key) = answer_key(ui) else { return };
-    if ui
-        .tasks
-        .selected_task()
-        .is_some_and(|task| !crate::ledger::control::same_requester_identity(&task.from, &ui.name))
-    {
-        ui.toast = "只能由原任务提出人回答".into();
-        return;
-    }
-    ui.tasks.answers.entry(key.clone()).or_default();
-    ui.tasks.answer_focus = Some((key.0, key.1, index));
-}
-
-fn choose_answer(ui: &mut UiState, index: usize) {
-    let Some(key) = answer_key(ui) else { return };
-    if ui
-        .tasks
-        .selected_task()
-        .is_some_and(|task| !crate::ledger::control::same_requester_identity(&task.from, &ui.name))
-    {
-        return;
-    }
-    let choice = ui
-        .tasks
-        .selected_task()
-        .and_then(|task| task.confirmation.as_ref())
-        .and_then(|confirmation| confirmation.question.options.get(index))
-        .map(|option| option.id.clone());
-    let draft = ui.tasks.answers.entry(key).or_default();
-    if draft.submission.is_none() && !draft.accepted {
-        draft.choice = choice;
-        draft.error.clear();
-    }
-}
-
-fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
-    submit_answer_inner(ui, net, false);
-}
-
-pub(super) fn submit_confirmed_answer(
-    ui: &mut UiState,
-    net: Option<&mpsc::Sender<ClientMsg>>,
-    target: &super::term_links::TermTarget,
-    text: &str,
-) -> Result<(), String> {
-    let key = (target.task_id.clone(), target.question_id.clone());
-    if answer_key(ui).as_ref() != Some(&key)
-        || !ui
-            .tasks
-            .answers
-            .get(&key)
-            .is_some_and(|draft| draft.choice == target.option_id && draft.text == text)
-    {
-        return Err("回答已变更，请重新确认".into());
-    }
-    submit_answer_inner(ui, net, true);
-    let draft = &ui.tasks.answers[&key];
-    if draft.sent_ms.is_some() {
-        Ok(())
-    } else {
-        Err(if draft.error.is_empty() {
-            "回答未提交，请重新确认".into()
-        } else {
-            draft.error.clone()
-        })
-    }
-}
-
-fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, confirmed: bool) {
-    super::term_links::sync(ui);
-    let Some(key) = answer_key(ui) else { return };
-    let Some(task) = ui.tasks.selected_task() else {
-        return;
-    };
-    if !crate::ledger::control::same_requester_identity(&task.from, &ui.name) {
-        ui.toast = "只能由原任务提出人回答".into();
-        return;
-    }
-    let confirmation = task.confirmation.as_ref().unwrap();
-    let question = confirmation.question.clone();
-    if confirmation.answer.is_some() {
-        ui.toast = "本次问题已经提交".into();
-        return;
-    }
-    if task.status != "blocked" {
-        ui.toast = "任务不处于待决状态".into();
-        return;
-    }
-    if let Err(message) = super::term_links::check_queue(ui, &key.0, &key.1, &question.version) {
-        ui.toast = message;
-        return;
-    }
-    let draft = ui.tasks.answers.entry(key.clone()).or_default();
-    if draft.accepted
-        || draft
-            .sent_ms
-            .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
-    {
-        return;
-    }
-    if draft.submission.is_none() {
-        if draft.choice.is_none() && draft.text.trim().is_empty() {
-            draft.error = "请选择选项或输入回答".into();
-            return;
-        }
-        if draft.text.len() > 16_000 || (!question.allow_input && !draft.text.is_empty()) {
-            draft.error = "回答不允许文本或超过16000字节".into();
-            return;
-        }
-    }
-    let choice = draft.choice.clone();
-    let text = draft.text.clone();
-    if !confirmed
-        && choice.as_ref().is_some_and(|option_id| {
-            super::term_links::confirm_option(ui, &key.0, option_id, Some(text.clone()))
-        })
-    {
-        return;
-    }
-    let draft = ui.tasks.answers.entry(key.clone()).or_default();
-    if draft.submission.is_none() {
-        draft.submission = Some(rumi_core::protocol::TaskAnswer {
-            task_id: key.0,
-            question_id: key.1,
-            version: question.version,
-            submission_id: rumi_core::protocol::nid(),
-            choice: draft.choice.clone(),
-            text: draft.text.clone(),
-        });
-    }
-    let answer = draft.submission.as_ref().unwrap().clone();
-    match net {
-        Some(net)
-            if net
-                .try_send(ClientMsg::TaskAnswer {
-                    answer: answer.clone(),
-                    from: None,
-                })
-                .is_ok() =>
-        {
-            draft.sent_ms = Some(rumi_core::protocol::now_ms());
-            draft.error.clear();
-            ui.tasks.last_answer = Some(answer);
-            ui.tasks.withdrawing = false;
-            ui.tasks.answer_focus = None;
-        }
-        _ => {
-            draft.sent_ms = None;
-            draft.error = "回答没发出去，输入已保留，请重试".into();
-        }
-    }
-}
-
-pub(super) fn withdraw_key(
-    ui: &mut UiState,
-    key: KeyEvent,
-    net: Option<&mpsc::Sender<ClientMsg>>,
-) -> bool {
-    if key.code != KeyCode::Char('u')
-        || !key.modifiers.is_empty()
-        || !ui.input.is_empty()
-        || !ui.images.is_empty()
-        || (ui.tasks.page == Page::Tasks && ui.tasks.focus != ListFocus::Tasks)
-        || ui.tasks.answer_focus.is_some()
-    {
-        return false;
-    }
-    if key.kind != KeyEventKind::Press {
-        return true;
-    }
-    let Some(answer) = ui.tasks.last_answer.clone() else {
-        ui.toast = "没有可撤回的上一次回复".into();
-        return true;
-    };
-    let target = ui
-        .tasks
-        .records
-        .iter()
-        .find(|task| task.id == answer.task_id)
-        .map(|task| {
-            format!(
-                "{}·{}",
-                task.title,
-                task.confirmation
-                    .as_ref()
-                    .map_or(answer.question_id.as_str(), |c| c.question.title.as_str())
-            )
-        })
-        .unwrap_or_else(|| format!("{}·{}", answer.task_id, answer.question_id));
-    match net {
-        Some(net)
-            if net
-                .try_send(ClientMsg::TaskAnswerWithdraw { answer })
-                .is_ok() =>
-        {
-            ui.tasks.withdrawing = true;
-            ui.toast = format!("回复对象：{target} · 正在撤回；已执行时将拒绝");
-        }
-        _ => ui.toast = "撤回未送达，上一次回复已保留，请重试".into(),
-    }
-    true
-}
-
-pub(super) fn answer_paste(ui: &mut UiState, text: &str) {
-    let Some((id, question_id, index)) = ui.tasks.answer_focus.clone() else {
-        return;
-    };
-    let allow_input = ui
-        .tasks
-        .selected_task()
-        .and_then(|task| task.confirmation.as_ref())
-        .is_some_and(|confirmation| {
-            confirmation.question.id == question_id
-                && confirmation.answer.is_none()
-                && confirmation.question.allow_input
-                && index == confirmation.question.options.len()
-        });
-    if !allow_input {
-        return;
-    }
-    let draft = ui.tasks.answers.entry((id, question_id)).or_default();
-    if draft.submission.is_some() || draft.accepted {
-        return;
-    }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    if draft.text.len() + text.len() > 16_000 {
-        draft.error = "回答最多16000字节，粘贴未写入".into();
-        return;
-    }
-    let byte = draft
-        .text
-        .char_indices()
-        .nth(draft.cursor)
-        .map_or(draft.text.len(), |(i, _)| i);
-    draft.text.insert_str(byte, &text);
-    draft.cursor += text.chars().count();
-    draft.error.clear();
-}
-
-/// 确认回答的自由输入行聚焦时，给出草稿文本供复制；焦点在选项行则没有可复制的输入。
-pub(super) fn answer_copy_text(ui: &UiState) -> Option<String> {
-    let (id, question_id, index) = ui.tasks.answer_focus.clone()?;
-    let confirmation = ui
-        .tasks
-        .selected_task()
-        .and_then(|task| task.confirmation.as_ref())
-        .filter(|confirmation| confirmation.question.id == question_id)?;
-    if !confirmation.question.allow_input || index != confirmation.question.options.len() {
-        return None;
-    }
-    Some(
-        ui.tasks
-            .answers
-            .get(&(id, question_id))
-            .map(|draft| draft.text.clone())
-            .unwrap_or_default(),
-    )
-}
-
-/// 确认区有独立键盘焦点和草稿，不复用聊天输入。
-pub(super) fn answer_key_event(
-    ui: &mut UiState,
-    key: KeyEvent,
-    net: Option<&mpsc::Sender<ClientMsg>>,
-) -> bool {
-    if ui.tasks.answer_focus.is_none() {
-        if !notes_chat_mode(ui)
-            && key.code == KeyCode::Char('i')
-            && key.modifiers.is_empty()
-            && ui
-                .tasks
-                .selected_task()
-                .is_some_and(|task| task.confirmation.is_some())
-        {
-            focus_answer(ui, 0);
-            return true;
-        }
-        return false;
-    }
-    if key.kind != KeyEventKind::Press {
-        return true;
-    }
-    if key.code == KeyCode::Esc {
-        ui.tasks.answer_focus = None;
-        return true;
-    }
-    let Some((id, question_id, index)) = ui.tasks.answer_focus.clone() else {
-        return true;
-    };
-    let Some(question) = ui
-        .tasks
-        .selected_task()
-        .and_then(|task| task.confirmation.as_ref())
-        .map(|confirmation| confirmation.question.clone())
-        .filter(|question| question.id == question_id)
-    else {
-        ui.tasks.answer_focus = None;
-        return true;
-    };
-    let submit = question.options.len() + usize::from(question.allow_input);
-    match key.code {
-        KeyCode::Up | KeyCode::BackTab => {
-            let next = if index == 0 { submit } else { index - 1 };
-            ui.tasks.answer_focus = Some((id, question_id, next));
-        }
-        KeyCode::Down | KeyCode::Tab => {
-            ui.tasks.answer_focus = Some((id, question_id, (index + 1) % (submit + 1)));
-        }
-        KeyCode::Enter => {
-            if index < question.options.len() {
-                choose_answer(ui, index);
-                ui.tasks.answer_focus = Some((id, question_id, submit));
-            } else {
-                submit_answer(ui, net);
-            }
-        }
-        KeyCode::Char(' ') if index < question.options.len() => choose_answer(ui, index),
-        KeyCode::Char(c)
-            if question.allow_input
-                && index == question.options.len()
-                && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            answer_paste(ui, &c.to_string());
-        }
-        KeyCode::Backspace
-        | KeyCode::Delete
-        | KeyCode::Left
-        | KeyCode::Right
-        | KeyCode::Home
-        | KeyCode::End
-            if question.allow_input && index == question.options.len() =>
-        {
-            let draft = ui.tasks.answers.entry((id, question_id)).or_default();
-            if draft.submission.is_some() || draft.accepted {
-                return true;
-            }
-            let mut chars: Vec<char> = draft.text.chars().collect();
-            match key.code {
-                KeyCode::Backspace if draft.cursor > 0 => {
-                    draft.cursor -= 1;
-                    chars.remove(draft.cursor);
-                }
-                KeyCode::Delete if draft.cursor < chars.len() => {
-                    chars.remove(draft.cursor);
-                }
-                KeyCode::Left => draft.cursor = draft.cursor.saturating_sub(1),
-                KeyCode::Right => draft.cursor = (draft.cursor + 1).min(chars.len()),
-                KeyCode::Home => draft.cursor = 0,
-                KeyCode::End => draft.cursor = chars.len(),
-                _ => {}
-            }
-            draft.text = chars.into_iter().collect();
-            draft.error.clear();
-        }
-        _ => {}
-    }
-    true
 }
 
 fn send_control(
@@ -4120,8 +3129,7 @@ fn set_pending_filter(
             .iter()
             .filter(|task| ui.tasks.matches_pending(task))
             .find(|task| {
-                super::task_view::group(super::task_view::list_status(task))
-                    == super::task_view::group("queued")
+                super::task_view::group(&task.status) == super::task_view::group("todo")
             })
             .or_else(|| records.iter().find(|task| ui.tasks.matches_pending(task)))
             .map(|task| task.id.clone());
@@ -4132,7 +3140,6 @@ fn set_pending_filter(
     ui.tasks.goal_toggle = false;
     ui.tasks.expanded_thinking = None;
     ui.tasks.thinking_toggle = false;
-    ui.tasks.answer_focus = None;
     ui.tasks.hits.clear();
     ui.toast = format!(
         "分类 · {}（点击 Tab 切换）",
@@ -4165,31 +3172,6 @@ pub(super) fn click(
         }
         return true;
     }
-    if ui.tasks.answer_focus.is_some() {
-        let action = ui
-            .tasks
-            .hits
-            .iter()
-            .find(|(rect, _)| rect.contains((x, y).into()))
-            .map(|(_, action)| action.clone());
-        match action {
-            Some(Action::AnswerChoice(index)) => {
-                focus_answer(ui, index);
-                choose_answer(ui, index);
-            }
-            Some(Action::AnswerInput) => {
-                let index = ui
-                    .tasks
-                    .selected_task()
-                    .and_then(|task| task.confirmation.as_ref())
-                    .map_or(0, |confirmation| confirmation.question.options.len());
-                focus_answer(ui, index);
-            }
-            Some(Action::AnswerSubmit) => submit_answer(ui, net),
-            _ => {}
-        }
-        return true;
-    }
     for (index, rect) in ui.tasks.tabs.iter().enumerate() {
         if rect.contains((x, y).into()) {
             set_page(
@@ -4216,25 +3198,8 @@ pub(super) fn click(
         Some(Action::JumpNote(name)) => select_note(ui, &name),
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
         Some(Action::DictLink(link)) => follow_dict_link(ui, net, &link),
-        Some(Action::NoteAnswer(target)) => {
-            super::term_links::activate(ui, net, target);
-        }
         Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
-        Some(Action::AnswerChoice(index)) => {
-            focus_answer(ui, index);
-            choose_answer(ui, index);
-        }
-        Some(Action::AnswerInput) => {
-            let index = ui
-                .tasks
-                .selected_task()
-                .and_then(|task| task.confirmation.as_ref())
-                .map_or(0, |confirmation| confirmation.question.options.len());
-            focus_answer(ui, index);
-        }
-        Some(Action::AnswerSubmit) => submit_answer(ui, net),
         Some(Action::ExternalLink(open)) => open_external_reference(ui, &open),
-        Some(Action::AnswerOpen) => focus_answer(ui, 0),
         // 点底部追问行：回到输入态，已经打的字不动。
         Some(Action::FollowupInput) => {
             super::task_followup::focus(ui);
@@ -4603,39 +3568,6 @@ mod tests {
     }
 
     #[test]
-    fn answer_copy_text_only_copies_the_free_input_draft() {
-        let mut ui = super::super::state::bare("tester");
-        let mut task = card("t1", "running", Vec::new());
-        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-            withdrawn: false,
-            step: 0,
-            question: rumi_core::protocol::TaskQuestion {
-                id: "q1".into(),
-                options: vec![rumi_core::protocol::TaskOption {
-                    id: "a".into(),
-                    label: "选项A".into(),
-                    ..Default::default()
-                }],
-                allow_input: true,
-                ..Default::default()
-            },
-            answer: None,
-        });
-        ui.tasks.sync(vec![task]);
-        ui.tasks.selected = Some("t1".into());
-        ui.tasks.answer_focus = Some(("t1".into(), "q1".into(), 1));
-        ui.tasks
-            .answers
-            .entry(("t1".into(), "q1".into()))
-            .or_default()
-            .text = "回答草稿".into();
-        assert_eq!(answer_copy_text(&ui).as_deref(), Some("回答草稿"));
-        // 焦点在选项行上时没有可复制的输入。
-        ui.tasks.answer_focus = Some(("t1".into(), "q1".into(), 0));
-        assert!(answer_copy_text(&ui).is_none());
-    }
-
-    #[test]
     fn detail_request_fills_in_what_the_slim_snapshot_dropped() {
         let mut state = State::default();
         state.sync(vec![card("done-card", "done", Vec::new())]);
@@ -4682,7 +3614,7 @@ mod tests {
         // 没结案的卡详情本来就在快照里，不该再发请求。
         state.sync(vec![card(
             "running-card",
-            "inflight",
+            "doing",
             vec![TaskStep {
                 n: 1,
                 title: "跑着".into(),
@@ -4704,7 +3636,7 @@ mod tests {
         let mut task: Task = serde_json::from_value(serde_json::json!({
             "id": "1a2742c67a5-18", "job_id": "card", "scope": "room", "from": "smc",
             "runner": "mac/SMC20502/rumi", "title": format!("{first}\n{last}"),
-            "status": "blocked", "result": "", "updated_ms": 1797245396000_i64,
+            "status": "doing", "result": "", "updated_ms": 1797245396000_i64,
             "priority": 0
         }))
         .unwrap();
@@ -4739,7 +3671,7 @@ mod tests {
                 .iter()
                 .flat_map(|row| row.chars().filter(|ch| !ch.is_whitespace()))
                 .collect();
-            assert_eq!(title, format!("{first}{last}·blocked"));
+            assert_eq!(title, format!("{first}{last}·doing"));
             assert!(!rows.iter().any(|row| row.starts_with("执行器：")));
         }
     }
@@ -4749,7 +3681,7 @@ mod tests {
         let mut ui = super::super::state::bare("owner");
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "card", "job_id": "card", "scope": "room", "from": "owner",
-            "runner": "rumi", "title": "Card", "status": "paused", "result": "", "updated_ms": 1
+            "runner": "rumi", "title": "Card", "status": "todo", "result": "", "updated_ms": 1
         }))
         .unwrap();
         ui.tasks.sync(vec![task.clone()]);

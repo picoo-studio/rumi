@@ -181,7 +181,7 @@ pub(crate) async fn run(
     let lane = Lane::for_turn(opts.kind);
     let mcp_data = opts.session_mcp_data.as_deref();
     let policy = crate::security::perm::load(mcp_data.or(crate::data_dir()), lane);
-    let rmcp = if opts.allow_tools && opts.kind != super::llm::RECEIPT_REVIEW {
+    let rmcp = if opts.allow_tools {
         crate::agent::rig_rmcp::load(mcp_data, opts.mcp_config.as_deref(), &policy, lane).await
     } else {
         crate::agent::rig_rmcp::Loaded::default()
@@ -265,7 +265,6 @@ pub(crate) async fn run(
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
-                opts.kind == super::llm::RECEIPT_REVIEW,
                 handoff_batch.clone(),
                 session_progress,
             ))
@@ -319,7 +318,7 @@ pub(crate) async fn run(
             prepared_tools.budget.chars,
         );
 
-        let foreground = matches!(opts.kind, "foreground" | super::llm::RECEIPT_REVIEW);
+        let foreground = opts.kind == "foreground";
         let mut run = agent.prompt(opts.prompt.as_str()).max_turns(if foreground {
             FOREGROUND_MAX_TURNS
         } else {
@@ -1179,7 +1178,6 @@ mod tests {
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx,
                 None,
-                false,
                 Some(batch.clone()),
                 false,
             ))

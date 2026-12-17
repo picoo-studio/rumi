@@ -5,7 +5,6 @@ use std::{borrow::Cow, ops::ControlFlow};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::*;
-use crate::ledger;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -343,10 +342,6 @@ fn raw_tool_is_read(action: &str) -> bool {
     raw_tool_kind(action) == Some("read")
 }
 
-fn raw_tool_is_check(action: &str) -> bool {
-    matches!(raw_tool_kind(action), Some("shell" | "search" | "web"))
-}
-
 impl ToolEvent {
     pub(super) fn succeeded(&self) -> bool {
         tool_event_succeeded(&self.result)
@@ -399,43 +394,6 @@ pub(crate) fn tool_history(data: &Path, job_id: &str) -> Vec<String> {
             }
         })
         .collect()
-}
-
-pub(crate) fn check_not_executed(
-    data: &Path,
-    card: &TaskRecord,
-    job_id: &str,
-) -> Result<(), &'static str> {
-    if card.has_current_delivery()
-        || card.artifact_write.is_some()
-        || !card.pending.is_empty()
-        || ledger::control::pending_confirmation(card).is_some()
-    {
-        return Err("卡上已有交付、写入或待办，不能按未执行结案");
-    }
-    let events = read_tool_events(data, job_id);
-    if events.iter().any(|event| {
-        matches!(
-            (event.action.as_str(), event.operation()),
-            ("写入文件" | "修改文件" | "修改" | "删除文件", _)
-                | ("管理笔记", "write" | "edit" | "rename" | "merge" | "delete")
-        ) || raw_tool_is_write(&event.action)
-    }) {
-        return Err("本轮记录到写操作，不能按未执行结案");
-    }
-    if !events.iter().any(|event| {
-        event.succeeded()
-            && (event.is_readback()
-                || matches!(
-                    event.action.as_str(),
-                    "检索" | "检索代码" | "查询资料" | "执行" | "执行命令" | "检查/测试"
-                )
-                || (event.action == "管理笔记" && event.operation() == "list")
-                || raw_tool_is_check(&event.action))
-    }) {
-        return Err("未执行回执缺少本轮成功的前置核对工具记录");
-    }
-    Ok(())
 }
 
 pub(crate) fn cron_created_tasks(data: &Path, job_id: &str) -> std::collections::BTreeSet<String> {
@@ -708,12 +666,6 @@ pub(crate) fn unsupported_completion(
         ControlFlow::Continue(())
     });
     if claims.is_empty() {
-        return None;
-    }
-    if owner(data, job_id)
-        .and_then(|task_id| load(data, &task_id))
-        .is_some_and(|rec| !rec.acceptance_result.is_empty() && completion_error(&rec).is_none())
-    {
         return None;
     }
     let events = read_tool_events(data, job_id);

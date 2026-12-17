@@ -85,12 +85,11 @@ pub(super) struct Rows {
     pub(super) rule_top: Rect,
     pub(super) input: Rect,
     pub(super) rule_bottom: Rect,
-    pub(super) controls: Rect,
 }
 
-/// 把 [`reserve`] 切出的 strip 摊成各行；控件行没有时高度为 0。
+/// 把 [`reserve`] 切出的 strip 摊成各行。
 /// 首行是空行，不占任何矩形：正文末行与上分隔线之间就靠它隔开。
-pub(super) fn rows(strip: Rect, input_rows: u16, controls: bool) -> Rows {
+pub(super) fn rows(strip: Rect, input_rows: u16, _controls: bool) -> Rows {
     let input_rows = input_rows.max(1);
     let row = |offset: u16, height: u16| Rect {
         y: strip.y.saturating_add(offset),
@@ -104,7 +103,6 @@ pub(super) fn rows(strip: Rect, input_rows: u16, controls: bool) -> Rows {
         rule_top: row(rule_top, 1),
         input: row(input, input_rows),
         rule_bottom: row(rule_bottom, 1),
-        controls: row(rule_bottom + 1, u16::from(controls)),
     }
 }
 
@@ -598,21 +596,18 @@ mod tests {
         assert_eq!(rows.input.height, 1);
         assert_eq!(rows.rule_bottom.y, strip.y + 3);
         assert_eq!(rows.rule_bottom.y + 1, strip.y + strip.height);
-        assert_eq!(rows.controls.height, 0);
         for row in [rows.rule_top, rows.input, rows.rule_bottom] {
             assert_eq!((row.x, row.width), (area.x, area.width));
         }
     }
 
     #[test]
-    fn multi_line_input_grows_upward_and_controls_take_one_row() {
+    fn multi_line_input_grows_upward() {
         let strip = Rect::new(0, 10, 40, 7);
         let rows = rows(strip, 3, true);
         assert_eq!(rows.input.height, 3);
         assert_eq!(rows.input.y, strip.y + 2);
         assert_eq!(rows.rule_bottom.y, strip.y + 5);
-        assert_eq!(rows.controls.y, strip.y + 6);
-        assert_eq!(rows.controls.y + 1, strip.y + strip.height);
     }
 
     #[test]

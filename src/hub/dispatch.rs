@@ -21,31 +21,17 @@ impl Inner {
         self.identity_runner_rejection(runner, text)
     }
 
-    fn block_queued_job_with_confirmation(&mut self, job_id: &str, reason: &str) {
+    fn block_queued_job(&mut self, job_id: &str, reason: &str) {
         let Some(job) = self.jobs.get(job_id).cloned() else {
             return;
         };
         if let Some(task_id) = crate::ledger::task::owner(&self.data, job_id) {
             if let Some(mut record) = crate::ledger::task::load(&self.data, &task_id) {
-                crate::ledger::task::archive_confirmation(&mut record);
-                record.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-                    withdrawn: false,
-                    step: 0,
-                    question: rumi_core::protocol::TaskQuestion {
-                        id: job_id.to_string(),
-                        version: format!("{task_id}:{}", now_ms()),
-                        title: "派发前预检未通过".into(),
-                        allow_input: true,
-                        ..Default::default()
-                    },
-                    answer: None,
-                });
-                crate::ledger::task::bind_confirmation(&mut record);
-                record.status = crate::ledger::task::TaskStatus::Paused;
-                record.result = reason.to_string();
+                record.status = crate::ledger::task::TaskStatus::Todo;
+                record.result = crate::ledger::task_fold::with_note(&record.result, reason);
                 record.updated_ms = now_ms();
                 if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    crate::log_err(&self.data, &format!("任务待确认保存失败：{error}"));
+                    crate::log_err(&self.data, &format!("预检未通过记录保存失败：{error}"));
                     return;
                 }
             }
@@ -158,13 +144,11 @@ impl Inner {
 
     /// 卡上没有运行体时，追问该用哪个控制动作把它拉起来。
     ///
-    /// 暂停的走 `resume`，待开始／排队中的走 `start`；`blocked`（在等回答）与已结束的卡不走这条——
-    /// 重启会盖掉待确认问题或重跑已验收的活，它们仍走原来的「续跑一轮」。
+    /// 三态下只有 todo（含手动暂停）能被追问拉起；doing 在跑、done 已结案不重启。
     fn restart_action(status: &str) -> Option<rumi_core::protocol::TaskAction> {
         use rumi_core::protocol::TaskAction;
         match status {
-            "paused" => Some(TaskAction::Resume),
-            "planned" | "queued" => Some(TaskAction::Start),
+            "todo" => Some(TaskAction::Resume),
             _ => None,
         }
     }
@@ -196,23 +180,7 @@ impl Inner {
                 self.reassign_task(&who, id, runner, note)?;
                 return Ok(format!("任务 {id} 已改派给 {runner}；未启动原执行的续跑轮"));
             }
-            Some(crate::task_ops::CardCommand::Verify) => {
-                return self.start_receipt_recheck(&who, &record);
-            }
-            Some(crate::task_ops::CardCommand::Close) => {
-                let closed = self.close_task_by_owner(&who, id)?;
-                return Ok(format!(
-                    "任务 {id} 已由提出人确认结案（{}）",
-                    closed.status.as_str()
-                ));
-            }
             None => {}
-        }
-        if record.awaiting_receipt_review() {
-            return Err(record.receipt_review_notice());
-        }
-        if record.status == crate::ledger::task::TaskStatus::NotExecuted {
-            return Err("原操作未执行，任务已结束；前置条件变化后请新建任务".into());
         }
         let who = who.as_str();
         let live_job = self.task_job(id)?;
@@ -237,7 +205,6 @@ impl Inner {
             let update = crate::ledger::task::RequirementUpdate {
                 source: who.to_string(),
                 text: text.trim().to_string(),
-                acceptance: String::new(),
             };
             if merge_into_card {
                 // 卡正文里要看得见这条要求：走 merge，`新增要求（来源 …）` 落在 goal 末尾，
@@ -330,65 +297,6 @@ impl Inner {
         );
         Ok(format!(
             "任务 {id} 已收到追问：在这个任务自己的上下文里续跑，结果回写同卡"
-        ))
-    }
-
-    fn start_receipt_recheck(
-        &mut self,
-        who: &str,
-        record: &crate::ledger::task::TaskRecord,
-    ) -> Result<String, String> {
-        self.queue_receipt_recheck(who, record, false)
-    }
-
-    pub(super) fn queue_receipt_recheck(
-        &mut self,
-        who: &str,
-        record: &crate::ledger::task::TaskRecord,
-        automatic: bool,
-    ) -> Result<String, String> {
-        let id = &record.id;
-        let receipt = record
-            .receipt_ref()
-            .ok_or("本卡没有待独立复核的交付回执")?;
-        self.ensure_independent_verify_allowed(who, record)?;
-        if self.is_task_assignee(RUMI, &record.runner)
-            || rumi_core::protocol::device_agent_parts(&record.runner)
-                .is_some_and(|(_, _, agent)| rumi_core::protocol::is_rumi(&agent))
-        {
-            return Err("Rumi 是原执行器，不能自验；请提出人核对交付后确认结案（卡片 /close 或 verify 空结论），或改派独立执行器复核".into());
-        }
-        let submission_id = format!(
-            "receipt-recheck:{id}:{}:{}",
-            receipt.dispatch_id, receipt.receipt_id
-        );
-        if self
-            .jobs
-            .values()
-            .any(|job| job.submission_id == submission_id)
-        {
-            return Ok(format!("任务 {id} 的当前回执已有独立复核在处理"));
-        }
-        self.check_receipt_review(record)?;
-        let mut flags = AskFlags::task(None);
-        flags.chat = true;
-        flags.submission_id = submission_id;
-        flags.defer_schedule = automatic;
-        let prompt = format!(
-            "{}只读复核任务 {id} 的回执 {}",
-            if automatic { "自动" } else { "手动" },
-            receipt.receipt_id,
-        );
-        flags.receipt_review = Some(ReceiptReview {
-            task_id: id.clone(),
-            receipt,
-            checks: record.acceptance.clone(),
-            evidence: Vec::new(),
-            checked: Vec::new(),
-        });
-        self.assign_checked(RUMI, Scope::Dm, who, Some(RUMI.into()), prompt, flags)?;
-        Ok(format!(
-            "任务 {id} 已请求独立复核；原执行不重跑，复核结果会写回任务卡"
         ))
     }
 
@@ -762,13 +670,7 @@ impl Inner {
                 record.id != owner
                     && !record.deleted
                     && record.runner == runner
-                    && matches!(
-                        record.status,
-                        TaskStatus::Queued
-                            | TaskStatus::Running
-                            | TaskStatus::Paused
-                            | TaskStatus::Planned
-                    )
+                    && matches!(record.status, TaskStatus::Todo | TaskStatus::Doing)
                     && (task::similar_request(&record.original_request, &plan_goal)
                         || task::similar_request(&record.goal, &plan_goal))
                     && task::step_overlap(&titles, &record.steps) >= task::STEP_OVERLAP_THRESHOLD
@@ -781,7 +683,6 @@ impl Inner {
         let update = RequirementUpdate {
             source: format!("plan {job_id}"),
             text: plan_goal,
-            acceptance: String::new(),
         };
         if let Err(error) = task::seed_requirement(&self.data, &candidate.id, update) {
             // 塞不进（状态不对、goal 到顶、重复）都只留痕，不影响本次 plan 已写入。
@@ -980,17 +881,6 @@ impl Inner {
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
             }
-            ClientMsg::TaskAnswerWithdraw { answer } => {
-                let reply = self.withdraw_task_answer(&who, &answer);
-                self.send_to(
-                    name,
-                    &ServerMsg::TaskAnswerWithdrawReceipt {
-                        answer,
-                        accepted: reply.is_ok(),
-                        error: reply.err(),
-                    },
-                );
-            }
             ClientMsg::Mull {
                 id,
                 prompt_template,
@@ -1128,15 +1018,7 @@ impl Inner {
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job_host(job) == name && job.life == Life::Inflight && !job.chat
                 }) {
-                    let validation =
-                        crate::ledger::task::validate_plan_items(&items).and_then(|()| {
-                            crate::ledger::task::validate_plan_results(
-                                &self.data,
-                                &job_id,
-                                (!meta_only).then_some(items.as_slice()),
-                                meta.as_ref(),
-                            )
-                        });
+                    let validation = crate::ledger::task::validate_plan_items(&items);
                     match validation {
                         Ok(()) if meta_only => {
                             if let Some(job) = self.jobs.get(&job_id) {
@@ -1701,7 +1583,7 @@ impl Inner {
         flags.rumi = rumi_core::protocol::is_rumi(&source.runner);
         flags.submission_id = origin.submission_id.clone();
         if let Some(record) = crate::ledger::task::load(&self.data, &origin.id) {
-            if record.checkpoint != Default::default() {
+            if record.cursor > 0 || !record.result.trim().is_empty() {
                 text = crate::ledger::control::resume_prompt(
                     &origin.id,
                     &record.goal,
@@ -1837,11 +1719,10 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
-                acceptance,
                 dispatch,
             } => {
                 let reply = self.create_task_from_silent(
-                    text, runner, to, priority, resources, depends_on, acceptance, dispatch, name,
+                    text, runner, to, priority, resources, depends_on, dispatch, name,
                 );
                 if let Err(message) = reply {
                     self.send_to(name, &ServerMsg::Err { message });
@@ -1852,7 +1733,7 @@ impl Inner {
                 self.send_to(
                     name,
                     &ServerMsg::Err {
-                        message: "任务工具建卡必须提交 acceptance；请更新执行端后重试".into(),
+                        message: "旧版建卡协议已停用；请更新执行端后重试".into(),
                     },
                 );
                 name.to_string()
@@ -2009,7 +1890,7 @@ impl Inner {
             self.note_fallback_reason(&job_id, reason);
         }
         if let (Some(job_id), Some(issue)) = (assigned, preflight_issue) {
-            self.block_queued_job_with_confirmation(&job_id, &issue);
+            self.block_queued_job(&job_id, &issue);
         }
         session.to_string()
     }
@@ -2362,21 +2243,12 @@ fn build_mismatch_warning(client: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 没运行体的卡：暂停的 resume，待开始／排队中的 start，其余（等回答、已结束）不重启。
+    /// 没运行体的卡：todo（含手动暂停）resume，doing/done 不重启。
     #[test]
     fn restart_action_maps_card_status() {
         use rumi_core::protocol::TaskAction;
-        assert_eq!(Inner::restart_action("paused"), Some(TaskAction::Resume));
-        assert_eq!(Inner::restart_action("planned"), Some(TaskAction::Start));
-        assert_eq!(Inner::restart_action("queued"), Some(TaskAction::Start));
-        for status in [
-            "blocked",
-            "done",
-            "accepted",
-            "cancelled",
-            "error",
-            "failed",
-        ] {
+        assert_eq!(Inner::restart_action("todo"), Some(TaskAction::Resume));
+        for status in ["doing", "done", "accepted", "blocked"] {
             assert_eq!(
                 Inner::restart_action(status),
                 None,

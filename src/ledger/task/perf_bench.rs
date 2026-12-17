@@ -21,7 +21,7 @@ fn enabled() -> bool {
 }
 
 /// 4000 张卡 + 每卡一条 job 行 + 目标卡一条 follow-up error 行（与投影基线同口径）。
-/// 每 10 张卡一张 Queued 且依赖前卡，覆盖依赖投影路径。
+/// 每 10 张卡一张待派（todo）且依赖前卡，覆盖依赖投影路径；其余是用户暂停回 todo 的卡。
 pub(crate) fn fixture(tag: &str, rows: usize) -> PathBuf {
     let data = std::env::temp_dir().join(format!("rumi-perf-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
@@ -33,18 +33,15 @@ pub(crate) fn fixture(tag: &str, rows: usize) -> PathBuf {
 pub(crate) fn seed(data: &Path, rows: usize) {
     for i in 0..rows {
         let id = format!("card-{i:05}");
-        let queued = i % 10 == 9;
+        let waits_dep = i % 10 == 9;
         let record = TaskRecord {
             id: id.clone(),
             goal: format!("Goal for {id}: 量化最短路径耗时样本卡 {i}"),
-            status: if queued {
-                TaskStatus::Queued
-            } else {
-                TaskStatus::Paused
-            },
+            status: TaskStatus::Todo,
+            pause_req: !waits_dep,
             scope: "room".into(),
             runner: "runner".into(),
-            depends_on: if queued {
+            depends_on: if waits_dep {
                 vec![format!("card-{:05}", i - 1)]
             } else {
                 Vec::new()
@@ -100,10 +97,7 @@ fn matching_paths_at_scale() {
     }
     let data = fixture("matching", ROWS);
     let recovery_predicate = |record: &TaskRecord| {
-        !record.deleted
-            && !record.closed_off()
-            && record.status == TaskStatus::Paused
-            && ledger::control::pending_confirmation(record).is_some()
+        !record.deleted && record.pause_req && record.status == TaskStatus::Todo
     };
     // 冷读：matching 未启用缓存时回落 all_disk（逐文件读盘 + 解析 + 排序）。
     let (cold_matching, cold_rows) = timed(3, || matching(&data, |r| !r.deleted));
@@ -131,7 +125,7 @@ fn matching_paths_at_scale() {
 }
 
 /// 路径 3：单卡 show／任务追问入口链（rows=4000、rounds=20，与投影基线同口径）。
-/// 不含网络与真实 LLM；追问量到 paused 卡的需求合并落卡（continue_task 的落账段）。
+/// 不含网络与真实 LLM；追问量到待处理卡的需求合并落卡（continue_task 的落账段）。
 #[test]
 fn single_card_chains_at_scale() {
     if !enabled() {
@@ -172,7 +166,6 @@ fn single_card_chains_at_scale() {
             RequirementUpdate {
                 source: "owner".into(),
                 text: format!("补充线索 第{round}轮"),
-                acceptance: String::new(),
             },
         )
         .unwrap()
@@ -186,8 +179,8 @@ fn single_card_chains_at_scale() {
 }
 
 /// 路径 2：log/jobs 与 log/chat 回放的线性成本（真实日志量级，只读复制到临时目录）。
-/// 同时量 save() 的 log/jobs 全量回放（check_invariants → last_job_phase）：
-/// recent = 最新 job 行在文件尾部；absent = 卡无 job 行（最坏全文件扫描）。
+/// 同时量 save() 写路径成本：recent = 卡有 job 行；absent = 卡无 job 行。
+/// 三态下 save 不再整读 log/jobs 做矛盾校验，两组只作对照基线。
 #[test]
 fn archive_replay_at_real_scale() {
     if !enabled() {
@@ -249,7 +242,7 @@ fn archive_replay_at_real_scale() {
     let recent = TaskRecord {
         id: last_id.clone(),
         goal: "perf recent card".into(),
-        status: TaskStatus::Paused,
+        status: TaskStatus::Todo,
         scope: "room".into(),
         ..Default::default()
     };
@@ -258,7 +251,7 @@ fn archive_replay_at_real_scale() {
     let absent = TaskRecord {
         id: "perf-card-no-jobs".into(),
         goal: "perf absent card".into(),
-        status: TaskStatus::Paused,
+        status: TaskStatus::Todo,
         scope: "room".into(),
         ..Default::default()
     };

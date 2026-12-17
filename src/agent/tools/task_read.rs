@@ -6,10 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::Tool;
-use crate::ledger::{
-    control::pending_confirmation,
-    task::{self, TaskRecord, TaskStatus},
-};
+use crate::ledger::task::{self, TaskRecord, TaskStatus};
 use crate::prompts::task::task_read as prompt;
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
@@ -65,13 +62,8 @@ impl Access {
 enum Action {
     Board {
         query: Option<String>,
-        statuses: Option<Vec<TaskStatus>>,
-        needs_confirmation: Option<bool>,
-        // 读侧筛选键。历史上叫 acceptance，与 create 的验收项数组同名，
-        // 广告 schema 会把 create 的数组覆盖成 string enum，导致网关丢弃
-        // 建卡验收项。改名 acceptance_state 让两者共存；旧键保留别名。
-        #[serde(alias = "acceptance")]
-        acceptance_state: Option<String>,
+        /// 状态名按核心账本口径收：三态规范名与旧状态名都映射到三态再筛。
+        statuses: Option<Vec<String>>,
         delivery: Option<String>,
         completion: Option<bool>,
         #[serde(default = "first_page")]
@@ -116,17 +108,13 @@ fn parameters() -> Value {
             enum_values.push(json!(action));
         }
     }
-    let mut status_enum: Vec<Value> = TaskStatus::all()
+    let status_enum: Vec<Value> = TaskStatus::all()
         .iter()
         .map(|status| json!(status.as_str()))
         .collect();
-    // blocked 已并入 paused，保留为兼容筛选别名。
-    status_enum.push(json!("blocked"));
     let read = json!({
                 "query": {"type":"string", "description":prompt::QUERY},
                 "statuses": {"type":"array", "items":{"enum":status_enum}, "description":prompt::STATUSES},
-                "needs_confirmation": {"type":"boolean", "description":prompt::NEEDS_CONFIRMATION},
-                "acceptance_state": {"type":"string", "enum":["passed","failed","unverified","none"], "description":prompt::ACCEPTANCE},
                 "delivery": {"type":"string", "enum":["delivered","awaiting","none"], "description":prompt::DELIVERY},
                 "completion": {"type":"boolean", "description":prompt::COMPLETION},
                 "channel": {"type":"string", "description":prompt::CHANNEL},
@@ -179,8 +167,6 @@ async fn execute(
         Action::Board {
             query,
             statuses,
-            needs_confirmation,
-            acceptance_state,
             delivery,
             completion,
             page,
@@ -190,8 +176,6 @@ async fn execute(
             access,
             query.as_deref(),
             statuses.as_deref(),
-            needs_confirmation,
-            acceptance_state.as_deref(),
             delivery.as_deref(),
             completion,
             page,
@@ -222,9 +206,7 @@ fn read_board(
     data: &Path,
     access: &Access,
     query: Option<&str>,
-    statuses: Option<&[TaskStatus]>,
-    needs_confirmation: Option<bool>,
-    acceptance_state: Option<&str>,
+    statuses: Option<&[String]>,
     delivery: Option<&str>,
     completion: Option<bool>,
     page: u32,
@@ -237,11 +219,17 @@ fn read_board(
     if page == 0 || !(1..=100).contains(&size) || statuses.is_some_and(<[_]>::is_empty) {
         return Err("board 需要 page >= 1、size 在 1 到 100 之间，statuses 不能是空数组".into());
     }
-    if let Some(value) = acceptance_state {
-        if !matches!(value, "passed" | "failed" | "unverified" | "none") {
-            return Err("board 的 acceptance_state 须为 passed/failed/unverified/none".into());
-        }
-    }
+    let statuses = statuses
+        .map(|statuses| {
+            statuses
+                .iter()
+                .map(|status| {
+                    TaskStatus::from_name(&status.trim().to_ascii_lowercase())
+                        .ok_or_else(|| format!("board 的 statuses 含未知状态: {status}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     if let Some(value) = delivery {
         if !matches!(value, "delivered" | "awaiting" | "none") {
             return Err("board 的 delivery 须为 delivered/awaiting/none".into());
@@ -250,14 +238,13 @@ fn read_board(
     let query = query.map(str::to_ascii_lowercase);
     let records = task::list(data);
     let mut counts = BTreeMap::new();
-    let mut confirmation_count = 0;
     let mut total = 0;
     let mut rows = Vec::new();
     let offset = (u64::from(page) - 1) * u64::from(size);
     for record in records.iter().filter(|record| {
         access.can_read(record)
             && !record.archive_moved()
-            && statuses.map_or_else(
+            && statuses.as_ref().map_or_else(
                 || query.is_some() || !record.status.is_closed(),
                 |statuses| statuses.contains(&record.status),
             )
@@ -267,39 +254,30 @@ fn read_board(
                     .any(|value| value.to_ascii_lowercase().contains(query))
             })
     }) {
-        let pending = pending_confirmation(record).is_some();
-        if needs_confirmation.is_some_and(|expected| expected != pending) {
-            continue;
-        }
-        let acceptance_label = task::acceptance_label(record);
-        if acceptance_state.is_some_and(|expected| expected != acceptance_label) {
-            continue;
-        }
         let delivery_label = record.delivery_label();
         if delivery.is_some_and(|expected| expected != delivery_label) {
             continue;
         }
-        let verdict = record.completion_verdict();
-        if completion.is_some_and(|expected| expected != verdict.complete) {
+        // 完成定论即收尾判断结论：done 为完成，其余仍在 todo/doing。
+        let complete = record.status == TaskStatus::Done;
+        if completion.is_some_and(|expected| expected != complete) {
             continue;
         }
-        *counts.entry(record.display_status()).or_insert(0) += 1;
-        confirmation_count += usize::from(pending);
+        *counts.entry(record.status.as_str()).or_insert(0) += 1;
         if total >= offset && rows.len() < size as usize {
             rows.push(json!({
                 "task_id":record.id, "title":crate::clip_head(&record.title, 120),
-                "status":record.status, "display_status":record.display_status(),
+                "status":record.status,
                 "runner":record.runner,
-                "needs_confirmation":pending, "updated_ms":record.updated_ms,
-                "acceptance":acceptance_label, "delivery":delivery_label,
-                "complete":verdict.complete,
+                "updated_ms":record.updated_ms, "delivery":delivery_label,
+                "complete":complete,
             }));
         }
         total += 1;
     }
     Ok(json!({
         "tasks":rows, "total":total, "counts_by_status":counts,
-        "confirmation_count":confirmation_count, "page":page, "size":size,
+        "page":page, "size":size,
     }))
 }
 
@@ -394,35 +372,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn board_reads_waiting_and_blocked_tasks_without_exposing_private_cards() {
-        use rumi_core::protocol::{Scope, TaskConfirmation, TaskQuestion};
+    async fn board_reads_open_tasks_without_exposing_private_cards() {
+        use rumi_core::protocol::Scope;
 
         let fixture = Fixture::new();
-        let mut blocked = TaskRecord {
-            id: "blocked".into(),
-            title: "订单预览".into(),
-            scope: "room".into(),
-            status: TaskStatus::Paused,
-            updated_ms: 20,
-            confirmation: Some(TaskConfirmation {
-                withdrawn: false,
-                step: 1,
-                answer: None,
-                question: TaskQuestion {
-                    prompt: "要换环境吗？".into(),
-                    ..Default::default()
-                },
-            }),
-            ..Default::default()
-        };
-        task::save(&fixture.0, &blocked).unwrap();
         for (id, scope, status) in [
-            ("waiting", "room", TaskStatus::Planned),
-            ("private", "dm", TaskStatus::Paused),
+            ("waiting", "room", TaskStatus::Todo),
+            ("running", "room", TaskStatus::Doing),
+            ("private", "dm", TaskStatus::Todo),
             ("done", "room", TaskStatus::Done),
-            ("cancelled", "room", TaskStatus::Cancelled),
-            ("failed", "room", TaskStatus::Failed),
-            ("skipped", "room", TaskStatus::NotExecuted),
         ] {
             task::save(
                 &fixture.0,
@@ -445,46 +403,31 @@ mod tests {
         let first = execute(&fixture.0, &Policy::AllowAll, &room, &board)
             .await
             .unwrap();
-        assert_eq!(first["total"], 4);
-        assert_eq!(
-            first["counts_by_status"],
-            json!({"blocked":1,"planned":1,"failed":1,"not_executed":1})
-        );
-        assert_eq!(first["confirmation_count"], 1);
-        assert_eq!(first["tasks"][0]["task_id"], "blocked");
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["counts_by_status"], json!({"todo":1,"doing":1}));
         let second = json!({"action":"board","page":2,"size":1});
         let second = execute(&fixture.0, &Policy::AllowAll, &room, &second)
             .await
             .unwrap();
-        assert_eq!(second["tasks"][0]["task_id"], "failed");
+        assert_eq!(second["total"], 2);
+        assert_ne!(first["tasks"][0]["task_id"], second["tasks"][0]["task_id"]);
 
-        let filtered = json!({"action":"board","query":"订单","statuses":["blocked"],"needs_confirmation":true});
+        // 旧状态名按核心账本映射到三态再筛：paused → todo。
+        let filtered = json!({"action":"board","query":"订单","statuses":["paused"]});
         let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)
             .await
             .unwrap();
         assert_eq!(result["total"], 1);
+        assert_eq!(result["tasks"][0]["task_id"], "waiting");
         let show = json!({"action":"show","task_id":result["tasks"][0]["task_id"]});
         let result = execute(&fixture.0, &Policy::AllowAll, &room, &show)
             .await
             .unwrap();
-        assert_eq!(
-            result["task"]["pending_confirmation"]["prompt"],
-            "要换环境吗？"
-        );
-        for withdrawn in [false, true] {
-            let confirmation = blocked.confirmation.as_mut().unwrap();
-            confirmation.withdrawn = withdrawn;
-            confirmation.answer = (!withdrawn).then(rumi_core::protocol::TaskAnswer::default);
-            task::save(&fixture.0, &blocked).unwrap();
-            let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)
-                .await
-                .unwrap();
-            assert_eq!(result["total"], 0);
-            let result = execute(&fixture.0, &Policy::AllowAll, &room, &show)
-                .await
-                .unwrap();
-            assert_eq!(result["task"]["pending_confirmation"], Value::Null);
-        }
+        assert_eq!(result["task"]["status"], "todo");
+        let bad = json!({"action":"board","statuses":["bogus"]});
+        assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad)
+            .await
+            .is_err());
 
         let dm = Access::for_session(Scope::Dm, "bob").unwrap();
         let result = execute(&fixture.0, &Policy::AllowAll, &dm, &board)
@@ -497,31 +440,18 @@ mod tests {
             shell: Vec::new(),
         };
         assert!(execute(&fixture.0, &denied, &dm, &board).await.is_err());
-        assert_eq!(task::list(&fixture.0).len(), 7);
+        assert_eq!(task::list(&fixture.0).len(), 4);
     }
 
     #[tokio::test]
-    async fn board_filters_by_acceptance_delivery_and_completion() {
-        use rumi_core::protocol::{AcceptanceResult, Scope};
+    async fn board_filters_by_delivery_and_completion() {
+        use rumi_core::protocol::Scope;
 
         let fixture = Fixture::new();
-        let pass = AcceptanceResult {
-            text: "check".into(),
-            result: "pass".into(),
-            evidence: "回读一致".into(),
-            step: 0,
-        };
-        let fail = AcceptanceResult {
-            text: "check".into(),
-            result: "fail".into(),
-            evidence: "回读不一致".into(),
-            step: 0,
-        };
-        for (id, status, acceptance, results, dispatch) in [
-            ("pass-done", TaskStatus::Done, vec!["check".into()], vec![pass.clone()], ""),
-            ("fail-card", TaskStatus::Failed, vec!["check".into()], vec![fail.clone()], ""),
-            ("await-card", TaskStatus::Queued, vec!["check".into()], vec![], "d1"),
-            ("noacc", TaskStatus::Planned, vec![], vec![], "d2"),
+        for (id, status, dispatch, delivery_job, delivery_result) in [
+            ("done-card", TaskStatus::Done, "d0", "job-0", "回执"),
+            ("doing-card", TaskStatus::Doing, "d1", "", ""),
+            ("todo-card", TaskStatus::Todo, "", "", ""),
         ] {
             task::save(
                 &fixture.0,
@@ -530,9 +460,9 @@ mod tests {
                     title: "筛选".into(),
                     scope: "room".into(),
                     status,
-                    acceptance,
-                    acceptance_result: results,
                     dispatch_id: dispatch.into(),
+                    delivery_job: delivery_job.into(),
+                    delivery_result: delivery_result.into(),
                     ..Default::default()
                 },
             )
@@ -553,7 +483,7 @@ mod tests {
             async move {
                 let mut req = json!({
                     "action":"board","size":100,
-                    "statuses":["planned","queued","running","paused","done","failed","not_executed","cancelled"]
+                    "statuses":["todo","doing","done"]
                 });
                 req.as_object_mut().unwrap().extend(
                     filter.as_object().unwrap().clone(),
@@ -561,33 +491,27 @@ mod tests {
                 execute(&fixture.0, &Policy::AllowAll, room, &req).await.unwrap()
             }
         };
-        assert_eq!(ids(&run(json!({"acceptance_state":"passed"})).await), ["pass-done"]);
-        assert_eq!(ids(&run(json!({"acceptance_state":"failed"})).await), ["fail-card"]);
-        assert_eq!(ids(&run(json!({"acceptance_state":"none"})).await), ["noacc"]);
-        assert_eq!(ids(&run(json!({"acceptance_state":"unverified"})).await), ["await-card"]);
-        // 旧键 acceptance 仍兼容（serde alias）。
-        assert_eq!(ids(&run(json!({"acceptance":"passed"})).await), ["pass-done"]);
-        assert_eq!(ids(&run(json!({"delivery":"awaiting"})).await).len(), 2);
-        assert_eq!(ids(&run(json!({"delivery":"none"})).await).len(), 2);
-        assert_eq!(ids(&run(json!({"completion":true})).await), ["pass-done"]);
-        assert_eq!(ids(&run(json!({"completion":false})).await).len(), 3);
-        let bad = json!({"action":"board","acceptance_state":"bogus"});
-        assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad).await.is_err());
+        assert_eq!(ids(&run(json!({"delivery":"delivered"})).await), ["done-card"]);
+        assert_eq!(ids(&run(json!({"delivery":"awaiting"})).await), ["doing-card"]);
+        assert_eq!(ids(&run(json!({"delivery":"none"})).await), ["todo-card"]);
+        assert_eq!(ids(&run(json!({"completion":true})).await), ["done-card"]);
+        assert_eq!(ids(&run(json!({"completion":false})).await).len(), 2);
         let bad = json!({"action":"board","delivery":"bogus"});
         assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad).await.is_err());
     }
 
-    /// 回归：读侧筛选不得覆盖 create 的 acceptance 数组 schema。
-    /// 一旦 acceptance 被广告成 string enum，网关按 schema 丢弃建卡验收项，
-    /// 形成「带 acceptance 必挂、不带又报缺」的死锁。
+    /// 读侧 schema 只广告三态；待决/验收筛选键已随链路删除。
     #[test]
-    fn advertised_schema_keeps_create_acceptance_array_and_separate_read_filter() {
+    fn advertised_schema_uses_three_state_statuses_only() {
         let params = parameters();
         let props = &params["properties"];
-        assert_eq!(props["acceptance"]["type"], "array");
-        assert_eq!(props["acceptance"]["items"]["type"], "string");
-        assert_eq!(props["acceptance_state"]["type"], "string");
-        assert!(props["acceptance_state"]["enum"].as_array().unwrap().contains(&json!("passed")));
+        assert_eq!(
+            props["statuses"]["items"]["enum"],
+            json!(["todo", "doing", "done"])
+        );
+        assert!(props.get("acceptance_state").is_none());
+        assert!(props.get("needs_confirmation").is_none());
+        assert!(props.get("acceptance").is_none());
     }
 
     #[tokio::test]

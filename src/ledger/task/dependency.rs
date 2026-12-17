@@ -1,16 +1,16 @@
 use super::{inspect, TaskStatus};
 use std::path::Path;
 
+/// 依赖等待：三态下前置卡未 done（todo/doing）一律等待，不再有「前置失败阻塞」细分。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DependencyWait {
     Pending(String),
-    Blocked(String),
 }
 
 impl DependencyWait {
     pub(crate) fn reason(self) -> String {
         match self {
-            Self::Pending(reason) | Self::Blocked(reason) => reason,
+            Self::Pending(reason) => reason,
         }
     }
 }
@@ -48,15 +48,6 @@ pub(crate) fn dependency_wait_with(
         };
         if deleted || status == TaskStatus::Done {
             continue;
-        }
-        if matches!(
-            status,
-            TaskStatus::NotExecuted | TaskStatus::Failed | TaskStatus::Cancelled
-        ) {
-            return Some(DependencyWait::Blocked(format!(
-                "依赖 {id} 未成功结束（{}）；请处理前卡，或明确更新本卡依赖",
-                status.as_str()
-            )));
         }
         pending.get_or_insert_with(|| {
             DependencyWait::Pending(format!("等待依赖 {id}（{}）", status.as_str()))

@@ -15,27 +15,3 @@ pub(super) fn guard_reason(text: &str) -> Option<String> {
         .unwrap_or("已忽略守卫结果（kind=guard）");
     Some(reason.to_string())
 }
-
-pub(super) fn not_executed_report(text: &str) -> Option<Result<String, &'static str>> {
-    let value: Value = crate::parse_model_report(text).ok()?;
-    if value["kind"] != "not_executed" {
-        return None;
-    }
-    let field = |key| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-    };
-    Some(match (field("reason"), field("evidence")) {
-        (Some(reason), Some(evidence))
-            if value.as_object().is_some_and(|object| object.len() == 3)
-                && reason.len() <= 2048
-                && evidence.len() <= 8192 =>
-        {
-            Ok(format!("未执行：{reason}\n核对证据：{evidence}"))
-        }
-        _ => Err("未执行回执须包含非空的 reason 和 evidence，且不得附带其他字段"),
-    })
-}

@@ -8,7 +8,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
 use super::paint::scrollbar_always;
-use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
+use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     ui.input_cursor = None;
@@ -17,8 +17,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     if tasks::notes_chat_mode(ui) {
         frame.render_widget(Clear, area);
     }
-    term_links::expire_confirmation(ui);
-    ui.term_links.hits.clear();
     let note_links = ui.note_links;
     ui.dictionary
         .refresh_from_data_dir(crate::data_dir(), note_links);
@@ -55,7 +53,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         ),
     );
     if ui.tasks.page == tasks::Page::Current || tasks::notes_chat_mode(ui) {
-        term_links::draw_drawer(frame, ui);
         super::progress::draw_drawer(frame, ui);
     }
     super::mull::draw(frame, &mut ui.mull, ui.palette);
@@ -142,7 +139,6 @@ fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         width: area.width.saturating_sub(reserve),
         ..area
     };
-    ui.term_links.clear_frame_marks();
     ui.view_h = transcript_area.height;
     ui.transcript_origin = (transcript_area.x, transcript_area.y);
     ui.transcript_size = (transcript_area.width, transcript_area.height);
@@ -364,14 +360,9 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
     // 笔记详情＋对话与 current 页共用通栏输入框；其余任务页底栏仍是一行提示。
     if ui.tasks.page != tasks::Page::Current && !tasks::notes_detail_chat(ui) {
-        let mut lines = Vec::new();
-        if term_links::confirmation_pending(ui) {
-            lines.extend(term_links::banner_line(ui, cols));
-        }
         // 非 current 页的底栏就是一行提示：详情列自己的底栏在正文里画，
         // 两页的底部高度、离窗口的距离都对齐 current 页。
-        lines.push(status::hint(ui, cols));
-        return lines;
+        return vec![status::hint(ui, cols)];
     }
     let mut lines = composer_bar(ui, width);
     lines.push(status::hint(ui, cols));
@@ -402,20 +393,7 @@ fn composer_bar(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         lines.extend(suggest);
     }
-    if let Some(banner) = term_links::banner_line(ui, cols).filter(|_| {
-        ui.tasks.page == tasks::Page::Current || tasks::notes_detail_chat(ui)
-    }) {
-        let mut spans = vec![Span::styled("─ ", Style::default().fg(ui.palette.rule))];
-        spans.extend(banner.spans);
-        let padding = cols.saturating_sub(super::paint::span_width(&spans));
-        spans.push(Span::styled(
-            "─".repeat(padding),
-            Style::default().fg(ui.palette.rule),
-        ));
-        lines.push(Line::from(super::paint::clip_spans(spans, cols)));
-    } else {
-        lines.push(rule.clone());
-    }
+    lines.push(rule.clone());
     lines.extend(composer::lines(ui, cols));
     lines.push(rule);
     lines

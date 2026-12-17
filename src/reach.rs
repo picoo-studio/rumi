@@ -1,6 +1,6 @@
 //! reach：到另一台机器的唯一入口——名册、探活、远端命令。
 //!
-//! 派单不在此列：卡只由 `rumi_task create` 建（acceptance／dispatch 必填），reach 只负责把目标找出来。
+//! 派单不在此列：卡只由 `rumi_task create` 建（目标＋执行器即可，dispatch 可选），reach 只负责把目标找出来。
 //!
 //! 传输细节（Hub 的设备 RPC、tailscale ssh）收在本文件之下，调用方只见 reach。
 

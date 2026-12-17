@@ -5,23 +5,6 @@ use crate::hub::{
 };
 use rumi_core::protocol::{now_ms, valid_source, ClientMsg, ServerMsg};
 
-fn verify_receipt(id: &str, record: &crate::ledger::task::TaskRecord) -> ServerMsg {
-    let mut text = format!("任务 {id} 验收结论已写入");
-    if let Some(gaps) = record.verification_return() {
-        text.push_str(&format!("\n{gaps}"));
-    }
-    ServerMsg::Sys {
-        text,
-        ts: now_ms(),
-        tag: format!(
-            "{}{}",
-            rumi_core::protocol::TASK_VERIFY_RECEIPT,
-            record.status.as_str()
-        ),
-        task_id: record.id.clone(),
-    }
-}
-
 fn sys_reply(text: String) -> ServerMsg {
     ServerMsg::Sys {
         text,
@@ -38,26 +21,6 @@ fn request_actor<'a>(connected: Option<&'a str>, from: Option<&'a str>) -> Resul
 }
 
 impl Inner {
-    fn submit_task_answer(
-        &mut self,
-        name: &str,
-        who: &str,
-        answer: rumi_core::protocol::TaskAnswer,
-    ) {
-        let reply = self.answer_task(who, &answer);
-        self.send_to(
-            name,
-            &ServerMsg::TaskAnswerReceipt {
-                task_id: answer.task_id,
-                question_id: answer.question_id,
-                submission_id: answer.submission_id,
-                accepted: reply.is_ok(),
-                rejection: reply.as_ref().err().map(|error| error.kind),
-                error: reply.err().map(|error| error.message),
-            },
-        );
-    }
-
     pub(in crate::hub) fn task_tool_local(
         &mut self,
         request: crate::agent::tools::task::TaskToolRequest,
@@ -71,7 +34,6 @@ impl Inner {
                 resources,
                 depends_on,
                 from,
-                acceptance,
                 dispatch,
             } => {
                 let from = from.trim();
@@ -96,7 +58,7 @@ impl Inner {
                     depends_on,
                     None,
                     false,
-                    Some((acceptance, dispatch)),
+                    Some(dispatch),
                 )? {
                     StartIndependentOutcome::Created {
                         task_id,
@@ -128,38 +90,18 @@ impl Inner {
                     "note": "已改派，任务回到排队并在原任务线程里接着跑"
                 }))
             }
-            crate::agent::tools::task::TaskToolRequest::Answer { answer, from } => {
-                let reply = self.answer_task(&from, &answer);
-                if let Err(error) = reply {
-                    return Err(error.message);
-                }
-                Ok(serde_json::json!({
-                    "task_id": answer.task_id,
-                    "question_id": answer.question_id,
-                    "submission_id": answer.submission_id,
-                    "phase": "answered",
-                    "accepted": true
-                }))
-            }
             crate::agent::tools::task::TaskToolRequest::Update {
                 task_id,
                 priority,
                 resources,
                 depends_on,
-                acceptance,
                 from,
             } => {
-                let acceptance_given = acceptance.is_some();
-                self.update_task(&from, &task_id, priority, resources, depends_on, acceptance)?;
-                let note = if acceptance_given {
-                    "任务已更新，验收项立即生效"
-                } else {
-                    "任务调度信息已更新"
-                };
+                self.update_task(&from, &task_id, priority, resources, depends_on)?;
                 Ok(serde_json::json!({
                     "task_id": task_id,
                     "phase": "update",
-                    "note": note
+                    "note": "任务调度信息已更新"
                 }))
             }
             crate::agent::tools::task::TaskToolRequest::Control {
@@ -174,21 +116,6 @@ impl Inner {
                     "phase": crate::ledger::control::verb(action),
                     "action": format!("{action:?}").to_ascii_lowercase(),
                     "status": status
-                }))
-            }
-            crate::agent::tools::task::TaskToolRequest::Verify {
-                task_id,
-                acceptance_result,
-                receipt,
-                from,
-            } => {
-                let record = self.verify_task(&from, &task_id, acceptance_result, receipt)?;
-                Ok(serde_json::json!({
-                    "task_id": record.id,
-                    "phase": "verify",
-                    "status": record.status.as_str(),
-                    "verification_return": record.verification_return(),
-                    "note": "任务验收结论已写入"
                 }))
             }
         }
@@ -234,7 +161,6 @@ impl Inner {
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,
-        acceptance: Vec<String>,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
         name: &str,
     ) -> Result<(), String> {
@@ -264,7 +190,7 @@ impl Inner {
             depends_on,
             None,
             false,
-            Some((acceptance, dispatch)),
+            Some(dispatch),
         )? {
             StartIndependentOutcome::Created { .. } => Ok(()),
             StartIndependentOutcome::Reused { task_id, phase } => {
@@ -288,11 +214,6 @@ impl Inner {
                 let result = crate::hub::room_result::read(&self.data, &id, offset);
                 Ok(Some(ServerMsg::RoomResult { id, result }))
             }
-            ClientMsg::TaskAnswer { answer, from } => {
-                let who = request_actor(connected, from.as_deref()).unwrap_or_default();
-                self.submit_task_answer(name, who, answer);
-                return true;
-            }
             ClientMsg::Note { id, action, args } => {
                 let (result, error) = match self
                     .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args })
@@ -307,32 +228,12 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
-                acceptance,
-                from,
-            } => {
-                let acceptance_given = acceptance.is_some();
-                request_actor(connected, from.as_deref())
-                    .and_then(|who| {
-                        self.update_task(who, &id, priority, resources, depends_on, acceptance)
-                    })
-                    .map(|()| {
-                        silent.then(|| {
-                            sys_reply(if acceptance_given {
-                                format!("任务 {id} 已更新，验收项立即生效")
-                            } else {
-                                format!("任务 {id} 调度信息已更新")
-                            })
-                        })
-                    })
-            }
-            ClientMsg::TaskVerify {
-                id,
-                acceptance_result,
-                receipt,
                 from,
             } => request_actor(connected, from.as_deref())
-                .and_then(|who| self.verify_task(who, &id, acceptance_result, receipt))
-                .map(|record| Some(verify_receipt(&id, &record))),
+                .and_then(|who| self.update_task(who, &id, priority, resources, depends_on))
+                .map(|()| {
+                    silent.then(|| sys_reply(format!("任务 {id} 调度信息已更新")))
+                }),
             ClientMsg::JobCancel { id, from } => request_actor(connected, from.as_deref())
                 .and_then(|who| self.cancel_job(who, &id))
                 .map(|()| Some(sys_reply(format!("job {id} 已停止")))),

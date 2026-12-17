@@ -360,7 +360,7 @@ fn save_draft(data: &Path, turn: &Turn, item: &LoopIntent) -> Result<bool, Strin
         original_request: item.goal.clone(),
         runner: rumi_core::protocol::RUMI.into(),
         scope: "room".into(),
-        status: task::TaskStatus::Planned,
+        status: task::TaskStatus::Todo,
         source: task::TaskSource {
             from: turn.owner.clone(),
             kind: task::SourceKind::Agent,

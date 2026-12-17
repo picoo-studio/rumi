@@ -18,7 +18,6 @@ pub(super) struct State {
     pub(super) submission: Option<super::activity::Submission>,
     jobs: std::collections::HashSet<String>,
     pub(super) hits: Vec<(Rect, String)>,
-    pending_hit: Option<Rect>,
     selected: Option<String>,
     scroll: usize,
     max_scroll: usize,
@@ -27,7 +26,6 @@ pub(super) struct State {
 impl State {
     pub(super) fn clear_frame_marks(&mut self) {
         self.hits.clear();
-        self.pending_hit = None;
     }
 }
 
@@ -142,11 +140,7 @@ fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
 fn label(ui: &UiState, task: &Task) -> String {
     match task.status.as_str() {
         "done" | "accepted" => "完成".into(),
-        "blocked" => "阻塞".into(),
-        "paused" => "暂停".into(),
-        "not_executed" => "未执行".into(),
-        "queued" | "planned" => "排队中".into(),
-        "error" | "failed" => "异常".into(),
+        "todo" => "待开始".into(),
         _ => {
             let bubble = current(ui, task);
             let status = bubble
@@ -193,13 +187,12 @@ pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (line, hits, pending_hit) = status(ui, area);
+    let (line, hits) = status(ui, area);
     ui.progress.hits = hits;
-    ui.progress.pending_hit = pending_hit;
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Option<Rect>) {
+fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>) {
     let line = super::activity::pool_line(ui, area.width);
     let mut hits = Vec::new();
     if PROGRESS_PANEL_ENABLED {
@@ -211,37 +204,17 @@ fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Opti
             ));
         }
     }
-    (line, hits, None)
+    (line, hits)
 }
 
 pub(super) fn draw_hint(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if !PROGRESS_PANEL_ENABLED {
-        ui.progress.pending_hit = None;
         return;
     }
     if area.height == 0 || area.width == 0 {
         return;
     }
     let line = super::status::hint(ui, area.width as usize);
-    if ui.tasks.page == tasks::Page::Current {
-        let mut x = area.x;
-        for (index, span) in line.spans.iter().enumerate() {
-            let width = span.width() as u16;
-            let hit_width = line.spans[index..]
-                .iter()
-                .take(3)
-                .map(|span| span.width() as u16)
-                .sum();
-            match span.content.as_ref() {
-                "g" => ui.progress.pending_hit = Some(Rect::new(x, area.y, hit_width, 1)),
-                text if text.starts_with("待决 ") && ui.progress.pending_hit.is_none() => {
-                    ui.progress.pending_hit = Some(Rect::new(x, area.y, width, 1));
-                }
-                _ => {}
-            }
-            x += width;
-        }
-    }
     frame.render_widget(Paragraph::new(line), area);
 }
 
@@ -254,14 +227,6 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
         return false;
     }
     if open(ui) {
-        return true;
-    }
-    if ui
-        .progress
-        .pending_hit
-        .is_some_and(|rect| rect.contains((x, y).into()))
-    {
-        super::term_links::open_pending(ui);
         return true;
     }
     let Some((_, id)) = ui.progress.hits.iter().find(|(rect, id)| {

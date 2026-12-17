@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::agent::archive::Rec;
-use crate::agent::llm::{Ev, ReviewReceipt, ReviewTool};
+use crate::agent::llm::Ev;
 use crate::presentation::split_reasoning;
 use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
@@ -62,7 +62,6 @@ impl HandoffBatch {
 pub(super) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
-    receipt_review: bool,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
     session_progress: bool,
     pending: Mutex<HashMap<u64, Pending>>,
@@ -75,14 +74,12 @@ impl ObservabilityHook {
     pub(super) fn new(
         tx: mpsc::Sender<Ev>,
         rec: Option<Arc<Rec>>,
-        receipt_review: bool,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
         session_progress: bool,
     ) -> Self {
         Self {
             tx,
             rec,
-            receipt_review,
             handoff,
             session_progress,
             pending: Mutex::new(HashMap::new()),
@@ -328,21 +325,6 @@ impl AgentHook for ObservabilityHook {
                     result: result.clone(),
                 })
                 .await;
-                let mut rewritten = None;
-                if self.receipt_review && !failed && output.is_some() {
-                    if let Some(receipt) =
-                        parsed.ok().and_then(|args| review_receipt(name, args, raw))
-                    {
-                        rewritten = Some(ToolOutput::text(
-                            serde_json::to_string(&ReviewOutput {
-                                output: raw(),
-                                receipt_id: &receipt.id,
-                            })
-                            .expect("review output contains only strings"),
-                        ));
-                        self.emit(Ev::ReviewReceipt(receipt)).await;
-                    }
-                }
                 self.emit(Ev::Status(tool_completion_status(&action, &result)))
                     .await;
                 let active_tool = self.inflight_tools.lock().unwrap().values().min().cloned();
@@ -354,10 +336,7 @@ impl AgentHook for ObservabilityHook {
                     self.emit(Ev::Status("正在整理结果中".into())).await;
                 }
 
-                match rewritten {
-                    Some(output) => OutcomeAction::rewrite_tool_output(&event, output),
-                    None => OutcomeAction::Proceed,
-                }
+                OutcomeAction::Proceed
             }
             EffectKind::Completion { .. } => {
                 let input_bytes = pending.as_ref().and_then(|pending| match pending.kind {
@@ -434,7 +413,7 @@ impl AgentHook for ObservabilityHook {
         event: ReasoningDelta<'_>,
     ) -> ObservationAction {
         // 只给交互会话吐流式思考：后台任务与独立复核不往房间灌推理碎屑。
-        if !self.session_progress || self.receipt_review {
+        if !self.session_progress {
             return ObservationAction::Continue;
         }
         if reasoning_excerpt(event.aggregated).is_none() {
@@ -482,48 +461,6 @@ fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
     count.0
 }
 
-#[derive(serde::Serialize)]
-struct ReviewOutput<'a> {
-    output: &'a str,
-    receipt_id: &'a str,
-}
-
-fn review_receipt<'a>(
-    name: &str,
-    args: &Value,
-    output: impl FnOnce() -> &'a str,
-) -> Option<ReviewReceipt> {
-    let tool = match name {
-        "read" => ReviewTool::Read,
-        "search" => ReviewTool::Search,
-        _ => return None,
-    };
-    if tool == ReviewTool::Search && args["tree"] == true {
-        return None;
-    }
-    let path = match args.get("path") {
-        Some(Value::Null) | None if tool == ReviewTool::Search => ".",
-        Some(path) => path.as_str()?,
-        None => return None,
-    };
-    let path = super::tools::absolute_from_tool_path(path)
-        .unwrap_or_else(|| crate::agent::llm::cwd().join(path))
-        .canonicalize()
-        .ok()?;
-    Some(ReviewReceipt {
-        id: rumi_core::protocol::nid(),
-        tool,
-        path,
-        search_pattern: args["pattern"].as_str().map(str::to_string),
-        unfiltered_no_matches: tool == ReviewTool::Search
-            && args.get("glob").is_none_or(Value::is_null)
-            && args["hidden"] == true
-            && args["pattern"]
-                .as_str()
-                .is_some_and(|pattern| !pattern.is_empty())
-            && output().trim() == "No matches.",
-    })
-}
 
 fn tool_output_text<'a>(output: Option<&'a ToolOutput>, error: Option<&'a str>) -> Cow<'a, str> {
     match output {
@@ -900,15 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_tree_is_not_search_evidence_for_receipt_review() {
-        assert!(review_receipt("search", &json!({"tree":true}), || panic!(
-            "unused tree output"
-        ))
-        .is_none());
-        assert!(review_receipt("search", &json!({"pattern":"needle"}), || "No matches.").is_some());
-    }
-
-    #[test]
     fn rig_tool_receipts_borrow_plain_text_and_preserve_structured_rendering() {
         let text = ToolOutput::text(format!("{}尾", "界".repeat(4096)));
         assert!(matches!(
@@ -923,13 +851,5 @@ mod tests {
         .unwrap();
         let output = tool_output_text(Some(&blocks), None);
         assert_eq!(output, blocks.render());
-        assert_eq!(
-            serde_json::to_string(&ReviewOutput {
-                output: &output,
-                receipt_id: "fixture",
-            })
-            .unwrap(),
-            json!({"receipt_id":"fixture","output":blocks.render()}).to_string()
-        );
     }
 }

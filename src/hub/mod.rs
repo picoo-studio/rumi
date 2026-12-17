@@ -90,6 +90,8 @@ pub(super) struct Inner {
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
     mulling: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
+    /// 正在跑收尾推理的卡：同一张卡同时只判一次。
+    finalizing: HashSet<String>,
     loop_slots: Arc<tokio::sync::Semaphore>,
     loop_backlog: Arc<tokio::sync::Semaphore>,
     loop_subscribers: HashSet<String>,
@@ -269,6 +271,7 @@ pub async fn start_hub(
         local_job_tx,
         local_job_cancels: HashMap::new(),
         mulling: HashMap::new(),
+        finalizing: HashSet::new(),
         loop_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         loop_backlog: Arc::new(tokio::sync::Semaphore::new(64)),
         loop_subscribers: HashSet::new(),
@@ -282,8 +285,6 @@ pub async fn start_hub(
     {
         let mut state = inner.lock().await;
         crate::ledger::enable_with_history(&state.data, Some(replay));
-        scheduler::retire_offline_confirmations(&state.data, &state.jobs)?;
-        state.settle_answered_confirmations();
         state.reconcile_running_task_liveness(None, now_ms());
         state.run_data_prune(now_ms() as i64);
         // 总量上限不等每日清理：启动即回收，超上限的存量目录立刻回落。
@@ -361,7 +362,6 @@ pub async fn start_hub(
     let data = inner.lock().await.data.clone();
     tokio::task::spawn_blocking(move || {
         jobs::project_paused_task_jobs(&data);
-        jobs::project_closure_confirmations(&data);
     })
     .await
     .map_err(std::io::Error::other)?;

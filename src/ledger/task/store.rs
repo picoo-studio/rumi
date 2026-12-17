@@ -29,12 +29,10 @@ pub(crate) fn cron_input(data: &Path, id: &str) -> Result<TaskRecord, String> {
     let bytes = std::fs::read(dir(data).join(format!("{id}.json")))
         .map_err(|error| format!("读取任务 {id}：{error}"))?;
     let record: TaskRecord =
-        serde_json::from_slice(&bytes).map_err(|error| format!("解析任务 {id}：{error}"))?;
+        parse_saved(&bytes).ok_or_else(|| format!("解析任务 {id}：快照损坏或状态无法识别"))?;
     if record.id != id {
         return Err(format!("任务快照编号与 {id} 不一致"));
     }
-    let mut record = record;
-    migrate_legacy(&mut record);
     Ok(record)
 }
 
@@ -88,8 +86,10 @@ pub(super) fn save_locked(data: &Path, mut rec: TaskRecord) -> std::io::Result<(
     save_snapshot(data, rec)
 }
 
-/// 落盘前不变量：卡号合法、创建时间非零、卡状态与最新 job 的末行 phase 不矛盾。
-fn check_invariants(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
+/// 落盘前不变量：卡号合法、创建时间非零。
+/// 三态下 todo/doing/done 都可由已交付的 job 合法到达（失败回 todo、崩溃停 doing、
+/// 收尾判 done），不再存在「已交付却声称未执行/计划」的矛盾组合。
+fn check_invariants(_data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
     if !safe(&rec.id) {
         return Err(invalid(format!("任务卡缺少合法卡号：{:?}", rec.id)));
@@ -97,31 +97,7 @@ fn check_invariants(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     if rec.created_ms == 0 {
         return Err(invalid(format!("任务 {} 缺少创建时间", rec.id)));
     }
-    if let Some((job, phase)) = last_job_phase(data, rec) {
-        // 写序是「先落卡、后补 job 行」（archive_card → on_job → persist_meta），
-        // 卡状态合法地领先末行一个事件，终态卡配活跃 phase 是正常过渡，不判矛盾。
-        // 真正不可能的是：最新 job 已交付/已失败（末行终态），卡却声称未执行或仍在计划——
-        // 没有任何事件或人工操作能把已执行的卡改回这两种状态。
-        let delivered = matches!(
-            phase.as_str(),
-            "done" | "accepted" | "error" | "failed" | "cancelled"
-        );
-        if delivered && matches!(rec.status, TaskStatus::NotExecuted | TaskStatus::Planned) {
-            return Err(invalid(format!(
-                "任务 {} 状态 {} 与最新 job {job} 的末行 phase {phase} 矛盾",
-                rec.id,
-                rec.status.as_str()
-            )));
-        }
-    }
     Ok(())
-}
-
-/// 最新 job 在 `log/jobs` 里的末行 phase；没有记录返回 None，不做矛盾判断。
-fn last_job_phase(data: &Path, rec: &TaskRecord) -> Option<(String, String)> {
-    let job = rec.jobs.last().map(String::as_str).unwrap_or(&rec.id);
-    let file = std::fs::File::open(data.join("log/jobs")).ok()?;
-    last_job_phase_scan(file, job, 4 * 1024 * 1024)
 }
 
 /// 从文件尾部按块倒扫，找到第一条 id 匹配的行即停：活跃卡的最新 job 行就在尾部，
@@ -129,6 +105,7 @@ fn last_job_phase(data: &Path, rec: &TaskRecord) -> Option<(String, String)> {
 /// 语义上只会比整文件校验更严（坏字节不再让整段检查失效），不会放过原本矛盾的快照。
 /// 复用同一块缓冲（`read_to_end` 写入未初始化 spare capacity，不做整块 memset），
 /// 全文件无命中时的开销接近一次顺序整读。
+#[cfg(test)]
 pub(crate) fn last_job_phase_scan(
     mut file: impl std::io::Read + std::io::Seek,
     job: &str,
@@ -201,33 +178,6 @@ pub(crate) fn last_job_phase_scan(
     match_line(&carry)
 }
 
-pub(crate) fn note_receipt_review(
-    data: &Path,
-    task: &str,
-    receipt: &rumi_core::protocol::TaskReceiptRef,
-    note: &str,
-) -> std::io::Result<()> {
-    let _lock = snapshot_lock(data, task)?;
-    let Some(mut record) =
-        ledger::cache::fresh_record(data, task).unwrap_or_else(|| load_disk(data, task))
-    else {
-        return Ok(());
-    };
-    if record.status != TaskStatus::Paused
-        || record.deleted
-        || record.closed_off()
-        || record.confirmation.is_some()
-        || !record.awaiting_receipt_review()
-        || record.receipt_ref().as_ref() != Some(receipt)
-    {
-        return Ok(());
-    }
-    let details = format!("{note}\n{}", record.verification_gap_summary());
-    record.result = ledger::task_fold::with_note(&record.result, &details);
-    record.updated_ms = rumi_core::protocol::now_ms();
-    save_locked(data, record)
-}
-
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     migrate_legacy(&mut rec);
     let (prior_filing, prior_dispatch) = ledger::cache::fresh_record(data, &rec.id)
@@ -295,14 +245,13 @@ pub(crate) fn load_current(data: &Path, id: &str) -> Option<TaskRecord> {
 
 pub(in crate::ledger) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
     let bytes = std::fs::read(dir(data).join(format!("{id}.json"))).ok()?;
-    match serde_json::from_slice::<TaskRecord>(&bytes) {
-        Ok(mut rec) => {
+    match parse_saved(&bytes) {
+        Some(mut rec) => {
             ledger::step_summary::normalize_steps(&mut rec.steps);
-            migrate_legacy(&mut rec);
             Some(rec)
         }
-        Err(error) => {
-            crate::log_err(data, &format!("任务记录损坏 {id}: {error}"));
+        None => {
+            crate::log_err(data, &format!("任务记录损坏 {id}: 无法解析或状态无法识别"));
             None
         }
     }

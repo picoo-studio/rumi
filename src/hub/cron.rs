@@ -136,18 +136,17 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
     (decision, next)
 }
 
-/// 任务终态 → 运行状态；未结束返回 None。手动终止（cancelled / 已删）与
-/// 暂停待人工核对（paused）记 Stopped：不计失败，运行记录收口，不挡下一轮。
+/// 任务终态 → 运行状态；未结束返回 None。三态下 done 记 Ok；手动暂停／已删记
+/// Stopped（不计失败）；回到 todo 的旧卡按失败收口，不挡下一轮；doing 仍在途。
 pub(super) fn run_status(rec: &crate::ledger::task::TaskRecord) -> Option<RunStatus> {
     if rec.deleted {
         return Some(RunStatus::Stopped);
     }
     match rec.status {
         TaskStatus::Done => Some(RunStatus::Ok),
-        TaskStatus::Failed => Some(RunStatus::Failed),
-        TaskStatus::Cancelled | TaskStatus::Paused => Some(RunStatus::Stopped),
-        TaskStatus::NotExecuted => Some(RunStatus::Skipped),
-        _ => None,
+        TaskStatus::Todo if rec.pause_req => Some(RunStatus::Stopped),
+        TaskStatus::Todo => Some(RunStatus::Failed),
+        TaskStatus::Doing => None,
     }
 }
 
@@ -863,7 +862,6 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
             .iter()
             .map(|s| format!("{}. {}", s.n, s.title))
             .collect(),
-        acceptance: def.card.acceptance.clone(),
         runs: def
             .runs
             .iter()

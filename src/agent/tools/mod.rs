@@ -194,7 +194,7 @@ fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
         assert!(advertised(&opts, &allow));
         assert!(!advertised(&opts, &deny));
     }
-    for kind in ["workspace", "continue", crate::agent::llm::RECEIPT_REVIEW] {
+    for kind in ["workspace", "continue"] {
         opts.kind = kind;
         assert!(!advertised(&opts, &Policy::AllowAll));
     }
@@ -239,16 +239,13 @@ fn advertised_rig_for_session_with_policy(
         return Vec::new();
     }
     let lane = Lane::for_turn(kind);
-    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
-    if kind == crate::agent::llm::RECEIPT_REVIEW {
-        tools.retain(|tool| matches!(tool.name().as_str(), "read" | "search"));
-    }
+    let tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
     tools
 }
 
 #[cfg(test)]
 #[test]
-fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
+fn rig_conversation_uses_configured_permissions() {
     let names = |kind, policy: &crate::security::perm::Policy| {
         advertised_rig_for_session_with_policy(
             policy,
@@ -274,10 +271,6 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
         );
     }
     let all = crate::security::perm::Policy::AllowAll;
-    assert_eq!(
-        names(crate::agent::llm::RECEIPT_REVIEW, &all),
-        ["read", "search"].map(str::to_string).into()
-    );
     let task = names("workspace", &all);
     assert!(task.contains("write") && task.contains("shell"));
     let legacy_list_only = crate::security::perm::Policy::AllowList {

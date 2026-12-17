@@ -147,7 +147,6 @@ pub(super) struct UiState {
     /// 默认关；关着时渲染与旧版逐字节一致，要退就删这段或置 0。
     pub(super) note_links: bool,
     pub(super) tasks: tasks::State,
-    pub(super) term_links: super::term_links::State,
     pub(super) progress: super::progress::State,
     /// 对话页的段落缓存：每段按内容签名记住折行结果，滚动不重算。
     pub(super) transcript_cache: super::transcript::Cache,
@@ -219,7 +218,6 @@ pub(super) fn bare(name: &str) -> UiState {
         mull: Default::default(),
         note_links: Default::default(),
         tasks: Default::default(),
-        term_links: Default::default(),
         progress: Default::default(),
         transcript_cache: Default::default(),
     }

@@ -226,10 +226,6 @@ mod local {
             }));
             Ok(bridge)
         }
-
-        pub(crate) fn source(&self) -> &str {
-            &self.source
-        }
     }
 
     impl Drop for Bridge {

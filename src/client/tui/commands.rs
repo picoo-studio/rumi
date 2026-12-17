@@ -85,8 +85,7 @@ pub(super) enum StopResult {
 }
 
 fn task_running(task: &rumi_core::protocol::Task) -> bool {
-    super::task_view::group(super::task_view::list_status(task))
-        == super::task_view::group("running")
+    super::task_view::group(&task.status) == super::task_view::group("doing")
 }
 
 fn selected_stoppable_task(ui: &UiState) -> Option<String> {
@@ -97,7 +96,7 @@ fn selected_stoppable_task(ui: &UiState) -> Option<String> {
         .find(|task| {
             task.id == selected
                 && task.scope == Scope::Room
-                && (task_running(task) || task.status == "queued")
+                && (task_running(task) || task.status == "todo")
         })
         .map(|task| task.id.clone())
 }

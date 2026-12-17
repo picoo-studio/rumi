@@ -170,6 +170,7 @@ impl State {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn enable(data: &Path) {
     enable_with_history(data, None);
 }

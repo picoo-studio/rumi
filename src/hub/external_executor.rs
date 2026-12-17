@@ -45,14 +45,13 @@ pub(super) async fn run(
             duty,
             chat,
             foreground,
-            review,
             images,
             ..
         } = request
         else {
             return Err("执行器未收到任务请求；未执行".into());
         };
-        if chat || foreground || review || !images.is_empty() {
+        if chat || foreground || !images.is_empty() {
             return Err("该执行器只接普通文本任务；未执行".into());
         }
         let adapter = match backend {

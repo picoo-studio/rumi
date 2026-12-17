@@ -434,14 +434,6 @@ pub enum ClientMsg {
     /// 最近删除：只在用户翻「最近删除」这一档时按需取，不随常规任务快照推送。
     /// 软删卡有百来条，放进每次快照会把推送撑大一个量级。
     DeletedTasks,
-    TaskAnswer {
-        answer: TaskAnswer,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<String>,
-    },
-    TaskAnswerWithdraw {
-        answer: TaskAnswer,
-    },
     Task {
         text: String,
         runner: String,
@@ -460,7 +452,6 @@ pub enum ClientMsg {
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,
-        acceptance: Vec<String>,
         #[serde(default)]
         dispatch: Option<TaskDispatchSpec>,
     },
@@ -508,19 +499,6 @@ pub enum ClientMsg {
         resources: Option<Vec<String>>,
         #[serde(default)]
         depends_on: Option<Vec<String>>,
-        /// 给已存在的卡补写验收项：只对 paused 卡生效，其它状态 hub 侧一律拒。
-        /// 旧 hub 读不到这个字段，按 serde 默认值忽略。
-        #[serde(default)]
-        acceptance: Option<Vec<String>>,
-        #[serde(default)]
-        from: Option<String>,
-    },
-    /// 写入任务的官方验收结论，供完成门禁使用。
-    TaskVerify {
-        id: String,
-        acceptance_result: Vec<AcceptanceResult>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        receipt: Option<TaskReceiptRef>,
         #[serde(default)]
         from: Option<String>,
     },
@@ -885,20 +863,6 @@ pub enum ServerMsg {
         result: Option<serde_json::Value>,
         error: Option<String>,
     },
-    TaskAnswerWithdrawReceipt {
-        answer: TaskAnswer,
-        accepted: bool,
-        error: Option<String>,
-    },
-    TaskAnswerReceipt {
-        task_id: String,
-        question_id: String,
-        submission_id: String,
-        accepted: bool,
-        error: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rejection: Option<TaskAnswerRejection>,
-    },
     Plan {
         job_id: String,
         scope: Scope,
@@ -1045,9 +1009,6 @@ pub enum ServerMsg {
         /// This job speaks as rumi, not as the workspace owner.
         #[serde(default)]
         rumi: bool,
-        /// A task result for rumi to review, not a new human follow-up.
-        #[serde(default, skip_serializing_if = "is_false")]
-        review: bool,
         /// Voice to answer as. Empty means the receiving client.
         #[serde(default)]
         voice: String,
@@ -1164,172 +1125,17 @@ pub struct Todo {
 
 /// 执行端计划可同时设置的任务内容。全部可选，空的不覆盖。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PlanMeta {
     pub goal: String,
     pub scope: String,
     pub no_go: Vec<String>,
-    pub acceptance: Vec<String>,
-    /// Omitted preserves results; an empty list clears them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acceptance_result: Option<Vec<AcceptanceResult>>,
 }
 
 impl PlanMeta {
     pub fn is_empty(&self) -> bool {
-        self.goal.trim().is_empty()
-            && self.scope.trim().is_empty()
-            && self.no_go.is_empty()
-            && self.acceptance.is_empty()
-            && self.acceptance_result.is_none()
+        self.goal.trim().is_empty() && self.scope.trim().is_empty() && self.no_go.is_empty()
     }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AcceptanceResult {
-    pub text: String,
-    pub result: String,
-    pub evidence: String,
-    /// Corresponding task step; zero means task-level verification.
-    #[serde(skip_serializing_if = "is_zero_u32")]
-    pub step: u32,
-}
-
-impl AcceptanceResult {
-    pub fn label(&self) -> &'static str {
-        match self.result.as_str() {
-            "pass" => "通过",
-            "fail" => "未通过",
-            _ => "未验证",
-        }
-    }
-
-    pub fn display(&self) -> String {
-        format!("{} — {}；{}", self.text, self.label(), self.evidence)
-    }
-}
-
-/// Todos and terminal verification use the same ordered checks, including missing results.
-pub fn acceptance_checks(checks: &[String], results: &[AcceptanceResult]) -> Vec<AcceptanceResult> {
-    checks
-        .iter()
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| {
-            let mut matching = results
-                .iter()
-                .filter(|result| result.text.trim() == text.trim());
-            let result = matching.next();
-            let valid = matching.next().is_none()
-                && result.is_some_and(|result| {
-                    validate_acceptance_results(std::slice::from_ref(result)).is_ok()
-                });
-            if valid {
-                let mut result = result.unwrap().clone();
-                result.text = text.clone();
-                if result.evidence.trim().is_empty() {
-                    result.evidence = "未提供验证证据".into();
-                }
-                result
-            } else {
-                AcceptanceResult {
-                    text: text.clone(),
-                    result: "unverified".into(),
-                    evidence: "缺少有效的结构化核对结果".into(),
-                    ..Default::default()
-                }
-            }
-        })
-        .collect()
-}
-
-/// Only infer receipt predicates whose evidence can be matched without interpreting prose.
-pub fn delivery_check_evidence(check: &str, delivery: &str) -> Option<String> {
-    let body = check
-        .trim()
-        .trim_end_matches(['。', '.'])
-        .strip_prefix("回执")?;
-    let body = body.strip_prefix('中').unwrap_or(body);
-    let body = body
-        .strip_prefix("包含")
-        .or_else(|| body.strip_prefix('含'))?
-        .trim();
-    if let Some(body) = body.strip_prefix("改动后第 ") {
-        let (line, diff) = body.split_once(" 行原文与 `git diff -- ")?;
-        let path = diff.strip_suffix("` 输出")?;
-        return delivery_diff_line(delivery, path, line.parse().ok()?);
-    }
-    let (left, rest) = delivery_check_literal(body)?;
-    let rest = rest.trim_start().strip_prefix(['与', '和', '及'])?;
-    let (right, rest) = delivery_check_literal(rest.trim_start())?;
-    (rest.trim().is_empty() && delivery.contains(left) && delivery.contains(right))
-        .then(|| format!("回执中实见 {left:?} 与 {right:?}"))
-}
-
-fn delivery_check_literal(text: &str) -> Option<(&str, &str)> {
-    let (value, rest) = if let Some(text) = text.strip_prefix('`') {
-        text.split_once('`')?
-    } else if let Some(text) = text.strip_prefix('「') {
-        text.split_once('」')?
-    } else {
-        let end = text
-            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)))
-            .unwrap_or(text.len());
-        text.split_at(end)
-    };
-    (!value.trim().is_empty()).then_some((value, rest))
-}
-
-fn delivery_diff_line(delivery: &str, path: &str, line: usize) -> Option<String> {
-    let header = format!("diff --git a/{path} b/{path}");
-    let source = format!("--- a/{path}");
-    let target = format!("+++ b/{path}");
-    let (before, patch) = delivery.split_once(&format!("{header}\n"))?;
-    if !before.is_empty() && !before.ends_with('\n') {
-        return None;
-    }
-    let (patch, after) = patch.split_once("\n```").unwrap_or((patch, ""));
-    let mut hunk = "";
-    let mut position = None;
-    let mut source_matches = false;
-    let mut file_matches = false;
-    for row in patch.lines() {
-        if row.starts_with("diff --git ") || row.starts_with("```") {
-            break;
-        }
-        if row.starts_with("--- ") && hunk.is_empty() {
-            source_matches = row == source;
-        } else if row.starts_with("+++ ") && hunk.is_empty() {
-            file_matches = source_matches && row == target;
-        } else if file_matches && row.starts_with("@@ ") {
-            hunk = row;
-            position = row
-                .split_whitespace()
-                .nth(2)
-                .and_then(|range| range.strip_prefix('+'))
-                .and_then(|range| range.split(',').next())
-                .and_then(|start| start.parse::<usize>().ok());
-        } else if let Some(n) = position {
-            if let Some(added) = row.strip_prefix('+').filter(|added| {
-                n == line
-                    && !added.trim().is_empty()
-                    && before
-                        .lines()
-                        .chain(after.lines().skip(1))
-                        .any(|raw| raw == *added)
-            }) {
-                return Some(format!(
-                    "{header}\n{source}\n{target}\n{hunk}\n{row}\n回执另列原文：{added}"
-                ));
-            }
-            if row.starts_with(['+', ' ']) {
-                position = n.checked_add(1);
-            } else if !row.starts_with(['-', '\\']) {
-                position = None;
-            }
-        }
-    }
-    None
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1338,22 +1144,6 @@ fn is_zero_u32(value: &u32) -> bool {
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
-}
-
-pub fn validate_acceptance_results(results: &[AcceptanceResult]) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for result in results {
-        if result.text.trim().is_empty() || !seen.insert(result.text.trim()) {
-            return Err("核对结果必须使用非空、不重复的验收项".into());
-        }
-        if !matches!(result.result.as_str(), "pass" | "fail" | "unverified") {
-            return Err("核对结果必须为 pass、fail 或 unverified".into());
-        }
-        if result.evidence.trim().is_empty() {
-            return Err("每条核对必须提供对应证据或未验证原因".into());
-        }
-    }
-    Ok(())
 }
 
 /// 任务步骤状态。
@@ -1390,31 +1180,6 @@ pub struct TaskStep {
     pub summary: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub job_id: String,
-    /// 空数组是绝大多数事件的状态，落盘时省掉：卡片体积大头在事件流里。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub confirmations: Vec<TaskConfirmation>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskQuestion {
-    pub id: String,
-    pub version: String,
-    pub title: String,
-    pub prompt: String,
-    pub options: Vec<TaskOption>,
-    pub default_option: Option<String>,
-    pub explanations: Vec<TaskExplanation>,
-    pub allow_input: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskOption {
-    pub id: String,
-    pub label: String,
-    pub cost: String,
-    pub explanation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,205 +1211,6 @@ pub struct TaskOutputLocation {
 pub struct TaskReceiptRef {
     pub dispatch_id: String,
     pub receipt_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskExplanation {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub kind: TaskExplanationKind,
-    pub what: String,
-    pub why: String,
-    pub impact: String,
-    pub related: Vec<TaskReference>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskExplanationKind {
-    #[default]
-    Explanation,
-    Exception,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskReference {
-    pub label: String,
-    pub target: TaskReferenceTarget,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TaskReferenceTarget {
-    Explanation { id: String },
-    File { path: String },
-    Command { command: String },
-    Message { job_id: String },
-}
-
-impl TaskQuestion {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        fn short_line(value: &str, max: usize) -> bool {
-            !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
-        }
-        if self.prompt.trim().is_empty() || self.prompt.len() > 16_000 {
-            return Err("确认问题不能为空或超过16000字节");
-        }
-        if self.options.len() > 16 || (self.options.is_empty() && !self.allow_input) {
-            return Err("确认问题须提供选项或自由输入，选项最多16项");
-        }
-        let mut ids = std::collections::HashSet::new();
-        for option in &self.options {
-            if option.id.trim().is_empty()
-                || option.id.len() > 128
-                || option.label.trim().is_empty()
-                || option.label.len() > 4_000
-                || !ids.insert(&option.id)
-            {
-                return Err("确认选项ID须非空且唯一，标签不能为空或过长");
-            }
-        }
-        // 旧问题仍可读取；一旦声明词条元数据，就必须完整提供可判断的代价。
-        let terms = !self.title.is_empty()
-            || self.default_option.is_some()
-            || !self.explanations.is_empty()
-            || self
-                .options
-                .iter()
-                .any(|o| !o.cost.is_empty() || o.explanation.is_some());
-        if terms {
-            if !short_line(&self.title, 256)
-                || !short_line(&self.prompt, 16_000)
-                || self.options.iter().any(|o| {
-                    !short_line(&o.id, 128)
-                        || !short_line(&o.label, 4_000)
-                        || !short_line(&o.cost, 1_000)
-                })
-            {
-                return Err("词条问题须提供单行标题、问题及每项独立代价");
-            }
-            if (!self.options.is_empty() && self.default_option.is_none())
-                || self
-                    .default_option
-                    .as_ref()
-                    .is_some_and(|id| !ids.contains(id))
-            {
-                return Err("默认选项必须属于当前问题");
-            }
-        }
-        if self.explanations.len() > 32 {
-            return Err("问题说明最多32项");
-        }
-        let mut explanation_ids = std::collections::HashSet::new();
-        for explanation in &self.explanations {
-            if !short_line(&explanation.id, 128)
-                || !short_line(&explanation.label, 256)
-                || !explanation_ids.insert(&explanation.id)
-                || [&explanation.what, &explanation.why, &explanation.impact]
-                    .iter()
-                    .any(|text| !short_line(text, 4_000))
-                || explanation.related.is_empty()
-                || explanation.related.len() > 16
-            {
-                return Err("说明须有唯一ID、标签及四段内容，相关位置为1至16项");
-            }
-        }
-        for option in &self.options {
-            if option
-                .explanation
-                .as_ref()
-                .is_some_and(|id| !explanation_ids.contains(id))
-            {
-                return Err("选项引用的说明不存在");
-            }
-        }
-        for explanation in &self.explanations {
-            for reference in &explanation.related {
-                if !short_line(&reference.label, 256) {
-                    return Err("相关位置须提供单行标签");
-                }
-                let valid = match &reference.target {
-                    TaskReferenceTarget::Explanation { id } => explanation_ids.contains(id),
-                    TaskReferenceTarget::File { path } => short_line(path, 4_000),
-                    TaskReferenceTarget::Command { command } => short_line(command, 4_000),
-                    TaskReferenceTarget::Message { job_id } => short_line(job_id, 128),
-                };
-                if !valid {
-                    return Err("相关位置无效或引用的说明不存在");
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskAnswer {
-    pub task_id: String,
-    pub question_id: String,
-    #[serde(default)]
-    pub version: String,
-    pub submission_id: String,
-    pub choice: Option<String>,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskAnswerRejection {
-    Updated,
-    Processed,
-    Rejected,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskAnswerError {
-    pub kind: TaskAnswerRejection,
-    pub message: String,
-}
-
-impl From<String> for TaskAnswerError {
-    fn from(message: String) -> Self {
-        Self {
-            kind: TaskAnswerRejection::Rejected,
-            message,
-        }
-    }
-}
-
-impl From<&str> for TaskAnswerError {
-    fn from(message: &str) -> Self {
-        message.to_string().into()
-    }
-}
-
-impl std::fmt::Display for TaskAnswerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for TaskAnswerError {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskConfirmation {
-    #[serde(default)]
-    pub withdrawn: bool,
-    #[serde(default)]
-    pub step: u32,
-    pub question: TaskQuestion,
-    pub answer: Option<TaskAnswer>,
-}
-
-impl TaskConfirmation {
-    pub fn is_pending(&self) -> bool {
-        !self.withdrawn && self.answer.is_none()
-    }
-
-    pub fn has_active_answer(&self) -> bool {
-        !self.withdrawn && self.answer.is_some()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1701,16 +1267,10 @@ pub struct Task {
     #[serde(default)]
     pub no_go: Vec<String>,
     #[serde(default)]
-    pub acceptance: Vec<String>,
-    #[serde(default)]
-    pub acceptance_result: Vec<AcceptanceResult>,
-    #[serde(default)]
     pub external_links: Vec<TaskExternalLink>,
     /// 定时任务 id（source=cron 时）；其它来源为空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cron: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirmation: Option<TaskConfirmation>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1818,7 +1378,6 @@ pub struct CronItem {
     pub paused_reason: String,
     pub goal: String,
     pub steps: Vec<String>,
-    pub acceptance: Vec<String>,
     /// 最近几次运行，最新在后。
     pub runs: Vec<CronRunItem>,
 }
@@ -2030,7 +1589,6 @@ pub const TAG_RELAY: &str = "relay";
 /// 任务终态回灌：这类行由写入端标明是系统提示，不是人发言。
 /// 显示端只认这个标记，不再从正文特征反推；地址前缀只是路由，不参与判据。
 pub const TAG_RESULT: &str = "result";
-pub const TASK_VERIFY_RECEIPT: &str = "task_verify:";
 /// 追问回执：卡收到追问后的那行回执（`任务 <卡号> 正在执行：追问会…`）。
 /// 写入端不改，显示端按正文特征认；折叠行的类别词是「追问」，与派发分开。
 pub const TAG_FOLLOWUP: &str = "followup";

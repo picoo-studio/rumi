@@ -1063,9 +1063,9 @@ mod tests {
         fs::write(data.join("log/task/job/job-owned"), "live-card").unwrap();
         fs::write(data.join("log/task/job/job-dead"), "dead-card").unwrap();
         for (id, job, status, deleted, archived) in [
-            ("live-card", "job-live", TaskStatus::Running, false, ""),
-            // 未结案卡（失败仍待处理）的事件不许收。
-            ("failed-card", "job-failed", TaskStatus::Failed, false, ""),
+            ("live-card", "job-live", TaskStatus::Doing, false, ""),
+            // 未结案卡（失败回 todo 仍待处理）的事件不许收。
+            ("failed-card", "job-failed", TaskStatus::Todo, false, ""),
             // 软删除但快照仍在原处：执行历史保留，事件不收（dead-card 已归档搬走才收）。
             ("soft-deleted-card", "job-soft", TaskStatus::Done, true, ""),
             // 已移档（archive_moved）的卡不再留存引用，即使已软删除也回收。

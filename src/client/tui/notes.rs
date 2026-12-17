@@ -1082,7 +1082,6 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
     let linked = linked_task_ids(records, &entry.name);
     let mut body: Vec<Line<'static>> = Vec::new();
     let mut link_rows: Vec<(usize, u16, u16, DictLink)> = Vec::new();
-    let mut option_rows: std::collections::BTreeMap<usize, Vec<OptionRow>> = Default::default();
     for line in super::markdown::paint_markdown_with(
         ui,
         &content,
@@ -1099,25 +1098,16 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             let row_index = body.len();
             recolor_links(ui, records, &linked, &mut row);
             for (col, cell_width, link) in link_cells(&row) {
-                if let Some(rows) = pending_options(ui, records, &link, width) {
-                    option_rows.entry(row_index).or_default().extend(rows);
-                }
                 link_rows.push((row_index, col, cell_width, link));
             }
             body.push(Line::from(row.spans));
         }
     }
-    // 待决选项整行插在对应链接下面；顺带记下正文行号 -> 最终行号，命中矩形才好换算。
+    // 记下正文行号 -> 最终行号，命中矩形才好换算。
     let mut row_map: Vec<usize> = Vec::with_capacity(body.len());
-    let mut option_hits: Vec<(usize, u16, u16, super::term_links::TermTarget)> = Vec::new();
-    for (index, line) in body.into_iter().enumerate() {
+    for line in body {
         row_map.push(lines.len());
         lines.push(line);
-        for option in option_rows.remove(&index).unwrap_or_default() {
-            let row = lines.len();
-            lines.push(option.line);
-            option_hits.push((row, option.col, option.width, option.target));
-        }
     }
     let mut related_hits = Vec::new();
     let related = related_tasks(records, &entry.name);
@@ -1146,23 +1136,6 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
     let painted = shell.paint(frame, ui, &mut scroll, Vec::new(), lines, None);
     ui.tasks.detail_scroll = scroll;
     let view = painted.body.height as usize;
-    for (row, col, cell_width, target) in option_hits {
-        let Some(&first) = painted.row_of.get(row) else {
-            continue;
-        };
-        if first < painted.start || first >= painted.start.saturating_add(view) {
-            continue;
-        }
-        ui.tasks.hits.push((
-            Rect {
-                x: painted.body.x.saturating_add(col),
-                y: painted.body.y + (first - painted.start) as u16,
-                width: cell_width,
-                height: 1,
-            },
-            super::tasks::Action::NoteAnswer(target),
-        ));
-    }
     for (row, col, cell_width, link) in link_rows {
         let Some(&index) = row_map.get(row) else {
             continue;
@@ -1231,14 +1204,6 @@ fn dict_link_label(link: &DictLink) -> String {
     }
 }
 
-/// 折行后插进正文的一行待决选项：整行文本 + 可点区间 + 点击目标。
-struct OptionRow {
-    line: Line<'static>,
-    col: u16,
-    width: u16,
-    target: super::term_links::TermTarget,
-}
-
 /// 任务卡上已经登记了哪些任务指向这篇笔记，用来给正文链接换色。
 fn linked_task_ids(records: &[Task], note: &str) -> std::collections::HashSet<String> {
     related_tasks(records, note)
@@ -1276,63 +1241,6 @@ fn recolor_links(
             span.style.fg = Some(ui.palette.gold);
         }
     }
-}
-
-/// 链接指向「等你回答」的任务时，在它下面直接把选项摆出来（AVG 式），点了就作答。
-/// 危险选项仍走词条点击那套 Enter 确认，这里只负责把选项摆到正文里。
-fn pending_options(
-    ui: &UiState,
-    records: &[Task],
-    link: &DictLink,
-    width: usize,
-) -> Option<Vec<OptionRow>> {
-    let id = link_task_id(records, link)?;
-    let task = records.iter().find(|task| task.id == id)?;
-    let confirmation = super::task_view::pending_confirmation(task)?;
-    if task.from != ui.name {
-        return None;
-    }
-    let question = &confirmation.question;
-    if question.options.is_empty() {
-        return None;
-    }
-    let indent = 2u16;
-    let budget = width.saturating_sub(indent as usize + 12).max(8);
-    let mut rows = Vec::new();
-    for option in &question.options {
-        let is_default = question.default_option.as_deref() == Some(option.id.as_str());
-        let marker = if is_default { "▸ " } else { "· " };
-        let label = fit_plain(option.label.trim(), budget);
-        let text = format!("{}{marker}{label}", " ".repeat(indent as usize));
-        let text_width = unicode_width::UnicodeWidthStr::width(text.as_str()) as u16;
-        let mut spans = vec![Span::styled(
-            text,
-            super::term_links::option_style(ui, false, is_default),
-        )];
-        let cost = option.cost.trim();
-        if !cost.is_empty() {
-            spans.push(Span::styled(
-                format!("（{cost}）"),
-                Style::default().fg(ui.palette.dim),
-            ));
-        }
-        rows.push(OptionRow {
-            line: Line::from(spans),
-            col: indent,
-            width: text_width.saturating_sub(indent),
-            target: super::term_links::TermTarget {
-                task_id: task.id.clone(),
-                question_id: question.id.clone(),
-                version: question.version.clone(),
-                kind: super::term_links::TermKind::Option,
-                option_id: Some(option.id.clone()),
-                explanation_id: None,
-                task_title: task.title.clone(),
-                question_title: question.title.clone(),
-            },
-        });
-    }
-    Some(rows)
 }
 
 /// 折行后一行里各段链接的列区间；笔记详情用它换算点击命中矩形。

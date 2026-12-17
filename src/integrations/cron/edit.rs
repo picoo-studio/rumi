@@ -20,7 +20,7 @@ pub(crate) fn parse_def(value: Value) -> Result<CronDef, String> {
     Ok(def)
 }
 
-/// 建卡前置校验：空标题/空目标的任务卡历史上能建出来，跑起来就是一张没法验收的空卡。
+/// 建卡前置校验：空标题/空目标的任务卡历史上能建出来，跑起来就是一张没有目标的空卡。
 fn validate_def(def: &CronDef) -> Result<(), String> {
     let title = def.card.title.trim();
     let goal = def.card.goal.trim();
@@ -90,7 +90,7 @@ fn merge_update(target: &mut Value, patch: Value) -> Result<(), String> {
 }
 
 /// 写在顶层也照收的 card 字段：路由进 card 后再走同一套 merge，不开第二套合并逻辑。
-const CARD_ALIASES: [&str; 6] = ["steps", "acceptance", "no_go", "scope_note", "goal", "text"];
+const CARD_ALIASES: [&str; 5] = ["steps", "no_go", "scope_note", "goal", "text"];
 
 /// card 内字段但本轮不做顶层别名：错误文案里点明归属，别让人以为是拼错了。
 const CARD_ONLY: [&str; 3] = ["title", "kind", "decisions"];
@@ -180,6 +180,9 @@ fn normalize_patch(patch: Value) -> Result<Value, String> {
 /// card 子键的值校验 + 回执用的现值摘要。校验不过就不往下走，盘上不会动。
 fn inspect_card_patch(card: &serde_json::Map<String, Value>) -> Result<Value, String> {
     let mut seen = serde_json::Map::new();
+    if card.contains_key("acceptance") {
+        return Err("acceptance 已随验收链路删除，不再可写；目标与 TODO 足以表达任务".into());
+    }
     if let Some(value) = card.get("steps") {
         let steps: Vec<CardStep> =
             serde_json::from_value(value.clone()).map_err(|e| format!("steps 格式不对：{e}"))?;
@@ -189,23 +192,6 @@ fn inspect_card_patch(card: &serde_json::Map<String, Value>) -> Result<Value, St
             .map(|step| json!({"n":step.n,"title":step.title}))
             .collect();
         seen.insert("steps".into(), json!({"count":steps.len(),"items":items}));
-    }
-    if let Some(value) = card.get("acceptance") {
-        let items: Vec<String> = serde_json::from_value(value.clone())
-            .map_err(|e| format!("acceptance 格式不对（应是字符串数组）：{e}"))?;
-        let limit = crate::ledger::task::CARD_ACCEPTANCE_MAX;
-        if items.len() > limit {
-            return Err(format!(
-                "acceptance {} 条超过上限 {limit} 条；请合并后再写",
-                items.len()
-            ));
-        }
-        for (index, item) in items.iter().enumerate() {
-            if item.trim().is_empty() {
-                return Err(format!("acceptance 第 {} 条为空", index + 1));
-            }
-        }
-        seen.insert("acceptance".into(), json!(items));
     }
     if let Some(value) = card.get("no_go") {
         let items: Vec<String> = serde_json::from_value(value.clone())
@@ -346,7 +332,6 @@ mod tests {
         def.card = CardTemplate {
             title: "探针卡".into(),
             goal: "验证 update".into(),
-            acceptance: vec!["旧验收".into()],
             steps: vec![CardStep {
                 n: 1,
                 title: "第一步".into(),
@@ -500,20 +485,21 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_limit_and_empty_items_rejected() {
+    fn acceptance_patch_rejected_and_empty_no_go_items_rejected() {
         let log = temp_log("acceptance");
         probe(&log);
-        let too_many = json!({"acceptance":["a","b","c","d","e","f"]});
-        let error = update_def(&log, "c-probe", too_many).unwrap_err();
-        assert!(error.contains("超过上限 5 条"), "{error}");
-        let blank = update_def(&log, "c-probe", json!({"acceptance":["a","  "]})).unwrap_err();
-        assert!(blank.contains("第 2 条为空"), "{blank}");
+        // 验收链路已删：acceptance 不再是可更新字段。
+        let retired = update_def(&log, "c-probe", json!({"acceptance":["a","b"]})).unwrap_err();
+        assert!(retired.contains("不可更新字段 acceptance"), "{retired}");
+        let nested =
+            update_def(&log, "c-probe", json!({"card":{"acceptance":["a"]}})).unwrap_err();
+        assert!(nested.contains("acceptance 已随验收链路删除"), "{nested}");
         let empty_no_go = update_def(&log, "c-probe", json!({"no_go":["","x"]})).unwrap_err();
         assert!(empty_no_go.contains("no_go 第 1 条为空"), "{empty_no_go}");
         let (def, changed) =
-            update_def(&log, "c-probe", json!({"acceptance":["a","b"]})).expect("两条可以");
-        assert_eq!(def.card.acceptance, vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(changed["card"]["acceptance"], json!(["a", "b"]));
+            update_def(&log, "c-probe", json!({"no_go":["a","b"]})).expect("两条可以");
+        assert_eq!(def.card.no_go, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(changed["card"]["no_go"], json!(["a", "b"]));
     }
 
     #[test]
@@ -541,7 +527,6 @@ mod tests {
         assert!(changed.get("card").is_none());
         assert_eq!(changed["enabled"], json!(false));
         assert_eq!(changed["machine"], json!("mac"));
-        assert_eq!(def.card.acceptance, vec!["旧验收".to_string()]);
     }
 
     #[test]

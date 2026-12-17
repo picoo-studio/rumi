@@ -60,57 +60,6 @@ impl DependencyStatuses {
     }
 }
 
-/// 未交付的计划/排队卡可直接更新验收项；已暂停的卡保留原来的补写入口。
-fn apply_acceptance_update(
-    record: &mut crate::ledger::task::TaskRecord,
-    acceptance: Vec<String>,
-) -> Result<bool, String> {
-    use crate::ledger::task::TaskStatus;
-    match record.status {
-        TaskStatus::Paused => {}
-        TaskStatus::Planned | TaskStatus::Queued if record.deleted => {
-            return Err("任务已删除，不能改验收项".into());
-        }
-        TaskStatus::Planned | TaskStatus::Queued if record.has_current_delivery() => {
-            return Err("任务已有本轮交付；请先暂停再补写验收项".into());
-        }
-        TaskStatus::Planned | TaskStatus::Queued => {}
-        TaskStatus::Running => return Err("任务正在执行，不能改验收项；请先暂停".into()),
-        status => return Err(format!("当前状态为 {}，不能改验收项", status.as_str())),
-    }
-    let mut items: Vec<String> = Vec::new();
-    for item in acceptance {
-        let item = item.trim();
-        if item.is_empty() {
-            return Err("验收项不能为空串".into());
-        }
-        if item.chars().any(char::is_control) {
-            return Err(format!("验收项不能包含控制字符：{item}"));
-        }
-        if items.iter().any(|existing| existing == item) {
-            return Err(format!("验收项重复：{item}"));
-        }
-        items.push(item.to_string());
-    }
-    if items.is_empty() {
-        return Err("验收项不能为空".into());
-    }
-    let limit = crate::ledger::task::CARD_ACCEPTANCE_MAX;
-    if items.len() > limit {
-        return Err(format!(
-            "验收项 {} 条超过上限 {limit} 条；请合并后再补写",
-            items.len()
-        ));
-    }
-    crate::ledger::task::validate_observable_checks(&items)?;
-    record.acceptance = items;
-    let stale = !record.acceptance_result.is_empty();
-    if stale {
-        record.acceptance_stale = true;
-    }
-    Ok(stale)
-}
-
 /// 只改依赖时，已派发的 job 不会再读它，但工具执行中的 job 仍保持原门禁。
 fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: bool) -> bool {
     if resources {
@@ -126,6 +75,7 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
     struct SavedJob {
         #[serde(flatten)]
         job: Job,
+        /// 旧自动复审队列项：链路已删，读入即弃。
         #[serde(default)]
         review_of: String,
     }
@@ -140,13 +90,12 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
     let saved_count = jobs.len();
     let mut queue = HashMap::new();
     let mut ids = HashSet::new();
-    let mut retired = Vec::new();
     for SavedJob { job, review_of } in jobs {
         if job.life != Life::Queued || interactive(data, &job) || !ids.insert(job.id.clone()) {
             return Err(std::io::Error::other("待处理队列快照无效"));
         }
         if !review_of.is_empty() {
-            retired.push((job, review_of));
+            crate::log_err(data, &format!("跳过已退役的自动复审队列项：{}", job.id));
             continue;
         }
         let cron = task::cron_of(&job.submission_id)
@@ -185,9 +134,8 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             // A stale queue can still name the current batch after its receipt was saved.
             if card.deleted
                 || card.closed_off()
-                || card.status == TaskStatus::Cancelled
                 || (card.status.is_execution_terminal() && card.jobs.last() == Some(&job.id))
-                || (card.has_current_delivery() && card.delivery_job == job.id)
+                || (card.has_delivery() && card.delivery_job == job.id)
             {
                 crate::log_err(data, &format!("跳过任务卡已收口的排队记录：{}", job.id));
                 continue;
@@ -195,60 +143,22 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         }
         if let Some(card) = card.filter(|card| card.has_retired_adapter()) {
             if !card.deleted
-                && !card.has_current_delivery()
-                && matches!(card.status, TaskStatus::Queued | TaskStatus::Running)
+                && !card.has_delivery()
+                && matches!(card.status, TaskStatus::Todo | TaskStatus::Doing)
             {
-                let mut paused = card.clone();
-                paused.status = TaskStatus::Paused;
-                if !paused.result.is_empty() {
-                    paused.result.push_str("\n\n");
+                let mut stopped = card.clone();
+                stopped.status = TaskStatus::Todo;
+                if !stopped.result.is_empty() {
+                    stopped.result.push_str("\n\n");
                 }
-                paused.result.push_str(task::RETIRED_ADAPTER);
-                paused.updated_ms = now_ms();
-                task::save(data, &paused)?;
+                stopped.result.push_str(task::RETIRED_ADAPTER);
+                stopped.updated_ms = now_ms();
+                task::save(data, &stopped)?;
             }
             crate::log_err(data, &format!("{}：{}", job.id, task::RETIRED_ADAPTER));
             continue;
         }
-        if record.is_some_and(|card| task::answer_withdrawn(&card, &job.submission_id)) {
-            continue;
-        }
         queue.insert(job.id.clone(), job);
-    }
-    for (job, source) in retired {
-        let reason = "旧自动复审已退役；原执行回执保留，未验收的卡可显式补验";
-        if let Some(id) = task::owner(data, &job.id).or_else(|| task::owner(data, &source)) {
-            if let Some(mut record) = task::load(data, &id) {
-                if record.jobs.last() == Some(&job.id)
-                    && matches!(record.status, TaskStatus::Queued | TaskStatus::Running)
-                    && !queue
-                        .values()
-                        .any(|queued| task::owner(data, &queued.id).as_ref() == Some(&id))
-                {
-                    record.status = TaskStatus::Paused;
-                    record.updated_ms = now_ms();
-                    task::save(data, &record)?;
-                }
-            }
-        }
-        crate::ledger::persist_meta(
-            data,
-            &job.id,
-            &job.asker,
-            &job.runner,
-            "paused",
-            &job.text,
-            reason,
-            now_ms(),
-            &job.parent,
-            "review",
-            if job.scope == Scope::Room {
-                "room"
-            } else {
-                "dm"
-            },
-            &job.submission_id,
-        );
     }
     if queue.len() != saved_count {
         write_queue(data, queue.values().collect())?;
@@ -264,61 +174,6 @@ fn write_queue(data: &Path, mut jobs: Vec<&Job>) -> std::io::Result<()> {
     let tmp = dir.join("queue.json.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join("queue.json"))
-}
-
-pub(super) fn legacy_queue_confirmation(
-    confirmation: &rumi_core::protocol::TaskConfirmation,
-) -> bool {
-    let question = &confirmation.question;
-    question.title == "离线排队超时"
-        && !question.allow_input
-        && question
-            .options
-            .iter()
-            .map(|option| option.id.as_str())
-            .eq(["continue_wait", "cancel"])
-}
-
-pub(super) fn retire_offline_confirmations(
-    data: &Path,
-    queue: &HashMap<String, Job>,
-) -> std::io::Result<()> {
-    use crate::ledger::{control, task};
-    use task::TaskStatus;
-
-    for mut record in task::matching(data, |record| {
-        !record.deleted
-            && !record.closed_off()
-            && record.status == TaskStatus::Paused
-            && control::pending_confirmation(record).is_some_and(legacy_queue_confirmation)
-    }) {
-        let job_id = &record.confirmation.as_ref().unwrap().question.id;
-        let queued = queue
-            .get(job_id)
-            .is_some_and(|job| card_owner(data, job).as_deref() == Some(&record.id) && !job.held);
-        if !queued
-            && queue
-                .values()
-                .any(|job| card_owner(data, job).as_deref() == Some(&record.id))
-        {
-            crate::log_err(data, &format!("旧排队确认与现存队列不一致：{}", record.id));
-            continue;
-        }
-        let (status, reason) = if queued {
-            (TaskStatus::Queued, "原作业仍在队列中，将自动派发")
-        } else {
-            // The archive row lacks flags from the original durable job. Don't reconstruct it.
-            (TaskStatus::Paused, "原排队记录缺失，需检查后重新派发")
-        };
-        let summary = record.result.split_once("\n\n").map(|(_, summary)| summary);
-        record.result =
-            summary.map_or_else(|| reason.into(), |summary| format!("{reason}\n\n{summary}"));
-        record.status = status;
-        record.confirmation = None;
-        record.updated_ms = now_ms();
-        task::save(data, &record)?;
-    }
-    Ok(())
 }
 
 /// 两条交互任务是否抢同一条 lane：只有宿主解析得出且相同才算抢。
@@ -452,57 +307,24 @@ impl Inner {
 
     fn activate_pending(&mut self) {
         let snapshots = crate::ledger::task::matching(&self.data, |record| {
-            !record.deleted && !record.awaiting_receipt_review() && !record.pending.is_empty()
+            !record.deleted && !record.pending.is_empty()
         });
         if snapshots.is_empty() {
             return;
         }
-        let rows = crate::ledger::query(
-            &self.data,
-            &crate::ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
         for snapshot in snapshots {
             let Some(mut record) = crate::ledger::task::load(&self.data, &snapshot.id) else {
                 self.review_error(&snapshot.source.from, "续派任务记录无法读取");
                 continue;
             };
-            let before = record.pending.len();
-            record
-                .pending
-                .retain(|pending| pending.review_of.is_empty());
-            if record.pending.len() != before {
-                if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    self.review_error(&record.source.from, &format!("旧复审待办清理失败：{error}"));
-                    continue;
-                }
-            }
             let Some(pending) = record.pending.first().cloned() else {
                 continue;
             };
             if pending.ready_at_ms > 0 && now_ms() < pending.ready_at_ms {
                 continue;
             }
-            let already_archived = record
-                .confirmation
-                .as_ref()
-                .and_then(|confirmation| confirmation.answer.as_ref())
-                .is_some_and(|answer| answer.submission_id == pending.submission_id)
-                && rows.iter().any(|row| {
-                    row.submission_id == pending.submission_id
-                        && row.parent == pending.parent
-                        && row.runner == pending.runner
-                        && row.task == pending.text
-                });
             // A queued job may already be durable when consuming its task todo failed.
-            let remove = if crate::ledger::task::answer_withdrawn(&record, &pending.submission_id) {
-                Some((1, "撤回待办清理失败"))
-            } else if already_archived {
-                Some((1, "确认续派待办消费失败"))
-            } else if record.deleted || record.status == crate::ledger::task::TaskStatus::Cancelled
-            {
+            let remove = if record.deleted {
                 Some((record.pending.len(), "清空续派待办失败"))
             } else if self.jobs.values().any(|job| {
                 job.parent == pending.parent
@@ -520,7 +342,7 @@ impl Inner {
                 }
                 continue;
             }
-            if matches!(record.status, crate::ledger::task::TaskStatus::Paused)
+            if record.pause_req
                 || self.jobs.values().any(|job| {
                 !interactive(&self.data, job)
                     && crate::ledger::task::owner(&self.data, &job.id).as_deref()
@@ -528,17 +350,9 @@ impl Inner {
             }) {
                 continue;
             }
-            let waiting_again = record.confirmation.as_ref().is_some_and(|confirmation| {
-                legacy_queue_confirmation(confirmation)
-                    && confirmation.answer.as_ref().is_some_and(|answer| {
-                        answer.submission_id == pending.submission_id
-                            && answer.choice.as_deref() == Some("continue_wait")
-                    })
-            });
             let runner =
                 pinned_runner_parts(&pending.runner, &record.execution_device, pending.rumi);
             if self.runner_host(&runner).is_none()
-                && !waiting_again
                 && !(rumi_core::protocol::is_device_agent_target(&runner)
                     && self.resolve_runner(Some(&runner)).is_ok())
             {
@@ -597,13 +411,13 @@ impl Inner {
 
     /// 待开始的卡自动进排队：口径是「所有待开始任务都可以进入排队」。
     ///
-    /// 这里只负责把卡变成一条真实的 job。依赖未完成、待拍板问题、席位不足都由
+    /// 这里只负责把卡变成一条真实的 job。依赖未完成、席位不足都由
     /// `waiting_reason` 在队列里拦，不在这里各自重写一遍，避免两处口径打架。
     pub(super) fn queue_planned_tasks(&mut self) {
         use crate::ledger::task::{self, TaskStatus};
         let planned = task::matching(&self.data, |record| {
             !record.deleted
-                && record.status == TaskStatus::Planned
+                && record.status == TaskStatus::Todo
                 && !record.pause_req
                 && !record.has_retired_adapter()
         });
@@ -625,6 +439,16 @@ impl Inner {
                     || crate::ledger::task::owner(&self.data, &job.id).as_deref()
                         == Some(record.id.as_str())
             }) {
+                continue;
+            }
+            // 上一轮已执行收口（失败/停止/完成）的卡不自动重派：三态下它们回 todo
+            // 只是「仍待处理」，重派须显式 start/resume 或改派，避免失败无限重试。
+            let last_phase = rows
+                .iter()
+                .filter(|row| record.jobs.iter().any(|job| job == &row.id))
+                .max_by_key(|row| row.updated_ms)
+                .map(|row| row.phase.as_str());
+            if last_phase.is_some_and(|phase| !crate::ledger::is_unfinished_task_phase(phase)) {
                 continue;
             }
             // 没有历史执行链：续跑无从下手，留给人显式启动。
@@ -669,8 +493,7 @@ impl Inner {
                 continue;
             }
             if let Some(mut current) = task::load(&self.data, &record.id) {
-                if current.status == TaskStatus::Planned {
-                    current.status = TaskStatus::Queued;
+                if current.status == TaskStatus::Todo {
                     current.result = format!("自动排队：待开始卡片已进入执行队列（{runner}）");
                     current.updated_ms = rumi_core::protocol::now_ms();
                     if let Err(error) = task::save(&self.data, &current) {
@@ -679,67 +502,6 @@ impl Inner {
                 }
             }
         }
-    }
-
-    pub(super) fn settle_answered_confirmations(&mut self) -> bool {
-        use crate::ledger::{control, task};
-        crate::ledger::enable_cache(&self.data);
-        let mut records = task::matching(&self.data, |record| {
-            !record.deleted
-                && (matches!(record.status, task::TaskStatus::Paused | task::TaskStatus::Planned)
-                    || (record.status == task::TaskStatus::Queued && record.pending.is_empty()))
-                && record
-                    .confirmation
-                    .as_ref()
-                    .is_some_and(rumi_core::protocol::TaskConfirmation::has_active_answer)
-        });
-        records.retain(|record| {
-            !self.jobs.values().any(|job| {
-                !interactive(&self.data, job)
-                    && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
-            })
-        });
-        if records.is_empty() {
-            return false;
-        }
-        let rows = crate::ledger::query(
-            &self.data,
-            &crate::ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let mut changed = false;
-        for mut record in records {
-            // An answered queued snapshot without a job or todo lost its continuation.
-            let orphaned = record.status == task::TaskStatus::Queued;
-            if orphaned {
-                record.status = task::TaskStatus::Paused;
-            }
-            let result = control::settle_answered_confirmation(&mut record, &rows)
-                .and_then(|_| task::save(&self.data, &record).map_err(|error| error.to_string()));
-            if let Err(error) = result {
-                self.review_error(
-                    &record.source.from,
-                    &format!("已答待决任务状态恢复失败：{error}"),
-                );
-                if orphaned {
-                    record.status = task::TaskStatus::Paused;
-                    record.result = format!("已答待决任务无法续跑：{error}");
-                    record.updated_ms = now_ms();
-                    match task::save(&self.data, &record) {
-                        Ok(()) => changed = true,
-                        Err(error) => self.review_error(
-                            &record.source.from,
-                            &format!("空壳排队状态修正失败：{error}"),
-                        ),
-                    }
-                }
-            } else {
-                changed = true;
-            }
-        }
-        changed
     }
 
     pub(super) fn save_queue(&self) -> Result<(), String> {
@@ -796,11 +558,10 @@ impl Inner {
         priority: Option<i32>,
         resources: Option<Vec<String>>,
         depends_on: Option<Vec<String>>,
-        acceptance: Option<Vec<String>>,
     ) -> Result<(), String> {
         let schedule_updated = priority.is_some() || resources.is_some() || depends_on.is_some();
-        if !schedule_updated && acceptance.is_none() {
-            return Err("缺少优先级、资源、依赖或验收更新".into());
+        if !schedule_updated {
+            return Err("缺少优先级、资源或依赖更新".into());
         }
         let rows = crate::ledger::query(
             &self.data,
@@ -819,24 +580,11 @@ impl Inner {
         if !record.source.from.trim().is_empty() && record.source.from != who {
             return Err("只能更新自己提出的任务".into());
         }
-        let live = if schedule_updated {
-            self.task_job(if self.jobs.contains_key(id) {
-                id
-            } else {
-                &task.id
-            })?
+        let live = self.task_job(if self.jobs.contains_key(id) {
+            id
         } else {
-            None
-        };
-        if acceptance.is_some()
-            && self.jobs.values().any(|job| {
-                job.life == Life::Inflight
-                    && !interactive(&self.data, job)
-                    && card_owner(&self.data, job).as_deref() == Some(&task.id)
-            })
-        {
-            return Err("任务正在执行，不能改验收项；请先暂停".into());
-        }
+            &task.id
+        })?;
         let old_job = live.as_ref().and_then(|id| self.jobs.get(id)).cloned();
         if old_job.as_ref().is_some_and(|job| {
             blocks_task_update(
@@ -860,14 +608,9 @@ impl Inner {
         if let Some(dependencies) = depends_on {
             record.depends_on = self.validate_dependencies(who, &task.id, dependencies)?;
         }
-        let acceptance_stale = match acceptance {
-            Some(acceptance) => Some(apply_acceptance_update(&mut record, acceptance)?),
-            None => None,
-        };
         let originals: Vec<_> = self
             .jobs
             .values()
-            .filter(|_| schedule_updated)
             .filter(|job| {
                 if id == task.id {
                     job.id == task.id
@@ -902,139 +645,10 @@ impl Inner {
             }
             return Err(format!("任务更新保存失败：{error}"));
         }
-        let action = match acceptance_stale {
-            Some(true) => "schedule:update+acceptance:stale",
-            Some(false) => "schedule:update+acceptance",
-            None => "schedule:update",
-        };
-        crate::ledger::task::append_log(&self.data, &task.id, action, None, &task.job_id, who);
+        crate::ledger::task::append_log(&self.data, &task.id, "schedule:update", None, &task.job_id, who);
         self.schedule();
         self.publish_tasks();
         Ok(())
-    }
-
-    pub(super) fn verify_task(
-        &mut self,
-        who: &str,
-        id: &str,
-        results: Vec<rumi_core::protocol::AcceptanceResult>,
-        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
-    ) -> Result<crate::ledger::task::TaskRecord, String> {
-        let (record, released) = self.apply_task_verification(who, id, results, receipt)?;
-        if released
-            && self
-                .jobs
-                .values()
-                .any(|job| job.life == Life::Queued && job.depends_on.contains(&record.id))
-        {
-            self.schedule();
-        }
-        self.publish_tasks();
-        Ok(record)
-    }
-
-    pub(super) fn apply_task_verification(
-        &self,
-        who: &str,
-        id: &str,
-        results: Vec<rumi_core::protocol::AcceptanceResult>,
-        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
-    ) -> Result<(crate::ledger::task::TaskRecord, bool), String> {
-        use crate::ledger::task::TaskStatus;
-        let record = crate::task_ops::resolve_task_id(&self.data, id)
-            .and_then(|id| crate::ledger::task::load(&self.data, &id))
-            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        self.ensure_independent_verify_allowed(who, &record)?;
-        let hub_rechecker = (self.is_workspace_owner(who)
-            || self.acts_for_owner(who, &record.source.from))
-        .then_some(who);
-        let verified = crate::ledger::task::apply_verified_results(
-            &self.data,
-            &record.id,
-            results,
-            hub_rechecker,
-            receipt.as_ref(),
-        )?;
-        let released = record.status != TaskStatus::Done && verified.status == TaskStatus::Done;
-        Ok((verified, released))
-    }
-
-    pub(super) fn ensure_independent_verify_allowed(
-        &self,
-        who: &str,
-        record: &crate::ledger::task::TaskRecord,
-    ) -> Result<(), String> {
-        if !self.may_write_acceptance(who, record) {
-            return Err(
-                "权限拒绝：无权写入本卡验收结论。重发 verify 无效；请由有权者写入。".into(),
-            );
-        }
-        // 指定的独立复核方（本卡回执复核 job 的执行人/发起人）有权写验收；
-        // 它由 queue_receipt_recheck 保证独立于原执行器，不受「须独立验收方」一条拦截。
-        if self.is_designated_receipt_reviewer(who, record) {
-            return Ok(());
-        }
-        if !record.dispatch_id.is_empty()
-            && (self.is_task_assignee(who, &record.runner)
-                || self
-                    .local_turn_alias(&record.runner)
-                    .is_some_and(|alias| self.is_task_assignee(who, &alias))
-                || !(self.is_workspace_owner(who) || self.acts_for_owner(who, &record.source.from)))
-        {
-            return Err("当前派单须由独立验收方写入结论；执行者只提交回执和证据".into());
-        }
-        Ok(())
-    }
-
-    fn may_write_acceptance(&self, who: &str, record: &crate::ledger::task::TaskRecord) -> bool {
-        let who = who.trim();
-        if who.is_empty() {
-            return false;
-        }
-        // 代主人执行的 rumi 与主人同等：任务由主人提出时允许写验收。
-        self.is_workspace_owner(who)
-            || self.is_task_assignee(who, &record.runner)
-            || self.acts_for_owner(who, &record.source.from)
-            || self.is_designated_receipt_reviewer(who, record)
-    }
-
-    /// 本卡是否有在途/排队的回执复核 job，且 `who` 是其执行人或发起人。
-    /// 原执行器不算独立复核方，排除自验。
-    fn is_designated_receipt_reviewer(
-        &self,
-        who: &str,
-        record: &crate::ledger::task::TaskRecord,
-    ) -> bool {
-        if self.is_task_assignee(who, &record.runner) {
-            return false;
-        }
-        self.jobs.values().any(|job| {
-            job.receipt_review
-                .as_ref()
-                .is_some_and(|review| review.task_id == record.id)
-                && (self.same_identity(&job.runner, who) || self.same_identity(&job.asker, who))
-        })
-    }
-
-    /// 提出人人工确认结案（/close）：由人拍板即收口，绕过逐项证据与回执门禁。
-    pub(super) fn close_task_by_owner(
-        &mut self,
-        who: &str,
-        id: &str,
-    ) -> Result<crate::ledger::task::TaskRecord, String> {
-        let task_id = crate::task_ops::resolve_task_id(&self.data, id)
-            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        let record = crate::ledger::task::load(&self.data, &task_id)
-            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        if !(self.is_workspace_owner(who)
-            || self.acts_for_owner(who, &record.source.from)
-            || crate::ledger::control::same_requester_identity(&record.source.from, who))
-        {
-            return Err("只有工作区主人或任务提出人可以确认结案".into());
-        }
-        let closed = crate::ledger::task::confirm_owner_closure(&self.data, &task_id, who)?;
-        self.publish_tasks();
-        Ok(closed)
     }
 
     /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人），
@@ -1081,11 +695,6 @@ impl Inner {
     /// `editors.json`，不随重启变化。执行器动作与写权仍只认主人。
     pub(super) fn session_mcp_granted(&self, who: &str) -> bool {
         self.is_workspace_owner_identity(who) || self.editors.contains(who.trim())
-    }
-
-    pub(super) fn is_task_assignee(&self, who: &str, runner: &str) -> bool {
-        let runner = runner.trim();
-        !runner.is_empty() && self.same_identity(runner, who)
     }
 
     pub(super) fn same_identity(&self, expected: &str, actual: &str) -> bool {
@@ -1158,10 +767,8 @@ impl Inner {
     }
 
     pub(super) fn blocked_dependency(&self, job: &Job) -> Option<String> {
-        match crate::ledger::task::dependency_wait(&self.data, &job.depends_on) {
-            Some(crate::ledger::task::DependencyWait::Blocked(reason)) => Some(reason),
-            _ => None,
-        }
+        crate::ledger::task::dependency_wait(&self.data, &job.depends_on)
+            .map(crate::ledger::task::DependencyWait::reason)
     }
 
     pub(super) fn waiting_reason(&self, job: &Job) -> Option<String> {
@@ -1177,11 +784,6 @@ impl Inner {
     ) -> Option<String> {
         if job.held {
             return Some("已暂停，等待显式继续".into());
-        }
-        if inspect_job_card(&self.data, job, |record| record.awaiting_receipt_review())
-            == Some(true)
-        {
-            return Some("已交付，等待独立验收；原执行不重跑".into());
         }
         // 让位交接卡：老 job 还在跑就不开跑。它手上那个工具调用会跑完，
         // 这时候并行干同一件事会建出两份产物。
@@ -1208,26 +810,11 @@ impl Inner {
                         .is_some_and(|record| !record.pending.is_empty())
                 }))
             {
-                return Some("等待合并来源任务结束或待决问题处理".into());
+                return Some("等待合并来源任务结束或续派待办处理".into());
             }
-        }
-        if crate::ledger::task::owner(&self.data, &job.id)
-            .and_then(|id| crate::ledger::task::load(&self.data, &id))
-            .is_some_and(|record| {
-                crate::ledger::task::answer_withdrawn(&record, &job.submission_id)
-            })
-        {
-            return Some("确认回答已撤回，等待重新确认".into());
         }
         if let Some(reason) = dependency() {
             return Some(reason);
-        }
-        if !interactive(&self.data, job)
-            && crate::ledger::task::owner(&self.data, &job.id)
-                .as_deref()
-                .is_some_and(|task_id| self.task_has_pending_gate(task_id))
-        {
-            return Some("任务存在待决问题，等待确认".into());
         }
         let runner = &shown_runner(job);
         let host = self.runner_host_for_job(job);
@@ -1396,7 +983,6 @@ impl Inner {
         }
         self.scheduling = true;
         let reconciled = self.reconcile_running_task_liveness(None, now_ms());
-        let settled = self.settle_answered_confirmations();
         // 先放行老 job 已收口的交接卡，再进派发循环：顺序反了就会拿旧正文先跑一步。
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
@@ -1432,20 +1018,15 @@ impl Inner {
         let waiting: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| job.life == Life::Queued && job.receipt_review.is_none())
+            .filter(|job| job.life == Life::Queued)
             .map(|job| {
-                use crate::ledger::task::DependencyWait;
-                let dependency = match (!job.held)
+                let dependency = (!job.held)
                     .then(|| dependencies.wait(&self.data, &job.depends_on))
-                    .flatten()
-                {
-                    Some(DependencyWait::Blocked(reason)) => {
-                        return (job.id.clone(), format!("已阻塞：{reason}"));
-                    }
-                    pending => pending,
-                };
+                    .flatten();
                 let reason = self
-                    .waiting_reason_with_dependency(job, || dependency.map(DependencyWait::reason))
+                    .waiting_reason_with_dependency(job, || {
+                        dependency.map(crate::ledger::task::DependencyWait::reason)
+                    })
                     .unwrap_or_else(|| "等待调度派发".into());
                 (
                     job.id.clone(),
@@ -1461,7 +1042,6 @@ impl Inner {
         self.scheduling = false;
         if self.task_publication_pending.replace(false)
             || changed
-            || settled
             || reconciled
             || released
             || traced
@@ -1554,7 +1134,7 @@ mod tests {
     #[test]
     fn deleted_dependency_does_not_block() {
         let data = scratch("deleted");
-        put(&data, "aa000000002-dep", TaskStatus::Paused, true);
+        put(&data, "aa000000002-dep", TaskStatus::Todo, true);
         let deps = vec!["aa000000002-dep".to_string()];
         assert_eq!(
             DependencyStatuses::default().stale(&data, &deps),
@@ -1567,12 +1147,12 @@ mod tests {
     #[test]
     fn unfinished_dependency_still_blocks() {
         let data = scratch("unfinished");
-        put(&data, "aa000000003-dep", TaskStatus::Paused, false);
+        put(&data, "aa000000003-dep", TaskStatus::Todo, false);
         let deps = vec!["aa000000003-dep".to_string()];
         assert!(DependencyStatuses::default().stale(&data, &deps).is_empty());
         assert_eq!(
             blocking_dependency(&data, &deps),
-            Some("等待依赖 aa000000003-dep（paused）".into())
+            Some("等待依赖 aa000000003-dep（todo）".into())
         );
         // 失效项夹在中间：跳过后仍按原顺序拦第一个真该等的。
         let mixed = vec![
@@ -1581,7 +1161,7 @@ mod tests {
         ];
         assert_eq!(
             blocking_dependency(&data, &mixed),
-            Some("等待依赖 aa000000003-dep（paused）".into())
+            Some("等待依赖 aa000000003-dep（todo）".into())
         );
         put(&data, "aa000000005-done", TaskStatus::Done, false);
         assert!(blocking_dependency(&data, &["aa000000005-done".to_string()]).is_none());
@@ -1589,96 +1169,22 @@ mod tests {
     }
 
     #[test]
-    fn unsuccessful_terminal_dependency_blocks_instead_of_waiting() {
-        use crate::ledger::task::{
-            self, dependency_wait, projected, view, DependencyWait, TaskSource,
-        };
+    fn three_state_dependency_waits_until_done() {
+        use crate::ledger::task::{dependency_wait, DependencyWait};
 
-        let data = scratch("terminal");
-        let active = "aa000000001-active";
+        let data = scratch("three-state");
         let dependency = "aa000000002-dep";
-        let id = "aa000000003-card";
-        put(&data, active, TaskStatus::Running, false);
-        let card = TaskRecord {
-            id: id.into(),
-            title: id.into(),
-            goal: "核验依赖阻塞".into(),
-            scope: "room".into(),
-            source: TaskSource {
-                from: "owner".into(),
-                ..Default::default()
-            },
-            dispatch_id: id.into(),
-            status: TaskStatus::Queued,
-            depends_on: vec![active.into(), dependency.into()],
-            ..Default::default()
-        };
-        let legacy = TaskRecord {
-            id: "aa000000004-legacy".into(),
-            dispatch_id: String::new(),
-            ..card.clone()
-        };
-        task::save(&data, &card).unwrap();
-        task::save(&data, &legacy).unwrap();
-        for status in [
-            TaskStatus::NotExecuted,
-            TaskStatus::Failed,
-            TaskStatus::Cancelled,
-        ] {
+        let deps = vec![dependency.to_string()];
+        // 三态下前置未 done 一律等待，不再有「前置失败阻塞」细分。
+        for status in [TaskStatus::Todo, TaskStatus::Doing] {
             put(&data, dependency, status, false);
-            let Some(DependencyWait::Blocked(reason)) = dependency_wait(&data, &card.depends_on)
-            else {
-                panic!("terminal prerequisite must take precedence over an active one");
+            let Some(DependencyWait::Pending(reason)) = dependency_wait(&data, &deps) else {
+                panic!("unfinished prerequisite must wait");
             };
             assert!(reason.contains(dependency) && reason.contains(status.as_str()));
-            let listed = task::list(&data);
-            let board = view(&data, &[], "owner");
-            for id in [&card.id, &legacy.id] {
-                let shown = projected(&data, id).unwrap();
-                assert_eq!(shown.status, TaskStatus::Paused);
-                assert_eq!(shown.result, reason);
-                let listed = listed.iter().find(|record| &record.id == id).unwrap();
-                assert_eq!(listed.status, shown.status);
-                assert_eq!(listed.result, shown.result);
-                let row = board.iter().find(|row| &row.id == id).unwrap();
-                assert_eq!(row.status, "blocked");
-                assert_eq!(row.result, reason);
-                assert_eq!(task::load(&data, id).unwrap().status, TaskStatus::Queued);
-            }
         }
         put(&data, dependency, TaskStatus::Done, false);
-        assert!(matches!(
-            dependency_wait(&data, &card.depends_on),
-            Some(DependencyWait::Pending(_))
-        ));
-        let board = view(&data, &[], "owner");
-        for id in [&card.id, &legacy.id] {
-            let shown = projected(&data, id).unwrap();
-            assert_eq!(shown.status, TaskStatus::Queued);
-            assert_eq!(shown.result, format!("等待依赖 {active}（running）"));
-            let row = board.iter().find(|row| &row.id == id).unwrap();
-            assert_eq!(row.status, "queued");
-            assert_eq!(row.result, shown.result);
-        }
-        put(&data, active, TaskStatus::Done, false);
-        let mut waiting = task::load(&data, id).unwrap();
-        waiting.result = format!("等待依赖 {active}（running）");
-        task::save(&data, &waiting).unwrap();
-        let started = task::on_job(
-            &data,
-            &task::JobEvent {
-                id,
-                phase: "inflight",
-                kind: "task",
-                scope: "room",
-                from: "owner",
-                runner: "worker",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(started.status, TaskStatus::Running);
-        assert!(started.result.is_empty());
+        assert!(dependency_wait(&data, &deps).is_none());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -1692,80 +1198,5 @@ mod tests {
         // 资源的旧口径不动：只要已派发就拒。
         assert!(blocks_task_update(true, false, Life::Inflight, false));
         assert!(blocks_task_update(true, true, Life::Inflight, false));
-    }
-
-    fn acceptance_record(status: TaskStatus) -> TaskRecord {
-        TaskRecord {
-            id: "1a24bd6a5ca-35".into(),
-            title: "补写验收".into(),
-            status,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn planned_queued_and_paused_cards_take_acceptance_update() {
-        for status in [TaskStatus::Planned, TaskStatus::Queued, TaskStatus::Paused] {
-            let mut rec = acceptance_record(status);
-            let stale =
-                apply_acceptance_update(&mut rec, vec![" 收尾贴证据 ".into(), "跑单测".into()])
-                    .expect("可直接补写验收");
-            assert_eq!(rec.acceptance, ["收尾贴证据", "跑单测"]);
-            assert_eq!(rec.status, status);
-            assert!(!stale, "没有旧结论就不用标 stale");
-            assert!(!rec.acceptance_stale);
-        }
-    }
-
-    #[test]
-    fn running_or_closed_card_rejects_acceptance_update() {
-        for status in [TaskStatus::Running, TaskStatus::Done, TaskStatus::Cancelled] {
-            let mut rec = acceptance_record(status);
-            let error = apply_acceptance_update(&mut rec, vec!["一条".into()])
-                .expect_err("执行中或已结案该拒");
-            assert!(error.contains("不能改验收项"), "{status:?}: {error}");
-            assert!(rec.acceptance.is_empty(), "被拒不该写进去");
-        }
-    }
-
-    #[test]
-    fn queued_card_with_current_delivery_still_requires_pausing() {
-        let mut rec = acceptance_record(TaskStatus::Queued);
-        rec.dispatch_id = "current".into();
-        rec.delivery_dispatch_id = rec.dispatch_id.clone();
-        rec.delivery_job = rec.id.clone();
-        rec.delivery_result = "已交付".into();
-        let error = apply_acceptance_update(&mut rec, vec!["新一条".into()]).unwrap_err();
-        assert!(error.contains("已有本轮交付"), "{error}");
-        assert!(rec.acceptance.is_empty());
-    }
-
-    #[test]
-    fn acceptance_update_rejects_dirty_items() {
-        let mut rec = acceptance_record(TaskStatus::Paused);
-        let over: Vec<String> = (1..=6).map(|i| format!("第 {i} 条")).collect();
-        let error = apply_acceptance_update(&mut rec, over).expect_err("超限该拒");
-        assert!(error.contains("超过上限 5"), "{error}");
-        let error = apply_acceptance_update(&mut rec, vec!["  ".into()]).expect_err("空串该拒");
-        assert!(error.contains("不能为空串"), "{error}");
-        let error = apply_acceptance_update(&mut rec, vec!["重复".into(), " 重复 ".into()])
-            .expect_err("重复该拒");
-        assert!(error.contains("验收项重复"), "{error}");
-        assert!(rec.acceptance.is_empty(), "三次被拒都不该落库");
-    }
-
-    #[test]
-    fn acceptance_update_marks_stale_when_results_exist() {
-        let mut rec = acceptance_record(TaskStatus::Paused);
-        rec.acceptance_result = vec![rumi_core::protocol::AcceptanceResult {
-            text: "旧结论".into(),
-            result: "pass".into(),
-            evidence: "旧证据".into(),
-            step: 0,
-        }];
-        let stale = apply_acceptance_update(&mut rec, vec!["新一条".into()]).expect("可补");
-        assert!(stale);
-        assert!(rec.acceptance_stale, "旧结论还在就得标 stale");
-        assert_eq!(rec.acceptance_result.len(), 1, "旧结论不清空");
     }
 }

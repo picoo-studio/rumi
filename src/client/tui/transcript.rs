@@ -485,35 +485,6 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         push_turn_details(ui, &mut builder, group, cols);
         i = j;
     }
-    // Sys/Hist::Sys 没有任务标识；待确认记录直接取任务快照，不从通知正文反推状态。
-    for task in ui.tasks.records() {
-        let Some(confirmation) = super::task_view::pending_confirmation(task) else {
-            continue;
-        };
-        let bubble = Bubble {
-            job_id: Some(task.job_id.clone()),
-            scope: task.scope,
-            peer: task.peer.clone(),
-            kind: Kind::Sys,
-            from: task.runner.clone(),
-            text: confirmation.question.prompt.clone(),
-            details: None,
-            status: String::new(),
-            phase: Phase::Blocked,
-            ts: task.updated_ms,
-            tag: String::new(),
-            task_id: String::new(),
-        };
-        if visible(&bubble) {
-            if !builder.is_empty() && !prev_record {
-                builder.blank();
-            }
-            builder.push(record_key(&bubble, cols, true), || {
-                render_record(ui, &bubble, cols, true)
-            });
-            prev_record = true;
-        }
-    }
     if builder.is_empty() {
         let empty = "  还没有话。回车发送，@执行器 派单。";
         let style = Style::default().fg(ui.palette.dim);
