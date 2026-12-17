@@ -14,6 +14,10 @@ pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
 pub(crate) const SKILLS_HINT: &str =
     "技能是外部投放的操作手册，清单只给名字和适用场景。命中某条就先用 rumi_skill 读它的正文，\
      按正文和它自带的分册执行；不凭清单描述行动，也不臆造清单外的技能。\n";
+pub(crate) const PRECEDENCE: &str = "\
+分区顺序即优先级：口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。";
+const HEAD_EVIDENCE: &str = "## 进程证据\n";
+const HEAD_REPLY: &str = "## 回复口径\n";
 pub(crate) const PROCESS_EVIDENCE: &str = "\
 问某个程序的操作系统进程是否在运行时，只用已授权的只读工具取得该设备的实时进程证据。\
 任务账本、在途任务、执行器登记、在线席位和命令可用性都不是进程证据。\
@@ -84,6 +88,26 @@ pub(crate) fn receipt_review_system_prompt() -> &'static str {
                 不复制敏感内容，不输出正文或代码围栏。"
 }
 
+/// 提示词装配的唯一入口：分区按给出的顺序拼接，空区跳过，块间一个空行。
+/// 新增分区必须带二级标题，标题只在各分区常量里定义。
+pub(crate) fn sections(parts: impl IntoIterator<Item = String>) -> String {
+    parts
+        .into_iter()
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// 会话尾段：进程证据 → 回复口径 → 本轮正文。rig 与 headless 两条桥共用。
+pub(crate) fn chat_tail(prompt: &str) -> String {
+    sections([
+        format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"),
+        format!("{HEAD_REPLY}{REPLY_STYLE}"),
+        prompt.to_string(),
+    ])
+}
+
 pub(crate) fn compose_prompt(
     notes: &Path,
     config: &ChatConfig,
@@ -91,15 +115,12 @@ pub(crate) fn compose_prompt(
     rules_scope: &str,
     executor: &str,
 ) -> String {
-    let mut text = format!("{PREAMBLE_LINE}\n{duty}");
-    let block = rule_notes_block(notes, config, rules_scope, executor);
-    if !block.is_empty() {
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&block);
-    }
-    text
+    sections([
+        PREAMBLE_LINE.to_string(),
+        PRECEDENCE.to_string(),
+        duty.to_string(),
+        rule_notes_block(notes, config, rules_scope, executor),
+    ])
 }
 
 pub(crate) fn rule_notes_block(
@@ -132,27 +153,24 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         return receipt_review_system_prompt().into();
     }
     let executor = executor_scope(&opts.runner);
-    let mut prompt = compose_prompt(
+    let mut parts = vec![compose_prompt(
         &note::notes_dir(),
         config,
         &duty_body_in(crate::data_dir(), opts),
         &opts.rules_scope,
         &executor,
-    );
+    )];
     if opts.allow_tools {
-        prompt.push_str(&crate::agent::skills::preamble_block());
+        parts.push(crate::agent::skills::preamble_block());
     }
     if for_chat_reply(opts.kind) {
         if executor == rumi_core::protocol::RUMI {
-            prompt.push_str("\n\n");
-            prompt.push_str(SESSION_FOLLOWUP);
+            parts.push(SESSION_FOLLOWUP.to_string());
         }
-        prompt.push_str("\n\n");
-        prompt.push_str(PROCESS_EVIDENCE);
-        prompt.push_str("\n\n## 回复口径\n");
-        prompt.push_str(REPLY_STYLE);
+        parts.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
+        parts.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
     }
-    prompt
+    sections(parts)
 }
 
 #[cfg(test)]
@@ -180,5 +198,35 @@ mod tests {
             assert!(!system_prompt(&config, &opts).contains(REPLY_STYLE));
         }
         assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
+    }
+
+    #[test]
+    fn chat_prompt_sections_keep_one_order_and_one_heading_level() {
+        let config = ChatConfig {
+            rule_notes_preamble_max_chars: 0,
+            ..ChatConfig::default()
+        };
+        let mut opts = Opts::for_test();
+        opts.duty = "测试职责".into();
+        opts.kind = "chat";
+        opts.runner = "rumi".into();
+        let prompt = system_prompt(&config, &opts);
+        let positions: Vec<usize> = [
+            PREAMBLE_LINE,
+            PRECEDENCE,
+            "测试职责",
+            SESSION_FOLLOWUP,
+            "## 进程证据",
+            "## 回复口径",
+        ]
+        .iter()
+        .map(|part| prompt.find(part).expect("分区缺失"))
+        .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            !prompt.lines().any(|line| line.starts_with("# ")),
+            "分区标题统一二级：{prompt}"
+        );
+        assert_eq!(chat_tail("本轮正文").lines().last(), Some("本轮正文"));
     }
 }

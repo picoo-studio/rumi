@@ -1,6 +1,6 @@
 pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
 
-pub(crate) const SESSION_PROGRESS: &str = "\n\n# 会话进展\n\
+pub(crate) const SESSION_PROGRESS: &str = "\n\n## 会话进展\n\
 调用工具继续工作时，只在已有新证据、遇到实质阻塞或下一步有重要变化时，在工具调用同一轮的公开正文里说一句，让用户知道关键进展。\
 没有新信息就只调用工具。不要发开工或等待提醒，不逐个播报工具，不暴露内部推理、工具参数或敏感信息；最终答复照常。";
 
@@ -46,7 +46,7 @@ pub(crate) fn deferred_tools_block(names: &[String]) -> String {
         return String::new();
     }
     format!(
-        "\n# 按需工具（只列名字，schema 未展开）：{}\n用到其中某个工具时直接按名字调用，系统会自动装载后重试，不需要事先申请。\n",
+        "\n## 按需工具（只列名字，schema 未展开）：{}\n用到其中某个工具时直接按名字调用，系统会自动装载后重试，不需要事先申请。\n",
         names.join(",")
     )
 }

@@ -2859,13 +2859,9 @@ fn rule_runtime_config() -> ChatConfig {
 }
 
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
-    use crate::presentation::REPLY_STYLE;
-    use crate::prompts::system::{attach_rules, for_chat_reply, PROCESS_EVIDENCE};
+    use crate::prompts::system::{attach_rules, chat_tail, for_chat_reply};
     let prompt = if for_chat_reply(opts.kind) {
-        std::borrow::Cow::Owned(format!(
-            "{PROCESS_EVIDENCE}\n\n回复口径：\n{REPLY_STYLE}\n\n{}",
-            opts.prompt
-        ))
+        std::borrow::Cow::Owned(chat_tail(&opts.prompt))
     } else {
         std::borrow::Cow::Borrowed(opts.prompt.as_str())
     };
