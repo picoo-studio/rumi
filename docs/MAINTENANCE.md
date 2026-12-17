@@ -61,7 +61,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 ### 旧数值优先级与历史遗留字段
 
-- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 `archive/docs-process/LEDGER-IDENTITY-20261217.md`（历史定案记录，已移出 docs/）。
+- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 P- 笔记 `P-Rumi-账本身份定案-20261217`（`~/.rumi/notes/`，历史定案记录，不进仓库）。
 - **`historical_fields`**：上一轮字段清理 retired 的 4 个只写内核键 `queue_seq`、`empty_continue_streak`、`technical_continue_streak`、`technical_continue_error` 由 `migrate_legacy` 清除，不再随保存原样保留。执行器注入的业务键（`aide_sessions`、`workflow_id`、`iteration`、`aide_execution_session` 等）**保留**：内核不固化也不删除执行器业务字段（见「执行器外部注入」原则）。
 
 ### 恢复副本

@@ -1,99 +1,141 @@
-# docs/ 重组交付报告（卡 1a2819c0c39-b1）
+# docs 过程文档移入 P- 笔记 — 交付报告（卡 1a281a543a3-2a2）
 
-基线：本 worktree HEAD `3f263236`（task/1a2819c0c39-b1）。纯文档改动，未动 `src/`、测试、Cargo 配置；按卡面约定未跑 cargo test。
+基线：`task/1a2819c0c39-b1@4eb8c4a0`（上一张卡已完成 docs 收敛、AGENTS.md 三节、断链清零，过程文档当时移入仓库内 `archive/docs-process/`）。本卡开工时 `origin/main` 已含该提交（`git merge-base HEAD origin/main` = `4eb8c4a061d31589afbbbaadd5fb56cd09f9e30e`），无需重做。本卡按 2026-12-17 用户口径把过程文档改为 `~/.rumi/notes/` 下的 P- 笔记，删除仓库内副本，并把 docs 准入规则写死在 AGENTS.md。
 
-## 1. 逐文件处置（原有 6 个顶层文档 + 10 个分册）
+上一张卡的报告（同名文件旧版）由本报告替换，旧版可在提交 `4eb8c4a0` 回读。
 
-| 文件（改动前路径） | 处置 | 理由 |
-|---|---|---|
-| `docs/ARCHITECTURE.md` | 保留，逐字节不动 | 事实文档：架构主文档，本次重组的链接目标 |
-| `docs/architecture/01-core-and-foundation.md` | 保留，逐字节不动 | 事实分册：rumi-core + src 顶层基础设施 |
-| `docs/architecture/02-agent-runtime.md` | 保留，逐字节不动 | 事实分册：agent 运行时 |
-| `docs/architecture/03-agent-tools-and-prompts.md` | 保留，逐字节不动 | 事实分册：agent/tools + prompts |
-| `docs/architecture/04-hub-dispatch.md` | 保留，逐字节不动 | 事实分册：hub 派发与调度 |
-| `docs/architecture/05-hub-jobs-and-services.md` | 保留，逐字节不动 | 事实分册：jobs 执行收口 + 服务面 |
-| `docs/architecture/06-ledger.md` | 保留，逐字节不动 | 事实分册：ledger 账本 |
-| `docs/architecture/07-cli-presentation-security.md` | 保留，逐字节不动 | 事实分册：cli + presentation + security |
-| `docs/architecture/08-client-transport.md` | 保留，逐字节不动 | 事实分册：client 非 TUI |
-| `docs/architecture/09-tui.md` | 保留，逐字节不动 | 事实分册：client/tui |
-| `docs/architecture/10-integrations.md` | 保留，逐字节不动 | 事实分册：integrations |
-| `docs/GETTING-STARTED.md` | 精简（782 → 770 行） | 引导文档保留。§4.1「一句话架构」的 ASCII 图与 §4.2「五个部件各管什么」职责表复述架构主文档 §1/§2 的整体形状与模块职责，改为指向 `ARCHITECTURE.md` §1/§2/§6 与 `architecture/06-ledger.md` 的相对链接；类型分层段（CronDef/CronItem、Job/ServerMsg::Job、TaskRecord/Task）同样改为链接，保留「改字段先弄清谁需要它」指引与任务列表快照/TaskDetail 的协议行为事实。另把首段对已不存在的 `docs/ONBOARDING.md`／`docs/CONFIG-GUIDE.md` 的死引用改为不含路径的历史说明（断链清零）。配置项、路径、命令、兼容边界（§一～§三、§4.3–§4.10、FAQ）全部未动 |
-| `docs/MAINTENANCE.md` | 精简（162 → 162 行，2 处改写） | 事实文档保留。① `src/prompts/` 三层划界段：内核策略层的职责枚举复述分册 03，改为指向 `architecture/03-agent-tools-and-prompts.md` 的相对链接；协议冻结清单（兼容边界）与数据层可调清单（配置事实）保留。② 第 64 行对 `docs/LEDGER-IDENTITY-20261217.md` 的引用改写为新路径 `archive/docs-process/LEDGER-IDENTITY-20261217.md`。目录语义表、清理安全性、实测体积、历史裁剪损失（67.23% 悬空等事实记录）、卡片可见性/收口/归档定案、迁移与兼容口径全部未动 |
-| `docs/arch-improvement.md` | 移出 → `archive/docs-process/arch-improvement.md` | 过程文档：架构改进计划与进度，不是事实来源 |
-| `docs/LEDGER-IDENTITY-20261217.md` | 移出 → `archive/docs-process/LEDGER-IDENTITY-20261217.md` | 过程文档：身份语义定案的可回读证据记录 |
-| `docs/cron-capability-archive-review.md` | 移出 → `archive/docs-process/cron-capability-archive-review.md` | 过程文档：存档对照一次性裁定 |
+## 步骤 1：三份过程文档写成 P- 笔记（rumi_note write）
 
-新增：`archive/docs-process/README.md`（3 行抬头说明：三个文件是历史过程记录、不作为事实来源，正文逐字节保留）。抬头说明放在目录 README 而非被移动文件内，以满足「移动前后正文逐字节一致」。贡献指引并入 `AGENTS.md`（未新增 docs/CONTRIBUTING.md），docs/ 收敛为事实（ARCHITECTURE.md + architecture/01..10、MAINTENANCE.md）＋引导（GETTING-STARTED.md）两类加 AGENTS.md 内的贡献节。
-
-`README.md` 未改：rg 确认其中无对被移出文档的引用，现有链接（GETTING-STARTED 各锚点、AGENTS.md）均仍有效。
-
-## 2. AGENTS.md 三节（27 → 54 行）
-
-- **架构索引**：指向 `docs/ARCHITECTURE.md`，新增 10 个分册的覆盖范围表（全部相对链接）；原「要改什么→从哪里读」表 11 行原样保留；「只写一本账」「话术不是协议」「执行器外部注入」三段原文保留。
-- **rumi 用法**：配置（§三）、运行（§二）、CLI（§4.10）、任务卡（§4.3）、cron（§4.6，`rumi_cron` 与 `rumi channel cron` 入口）指向 `docs/GETTING-STARTED.md`；持久数据与兼容边界指向 `docs/MAINTENANCE.md`；保留「验证用临时数据目录，不碰真实 ~/.rumi」。
-- **贡献指引**：验证从小到大（原文保留）；在任务 worktree 内用 `rumi worktree land` 合入（rebase 到 origin/main 并推远端），不在主 checkout 做 merge／rebase／cherry-pick，不裸跑 rumi 交互界面；docs/ 准入规则（只放事实／引导／贡献，过程文档移 `archive/docs-process/`，复述架构改相对链接、事实保留）。
-
-## 3. 断链核对（实际命令与输出）
-
-命令：`rg -n "arch-improvement|LEDGER-IDENTITY|cron-capability-archive-review" -g '!target'`（改动后全仓实际输出）：
+删除前基线（`shasum -a 256 archive/docs-process/*.md` 实际输出）：
 
 ```
-docs/MAINTENANCE.md:64:- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 `archive/docs-process/LEDGER-IDENTITY-20261217.md`（历史定案记录，已移出 docs/）。
-archive/docs-process/README.md:3:本目录存放从 `docs/` 移出的过程／决策／裁定记录，正文逐字节保留原样：`arch-improvement.md`（架构改进计划与进度）、`LEDGER-IDENTITY-20261217.md`（账本身份语义定案记录）、`cron-capability-archive-review.md`（cron-capability 存档一次性裁定）。当前架构事实以 `docs/ARCHITECTURE.md` 与 `docs/architecture/` 分册为准，长期口径见 `docs/MAINTENANCE.md`。
+c684551404fa5321a1362dd73e404aa65ba5fdf7ff2909bea332e77ee98ce4fc  archive/docs-process/arch-improvement.md
+1a9bcf81620c544933fca3c078f904e51e17b01bf7087c156aa41c4e05b44b68  archive/docs-process/cron-capability-archive-review.md
+ddaaa5215efbe618505a4b6bc82db09ae15c4b4bba9345b11c9dfec57d3a5650  archive/docs-process/LEDGER-IDENTITY-20261217.md
+956ed372343e94c995e1903e742970147c8c7493f174b15263e523c1fc1a1b73  archive/docs-process/README.md
 ```
 
-逐处处理结果：
+rumi_note write 实际回执（笔记名／字节数／路径）：
 
-| 命中 | 处理 |
+| 原文档 | P- 笔记名 | write 回执 bytes | 回执 path |
+|---|---|---|---|
+| arch-improvement.md（7226 B） | `P-Rumi-架构改进评审.md` | 7725 | `~/.rumi/notes/P-Rumi-架构改进评审.md` |
+| LEDGER-IDENTITY-20261217.md（7451 B） | `P-Rumi-账本身份定案-20261217.md` | 7924 | `~/.rumi/notes/P-Rumi-账本身份定案-20261217.md` |
+| cron-capability-archive-review.md（8242 B） | `P-Rumi-cron存档对照裁定.md` | 8769 | `~/.rumi/notes/P-Rumi-cron存档对照裁定.md` |
+
+三次 write 回执均带告警：`P- 项目笔记已 <N> 字节，超过 5KB（5120 字节）…`。按本卡要求整篇保留原文主体（各 7–8KB，低于 32KB 硬限），未拆篇；告警如实留痕。
+
+每篇结构：三行头「管什么／现在到哪／下一步」＋空行＋原文主体。正文保真校验（python 读回笔记、去掉前 4 行头后与 git 基线 `4eb8c4a0` 中的原文逐字节比对）实际输出：
+
+```
+P-Rumi-架构改进评审.md body_bytes= 7225 orig_bytes= 7226 DIFF
+P-Rumi-账本身份定案-20261217.md body_bytes= 7450 orig_bytes= 7451 DIFF
+P-Rumi-cron存档对照裁定.md body_bytes= 8242 orig_bytes= 8242 MATCH
+```
+
+两处 DIFF 各差 1 字节，复核确认**仅为文件末尾换行**（rumi_note 写入时裁掉尾部换行；用 edit 补回尝试无效，回执 sha256 不变）。复核实际输出：
+
+```
+P-Rumi-架构改进评审.md orig endswith newline: True body==orig.rstrip('\n'): True body endswith newline: False
+P-Rumi-账本身份定案-20261217.md orig endswith newline: True body==orig.rstrip('\n'): True body endswith newline: False
+```
+
+即：除末尾换行外正文逐字节一致；cron 一篇（原文件本无末尾换行）完全逐字节一致（body sha256 `1a9bcf81…` 与原文相同）。笔记全文 sha256（本地 shasum 复核）：
+
+```
+P-Rumi-架构改进评审.md      32b459870a3df05fbad19c93aa23fecca8302c37b1ee4958a976cb31e0b12633
+P-Rumi-账本身份定案-20261217.md 1d9b9a3293d41cca7ec4fabab384e664882f3a78e66fa171d1287bf8cc1fa3c2
+P-Rumi-cron存档对照裁定.md   77e0dab3d018ac496cde83d500b3e38db4f7fcf32623522c22bee7a2a784d622
+```
+
+`wc -c` 盘上实测：7725 / 7924 / 8769，与 write 回执一致。原文另可随时从提交 `4eb8c4a0` 的 `archive/docs-process/` 逐字节回读。
+
+## 步骤 2：删除仓库内过程文档
+
+- `docs/` 下三份文件在基线提交中已被上一张卡移出，本卡核实无需再删：`git ls-files docs | grep -E "arch-improvement|LEDGER-IDENTITY|cron-capability"` 无输出（exit 1）。
+- `git rm -r archive/docs-process` 删除整个目录（3 份正文＋README.md，内容已入 P- 笔记；README 是上一张卡的抬头说明，随目录一并删除）。
+
+`git ls-files docs` 实际输出：
+
+```
+docs/ARCHITECTURE.md
+docs/GETTING-STARTED.md
+docs/MAINTENANCE.md
+docs/architecture/01-core-and-foundation.md
+docs/architecture/02-agent-runtime.md
+docs/architecture/03-agent-tools-and-prompts.md
+docs/architecture/04-hub-dispatch.md
+docs/architecture/05-hub-jobs-and-services.md
+docs/architecture/06-ledger.md
+docs/architecture/07-cli-presentation-security.md
+docs/architecture/08-client-transport.md
+docs/architecture/09-tui.md
+docs/architecture/10-integrations.md
+```
+
+`git ls-files archive` 实际输出：**空**（exit 0，无任何条目；工作区 `archive/` 目录已不存在）。
+
+## 步骤 3：全仓引用修正
+
+改动两处（其余命中见下方 rg 输出的逐条处理表）：
+
+1. `docs/MAINTENANCE.md:64`：`逐条对照见 \`archive/docs-process/LEDGER-IDENTITY-20261217.md\`（历史定案记录，已移出 docs/）` → `逐条对照见 P- 笔记 \`P-Rumi-账本身份定案-20261217\`（\`~/.rumi/notes/\`，历史定案记录，不进仓库）`。
+2. `AGENTS.md:54`（贡献指引 docs 准入规则）：由「移入 `archive/docs-process/`」改写为「一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记，不进仓库」（全文见步骤 4）。
+
+`rg -n "arch-improvement|LEDGER-IDENTITY|cron-capability-archive-review|docs-process" -g '!target'` 全仓实际输出（在本报告落盘后、粘贴本段输出前执行）：
+
+```
+docs-restructure-report.md:3:基线：`task/1a2819c0c39-b1@4eb8c4a0`（上一张卡已完成 docs 收敛、AGENTS.md 三节、断链清零，过程文档当时移入仓库内 `archive/docs-process/`）。本卡开工时 `origin/main` 已含该提交（`git merge-base HEAD origin/main` = `4eb8c4a061d31589afbbbaadd5fb56cd09f9e30e`），无需重做。本卡按 2026-12-17 用户口径把过程文档改为 `~/.rumi/notes/` 下的 P- 笔记，删除仓库内副本，并把 docs 准入规则写死在 AGENTS.md。
+docs-restructure-report.md:9:删除前基线（`shasum -a 256 archive/docs-process/*.md` 实际输出）：
+docs-restructure-report.md:12:c684551404fa5321a1362dd73e404aa65ba5fdf7ff2909bea332e77ee98ce4fc  archive/docs-process/arch-improvement.md
+docs-restructure-report.md:13:1a9bcf81620c544933fca3c078f904e51e17b01bf7087c156aa41c4e05b44b68  archive/docs-process/cron-capability-archive-review.md
+docs-restructure-report.md:14:ddaaa5215efbe618505a4b6bc82db09ae15c4b4bba9345b11c9dfec57d3a5650  archive/docs-process/LEDGER-IDENTITY-20261217.md
+docs-restructure-report.md:15:956ed372343e94c995e1903e742970147c8c7493f174b15263e523c1fc1a1b73  archive/docs-process/README.md
+docs-restructure-report.md:22:| arch-improvement.md（7226 B） | `P-Rumi-架构改进评审.md` | 7725 | `~/.rumi/notes/P-Rumi-架构改进评审.md` |
+docs-restructure-report.md:23:| LEDGER-IDENTITY-20261217.md（7451 B） | `P-Rumi-账本身份定案-20261217.md` | 7924 | `~/.rumi/notes/P-Rumi-账本身份定案-20261217.md` |
+docs-restructure-report.md:24:| cron-capability-archive-review.md（8242 B） | `P-Rumi-cron存档对照裁定.md` | 8769 | `~/.rumi/notes/P-Rumi-cron存档对照裁定.md` |
+docs-restructure-report.md:51:`wc -c` 盘上实测：7725 / 7924 / 8769，与 write 回执一致。原文另可随时从提交 `4eb8c4a0` 的 `archive/docs-process/` 逐字节回读。
+docs-restructure-report.md:55:- `docs/` 下三份文件在基线提交中已被上一张卡移出，本卡核实无需再删：`git ls-files docs | grep -E "arch-improvement|LEDGER-IDENTITY|cron-capability"` 无输出（exit 1）。
+docs-restructure-report.md:56:- `git rm -r archive/docs-process` 删除整个目录（3 份正文＋README.md，内容已入 P- 笔记；README 是上一张卡的抬头说明，随目录一并删除）。
+docs-restructure-report.md:82:1. `docs/MAINTENANCE.md:64`：`逐条对照见 \`archive/docs-process/LEDGER-IDENTITY-20261217.md\`（历史定案记录，已移出 docs/）` → `逐条对照见 P- 笔记 \`P-Rumi-账本身份定案-20261217\`（\`~/.rumi/notes/\`，历史定案记录，不进仓库）`。
+docs-restructure-report.md:83:2. `AGENTS.md:54`（贡献指引 docs 准入规则）：由「移入 `archive/docs-process/`」改写为「一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记，不进仓库」（全文见步骤 4）。
+docs-restructure-report.md:85:`rg -n "arch-improvement|LEDGER-IDENTITY|cron-capability-archive-review|docs-process" -g '!target'` 全仓实际输出（在本报告落盘后、粘贴本段输出前执行）：
+docs-restructure-report.md:95:| `AGENTS.md:54` | 已改写为 P- 笔记口径；命中词 `docs-process` 出现在新规则「也不在仓库内留 `archive/docs-process/` 之类的副本」一句中，是禁止性表述本身，非断链 |
+docs-restructure-report.md:96:| `docs/MAINTENANCE.md:64` | 已改指 P- 笔记 `P-Rumi-账本身份定案-20261217`；命中词 `LEDGER-IDENTITY` 已不在该行（见上方 rg 输出，该行不再命中） |
+docs-restructure-report.md:114:> **docs/ 准入规则。** `docs/` 只放三类文档：事实（`ARCHITECTURE.md` + `architecture/01..10`、`MAINTENANCE.md`）、引导（`GETTING-STARTED.md`）、贡献（本节）。过程文档（改进计划、裁定记录、身份语义定案、存档对照、复盘、迁移记录）一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记（`P-Rumi-` 前缀，正文三行头：管什么／现在到哪／下一步，保留原文主体），不进仓库，也不在仓库内留 `archive/docs-process/` 之类的副本。其他文档复述架构分层、模块职责、依赖方向时，改成指向 `ARCHITECTURE.md` 对应分册的相对链接；需要指过程文档的地方改指对应 P- 笔记名；配置项、路径、命令、兼容边界等事实内容保留。
+AGENTS.md:54:**docs/ 准入规则。** `docs/` 只放三类文档：事实（`ARCHITECTURE.md` + `architecture/01..10`、`MAINTENANCE.md`）、引导（`GETTING-STARTED.md`）、贡献（本节）。过程文档（改进计划、裁定记录、身份语义定案、存档对照、复盘、迁移记录）一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记（`P-Rumi-` 前缀，正文三行头：管什么／现在到哪／下一步，保留原文主体），不进仓库，也不在仓库内留 `archive/docs-process/` 之类的副本。其他文档复述架构分层、模块职责、依赖方向时，改成指向 `ARCHITECTURE.md` 对应分册的相对链接；需要指过程文档的地方改指对应 P- 笔记名；配置项、路径、命令、兼容边界等事实内容保留。
+```
+
+逐条处理结果（快照中 `docs-restructure-report.md` 的行号是粘贴本段输出前的版本；粘贴后该文件自身行号顺延，命中数增加，均为本段证据引述）：
+
+| 命中位置 | 处理结果 |
 |---|---|
-| `docs/MAINTENANCE.md:64` | 已改写为新路径 `archive/docs-process/LEDGER-IDENTITY-20261217.md`（改动前该行引用 `docs/LEDGER-IDENTITY-20261217.md`，是全仓唯一旧路径引用；代码注释、README、脚本均无命中） |
-| `archive/docs-process/README.md:3` | 保留：新增的抬头说明本身，按文件名列举被归档文档，非断链 |
+| `AGENTS.md:54` | 已改写为 P- 笔记口径；命中词 `docs-process` 出现在新规则「也不在仓库内留 `archive/docs-process/` 之类的副本」一句中，是禁止性表述本身，非断链 |
+| `docs/MAINTENANCE.md:64` | 已改指 P- 笔记 `P-Rumi-账本身份定案-20261217`；命中词 `LEDGER-IDENTITY` 已不在该行（见上方 rg 输出，该行不再命中） |
+| `docs-restructure-report.md` 各行 | 本报告自身：基线哈希、对照表与 rg 命令原文中的历史路径引用，均为证据引述，非活链接 |
+| 其余（src/、crates/、docs/architecture/、GETTING-STARTED 等） | rg 无命中，无需处理 |
 
-改动前基线 rg 同命令仅命中 `docs/MAINTENANCE.md:64` 一处（被移动文档自身除外）。另核对：`rg -n "一句话架构|五个部件各管什么" -g '!target'` 零命中（被精简标题无外部引用）；README 与 GETTING-STARTED 互链锚点（`#11-依赖`、`#二快速开始`、`#34-llm…`、`#410-cli-子命令`、`MAINTENANCE.md#任务运行方式`）对应标题均未改动。
+无未说明的断链。
 
-## 4. 移动证据（逐字节一致）
+## 步骤 4：AGENTS.md 三节与 docs 准入规则
 
-移动方式：`git mv docs/<file> archive/docs-process/<file>`，未加改任何正文。
-
-| 文件 | 移动前 | 移动后 |
-|---|---|---|
-| arch-improvement.md | `docs/arch-improvement.md` | `archive/docs-process/arch-improvement.md` |
-| LEDGER-IDENTITY-20261217.md | `docs/LEDGER-IDENTITY-20261217.md` | `archive/docs-process/LEDGER-IDENTITY-20261217.md` |
-| cron-capability-archive-review.md | `docs/cron-capability-archive-review.md` | `archive/docs-process/cron-capability-archive-review.md` |
-
-`shasum -a 256` 移动前（docs/ 下）与移动后（archive/docs-process/ 下）逐一相同：
+`grep -n '^## ' AGENTS.md` 实际输出（三节标题行号）：
 
 ```
-c684551404fa5321a1362dd73e404aa65ba5fdf7ff2909bea332e77ee98ce4fc  arch-improvement.md
-ddaaa5215efbe618505a4b6bc82db09ae15c4b4bba9345b11c9dfec57d3a5650  LEDGER-IDENTITY-20261217.md
-1a9bcf81620c544933fca3c078f904e51e17b01bf7087c156aa41c4e05b44b68  cron-capability-archive-review.md
+5:## 架构索引
+44:## rumi 用法
+48:## 贡献指引
 ```
 
-`git diff --cached --stat -M`（相对基线 3f263236，三个移动均为 0 行变更）：
+贡献指引内准入规则全文（AGENTS.md:54）：
 
-```
- AGENTS.md                                          | 29 +++++++++++++++++++++-
- .../docs-process}/LEDGER-IDENTITY-20261217.md      |  0
- archive/docs-process/README.md                     |  3 +++
- {docs => archive/docs-process}/arch-improvement.md |  0
- .../cron-capability-archive-review.md              |  0
- docs/GETTING-STARTED.md                            | 24 +++++-------------
- docs/MAINTENANCE.md                                |  4 +--
- 7 files changed, 39 insertions(+), 21 deletions(-)
-```
+> **docs/ 准入规则。** `docs/` 只放三类文档：事实（`ARCHITECTURE.md` + `architecture/01..10`、`MAINTENANCE.md`）、引导（`GETTING-STARTED.md`）、贡献（本节）。过程文档（改进计划、裁定记录、身份语义定案、存档对照、复盘、迁移记录）一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记（`P-Rumi-` 前缀，正文三行头：管什么／现在到哪／下一步，保留原文主体），不进仓库，也不在仓库内留 `archive/docs-process/` 之类的副本。其他文档复述架构分层、模块职责、依赖方向时，改成指向 `ARCHITECTURE.md` 对应分册的相对链接；需要指过程文档的地方改指对应 P- 笔记名；配置项、路径、命令、兼容边界等事实内容保留。
 
-`git diff --cached -M --summary`：
+架构索引、rumi 用法两节及「验证从小到大」「在任务 worktree 内合入」两段未动。
 
-```
- rename {docs => archive/docs-process}/LEDGER-IDENTITY-20261217.md (100%)
- create mode 100644 archive/docs-process/README.md
- rename {docs => archive/docs-process}/arch-improvement.md (100%)
- rename {docs => archive/docs-process}/cron-capability-archive-review.md (100%)
-```
+## 步骤 5：docs/ 事实文档完整性
 
-## 5. 架构文档完整性（wc -l 实际输出）
-
-`wc -l docs/ARCHITECTURE.md docs/architecture/*.md`（改动后）：
+`wc -l docs/ARCHITECTURE.md docs/architecture/*.md` 实际输出：
 
 ```
      308 docs/ARCHITECTURE.md
@@ -110,42 +152,21 @@ ddaaa5215efbe618505a4b6bc82db09ae15c4b4bba9345b11c9dfec57d3a5650  LEDGER-IDENTIT
     2542 total
 ```
 
-与改动前基线逐文件一致（308/320/211/223/211/235/257/125/134/444/74），且 `git diff --cached --stat` 中不含这 11 个文件——零删改。
+本卡对 docs/ 仅改 MAINTENANCE.md 第 64 行一处引用；ARCHITECTURE.md 与十个分册零改动（`git diff --stat` 见步骤 6）。
 
-## 6. 改动后目录树
+## 步骤 6：改动清单与合入
 
-`find docs archive -type f | sort`：
+`git show --stat HEAD`（相对基线 `4eb8c4a0`，含本报告）实际输出：
 
 ```
-archive/docs-process/arch-improvement.md
-archive/docs-process/cron-capability-archive-review.md
-archive/docs-process/LEDGER-IDENTITY-20261217.md
-archive/docs-process/README.md
-docs/ARCHITECTURE.md
-docs/architecture/01-core-and-foundation.md
-docs/architecture/02-agent-runtime.md
-docs/architecture/03-agent-tools-and-prompts.md
-docs/architecture/04-hub-dispatch.md
-docs/architecture/05-hub-jobs-and-services.md
-docs/architecture/06-ledger.md
-docs/architecture/07-cli-presentation-security.md
-docs/architecture/08-client-transport.md
-docs/architecture/09-tui.md
-docs/architecture/10-integrations.md
-docs/GETTING-STARTED.md
-docs/MAINTENANCE.md
+ AGENTS.md                                          |   2 +-
+ archive/docs-process/LEDGER-IDENTITY-20261217.md   |  86 ---------
+ archive/docs-process/README.md                     |   3 -
+ archive/docs-process/arch-improvement.md           | 102 ----------
+ .../docs-process/cron-capability-archive-review.md |  46 -----
+ docs-restructure-report.md                         | 215 +++++++++++----------
+ docs/MAINTENANCE.md                                |   2 +-
+ 7 files changed, 120 insertions(+), 336 deletions(-)
 ```
 
-docs/ 顶层不再有 `arch-improvement.md`、`LEDGER-IDENTITY-20261217.md`、`cron-capability-archive-review.md`。
-
-## 7. 行数对照与验证口径
-
-| 文件 | 改动前 | 改动后 |
-|---|---|---|
-| AGENTS.md | 27 | 54 |
-| docs/GETTING-STARTED.md | 782 | 770 |
-| docs/MAINTENANCE.md | 162 | 162 |
-| README.md | 83 | 83（未改） |
-| docs/ARCHITECTURE.md + 10 分册 | 2542 | 2542（未改） |
-
-纯文档改动，按卡面约定不跑 cargo test；验证为上述 rg／wc／find／shasum／git diff 实测。最终提交号与落地结果见任务回执（land 会 rebase，提交号以落地后为准）。
+纯文档改动，无代码/协议变更，按贡献指引无需跑测试（仓库无文档测试）。合入按贡献指引在本 worktree 内 `rumi worktree land`（rebase 到 origin/main 并推远端）；提交号与 land 实际输出见本卡回执（报告随提交入库，无法自含自身提交号）。
