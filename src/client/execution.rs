@@ -762,6 +762,7 @@ pub(super) fn packed(
         gateway_diag: None,
         task_id: None,
         executor_task_lookup: None,
+        executor_action_prepare: None,
         duty: String::new(),
         rules_scope: String::new(),
         session_options: None,

@@ -155,8 +155,9 @@ pub(crate) fn advertised_rig_for_session(
         opts.source_job_id.as_deref(),
     );
     if let Some(access) = task_read::Access::for_turn(opts) {
-        if policy.allow(executor::NAME) {
-            tools.push(executor::rig());
+        // 点名对话且主人身份时，rumi_executor 另带 prepare_action（回调存在即已授权准备草稿）。
+        if policy.allow(executor::NAME) || opts.executor_action_prepare.is_some() {
+            tools.push(executor::rig(opts.executor_action_prepare.clone()));
         }
         if policy.allow(task_read::NAME) {
             tools.retain(|tool| tool.name().as_str() != task_read::NAME);

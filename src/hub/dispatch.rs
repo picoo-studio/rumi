@@ -1437,18 +1437,36 @@ impl Inner {
                 {
                     return name.to_string();
                 }
-                if let (Some(body), Some(context)) = (direct_request, mention_context) {
-                    self.route_room_mention(
-                        mention::RoomMention {
-                            id,
-                            asker: who,
-                            runner,
-                            text: body.into_owned(),
-                            images,
-                        },
-                        context,
-                        legacy_replay.is_none(),
-                    );
+                if let Some(body) = direct_request {
+                    // 点名是正常对话的增强：注册执行器的点名直接走正常 chat 循环
+                    // （历史、全量会话工具），另着重该执行器的 duty/usage 与工具。
+                    // 确认码与会话 MCP 名目标仍走原一次性通道。
+                    let executor_mention = self.resolve_room_mention_target(&runner).is_ok();
+                    let confirm = mention::confirmation_code(&body).is_some();
+                    if executor_mention && !confirm {
+                        let mut flags = AskFlags::task(None);
+                        flags.images = images;
+                        flags.submission_id = id.clone();
+                        flags.chat = true;
+                        flags.mention = true;
+                        if let Some(job_id) =
+                            self.assign(&runner, Scope::Room, &who, None, body.into_owned(), flags)
+                        {
+                            self.tag_assign_for_job(&job_id);
+                        }
+                    } else if let Some(context) = mention_context {
+                        self.route_room_mention(
+                            mention::RoomMention {
+                                id,
+                                asker: who,
+                                runner,
+                                text: body.into_owned(),
+                                images,
+                            },
+                            context,
+                            legacy_replay.is_none(),
+                        );
+                    }
                 } else if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;

@@ -19,6 +19,8 @@ pub(super) struct AskFlags {
     pub(super) goal: Option<String>,
     pub(super) room_context: Option<String>,
     pub(super) chat: bool,
+    /// 点名对话：正常会话的基础上着重被点名执行器的 duty/usage 与工具。
+    pub(super) mention: bool,
     pub(super) managed: bool,
     /// 定时运行：占专用槽位，不与用户任务抢。
     pub(super) cron: bool,
@@ -47,6 +49,7 @@ impl AskFlags {
             goal: None,
             room_context: None,
             chat: false,
+            mention: false,
             managed: false,
             cron: false,
             submission_id: String::new(),
@@ -99,6 +102,13 @@ pub(super) enum LocalJobEvent {
         job_id: String,
         channel: Option<String>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::task_read::ExecutorTask>>,
+    },
+    /// 点名会话请求准备执行器写动作草稿；reply 回即时校验回执，草稿另经确认码流程。
+    ExecutorActionPrepare {
+        job_id: String,
+        action: String,
+        arguments: serde_json::Map<String, serde_json::Value>,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
     Prog {
         job_id: String,
@@ -156,6 +166,9 @@ pub(super) struct Job {
     pub(super) parent: String,
     pub(super) task: bool,
     pub(super) chat: bool,
+    /// 点名对话：会话仍走正常 chat 循环，另着重被点名执行器的 duty/usage 与工具。
+    #[serde(default)]
+    pub(super) mention: bool,
     pub(super) isolated_stop: bool,
     pub(super) managed: bool,
     pub(super) submission_id: String,

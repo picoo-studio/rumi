@@ -766,6 +766,7 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
+        let mention = job.mention;
         let session_mcp = self.session_mcp_granted(&asker);
         if !session_mcp {
             crate::log_err(
@@ -794,6 +795,40 @@ impl Inner {
                 })
             })
         };
+        // 点名对话且主人身份、执行器确有登记动作时，才挂载写动作草稿准备。
+        let executor_action_prepare: Option<crate::agent::tools::executor::ActionPrepare> =
+            if mention && self.is_workspace_owner(&asker) {
+                let has_actions = crate::executor::executor_actions(&self.data, &runner)
+                    .map(|actions| !actions.is_empty())
+                    .unwrap_or(false);
+                has_actions.then(|| -> crate::agent::tools::executor::ActionPrepare {
+                    let event_tx = event_tx.clone();
+                    let job_id = id.clone();
+                    std::sync::Arc::new(
+                        move |action: String, arguments: serde_json::Map<String, serde_json::Value>| {
+                            let event_tx = event_tx.clone();
+                            let job_id = job_id.clone();
+                            Box::pin(async move {
+                                let (reply, prepared) = tokio::sync::oneshot::channel();
+                                event_tx
+                                    .send(LocalJobEvent::ExecutorActionPrepare {
+                                        job_id,
+                                        action,
+                                        arguments,
+                                        reply,
+                                    })
+                                    .map_err(|_| "Hub 无法接收执行器动作准备请求")?;
+                                match prepared.await {
+                                    Ok(result) => result,
+                                    Err(_) => Err("Hub 未回复执行器动作准备请求".into()),
+                                }
+                            })
+                        },
+                    )
+                })
+            } else {
+                None
+            };
         let session_key = if review.is_some() {
             format!("bg-receipt-review-{id}")
         } else {
@@ -858,7 +893,20 @@ impl Inner {
                 .flatten();
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let (duty, rules_scope) = crate::executor::prompt_for(&data, RUMI);
+            // 点名对话着重被点名执行器：注入它的 duty 与 usage；其余仍走正常会话。
+            let (duty, rules_scope) = if mention {
+                let (duty, scope) = crate::executor::prompt_for(&data, &runner);
+                let duty = match crate::executor::read_usage(&data, &runner) {
+                    Some(usage) if duty.trim().is_empty() => {
+                        format!("适用场景与操作边界：\n{usage}")
+                    }
+                    Some(usage) => format!("{duty}\n\n适用场景与操作边界：\n{usage}"),
+                    None => duty,
+                };
+                (duty, scope)
+            } else {
+                crate::executor::prompt_for(&data, RUMI)
+            };
             let opts = crate::agent::llm::Opts {
                 command_only: false,
                 command_args: None,
@@ -887,6 +935,7 @@ impl Inner {
                 gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
                 executor_task_lookup: review.is_none().then_some(executor_task_lookup),
+                executor_action_prepare,
                 duty,
                 rules_scope,
                 session_options: None,
@@ -952,6 +1001,14 @@ impl Inner {
                     );
                     let _ = reply.send(tasks);
                 }
+            }
+            LocalJobEvent::ExecutorActionPrepare {
+                job_id,
+                action,
+                arguments,
+                reply,
+            } => {
+                self.prepare_executor_action_from_session(job_id, action, arguments, reply);
             }
             LocalJobEvent::Prog {
                 job_id,
@@ -3261,6 +3318,7 @@ impl Inner {
                 parent: flags.parent,
                 task: flags.task,
                 chat: flags.chat,
+                mention: flags.mention,
                 isolated_stop: false,
                 managed: flags.managed,
                 cron: flags.cron,

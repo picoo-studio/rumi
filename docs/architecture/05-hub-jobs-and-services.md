@@ -31,7 +31,7 @@
 
 **执行位置选择（本机/headless/外部执行器/runner）**
 - `launch`（3646 附近）→ `launch_eligible`（3659）：`eligible` 不过返回 Blocked；`job_request`（3798）组装 `ServerMsg::Job`（voice、duty、transcript、任务状态 JSON、`dispatch_input_excerpt` 注入 input_body、执行器名册、link_mcp 提示、房间上下文）；置 `Life::Inflight` 并写 `execution_device`（本机取 `local_execution_device`，远端取 seat.device）；非交互先 `save_queue` 出队（失败回滚为 Queued，返回 QueueWriteFailed）。分派：
-  1. `request == None` 或 `job.chat` → `launch_local_chat`（1034）：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"/`RECEIPT_REVIEW`，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(403) 限流转 `LocalJobEvent`）。
+  1. `request == None` 或 `job.chat` → `launch_local_chat`（1034）：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"/`RECEIPT_REVIEW`，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(403) 限流转 `LocalJobEvent`）。duty 缺省取 RUMI；`job.mention`（点名对话）改注入被点名执行器的 duty+usage，并在主人身份且执行器有登记动作时挂 `executor_action_prepare` 回调（`rumi_executor` prepare_action 经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub）。
   2. `host == HUB_CHAT_HOST` 非 chat → `launch_local_job`（3755）：`uses_external_executor`（3741，非 rumi 且无本地 turn manifest）为真走 `external_backend`（3745，`executor::local_process` → Process，否则 `python_adapter` → Python）交 `super::external_executor::run`；否则本机 headless 执行 `crate::client::execution::run_from_server_job`。
   3. 其他 host → `send_to(&host, &request)` 发给远端 runner 客户端。
 - 取消：`send_job_cancel`（1021 附近）本机走 `local_job_cancels` watch 通道，远端发 `ServerMsg::Cancel`。

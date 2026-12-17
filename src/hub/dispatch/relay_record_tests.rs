@@ -68,6 +68,8 @@ async fn room_executor_action_requires_owner_confirmation_and_commits_once() {
     let mut hub = scratch_inner("executor-action");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     hub.local_job_tx = tx;
+    let sender = Outbox::new();
+    hub.clients.insert("smc".into(), sender.clone());
     let executor = hub.data.join("executors/bridge");
     std::fs::create_dir_all(&executor).unwrap();
     let calls = hub.data.join("calls");
@@ -101,33 +103,28 @@ esac
         r#"{"permissions":{"allow":["executor_action/bridge/send"]}}"#,
     )
     .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let key = hub.data.join("test.key");
-    std::fs::write(&key, "mock-key").unwrap();
-    std::fs::write(
-        hub.data.join("llm.json"),
-        json!({"url":format!("http://{}/v1/chat/completions",listener.local_addr().unwrap()),"key_file":key,"enable_rig_loop":false}).to_string(),
-    )
-    .unwrap();
-    let server = tokio::spawn(async move {
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
-                let prompt: Value =
-                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-                assert_eq!(prompt["executor_actions"], json!({"send":"Send a message"}));
-                axum::Json(json!({"choices":[{"message":{"content":
-                    r#"{"kind":"write","action":"send","arguments":{"text":"hello"}}"#
-                }}]}))
-            }),
-        );
-        axum::serve(listener, app).await.unwrap();
-    });
 
+    // 点名注册执行器：走正常 chat 循环（mention 标记），不再是一次性 JSON 决策。
     hub.on_client(
         "smc",
         room_ask("chat-v1-test-epoch-write", "@bridge please send hello"),
     );
+    let job_id = hub.jobs.values().next().unwrap().id.clone();
+    assert!(hub.jobs[&job_id].mention && hub.jobs[&job_id].chat);
+    assert_eq!(hub.jobs[&job_id].runner, "bridge");
+    assert!(hub.pending_room_mentions.is_empty());
+    // 会话工具准备草稿：把 job 置为在途，模拟 rumi_executor prepare_action 交回 Hub。
+    let job = hub.jobs.get_mut(&job_id).unwrap();
+    job.life = Life::Inflight;
+    job.host = HUB_CHAT_HOST.into();
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    hub.prepare_executor_action_from_session(
+        job_id.clone(),
+        "send".into(),
+        serde_json::Map::from_iter([("text".into(), json!("hello"))]),
+        reply,
+    );
+    assert!(ack.await.unwrap().is_ok());
     hub.on_local_job_event(next_local_event(&mut rx).await);
     let code = hub.pending_executor_actions.keys().next().unwrap().clone();
     assert!(!calls.exists(), "preparing is not committing");
@@ -155,13 +152,15 @@ esac
     hub.on_local_job_event(next_local_event(&mut rx).await);
     assert_eq!(std::fs::read(&calls).unwrap(), sent);
 
-    hub.on_client(
-        "smc",
-        room_ask(
-            "chat-v1-test-epoch-write-again",
-            "@bridge please send hello",
-        ),
+    // 再准备一份草稿，随后撤销授权：确认码不得再提交。
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    hub.prepare_executor_action_from_session(
+        job_id.clone(),
+        "send".into(),
+        serde_json::Map::from_iter([("text".into(), json!("hello"))]),
+        reply,
     );
+    assert!(ack.await.unwrap().is_ok());
     hub.on_local_job_event(next_local_event(&mut rx).await);
     let revoked = hub.pending_executor_actions.keys().next().unwrap().clone();
     std::fs::write(&permissions, r#"{"allow":[]}"#).unwrap();
@@ -173,10 +172,51 @@ esac
     );
     hub.on_local_job_event(next_local_event(&mut rx).await);
     assert_eq!(std::fs::read(&calls).unwrap(), sent);
-    assert!(hub.jobs.is_empty());
+    hub.jobs.clear();
     assert!(crate::ledger::task::list(&hub.data).is_empty());
 
-    server.abort();
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[tokio::test]
+async fn named_executor_mention_routes_to_normal_chat_not_one_shot() {
+    let mut hub = scratch_inner("named-mention-chat");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let sender = Outbox::new();
+    hub.clients.insert("smc".into(), sender.clone());
+    let dir = hub.data.join("executors/reviewer");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("executor.json"),
+        r#"{"id":"reviewer","local":true,"usage":"查询评审会话走已授权的工具。"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("duty.md"), "维护评审会话，按页查询。").unwrap();
+    // 注册执行器的点名走正常 chat 循环（mention 标记），不再是一次性语义路由。
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-named", "@reviewer hey"));
+    assert_eq!(hub.jobs.len(), 1);
+    let job = hub.jobs.values().next().unwrap();
+    assert!(job.mention && job.chat && !job.task);
+    assert_eq!(job.runner, "reviewer");
+    assert_eq!(job.text, "hey");
+    assert!(hub.pending_room_mentions.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    // 点名会话注入的是被点名执行器的 duty/usage（launch_local_chat 的 mention 分支取这里）。
+    let (duty, _scope) = crate::executor::prompt_for(&hub.data, "reviewer");
+    assert_eq!(duty, "维护评审会话，按页查询。");
+    assert_eq!(
+        crate::executor::read_usage(&hub.data, "reviewer").as_deref(),
+        Some("查询评审会话走已授权的工具。")
+    );
+    // 点名正文里的确认码仍走一次性确认通道，不建会话 job。
+    let code = "0123456789abcdef0123456789abcdef0123";
+    hub.on_client(
+        "smc",
+        room_ask("chat-v1-test-epoch-confirm", &format!("@reviewer confirm-{code}")),
+    );
+    assert_eq!(hub.jobs.len(), 1);
+    assert!(hub.pending_room_mentions.contains_key("chat-v1-test-epoch-confirm"));
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
@@ -332,13 +372,7 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
     hub.local_job_tx = tx;
     let sender = Outbox::new();
     hub.clients.insert("smc".into(), sender.clone());
-    let dir = hub.data.join("executors/reviewer");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("executor.json"),
-        r#"{"id":"reviewer","local":true}"#,
-    )
-    .unwrap();
+    // reviewer 只是会话 MCP 名（非注册执行器）：点名仍走一次性通道，先做模型预检。
     std::fs::write(
         hub.data.join("rumi.config.json"),
         r#"{"permissions":{"allow":["mcp/reviewer/list_sessions"]}}"#,
@@ -398,14 +432,8 @@ async fn verify_room_mention_transport(rig: bool) {
     hub.local_job_tx = tx;
     let sender = Outbox::new();
     hub.clients.insert("smc".into(), sender.clone());
-    let dir = hub.data.join("executors/reviewer");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("executor.json"),
-        r#"{"id":"reviewer","local":true,"usage":"查询评审会话走已授权的工具，不发起评审。"}"#,
-    )
-    .unwrap();
-    std::fs::write(dir.join("duty.md"), "维护评审会话，按页查询。").unwrap();
+    // reviewer 只是会话 MCP 名（非注册执行器）：点名走一次性通道。注册执行器的点名
+    // 已改走正常 chat 循环，见 named_executor_mention_runs_normal_chat。
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -419,6 +447,17 @@ async fn verify_room_mention_transport(rig: bool) {
     std::fs::write(
         hub.data.join("llm.json"),
         json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"session":"session-model"}}).to_string(),
+    )
+    .unwrap();
+    // reviewer 以会话 MCP 名身份被点名：配置服务器与放行权限，使 read_tools 有内容。
+    std::fs::write(
+        hub.data.join("mcp.json"),
+        json!({"mcpServers":{"reviewer":{"url":format!("http://{}/mcp/reviewer", listener.local_addr().unwrap())}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        hub.data.join("rumi.config.json"),
+        r#"{"permissions":{"allow":["mcp/reviewer/*"]}}"#,
     )
     .unwrap();
     let (requests, mut calls) = mpsc::unbounded_channel();
@@ -486,29 +525,19 @@ async fn verify_room_mention_transport(rig: bool) {
             r#"{"kind":"reply","text":"已派给执行器，任务已开始执行。"}"#,
         ),
         ("开始处理", r#"{"kind":"unknown"}"#),
-        ("执行即将清除的请求", r#"{"kind":"task"}"#),
-        ("模拟任务卡保存失败", r#"{"kind":"task"}"#),
-        (
-            "能修好这个失败吗？",
-            r#"{"kind":"task","context":"失败现象见用户图片。","goal":"修复示例仓库的评审派发失败，只改派发逻辑。"}"#,
-        ),
+        // 会话 MCP 名不是注册执行器，task 决策无法建卡派单，应收口为错误。
+        ("交办的请求", r#"{"kind":"task"}"#),
     ];
-    let card_dir = hub.data.join("log/task");
     for (i, (text, answer)) in cases.into_iter().enumerate() {
         let id = format!("chat-v1-test-epoch-room-{i}");
-        let inline = i == cases.len() - 1;
         let send = || {
             if i == 0 {
                 room_ask(&id, "@reviewer hey")
             } else {
                 ClientMsg::Ask {
-                    text: if inline {
-                        format!("{text} @reviewer")
-                    } else {
-                        format!("@reviewer {text}")
-                    },
+                    text: format!("@reviewer {text}"),
                     to: None,
-                    runner: Some(if inline { "reviewer" } else { RUMI }.into()),
+                    runner: Some(RUMI.into()),
                     images: vec![image.clone()],
                     id: id.clone(),
                 }
@@ -544,21 +573,25 @@ async fn verify_room_mention_transport(rig: bool) {
         };
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["executor"], "reviewer");
-        assert_eq!(input["duty"], "维护评审会话，按页查询。");
-        assert_eq!(input["usage"], "查询评审会话走已授权的工具，不发起评审。");
-        assert_eq!(input["read_tools"], json!([]));
+        assert!(input["duty"].is_null());
+        assert!(input["usage"].is_null());
+        assert_eq!(
+            input["read_tools"],
+            json!([
+                {"name":"list_sessions","description":"按页查询评审会话",
+                 "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}},
+                {"name":"write_session","description":"写评审会话",
+                 "input_schema":{"type":"object"}},
+                {"name":"other_read","description":"另一个只读工具",
+                 "input_schema":{"type":"object"}}
+            ])
+        );
         assert_eq!(input["message"], text);
         if i == 1 {
             assert_eq!(input["previous_exchange"]["answer"], "Hey!");
         }
         assert!(hub.jobs.is_empty());
         assert!(crate::ledger::task::list(&hub.data).is_empty());
-        if i == 3 {
-            hub.clear("smc", None);
-        }
-        if i == 4 {
-            std::fs::write(&card_dir, "not a directory").unwrap();
-        }
         reply.send(answer.to_owned()).unwrap();
         if i == 2 {
             let (retry, respond) =
@@ -575,80 +608,41 @@ async fn verify_room_mention_transport(rig: bool) {
                 .unwrap()
                 .unwrap(),
         );
-        if i < cases.len() - 1 {
-            assert!(hub.jobs.is_empty());
-            assert!(crate::ledger::task::list(&hub.data).is_empty());
-            if i == 3 {
-                assert!(hub.room.is_empty());
+        assert!(hub.jobs.is_empty());
+        assert!(crate::ledger::task::list(&hub.data).is_empty());
+        assert!(
+            matches!(hub.find_line(&id), Some(Hist::Msg { task_id, .. }) if task_id.is_empty())
+        );
+        if i <= 1 {
+            let expected = if i == 0 {
+                "Hey!"
             } else {
-                assert!(
-                    matches!(hub.find_line(&id), Some(Hist::Msg { task_id, .. }) if task_id.is_empty())
-                );
-            }
-            if i <= 1 {
-                let expected = if i == 0 {
-                    "Hey!"
-                } else {
-                    "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。"
-                };
-                assert!(matches!(hub.room.back(),
-                    Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
-                    if job_id == &id && runner == "reviewer" && text == expected && task_id.is_empty()));
-                assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
-                    matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
-                        Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
-                        if job_id == id && text == expected && task_id.is_empty())
-                }));
-                let (reflection, respond) =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                let prompt = reflection["messages"][1]["content"].as_str().unwrap();
-                let input: Value = serde_json::from_str(prompt).unwrap();
-                assert_eq!(input["question"], text);
-                assert_eq!(input["answer"], expected);
-                respond.send(r#"{"kind":"skip"}"#.into()).unwrap();
-            }
-            if i == 2 || i == 4 {
-                assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
-                    matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
-                        Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
-                        if job_id == id && text.contains(if i == 2 { "未派单" } else { "未派发" }))
-                }));
-            }
-            if i == 4 {
-                assert!(super::super::scheduler::load_queue(&hub.data)
+                "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。"
+            };
+            assert!(matches!(hub.room.back(),
+                Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
+                if job_id == &id && runner == "reviewer" && text == expected && task_id.is_empty()));
+            assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
+                matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+                    Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
+                    if job_id == id && text == expected && task_id.is_empty())
+            }));
+            let (reflection, respond) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+                    .await
                     .unwrap()
-                    .is_empty());
-                std::fs::remove_file(&card_dir).unwrap();
-            }
+                    .unwrap();
+            let prompt = reflection["messages"][1]["content"].as_str().unwrap();
+            let input: Value = serde_json::from_str(prompt).unwrap();
+            assert_eq!(input["question"], text);
+            assert_eq!(input["answer"], expected);
+            respond.send(r#"{"kind":"skip"}"#.into()).unwrap();
         } else {
-            hub.on_client("smc", send());
-            let job = hub.jobs.values().next().unwrap();
-            assert_eq!(hub.jobs.len(), 1);
-            assert!(!job.chat);
-            assert_eq!(job.runner, "reviewer");
-            assert_eq!(job.images, [image.clone()]);
-            assert_eq!(job.text, text);
-            assert_eq!(job.room_context.as_deref(), Some("失败现象见用户图片。"));
-            let card = crate::ledger::task::load(&hub.data, &job.id).unwrap();
-            assert_eq!(card.runner, "reviewer");
-            assert_eq!(card.goal, "修复示例仓库的评审派发失败，只改派发逻辑。");
-            assert_eq!(card.title, card.goal);
-            assert_eq!(card.original_request, text);
-            assert_eq!(card.dispatch_id, job.dispatch_id);
-            assert_eq!(
-                super::super::scheduler::load_queue(&hub.data)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert!(hub
-                .room
-                .iter()
-                .any(|entry| matches!(entry, Hist::Msg { id: saved, task_id, .. }
-                if saved == &id && task_id == &card.id)));
+            assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
+                matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+                    Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
+                    if job_id == id && (text.contains("未派单") || text.contains("无法指派")))
+            }));
         }
     }
     let mcp_url = url.replace("/v1/chat/completions", "/mcp");
@@ -826,15 +820,8 @@ async fn verify_room_mention_transport(rig: bool) {
         let input: Value = serde_json::from_str(prompt).unwrap();
         assert_eq!(prompt, input.to_string());
         assert_eq!(input["executor"], target);
-        if target == "reviewer" {
-            assert_eq!(input["duty"], "维护评审会话，按页查询。");
-        } else {
-            assert!(input["duty"].is_null());
-        }
+        assert!(input["duty"].is_null());
         assert_eq!(input["message"], text);
-        if id == "chat-v1-test-epoch-read-1" {
-            assert!(input["previous_exchange"].is_null());
-        }
         if page == 2 {
             assert_eq!(input["previous_exchange"]["question"], "@reviewer list1");
             assert!(input["previous_exchange"]["answer"]

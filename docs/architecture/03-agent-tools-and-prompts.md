@@ -36,7 +36,7 @@
 
 ### `src/agent/tools/executor.rs`（457 行）
 - 读取深度：全文读取（1–457 行）
-- 职责：`rumi_executor` 工具：登记/查看/维护执行身份（list/get/create/update/archive），以及主人专属的运行配置面（help/files/config/configure/restore/test）。只负责工具接口与权限；实际运行位置由 Hub 决定，业务查询走执行器自己的 MCP 工具。
+- 职责：`rumi_executor` 工具：登记/查看/维护执行身份（list/get/create/update/archive），以及主人专属的运行配置面（help/files/config/configure/restore/test）。只负责工具接口与权限；实际运行位置由 Hub 决定，业务查询走执行器自己的 MCP 工具。点名对话（`Opts.executor_action_prepare` 回调存在，仅主人身份且执行器有登记动作）另广告 `prepare_action`：把写动作草稿准备经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub（`prepare_executor_action_from_session`），复用执行器动作两阶段主人确认；动作授权仍按 `executor_action/<id>/<name>`。
 - 关键类型/函数/常量：
   - `NAME = "rumi_executor"`（L14）、`MANAGE = "rumi_executor/manage"`（L15）、`CONFIGURE = "rumi_executor/configure"`（L16）；DESCRIPTION（L17）：「登记、查看或维护任务执行身份。执行器的业务查询使用其 MCP 工具；明确交办使用 rumi_task 的 assignee。」
   - schema action enum（L52）：`["list","get","create","update","archive"]`——configure/files/config/restore/help/test 不在模型 schema，只走主人会话通道。
@@ -227,7 +227,7 @@
 **工具清单（模型可见名）**
 - headless 桥（`advertised_for`）：`rumi_task`、`rumi_note`、`rumi_cron`、`rumi_skill`（core_builtin 四件，过 policy 后广告）。
 - rig 会话桥另加：`read`、`write`、`edit`、`search`（本地 tree 扩展版）、`shell`；chat/foreground 轮按权限追加 `rumi_executor`，并以读侧版替换 `rumi_task`（board/show/tasks 本地读，其余回落完整工具）；`RECEIPT_REVIEW` 轮硬编码只剩 `read`+`search`。
-- `rumi_executor` 模型 schema 只有 list/get/create/update/archive；configure/files/config/restore/test/help 仅主人会话通道。
+- `rumi_executor` 模型 schema 只有 list/get/create/update/archive；configure/files/config/restore/test/help 仅主人会话通道。点名对话且主人身份、执行器有登记动作时，rig 会话桥另在 schema 追加 `prepare_action`（action_name＋arguments），草稿准备交回 Hub 走两阶段确认。
 
 **权限判定入口**
 - 统一策略：`crate::security::perm::load(dir, Lane)`，`Lane::for_turn(kind)` 区分 Session/Task；配置源 `rumi.config.json` 的 `permissions` 节。

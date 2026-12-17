@@ -286,7 +286,7 @@ struct PreparedAction {
     draft: JsonObject,
 }
 
-async fn prepare_action(
+pub(in crate::hub) async fn prepare_action(
     actions: &BTreeMap<String, crate::executor::ExecutorAction>,
     action: String,
     arguments: JsonObject,
@@ -316,7 +316,7 @@ async fn prepare_action(
     })
 }
 
-fn confirmation_code(text: &str) -> Option<&str> {
+pub(super) fn confirmation_code(text: &str) -> Option<&str> {
     let code = text.trim().strip_prefix("confirm-")?;
     (code.len() == 36 && code.bytes().all(|ch| ch.is_ascii_hexdigit() || ch == b'-'))
         .then_some(code)
@@ -466,6 +466,63 @@ impl Inner {
 
     pub(super) fn mention_context(&self, asker: &str, runner: &str) -> MentionContext {
         room_context(&self.room, asker, runner)
+    }
+
+    /// 点名会话（正常对话的增强）里准备执行器写动作草稿：复用既有草稿发布与确认码
+    /// 流程。即时回执只报校验结果；草稿与确认提示经 `finish_room_mention` 单独发给用户。
+    pub(in crate::hub) fn prepare_executor_action_from_session(
+        &mut self,
+        job_id: String,
+        action: String,
+        arguments: JsonObject,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    ) {
+        let Some(job) = self.jobs.get(&job_id).filter(|job| {
+            job.mention
+                && job.chat
+                && job_host(job) == HUB_CHAT_HOST
+                && job.life == Life::Inflight
+        }) else {
+            let _ = reply.send(Err("当前会话不能准备执行器动作；未执行".into()));
+            return;
+        };
+        if !self.is_workspace_owner(&job.asker) {
+            let _ = reply.send(Err("仅工作空间主人可准备执行器动作；未执行".into()));
+            return;
+        }
+        let actions = match crate::executor::executor_actions(&self.data, &job.runner) {
+            Ok(actions) => actions,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if !actions.contains_key(&action) {
+            let _ = reply.send(Err(format!("执行器动作 {action} 未获授权；未执行")));
+            return;
+        }
+        let mention = RoomMention {
+            id: nid(),
+            asker: job.asker.clone(),
+            runner: job.runner.clone(),
+            text: String::new(),
+            images: Vec::new(),
+        };
+        let decision_id = nid();
+        self.pending_room_mentions
+            .insert(mention.id.clone(), decision_id.clone());
+        let tx = self.local_job_tx.clone();
+        let _ = reply.send(Ok(
+            "已请求准备执行器动作草稿；确认提示将单独发送，确认前不执行。".into(),
+        ));
+        tokio::spawn(async move {
+            let route = prepare_action(&actions, action, arguments).await;
+            let _ = tx.send(LocalJobEvent::RoomMention {
+                decision_id,
+                mention,
+                route,
+            });
+        });
     }
 
     pub(super) fn route_room_mention(
