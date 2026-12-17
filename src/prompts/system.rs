@@ -10,6 +10,10 @@ pub(crate) const PREAMBLE_LINE: &str = "你是 rumi 的执行助手。输出可�
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
 pub(crate) const RULE_NOTES_HINT: &str =
     "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n";
+pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
+pub(crate) const SKILLS_HINT: &str =
+    "技能是外部投放的操作手册，清单只给名字和适用场景。命中某条就先用 rumi_skill 读它的正文，\
+     按正文和它自带的分册执行；不凭清单描述行动，也不臆造清单外的技能。\n";
 pub(crate) const PROCESS_EVIDENCE: &str = "\
 问某个程序的操作系统进程是否在运行时，只用已授权的只读工具取得该设备的实时进程证据。\
 任务账本、在途任务、执行器登记、在线席位和命令可用性都不是进程证据。\
@@ -135,6 +139,9 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         &opts.rules_scope,
         &executor,
     );
+    if opts.allow_tools {
+        prompt.push_str(&crate::agent::skills::preamble_block());
+    }
     if for_chat_reply(opts.kind) {
         if executor == rumi_core::protocol::RUMI {
             prompt.push_str("\n\n");

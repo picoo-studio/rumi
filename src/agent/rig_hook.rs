@@ -583,6 +583,7 @@ pub(crate) fn tool_action_name(name: &str) -> String {
         "rumi_devices" => "查询设备".into(),
         "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
+        "rumi_skill" => "读取技能".into(),
         name if super::tools::task::is_task_tool(name) => "管理任务".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
@@ -607,6 +608,7 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "rumi_devices" => "查询设备".into(),
         "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
+        "rumi_skill" => "读取技能".into(),
         name if super::tools::task::is_task_tool(name) => "管理任务".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
@@ -787,6 +789,7 @@ pub(crate) fn tool_event_target(name: &str, args: &Value) -> String {
         "rumi_cron" | "rumi_executor" | "rumi_devices" | "rumi_reach" => {
             join_action_target(field(&["action"]), field(&["id", "name", "device"]))
         }
+        "rumi_skill" => join_action_target(field(&["skill"]), field(&["path"])),
         _ => field(&[
             "action",
             "path",

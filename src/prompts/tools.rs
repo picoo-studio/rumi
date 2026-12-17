@@ -20,6 +20,13 @@ pub(crate) mod cron {
     pub(crate) const PATCH: &str = "update 的改动；card 字段可写顶层或 card 下";
 }
 
+pub(crate) mod skill {
+    pub(crate) const DESCRIPTION: &str = "读本机技能手册：不带 skill 列清单；给 skill 出正文与分册清单；再加 path 读该技能目录内的分册。命中清单里的技能先读正文再动手。";
+    pub(crate) const SKILL: &str = "技能名；省略则列出全部已发现技能";
+    pub(crate) const PATH: &str =
+        "技能目录内的相对路径（如 references/routing.md）；省略读 SKILL.md 正文";
+}
+
 pub(crate) mod workspace {
     use std::path::PathBuf;
 

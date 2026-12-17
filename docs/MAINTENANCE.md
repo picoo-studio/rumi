@@ -25,6 +25,7 @@
 | `executors/` | `src/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |
 | `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
 | `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
+| `skills/` | **源码不写**：由用户或外部工具链投放（`src/agent/skills.rs` 只发现与读取） | 按安装的技能数增长，无轮转 | 可删（丢技能手册，rumi 不生成）；另一根 `~/.agents/skills` 不在数据目录内，清理由安装方负责 |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
 | `runtime/*.json` | 心跳 | 按进程存活清理 | 交给清理器 |
 | `runtime/cargo-target/<hash>/` | `src/repo_policy.rs`（任务 worktree 共享编译目录，按主仓 git common dir 哈希） | cargo 只增不删；**有自动清理**：每次 update 编译前 `prune_build_caches` 删除 7 天未写入的 `deps/build/.fingerprint/incremental` 产物条目 | 可删（纯编译缓存，cargo 按需重建） |

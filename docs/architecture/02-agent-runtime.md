@@ -100,12 +100,12 @@
 
 ---
 
-本组覆盖 `src/agent/` 中围绕 rig 执行循环的十件支撑设施：`archive.rs` 负责全部执行留档（`log/chat` 聊天行、`log/jobs` 派发快照、`log/t` 轮次全文、`log/out` 大输出落盘、`log/index` 轮次索引），全部追加写、不重写整文件；`rig_memory.rs` 负责房间/私信历史回放与「方案 B」滚动压缩（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；`rig_rmcp.rs` 负责 MCP 服务器装载（`mcp.json`、stdio/HTTP 双传输、工具白名单与命名消毒、stderr 落 `log/mcp/`）；`rule_notes.rs` 负责开场提示从磁盘现读 `R-` 规则笔记并按执行器 scope 注入；`task_thread.rs` 把任务卡快照＋任务日志重建成任务专属上下文线；`followup.rs`/`inbox.rs`/`rig_inbox.rs` 三件套实现执行途中追问注入与「让位」收口；`shell_timeout.rs` 只管单条 shell 命令超时；`mod.rs` 仅做模块接线。
+本组覆盖 `src/agent/` 中围绕 rig 执行循环的十一件支撑设施：`archive.rs` 负责全部执行留档（`log/chat` 聊天行、`log/jobs` 派发快照、`log/t` 轮次全文、`log/out` 大输出落盘、`log/index` 轮次索引），全部追加写、不重写整文件；`rig_memory.rs` 负责房间/私信历史回放与「方案 B」滚动压缩（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；`rig_rmcp.rs` 负责 MCP 服务器装载（`mcp.json`、stdio/HTTP 双传输、工具白名单与命名消毒、stderr 落 `log/mcp/`）；`rule_notes.rs` 负责开场提示从磁盘现读 `R-` 规则笔记并按执行器 scope 注入；`skills.rs` 负责本机技能（`SKILL.md`）的发现、开场清单与按需读取；`task_thread.rs` 把任务卡快照＋任务日志重建成任务专属上下文线；`followup.rs`/`inbox.rs`/`rig_inbox.rs` 三件套实现执行途中追问注入与「让位」收口；`shell_timeout.rs` 只管单条 shell 命令超时；`mod.rs` 仅做模块接线。
 
-### `src/agent/mod.rs`（16 行）
-- 读取深度：全文读取（1–16 行）
+### `src/agent/mod.rs`（17 行）
+- 读取深度：全文读取（1–17 行）
 - 职责：agent 模块声明与接线，无任何逻辑。首行注释定性：「Local worker, model and tool implementations; wiring only.」
-- 关键类型/函数/常量：14 个子模块声明（L3–L16）。除 `mod rig_inbox;`（L9，私有，仅供 agent 内部使用）外全部 `pub(crate)`：archive、followup、inbox、llm、model_gateway、rig_hook、rig_loop、rig_memory、rig_rmcp、rule_notes、shell_timeout、task_thread、tools。
+- 关键类型/函数/常量：15 个子模块声明（L3–L17）。除 `mod rig_inbox;`（L9，私有，仅供 agent 内部使用）外全部 `pub(crate)`：archive、followup、inbox、llm、model_gateway、rig_hook、rig_loop、rig_memory、rig_rmcp、rule_notes、shell_timeout、skills、task_thread、tools。
 - 上下游：被 `src/lib.rs`（crate 根）挂载；本组其余 9 个文件都由它声明。
 
 ### `src/agent/archive.rs`（1221 行）
@@ -175,6 +175,19 @@
 - 职责：shell 工具的单命令超时设置。头注释明确：这是工具参数不是执行刹车——没有它挂住的命令连取消都送不进去；执行端总耗时/连续工具失败刹车已全部移除，这里不再有兜底。
 - 关键类型/函数/常量：`DEFAULT_SHELL_TIMEOUT_SECS: u64 = 60`（L10）；`DEFAULT_SHELL_TIMEOUT_MAX_SECS: u64 = 600`（L11）。`ShellTimeoutSettings{default_secs, max_secs}`（L14），Default 取上述常量；`from_config(ChatConfig)`（L28）读 `shell_timeout_secs`/`shell_timeout_max_secs` 后 `clamp()`（L37）：任一为 0 落默认；max < default 则两者一起回默认。
 - 上下游：use `crate::agent::model_gateway::ChatConfig`。调用方：`agent/tools/mod.rs`（shell 工具执行时限）、`client/tui`（展示/设置）。
+
+### `src/agent/skills.rs`（341 行）
+- 读取深度：全文读取（1–341 行）
+- 职责：本机技能的发现与按需读取。技能是外部投放的数据（一个目录一篇 `SKILL.md`，可带 references 分册），内核只发现目录、把名字与适用场景注入开场提示，正文与分册由 `rumi_skill` 命中后现读；不写盘、不经 Hub、不固化任何产品语义。
+- 关键类型/函数/常量：
+  - 根目录 `roots()`（L74）：`{data}/skills`（本机自有）在前、`~/.agents/skills`（跨 agent 共享）在后；`discover_in`（L83）按根顺序收，同名先到先留（本机覆盖共享），末尾按名排序保证同输入同输出。
+  - `Skill{name,description,dir}`（L20）；`SKILL_FILE = "SKILL.md"`（L13）；`BLOCK_MAX_BYTES = 16 * 1024`（L15，清单块上限）；`MAX_READ_BYTES = 256 * 1024`（L17，单次读取上限，超限拒读不截断）；`MAX_LISTED_FILES = 200`（L18）。
+  - `preamble_block()`（L27）→ `preamble_block_in(roots)`（L31）：无技能返回空串；逐条 `- 名：描述`，超 16KiB 停止并追加「另有 N 个技能未列出，rumi_skill 不带 skill 参数可列全」。标题与口径取 `prompts::system::{SKILLS_HEADER,SKILLS_HINT}`。
+  - `discover()`（L59）/`find(name)`（L63，技能名或目录名都可命中）；`read_file(dir, rel)`（L121）：rel 空读 SKILL.md，拒绝对路径，`canonicalize` 后核对仍在技能目录内（拒 `..` 与符号链接逃逸），超 `MAX_READ_BYTES` 报错提示改读更小分册。
+  - `files(dir)`（L149）：递归列相对路径（不含 SKILL.md），不跟随符号链接目录，最多列 200 篇并返回总篇数；`body(text)`（L186）去掉 frontmatter。
+  - `frontmatter(content)`（L192）：只取顶层标量，支持 `>`／`|`（含 `-`/`+` 变体）折叠块续行，嵌套字段（metadata 等）不进清单；`block_scalar`（L222）按指示符选空格或换行拼接，`unquote`（L238）去成对引号。与 `rule_notes::split_frontmatter` 分开：后者逐行 trim，不认折叠块。
+  - 测试（L249 起）：折叠/字面块与嵌套字段解析、本机根覆盖同名共享技能、缺 frontmatter 回落目录名、清单渲染与 16KiB 上限提示、分册读取的越界/缺失拒绝。
+- 上下游：use `crate::data_dir_or_default`、`crate::prompts::system`；被 `prompts/system.rs`（L143 注入清单）与 `agent/tools/skill.rs`（列/读/分册）调用。
 
 ### `src/agent/task_thread.rs`（492 行）
 - 读取深度：全文读取（1–492 行）

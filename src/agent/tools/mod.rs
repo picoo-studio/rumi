@@ -8,6 +8,7 @@
 //! 未配置时按 lane 默认策略放行。名单里没有的工具不进 `session.create`，也不执行。
 
 pub(crate) mod executor;
+pub(crate) mod skill;
 pub(crate) mod task_read;
 pub(crate) mod note;
 pub(crate) mod cron;
@@ -118,6 +119,7 @@ fn core_builtin() -> Registry {
     reg.register(task::Task);
     reg.register(note::Note);
     reg.register(cron::Cron);
+    reg.register(skill::Skill);
     reg
 }
 
@@ -292,7 +294,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
         None,
     );
-    let common = ["rumi_task", "rumi_note", "rumi_cron"];
+    let common = ["rumi_task", "rumi_note", "rumi_cron", "rumi_skill"];
     assert_eq!(workerone.len(), common.len());
     for name in common {
         assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
@@ -1185,14 +1187,15 @@ mod tool_description_budget_tests {
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
-    const BUDGET: [(&str, usize, usize); 4] = [
+    const BUDGET: [(&str, usize, usize); 5] = [
         ("rumi_task", 200, 216),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
         ("rumi_cron", 202, 208),
+        ("rumi_skill", 179, 192),
     ];
 
-    const TOTAL_BUDGET: usize = 820;
+    const TOTAL_BUDGET: usize = 1120;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
@@ -1200,6 +1203,7 @@ mod tool_description_budget_tests {
             ("rumi_note", note::Note.description().len()),
             ("rumi_executor", executor::Executor.description().len()),
             ("rumi_cron", cron::Cron.description().len()),
+            ("rumi_skill", skill::Skill.description().len()),
         ]
     }
 
