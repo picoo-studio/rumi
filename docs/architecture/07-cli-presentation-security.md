@@ -78,9 +78,9 @@
 - 关键类型/函数/常量：`DisplayMarkdown<'a>(Cow<'a, str>)`（L5）、`new()`（L8）、`events()`（L12）、`normalize_note_links()`（L22，```/~~~ 围栏开关；名字为空或含 `[]\n\r` 不当链接；尖括号包住目标防空格截断）。无数值常量。测试（L66 起）验证双链解析与围栏内字面保留。
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
-### `src/presentation/reply.rs`（85 行）
-- 读取深度：全文读取（1–85 行）。
-- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
+### `src/presentation/reply.rs`（86 行）
+- 读取深度：全文读取（1–86 行）。
+- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏、常规答复不超 300 字）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
 - 关键类型/函数/常量：`REPLY_STYLE: &str`（L1）、`final_text()`（L7）、`split_reasoning()`（L11）、`trim_owned()`（L25，原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks()`（L58，`keep_unclosed` 区分两种口径）。测试（L35 起）覆盖缓冲复用与未闭合块行为。
 - 上下游：经 `presentation/mod.rs` re-export；被 `agent/llm.rs`、`agent/rig_loop.rs`、`agent/rig_hook.rs`、`prompts/system.rs`（REPLY_STYLE 进系统提示）使用。
 

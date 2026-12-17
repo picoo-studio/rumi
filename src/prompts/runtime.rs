@@ -6,7 +6,7 @@ pub(crate) const SESSION_PROGRESS: &str = "\n\n## 会话进展\n\
 
 pub(crate) fn link_mcp_hint(domain: &str, capabilities: &[String], node_id: &str) -> String {
     format!(
-        "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，资源 ID 为 {}，按工具参数填写；若读取失败，须回报 MCP 返回的错误。",
+        "【系统】执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，资源 ID 为 {}，按工具参数填写；若读取失败，须回报 MCP 返回的错误。",
         domain,
         capabilities.join(" / "),
         node_id
@@ -27,7 +27,7 @@ pub(crate) fn task_result_history_line(task_id: &str, title: &str, text: &str) -
 }
 
 pub(crate) fn write_denial(card_id: &str) -> String {
-    format!("写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
+    format!("【系统】写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
 }
 
 pub(crate) fn followup_message_text(text: &str, max_chars: usize) -> String {
@@ -38,7 +38,7 @@ pub(crate) fn followup_message_text(text: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn tool_activated_feedback(tool_name: &str) -> String {
-    format!("工具 `{tool_name}` 已按需装载，现在可以直接调用它；请重新发起这次调用。")
+    format!("【系统】工具 `{tool_name}` 已按需装载，现在可以直接调用它；请重新发起这次调用。")
 }
 
 pub(crate) fn deferred_tools_block(names: &[String]) -> String {
@@ -53,14 +53,14 @@ pub(crate) fn deferred_tools_block(names: &[String]) -> String {
 
 pub(crate) fn denied_tool_feedback(tool_name: &str) -> String {
     format!(
-        "工具 `{tool_name}` 在当前权限策略中被拒绝，请不要调用它；在不使用该工具的前提下继续完成这次回答。"
+        "【系统】工具 `{tool_name}` 在当前权限策略中被拒绝，请不要调用它；在不使用该工具的前提下继续完成这次回答。"
     )
 }
 
 pub(crate) fn missing_tool_feedback(tool_name: &str) -> String {
-    format!("当前系统没有工具 `{tool_name}`，请不要再调用它；改用已可用工具或直接给出无需该工具的回答。")
+    format!("【系统】当前系统没有工具 `{tool_name}`，请不要再调用它；改用已可用工具或直接给出无需该工具的回答。")
 }
 
 pub(crate) fn unavailable_tool_feedback(tool_name: &str) -> String {
-    format!("工具 `{tool_name}` 在当前会话不可用，请不要调用它；改用已可用工具或直接给出无需该工具的回答。")
+    format!("【系统】工具 `{tool_name}` 在当前会话不可用，请不要调用它；改用已可用工具或直接给出无需该工具的回答。")
 }

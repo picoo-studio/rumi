@@ -18,6 +18,11 @@ pub(crate) const PRECEDENCE: &str = "\
 分区顺序即优先级：口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
+pub(crate) const TOOL_ROUTING: &str = "\
+## 工具选择
+先按对象找专用工具，再考虑 shell：任务卡、派单、验收与回执用 rumi_task；笔记和长期规则用 rumi_note；定时任务用 rumi_cron；技能手册用 rumi_skill。\
+文件操作按已知程度分流：路径已知用 read/write/edit；路径未知或要全仓查找用 search；目录外路径、构建和一次性命令行才用 shell。\
+专用工具能覆盖的不绕道 shell；清单里没有的能力如实说做不到。";
 pub(crate) const PROCESS_EVIDENCE: &str = "\
 问某个程序的操作系统进程是否在运行时，只用已授权的只读工具取得该设备的实时进程证据。\
 任务账本、在途任务、执行器登记、在线席位和命令可用性都不是进程证据。\
@@ -167,6 +172,9 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         if executor == rumi_core::protocol::RUMI {
             parts.push(SESSION_FOLLOWUP.to_string());
         }
+        if opts.allow_tools {
+            parts.push(TOOL_ROUTING.to_string());
+        }
         parts.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
         parts.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
     }
@@ -210,12 +218,14 @@ mod tests {
         opts.duty = "测试职责".into();
         opts.kind = "chat";
         opts.runner = "rumi".into();
+        opts.allow_tools = true;
         let prompt = system_prompt(&config, &opts);
         let positions: Vec<usize> = [
             PREAMBLE_LINE,
             PRECEDENCE,
             "测试职责",
             SESSION_FOLLOWUP,
+            TOOL_ROUTING,
             "## 进程证据",
             "## 回复口径",
         ]
@@ -228,5 +238,11 @@ mod tests {
             "分区标题统一二级：{prompt}"
         );
         assert_eq!(chat_tail("本轮正文").lines().last(), Some("本轮正文"));
+
+        opts.allow_tools = false;
+        assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
+        opts.allow_tools = true;
+        opts.kind = "task";
+        assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
     }
 }
