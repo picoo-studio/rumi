@@ -45,17 +45,10 @@ const MAX_NAME_BYTES: usize = 120;
 /// 单篇硬上限：notes 是注入与召回层，不是存储层；大块文本放工作区文件。
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
 /// 软告警阈值：写入照常成功，只在结果里提示拆分。
-const WARN_CONTENT_BYTES: usize = 5 * 1024;
 const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 /// 篇数硬上限：达到后只允许覆盖已有笔记，不阻断改名与合并的内部写入。
 const MAX_NOTES: usize = 500;
-/// R- 规则笔记正文的软阈值：与 P- 同为 5KB（R-笔记规范 §五 的拆篇线）。
-const WARN_RULE_BYTES: usize = 5 * 1024;
-/// P- 项目笔记的软阈值：与通用阈值同为 5KB，超线只报 P- 一条；先删冗余，再按概念拆篇。
-const WARN_PROJECT_BYTES: usize = 5 * 1024;
-/// 目录总量软预算。
-const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 进程数据目录；hub 未 set 时按 env/HOME 解析（与 任务与定时 工具一致）。
 pub(crate) fn notes_dir() -> PathBuf {
@@ -190,57 +183,6 @@ fn is_junk_file(name: &str) -> bool {
     name.starts_with('.')
         || name.eq_ignore_ascii_case("Thumbs.db")
         || name.eq_ignore_ascii_case("desktop.ini")
-}
-
-/// `R-` 前缀（PARA 规则层），用于规则笔记的额外提示。
-fn is_rule_name(file: &str) -> bool {
-    let bytes = file.as_bytes();
-    bytes.len() > 2 && matches!(bytes[0], b'R' | b'r') && bytes[1] == b'-'
-}
-
-/// `P-` 前缀（PARA 项目层），用于项目笔记的更紧提示。
-fn is_project_name(file: &str) -> bool {
-    let bytes = file.as_bytes();
-    bytes.len() > 2 && matches!(bytes[0], b'P' | b'p') && bytes[1] == b'-'
-}
-
-/// 写入成功后的软提示：只提示，不阻断写入。
-fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
-    let mut warns = Vec::new();
-    let file = file_name(name);
-    if is_project_name(&file) {
-        if bytes > WARN_PROJECT_BYTES {
-            warns.push(format!(
-                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
-            ));
-        }
-    } else if is_rule_name(&file) {
-        if bytes > WARN_RULE_BYTES {
-            warns.push(format!(
-                "R- 规则笔记已 {bytes} 字节，超过 5KB（{WARN_RULE_BYTES} 字节）；先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
-            ));
-        }
-    } else if bytes > WARN_CONTENT_BYTES {
-        warns.push(format!(
-            "已 {bytes} 字节，超过 5KB（{WARN_CONTENT_BYTES} 字节）；notes 是召回层，先删冗余再按概念拆篇，大块文本请放工作区文件"
-        ));
-    }
-    let stats = notes_stats(notes);
-    if stats.bytes > WARN_DIR_BYTES {
-        warns.push(format!(
-            "notes 目录已 {} 字节，超过软预算 {WARN_DIR_BYTES} 字节；请归档或外迁大文件",
-            stats.bytes
-        ));
-    }
-    warns
-}
-
-/// 把软提示挂到结果里；没有提示就不加字段。
-fn attach_warnings(out: &mut Value, notes: &Path, name: &str, bytes: usize) {
-    let warns = write_warnings(notes, name, bytes);
-    if !warns.is_empty() {
-        out["warn"] = json!(warns.join("；"));
-    }
 }
 
 pub(crate) fn read_note(notes: &Path, name: &str) -> Result<(PathBuf, String), String> {
@@ -1173,13 +1115,12 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 ));
             }
             let path = write_note(notes, name, content)?;
-            let mut out = json!({
+            let out = json!({
                 "ok": true,
                 "path": crate::short_path(&path),
                 "created": !existed,
                 "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
             });
-            attach_warnings(&mut out, notes, name, content.len());
             Ok(out)
         }
         "edit" => {
@@ -1203,14 +1144,13 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .ok_or_else(|| missing_expected_sha256_error(notes, name, old_text))?;
             let (path, bytes, sha256) =
                 edit_note(notes, name, old_text, new_text, expected_sha256)?;
-            let mut out = json!({
+            let out = json!({
                 "ok": true,
                 "path": crate::short_path(&path),
                 "bytes": bytes,
                 "sha256": sha256,
                 "created": false,
             });
-            attach_warnings(&mut out, notes, name, bytes);
             Ok(out)
         }
         "rename" => {
@@ -1253,7 +1193,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .iter()
                 .map(|source| sync_task_links(stem(&file_name(source)), &target_stem))
                 .sum();
-            let mut out = json!({
+            let out = json!({
                 "ok": true,
                 "path": crate::short_path(&path),
                 "target": file_name(target),
@@ -1261,7 +1201,6 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 "updated_refs": updated_refs,
                 "updated_task_links": task_links,
             });
-            attach_warnings(&mut out, notes, target, content.len());
             Ok(out)
         }
         "delete" => {
@@ -1550,24 +1489,6 @@ mod tests {
 
         let bytes = [0_u8, 159, 146, 150, 255, 13, 10];
         assert_eq!(crate::sha256_hex(&bytes), expected_sha256(&bytes));
-    }
-
-    /// 5KB 线：过线要在写入回执里就提示拆篇，等不到 8KB 才说话。
-    #[test]
-    fn note_over_five_kb_warns_about_splitting() {
-        let notes = temp_notes("warn");
-        let body = format!("## 1 探针\n\n{}", "填充正文。".repeat(600));
-        std::fs::write(notes.join("R-探针.md"), &body).expect("写笔记");
-        let bytes = body.len();
-        assert!(
-            bytes > 5 * 1024 && bytes < MAX_CONTENT_BYTES,
-            "样本要落在两条线之间：{bytes}"
-        );
-        let warns = write_warnings(&notes, "R-探针", bytes);
-        assert!(
-            warns.iter().any(|warn| warn.contains("5KB")),
-            "过 5KB 就该提示拆篇：{warns:?}"
-        );
     }
 
     #[test]

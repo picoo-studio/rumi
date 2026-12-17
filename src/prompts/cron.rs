@@ -24,7 +24,7 @@ pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
         "来源：定时任务「{}」（{}，{}），运行 {}。\n",
         def.name, def.id, def.schedule.human, run.run_id
     ));
-    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。有验收项就逐项核对；没有业务变化不更新例行账本。\n");
+    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。对照目标核对；没有业务变化不更新例行账本。\n");
     if dry {
         out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
     }
@@ -74,7 +74,7 @@ pub(crate) fn append_report(text: &mut String, run: &CronRun) {
     }
     text.push_str("- `progress` 必须且只能提交一项交付：`task_id`（本轮用 rumi_task.create 实际建立的后续业务卡）");
     if run.output_versions.is_empty() {
-        text.push_str("。本轮没有可验收的输出笔记，不要为交付改写例行账本或提交 `note`。\n");
+        text.push_str("。本轮没有可交付的输出笔记，不要为交付改写例行账本或提交 `note`。\n");
     } else {
         let names = run
             .output_versions
