@@ -90,6 +90,29 @@ pub(crate) async fn complete_once(
         .await
 }
 
+/// 极短一次性补全：关闭 thinking，压低 max_tokens；调用方再包超时。
+pub(crate) async fn complete_short(
+    data: &std::path::Path,
+    config: &ChatConfig,
+    system: &str,
+    prompt: &str,
+    max_tokens: u64,
+) -> Result<String, String> {
+    let mut config = config.clone();
+    config.enable_thinking = false;
+    if let Some(model) = config.model_routing.session.take() {
+        config.model = model;
+    }
+    OneShotGateway::load(data, &config)?
+        .complete_limited(
+            &config,
+            system,
+            rig_core::message::Message::user(prompt),
+            max_tokens,
+        )
+        .await
+}
+
 pub(super) struct OneShotGateway {
     base_url: String,
     key: String,
@@ -109,6 +132,16 @@ impl OneShotGateway {
         system: &str,
         message: rig_core::message::Message,
     ) -> Result<String, String> {
+        self.complete_limited(config, system, message, 4096).await
+    }
+
+    pub(super) async fn complete_limited(
+        &self,
+        config: &ChatConfig,
+        system: &str,
+        message: rig_core::message::Message,
+        max_tokens: u64,
+    ) -> Result<String, String> {
         use rig_core::completion::CompletionRequest;
 
         let client = OpenAIConfig::new(self.key.clone())
@@ -118,7 +151,7 @@ impl OneShotGateway {
         let request = CompletionRequest::new(message)
             .preamble(system)
             .temperature(0.0)
-            .max_tokens(4096)
+            .max_tokens(max_tokens)
             .additional_params(chat_additional_params(config));
         let response = model.call(request).await.map_err(|error| {
             let report = error.report();
