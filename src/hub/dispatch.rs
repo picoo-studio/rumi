@@ -409,13 +409,12 @@ impl Inner {
     }
 
     /// 对话线：把新话插进同一 session 正在跑的那一轮，不另开 job。
-    /// 气泡旁补一句房间提示，看得出这句是插进进行中的那一轮。
+    /// 不再补排队提示：插话静默接续，结论回到对话里。
     pub(super) fn attach_chat_followup(
         &mut self,
         job_id: &str,
         who: &str,
         text: &str,
-        submission_id: Option<&str>,
     ) {
         let Some(job) = self.jobs.get(job_id) else {
             return;
@@ -450,38 +449,6 @@ impl Inner {
                     text: text.to_string(),
                 },
             );
-        }
-        let note = "这条消息已排入当前会话：等下一次推理；若本轮结束则接续".to_string();
-        // The reused job still belongs to the original submission.
-        if let Some(id) = submission_id.filter(|id| !id.is_empty()) {
-            self.send_person(
-                who,
-                &ServerMsg::Prog {
-                    job_id: id.into(),
-                    scope,
-                    asker: who.into(),
-                    runner: rumi_core::protocol::RUMI.to_string(),
-                    to,
-                    phase: Phase::Accepted,
-                    text: note.clone(),
-                    ts: now_ms(),
-                    gateway_diag: None,
-                    details: None,
-                    tag: String::new(),
-                    task_id: String::new(),
-                },
-            );
-        }
-        if scope == Scope::Room {
-            self.note(&note);
-        } else {
-            let msg = ServerMsg::Sys {
-                text: note,
-                ts: now_ms(),
-                tag: String::new(),
-                task_id: String::new(),
-            };
-            self.send_person(who, &msg);
         }
     }
 
@@ -1755,28 +1722,7 @@ impl Inner {
                 );
                 return session.to_string();
             }
-            let note = dispatch_notice(&from, &text);
-            let ts = now_ms();
-            let tag = rumi_core::protocol::TAG_DISPATCH;
-            self.push_dm(
-                &from,
-                &peer,
-                Hist::Sys {
-                    text: note.clone(),
-                    ts,
-                    tag: tag.into(),
-                    // 卡号要 assign 之后才有；这里不拿会话键顶替。
-                    task_id: String::new(),
-                },
-            );
-            let msg = ServerMsg::Sys {
-                text: note,
-                ts,
-                tag: tag.into(),
-                task_id: String::new(),
-            };
-            self.send_to(session, &msg);
-            self.send_person(&peer, &msg);
+            // 派单短回执不再进对话流：执行位置与建卡沉入后台，结论才回报。
             let mut flags = AskFlags::task(Some(session.to_string()));
             flags.task = true;
             flags.managed = true;
@@ -1812,7 +1758,6 @@ impl Inner {
             (runner, None)
         };
         let preflight_issue = self.preflight_issue_for_dispatch(&runner, &text);
-        let note = dispatch_notice(&from, &text);
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.task = true;
         flags.managed = true;
@@ -1822,12 +1767,6 @@ impl Inner {
         flags.resources = resources;
         flags.depends_on = depends_on;
         let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
-        // 派发提示要带卡号：卡号就是 assign 落出来的 job id。
-        self.note_tagged(
-            &note,
-            rumi_core::protocol::TAG_DISPATCH,
-            assigned.as_deref().unwrap_or(""),
-        );
         if let (Some(job_id), Some(reason)) = (assigned.clone(), fallback_reason.as_deref()) {
             self.note_fallback_reason(&job_id, reason);
         }

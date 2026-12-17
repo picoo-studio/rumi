@@ -1276,6 +1276,9 @@ pub struct Task {
     pub context_bytes: Option<u64>,
     pub title: String,
     pub status: String,
+    /// 对外三态之一「等你拍板」：卡上有待提出人拍板标记时为 true。
+    #[serde(default)]
+    pub await_owner: bool,
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub delivery_result: String,

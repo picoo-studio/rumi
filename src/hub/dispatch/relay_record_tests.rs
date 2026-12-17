@@ -1427,7 +1427,7 @@ fn retired_mulling_requests_are_rejected_without_replay() {
 }
 
 #[test]
-fn stacked_chat_acknowledges_the_new_submission_without_reassigning_the_job() {
+fn stacked_chat_stacks_silently_without_reassigning_the_job() {
     let mut inner = scratch_inner("stacked-chat-receipt");
     let job = active_chat(&mut inner);
     let sender = Outbox::new();
@@ -1450,13 +1450,14 @@ fn stacked_chat_acknowledges_the_new_submission_without_reassigning_the_job() {
                 scope: Scope::Room,
                 ..
             } if job_id == id => {
-                assert!(saved, "routing receipt must follow the saved message");
                 receipts += 1;
             }
             _ => {}
         }
     }
-    assert_eq!(receipts, 1);
+    assert!(saved);
+    // 插话静默接续：不再发排队短回执。
+    assert_eq!(receipts, 0);
     assert_eq!(inner.jobs.len(), 1);
     assert_eq!(inner.jobs[&job].submission_id, "chat-start");
     assert_eq!(inner.followups[&job].len(), 1);
@@ -4156,10 +4157,9 @@ fn chat_task_claim_publishes_only_current_receipts() {
     let create_target = format!("create {card_id}");
     let show_target = format!("show {card_id}");
     let check = "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。";
-    let queued = format!(
-        "任务回执：本轮建卡 {card_id}（todo）。括号内为账本状态；建卡不代表执行器已接单。"
-    );
-    let checked = format!("任务回执：账本显示 {card_id}（todo）；本轮未确认新建或重新派发。");
+    // 建卡短回执退役：只给一句当前进展，不露卡号与账本状态。
+    let queued = "已接手，完成后把结果交到这里。";
+    let checked = format!("任务回执：账本显示 {card_id}（在做）；本轮未确认新建或重新派发。");
     for (answer, event, expected) in [
         ("卡已建已派。", None, Some(check)),
         ("不用重复派——**实施已经在跑了**。", None, Some(check)),
@@ -4177,17 +4177,17 @@ fn chat_task_claim_publishes_only_current_receipts() {
         (
             &mismatch,
             Some((&create_target, "完成")),
-            Some(queued.as_str()),
+            Some(queued),
         ),
         (
             &dispatch,
             Some((&create_target, "完成")),
-            Some(queued.as_str()),
+            Some(queued),
         ),
         (
             &confirmed,
             Some((&create_target, "完成")),
-            Some(queued.as_str()),
+            Some(queued),
         ),
         ("不是「已建卡」，而是还没建卡。", None, None),
         ("`已建卡` 是关键词。", None, None),
@@ -4239,15 +4239,12 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
     let last = create(&mut inner, "生成库存报表", None);
     let first = first["task_id"].as_str().unwrap();
     let last = last["task_id"].as_str().unwrap();
-    let mut cards = [first, last];
-    cards.sort_unstable();
-    let [a, b] = cards;
-    let states = format!("{a}（todo）、{b}（todo）");
-    let handoff = session_handoff_reply(last);
+    let cards = [first, last];
+    let handoff = session_handoff_reply();
     let extra_prose = format!("已派单：{last}。先看库存报表。后续看任务通知。");
-    let unverified = session_handoff_reply(&format!("{last}、{}", rumi_core::protocol::nid()));
-    let expected =
-        format!("任务回执：本轮建卡 {states}。括号内为账本状态；建卡不代表执行器已接单。");
+    let unverified = session_handoff_reply();
+    // 转后台统一口径：不露卡号与建卡仪式。
+    let expected = "已接手，完成后把结果交到这里。";
     for answer in [handoff, extra_prose, unverified] {
         let id = inner
             .assign(
@@ -4567,12 +4564,12 @@ async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
     inner.scheduling = false;
     inner.schedule();
     assert!(inner.jobs[child].life == Life::Queued);
+    // 排队细节沉入后台：状态行只说在做；依赖阻塞仍留在账本结论里。
     assert!(
-        inner.jobs[child].status.contains("等待依赖"),
+        inner.jobs[child].status.contains("正在处理"),
         "{}",
         inner.jobs[child].status
     );
-    assert!(inner.jobs[child].status.contains(parent));
     let shown = task::projected(&inner.data, child).unwrap();
     assert_eq!(shown.status, TaskStatus::Todo);
     assert!(shown.result.contains("等待依赖"), "{}", shown.result);

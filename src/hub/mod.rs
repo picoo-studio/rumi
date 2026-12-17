@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use rumi_core::protocol::{
-    dispatch_notice, nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
+    nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
     Device, Hist, Image, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
 };
 use rumi_core::wire::{frame_of, read_msg, skippable_frame, write_frame};

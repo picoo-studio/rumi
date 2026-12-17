@@ -138,9 +138,12 @@ fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
 }
 
 fn label(ui: &UiState, task: &Task) -> String {
+    if task.await_owner {
+        return "等你拍板".into();
+    }
     match task.status.as_str() {
-        "done" | "accepted" => "完成".into(),
-        "todo" => "待开始".into(),
+        "done" | "accepted" => "做完了".into(),
+        "todo" => "在做".into(),
         _ => {
             let bubble = current(ui, task);
             let status = bubble

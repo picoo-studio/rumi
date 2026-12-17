@@ -1008,10 +1008,9 @@ impl Inner {
                         dependency.map(crate::ledger::task::DependencyWait::reason)
                     })
                     .unwrap_or_else(|| "等待调度派发".into());
-                (
-                    job.id.clone(),
-                    format!("{} 正在处理（排队中：{reason}）", public_runner(job)),
-                )
+                // 排队细节沉入后台：状态行只说在做。
+                let _ = reason;
+                (job.id.clone(), format!("{} 正在处理", public_runner(job)))
             })
             .filter(|(id, status)| self.jobs[id].status != *status)
             .collect();

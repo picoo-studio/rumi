@@ -1134,13 +1134,8 @@ impl Inner {
         if reason.is_empty() {
             return;
         }
-        let status = self
-            .jobs
-            .get(job_id)
-            .map(|job| format!("{}；{reason}", public_runner(job)))
-            .unwrap_or_else(|| reason.to_string());
+        // 故障换路是后台决策：只留账本进展，不进对话状态行。
         crate::ledger::task::on_progress(&self.data, job_id, reason);
-        self.update_status(job_id, status);
     }
 
     /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。
@@ -1427,13 +1422,8 @@ impl Inner {
                                     return reason;
                                 }
                             }
-                            match task_publication::queued_waiting_from_status(&job.status) {
-                                Some(reason) => format!("排队：{reason}"),
-                                None => self
-                                    .waiting_reason(job)
-                                    .map(|reason| format!("排队：{reason}"))
-                                    .unwrap_or_else(|| "等待调度派发".into()),
-                            }
+                            // 排队/槽位细节沉入后台：对外只说在做。
+                            "正在处理".into()
                         }),
                         queue_order: positions.get(id.as_str()).copied().unwrap_or(0),
                     },
@@ -1652,7 +1642,7 @@ impl Inner {
         if chat {
             // 正文点名了一张正在跑的卡：直接插进那一轮，不另起轮次。
             if let Some(job_id) = self.inflight_card_in(&text) {
-                self.attach_chat_followup(&job_id, who, &text, None);
+                self.attach_chat_followup(&job_id, who, &text);
                 return Ok(StartIndependentOutcome::Created {
                     task_id: job_id.clone(),
                     dispatch_id: None,
@@ -1906,31 +1896,8 @@ impl Inner {
             &record.id,
             rumi_core::protocol::TAG_RELAY,
         );
-        let notice = format!("已并入 {}", record.id);
-        let ts = now_ms();
-        let tag = rumi_core::protocol::TAG_DISPATCH;
-        if scope == Scope::Room {
-            self.note_tagged(&notice, tag, &record.id);
-        } else if let Some(peer) = to {
-            self.push_dm(
-                asker,
-                peer,
-                Hist::Sys {
-                    text: notice.clone(),
-                    ts,
-                    tag: tag.into(),
-                    task_id: record.id.clone(),
-                },
-            );
-            let message = ServerMsg::Sys {
-                text: notice,
-                ts,
-                tag: tag.into(),
-                task_id: record.id.clone(),
-            };
-            self.send_person(asker, &message);
-            self.send_person(peer, &message);
-        }
+        // 合并短回执不再进对话流：只留标记与快照，结论才回报。
+        let _ = (scope, asker, to);
         self.publish_tasks();
         MergeOutcome::Merged(record.id)
     }
@@ -2614,25 +2581,6 @@ impl Inner {
 
     /// 带机器可识别标记的房间提示：`tag`／`task_id` 按来源写进历史与广播，
     /// TUI 靠它把这一行默认收成一条系统提示。
-    pub(super) fn note_tagged(&mut self, text: &str, tag: &str, task_id: &str) {
-        let ts = now_ms();
-        self.push_room(Hist::Sys {
-            text: text.to_string(),
-            ts,
-            tag: tag.to_string(),
-            task_id: task_id.to_string(),
-        });
-        self.fanout(
-            &ServerMsg::Sys {
-                text: text.to_string(),
-                ts,
-                tag: tag.to_string(),
-                task_id: task_id.to_string(),
-            },
-            None,
-        );
-    }
-
     /// 只广播、不写历史：后台 lane 的提示以系统消息即时可见，但不进 hist.json，
     /// 不污染聊天上下文，也不给对方聊天会话增加任何一行。
     pub(super) fn note_live(&mut self, text: &str) {
@@ -2829,7 +2777,7 @@ impl Inner {
                 .running_session_job(runner, scope, asker, to.as_deref(), None)
                 .map(|job| job.id.clone())
             {
-                self.attach_chat_followup(&id, asker, &text, Some(&flags.submission_id));
+                self.attach_chat_followup(&id, asker, &text);
                 return Ok(id);
             }
         }
@@ -2947,7 +2895,7 @@ impl Inner {
             self.remember_job(&job_id, "queued", "");
         }
         let runner = public_runner(self.jobs.get(&job_id).unwrap());
-        self.update_status(&job_id, format!("{runner} 已排队，等待调度"));
+        self.update_status(&job_id, format!("{runner} 正在处理"));
         // Cron must persist its run ID before anything can launch.
         if !flags.defer_schedule && !self.jobs[&job_id].cron_only() {
             self.schedule();

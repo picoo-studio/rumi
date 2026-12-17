@@ -23,6 +23,18 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+/// 对外三态口径：在做 / 等你拍板 / 做完了。内部 todo/doing 都投影成「在做」，
+/// 待提出人拍板标记优先；排队、席位、内部重试不对外露。
+pub fn public_state_label(status: TaskStatus, await_owner: bool) -> &'static str {
+    if await_owner {
+        "等你拍板"
+    } else if status == TaskStatus::Done {
+        "做完了"
+    } else {
+        "在做"
+    }
+}
+
 /// 任务生命周期状态：卡 ＝ 目标 ＋ TODO，只有三态。
 ///
 /// `todo` 待派发／待处理，`doing` 执行中（含崩溃失联停留），`done` 已收尾结案。

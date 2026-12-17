@@ -364,12 +364,11 @@ pub(crate) async fn run(
                 let receipt = match local_session_stop(&error) {
                     Some(SessionStop::Handoff) => handoff_batch.as_ref().and_then(|batch| {
                         let batch = batch.lock().unwrap();
-                        (!batch.ids.is_empty()).then(|| {
-                            crate::ledger::task::session_handoff_reply(&batch.ids.join("、"))
-                        })
+                        (!batch.ids.is_empty())
+                            .then(crate::ledger::task::session_handoff_reply)
                     }),
-                    Some(SessionStop::Yield(card_id)) => {
-                        Some(format!("上一件事已转任务 {card_id}，结论会回到这里"))
+                    Some(SessionStop::Yield(_)) => {
+                        Some("这件事转后台继续，结论会回到这里".into())
                     }
                     None => None,
                 };

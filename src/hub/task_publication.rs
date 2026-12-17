@@ -99,12 +99,6 @@ fn slim_ended_detail(tasks: &mut [rumi_core::protocol::Task]) {
     }
 }
 
-pub(super) fn queued_waiting_from_status(status: &str) -> Option<String> {
-    let marker = "（排队中：";
-    let (_, rest) = status.split_once(marker)?;
-    Some(rest.trim_end_matches('）').to_string())
-}
-
 fn apply_missing_assignee(
     data: &std::path::Path,
     task: &mut rumi_core::protocol::Task,
@@ -257,20 +251,6 @@ mod tests {
         }
         assert_eq!(tasks[2].steps.len(), 1);
         assert_eq!(tasks[2].goal, "目标全文");
-    }
-
-    #[test]
-    fn queued_waiting_marker_is_extracted_from_status() {
-        assert_eq!(
-            queued_waiting_from_status("queued（排队中：等待依赖完成）").as_deref(),
-            Some("等待依赖完成")
-        );
-        assert_eq!(
-            queued_waiting_from_status("queued（排队中：）").as_deref(),
-            Some("")
-        );
-        assert!(queued_waiting_from_status("inflight").is_none());
-        assert!(queued_waiting_from_status("queued").is_none());
     }
 
     #[test]
