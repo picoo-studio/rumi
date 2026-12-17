@@ -1,9 +1,9 @@
 # Rumi 架构文档
 
-本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 183 个：`src/` 178 + `crates/` 5，合计 114444 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
+本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 183 个：`src/` 178 + `crates/` 5，合计 114415 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。P1 侧车抽离轮：新增 `src/ledger/task/spill.rs`，重测 ledger/task 的 mod/record/store/tests 行数与总文件数/行数（在含 task_publication 的 origin/main 上实测），其余条目沿用上一轮实测。reach 工具面轮：新增 `src/reach.rs`、`src/agent/tools/reach.rs`，重测 tools/mod、prompts/tools、security/perm、device_rpc、integrations/tailscale、cli/channel/mod、lib 的行数与总文件数/行数；`src/ledger/task/perf_bench.rs` 为他轮新增，条目待补。
-- 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 183；`find src -name '*.rs' | wc -l` → 178；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 114444 total。
+- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。P1 侧车抽离轮：新增 `src/ledger/task/spill.rs`，重测 ledger/task 的 mod/record/store/tests 行数与总文件数/行数（在含 task_publication 的 origin/main 上实测），其余条目沿用上一轮实测。reach 工具面轮：新增 `src/reach.rs`、`src/agent/tools/reach.rs`，重测 tools/mod、prompts/tools、security/perm、integrations/tailscale、cli/channel/mod、lib 的行数与总文件数/行数（device_rpc 未改）；`src/ledger/task/perf_bench.rs` 为他轮新增，条目待补。
+- 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 183；`find src -name '*.rs' | wc -l` → 178；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 114415 total。
 - 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 183 个文件的条目位置与读取深度见文末覆盖率核对表。
 
 ## 1. 整体形状：一个 Hub，四种姿态
@@ -154,7 +154,7 @@ src/（rumi 应用）
 | `src/agent/tools/executor.rs` | 457 | 03-agent-tools-and-prompts.md §`src/agent/tools/executor.rs` | 全文读取（1–457 行） |
 | `src/agent/tools/mod.rs` | 1282 | 03-agent-tools-and-prompts.md §`src/agent/tools/mod.rs` | 部分读取（注册表、广告面与描述预算段；其余沿用上一轮） |
 | `src/agent/tools/note.rs` | 1708 | 03-agent-tools-and-prompts.md §`src/agent/tools/note.rs` | 全文读取（1–1708 行） |
-| `src/agent/tools/reach.rs` | 192 | 03-agent-tools-and-prompts.md §`src/agent/tools/reach.rs` | 全文读取（1–192 行） |
+| `src/agent/tools/reach.rs` | 233 | 03-agent-tools-and-prompts.md §`src/agent/tools/reach.rs` | 全文读取（1–233 行） |
 | `src/agent/tools/search.rs` | 377 | 03-agent-tools-and-prompts.md §`src/agent/tools/search.rs` | 全文读取（1–377 行） |
 | `src/agent/tools/skill.rs` | 97 | 03-agent-tools-and-prompts.md §`src/agent/tools/skill.rs` | 全文读取（1–97 行） |
 | `src/agent/tools/task.rs` | 2679 | 03-agent-tools-and-prompts.md §`src/agent/tools/task.rs` | 全文读取（1–2679 行） |
@@ -218,7 +218,7 @@ src/（rumi 应用）
 | `src/client/tui/terminal.rs` | 234 | 09-tui.md §`src/client/tui/terminal.rs` | 全文读取（1–234 行；含 main@94d8963d 的 draw 借用修复，修复后全文重读核对）。 |
 | `src/client/tui/transcript.rs` | 2933 | 09-tui.md §`src/client/tui/transcript.rs` | 全文读取（1–2933 行，分页读完） |
 | `src/config.rs` | 434 | 01-core-and-foundation.md §`src/config.rs` | 全文读取（1–434 行，含测试） |
-| `src/device_rpc.rs` | 138 | 01-core-and-foundation.md §`src/device_rpc.rs` | 全文读取（1–138 行） |
+| `src/device_rpc.rs` | 119 | 01-core-and-foundation.md §`src/device_rpc.rs` | 全文读取（1–119 行） |
 | `src/device_state.rs` | 546 | 01-core-and-foundation.md §`src/device_state.rs` | 全文读取（1–546 行） |
 | `src/executor.rs` | 1091 | 01-core-and-foundation.md §`src/executor.rs` | 全文读取（1–1091 行） |
 | `src/executor/configuration.rs` | 198 | 01-core-and-foundation.md §`src/executor/configuration.rs` | 全文读取（1–198 行） |
@@ -303,8 +303,8 @@ src/（rumi 应用）
 | `src/prompts/system.rs` | 184 | 03-agent-tools-and-prompts.md §`src/prompts/system.rs` | 全文读取（1–184 行） |
 | `src/prompts/task.rs` | 230 | 03-agent-tools-and-prompts.md §`src/prompts/task.rs` | 全文读取（1–230 行） |
 | `src/prompts/task_history.rs` | 49 | 03-agent-tools-and-prompts.md §`src/prompts/task_history.rs` | 全文读取（1–49 行） |
-| `src/prompts/tools.rs` | 70 | 03-agent-tools-and-prompts.md §`src/prompts/tools.rs` | 全文读取（1–70 行） |
-| `src/reach.rs` | 84 | 01-core-and-foundation.md §`src/reach.rs` | 全文读取（1–84 行） |
+| `src/prompts/tools.rs` | 73 | 03-agent-tools-and-prompts.md §`src/prompts/tools.rs` | 全文读取（1–73 行） |
+| `src/reach.rs` | 30 | 01-core-and-foundation.md §`src/reach.rs` | 全文读取（1–30 行） |
 | `src/repo_policy.rs` | 1074 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（1–1074 行） |
 | `src/result_page.rs` | 19 | 01-core-and-foundation.md §`src/result_page.rs` | 全文读取（1–19 行） |
 | `src/security/log_redaction.rs` | 253 | 07-cli-presentation-security.md §`src/security/log_redaction.rs` | 全文读取（1–253 行）。 |

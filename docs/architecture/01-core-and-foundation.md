@@ -130,18 +130,17 @@
 - 关键类型/函数/常量：`Kind::{ConfigMigration, CorruptHistory}`（分别落 `{data}/log/backups/config-migrate/`、`{data}/log/backups/history-corrupt/`）；`Batch::new(data,kind)`（批次目录名 `{nid()}-{pid}`；已存在目录若 mode & 0o077 ≠ 0 拒绝使用；`log` 目录被非目录占位也拒绝）；`Batch::path`；`Batch::save(name,bytes)`（create_new 防覆盖，写后 sync_all，失败清理）。
 - 上下游：依赖 `rumi_core::protocol::nid`；调用方：`src/cli/config.rs`（配置迁移）、`src/hub/history.rs`（hist.json 损坏时先备份再移开）。
 
-### `src/device_rpc.rs`（138 行）
-- 读取深度：全文读取（1–138 行）
+### `src/device_rpc.rs`（119 行）
+- 读取深度：全文读取（1–119 行）
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
-- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs:L15，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`（L25）、`reach_connection_status(target)`（L29，DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`assign_device(target,text)`（L39，DeviceAction::Assign，target/text 皆非空才发，Hub 按普通任务卡入队回 job_id）、`device_status(data,target)`（L66，List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request_with_route`（L51）与 `request`（L89）都带 `text` 参数（Assign 的任务正文，其余动作传空），登录须先收 `ServerMsg::Ok`，`nid()` 作 request id。
-- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）、`src/reach.rs`（list/probe/assign 的唯一传输层）。
+- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs:L15，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`、`reach_connection_status(target)`（DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid()` 作 request id）。`DeviceAction::Assign` 不经此文件：建卡只走 `rumi_task create`。
+- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）、`src/reach.rs`（list/probe 的传输层）。
 
-### `src/reach.rs`（84 行）
-- 读取深度：全文读取（1–84 行）
-- 职责：reach 的唯一入口——名册、探活、派单、远端命令。传输细节（Hub 设备 RPC、tailscale ssh）收在本文件之下，调用方只见 reach 四个动作，不接触 device/tailscale 概念。
-- 关键类型/函数/常量：`list()`（L9）＝设备名册；`probe(target)`（L14）先走 Hub，只有「未配置 Hub 地址」直接报错，其余失败回落 ssh 探一次，回执带 `route: hub|ssh_fallback`（回落时附 `hub_error`）；`assign(target,text)`（L27）转 Hub 派单，不另建状态机；`ssh(target,command,timeout)`（L31）带硬超时的远端命令。
-- 测试：起真 hub + 一个带 device 的 agent 席位，`assign` 带正文派单须回 `status=queued` 与非空 job_id（守住「正文恒传空」的旧缺陷）。
-- 上下游：依赖 `crate::device_rpc`（list/probe/assign）与 `crate::integrations::tailscale`（reach_probe/ssh_exec）；被 `agent/tools/reach.rs`（模型工具面）与 `cli/channel/mod.rs`（人工通道）共用，路由策略只此一份。
+### `src/reach.rs`（30 行）
+- 读取深度：全文读取（1–30 行）
+- 职责：reach 的唯一入口——名册、探活、远端命令。传输细节（Hub 设备 RPC、tailscale ssh）收在本文件之下，调用方只见 reach，不接触 device/tailscale 概念。派单不在此列：卡只由 `rumi_task create` 建（acceptance／dispatch 必填），reach 只负责把目标找出来。
+- 关键类型/函数/常量：`list()`（L11）＝可达目标名册（含可派单的 agents target）；`probe(target)`（L16）先走 Hub，只有「未配置 Hub 地址」直接报错，其余失败回落 ssh 探一次，回执带 `route: hub|ssh_fallback`（回落时附 `hub_error`）；`ssh(target,command,timeout)`（L28）带硬超时的远端命令。
+- 上下游：依赖 `crate::device_rpc`（list/probe）与 `crate::integrations::tailscale`（reach_probe/ssh_exec）；被 `agent/tools/reach.rs`（模型工具面）与 `cli/channel/mod.rs`（人工通道）共用，路由策略只此一份。
 
 ## 本组要点 · 01a（供主文档）
 

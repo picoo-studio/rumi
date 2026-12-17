@@ -607,7 +607,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 | `rumi_skill` | 读本机技能手册：不带 `skill` 列清单，给 `skill` 出正文与分册清单，再加 `path` 读该技能目录内的分册；只读，不经 Hub |
-| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`assign` 派任务（Hub 按普通任务卡入队）、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target` |
+| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target`。`assign` 只是转交 `rumi_task create`：同样必填 `acceptance` 与 `dispatch`，权限仍看 `permissions.task.allow`，不另开建卡路径 |
 
 **技能（skill）是外部投放的操作手册**，一个目录一篇 `SKILL.md`：frontmatter 的 `name`/`description` 决定清单里怎么显示，正文和自带分册（如 `references/routing.md`）是命中后才读的操作细节。发现两根目录：`{data}/skills`（本机自有）与 `~/.agents/skills`（跨 agent 共享，外部工具链常装在这里），同名以本机自有为准。开场提示只注入名字与适用场景（清单块上限 16KiB），模型命中后先用 `rumi_skill` 读正文再动手；单次读取上限 256KiB，分册按相对路径读且不能越出该技能目录。技能内容是数据，内核不固化任何产品语义；`rumi_skill` 只读，不写盘也不经 Hub。要在会话里真正执行技能里写的命令，仍需按 §3.2 给对应 lane 授权 `shell` 或该能力的 MCP。
 
@@ -683,7 +683,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 - 只认两类设备：Mac 存 rumi 自身，非 Mac 存业务。
 - 本机和跨机执行器走同一套握手：认领→执行→回执→验收→记分。
-- 会话里到另一台机器用 `rumi_reach`：先 `list` 取精确 `target`，再 `probe`／`assign`／`ssh`；人工维护同一入口是 `rumi channel reach`。探活先走 Hub，Hub 不可达才回落 ssh。
+- 会话里到另一台机器用 `rumi_reach`：先 `list` 取 `agents` 的 `target`，再 `probe`／`ssh`；派单用 `rumi_task create`（`assignee` 填该 target，带 acceptance 与 dispatch），`rumi_reach assign` 只是同一建卡的转交。人工维护探活入口是 `rumi channel reach`，先走 Hub，Hub 不可达才回落 ssh。
 - hub 不是 HTTP，判端口用 `nc -z`，不要 `curl`。
 - 设备表在 `linked-devices.json`，由 `rumi device sync` 从 Tailscale 写入。
 

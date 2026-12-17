@@ -1,6 +1,8 @@
 //! `rumi_reach`：名册、探活、派单、远端命令。
 //!
 //! 本文件只管参数面与校验，怎么走由 `crate::reach` 决定；人工通道 `rumi channel reach` 共用同一入口。
+//! assign 不自己建卡：转交 `rumi_task create`（acceptance／dispatch 必填、权限走 permissions.task.allow），
+//! 派单只有一条建卡路径。
 
 use std::time::Duration;
 
@@ -37,6 +39,10 @@ struct Args {
     command: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    acceptance: Option<Vec<String>>,
+    #[serde(default)]
+    dispatch: Option<Value>,
 }
 
 /// 校验后的调用。参数面在进线程前定死，缺参不碰 Hub 也不起进程。
@@ -44,7 +50,8 @@ struct Args {
 enum Request {
     List,
     Probe(String),
-    Assign(String, String),
+    /// 已装配好的 `rumi_task create` 入参；验收与派单契约由建卡侧校验。
+    Assign(Value),
     Ssh(String, String, Duration),
 }
 
@@ -65,7 +72,9 @@ impl Tool for Reach {
                 "target":{"type":"string","description":prompt::TARGET},
                 "text":{"type":"string","description":prompt::TEXT},
                 "command":{"type":"string","description":prompt::COMMAND},
-                "timeout_secs":{"type":"integer","description":prompt::TIMEOUT_SECS}
+                "timeout_secs":{"type":"integer","description":prompt::TIMEOUT_SECS},
+                "acceptance":{"type":"array","items":{"type":"string"},"description":prompt::ACCEPTANCE},
+                "dispatch":{"type":"object","description":prompt::DISPATCH}
             }
         })
     }
@@ -81,7 +90,7 @@ impl Tool for Reach {
                 match request {
                     Request::List => crate::reach::list().await,
                     Request::Probe(target) => crate::reach::probe(&target).await,
-                    Request::Assign(target, text) => crate::reach::assign(&target, &text).await,
+                    Request::Assign(args) => super::task::call_async_task(&args, None).await,
                     Request::Ssh(target, command, timeout) => {
                         crate::reach::ssh(&target, &command, timeout)
                     }
@@ -96,12 +105,21 @@ fn prepare(args: Args) -> Result<Request, String> {
     match args.action {
         Action::List => Ok(Request::List),
         Action::Probe => Ok(Request::Probe(require_target(target)?)),
-        Action::Assign => Ok(Request::Assign(
-            require_target(target)?,
-            nonempty(args.text.as_deref())
-                .ok_or("assign 需要 text：要这个目标做什么")?
-                .to_owned(),
-        )),
+        Action::Assign => {
+            let mut create = json!({
+                "action":"create",
+                "assignee":require_target(target)?,
+                "text":nonempty(args.text.as_deref())
+                    .ok_or("assign 需要 text：要这个目标做什么")?,
+            });
+            if let Some(acceptance) = args.acceptance {
+                create["acceptance"] = json!(acceptance);
+            }
+            if let Some(dispatch) = args.dispatch {
+                create["dispatch"] = dispatch;
+            }
+            Ok(Request::Assign(create))
+        }
         Action::Ssh => {
             let secs = args
                 .timeout_secs
@@ -171,6 +189,32 @@ mod tests {
         assert_eq!(timeout(None), Duration::from_secs(SSH_DEFAULT_SECS));
         assert_eq!(timeout(Some(0)), Duration::from_secs(1));
         assert_eq!(timeout(Some(9_999)), Duration::from_secs(SSH_MAX_SECS));
+    }
+
+    #[test]
+    fn assign_is_assembled_as_a_task_create_for_the_target() {
+        let request = prepared(json!({
+            "action":"assign",
+            "target":"tester/mac/tester",
+            "text":"整理文件",
+            "acceptance":["reports/orders.csv 首行是 id,name"],
+            "dispatch":{
+                "input":{"reference":"fixtures/orders.csv","version":"v2"},
+                "output":{"reference":"reports/orders.csv","subject":"首行"}
+            }
+        }))
+        .unwrap();
+        let Request::Assign(create) = request else {
+            panic!("assign 须转交建卡");
+        };
+        assert_eq!(create["action"], "create");
+        assert_eq!(create["assignee"], "tester/mac/tester");
+        assert_eq!(create["text"], "整理文件");
+        assert_eq!(create["acceptance"][0], "reports/orders.csv 首行是 id,name");
+        assert_eq!(
+            create["dispatch"]["output"]["reference"],
+            "reports/orders.csv"
+        );
     }
 
     #[test]
