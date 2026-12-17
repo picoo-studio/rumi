@@ -68,6 +68,7 @@ pub(crate) mod workspace {
         if session {
             text.push_str("会话 lane 同样受权限 allow 名单与黑名单约束。");
         }
+        text.push_str("回合内不等待：命令里的 sleep/wait 会被拒绝；要等外部结果就结束本回合稍后再查，超时后同一命令不要立刻重试。");
         text
     }
 }

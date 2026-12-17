@@ -58,7 +58,7 @@
 **关键限额实测（常量原值）**
 - 网关：timeout 120_000ms（合法域 100–120_000）；请求体 ≤128KiB、响应 ≤16KiB、失败正文预览 2KiB；失败原因 Hub 200 字符/用户 80 字符；公网 IP 探测 2s 超时、600s 缓存；全程 no_proxy。
 - 上下文：窗口 128_000 tok，回复预留 16_384，压缩保尾 20_000、保头 4_000；软压缩线 1_000_000（≈关闭，仅按窗口余量压）；单发 max_tokens 4096、temperature 0。
-- rig 循环：任务线 max_turns=usize::MAX（无轮次/总时长刹车）；交互线 12 轮 / 180s 硬预算；MCP ≥8 个工具才延迟装载；同一条未知工具反馈只重试一次。
+- rig 循环：任务线 max_turns=usize::MAX（无轮次/总时长刹车）；交互线 12 轮 / 180s 硬预算；MCP ≥8 个工具才延迟装载；同一条未知工具反馈只重试一次。回合内历史超过 min(48_000, compact_at_tokens) 时 `ContextBudgetHook` 把早先工具输出压成「开头 512 字＋原长度」（只改工具结果、不删消息、不调模型），尾部 20_000 tok 原样保留，落 `rig.context` 事件。
 - headless：session.create/send RPC 20s；模型/工具等待各 86_400s；abort/delete/权限与工具桥回传 2s/20s；帧 ≤8MiB。
 - 日志与展示：turn log 活跃 50MiB/归档 200MiB；规则注入 preamble ≤5_600 字符（full 模式、章节首句 0）；hook 失败原因 240/工具失败 300/目标 80 字符；思考 delta 400ms 节流、摘录 60 字；session progress ≤160 字符。
 

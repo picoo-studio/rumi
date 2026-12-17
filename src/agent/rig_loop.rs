@@ -273,6 +273,11 @@ pub(crate) async fn run(
                 handoff_batch.clone(),
                 session_progress,
             ))
+            .add_hook(crate::agent::rig_hook::ContextBudgetHook::new(
+                settings.compact_at_tokens,
+                settings.keep_recent_tokens,
+                opts.rec.clone(),
+            ))
             .build();
 
         let started = Instant::now();

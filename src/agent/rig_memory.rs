@@ -437,7 +437,7 @@ fn is_wide(ch: char) -> bool {
     )
 }
 
-fn message_tokens(message: &Message) -> u64 {
+pub(super) fn message_tokens(message: &Message) -> u64 {
     match message {
         Message::System { content } => text_tokens(content),
         Message::User { content } => content

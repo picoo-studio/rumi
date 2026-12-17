@@ -768,6 +768,13 @@ fn push_coding_tool<T>(
                         shell_timeout.default_secs,
                         shell_timeout.max_secs,
                     );
+                    if args
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(waits_with_sleep)
+                    {
+                        return Err(ToolExecutionError::refused(SHELL_WAIT_DENIAL));
+                    }
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
                         crate::security::perm::reply(&current_policy(lane), &request).denial
@@ -918,6 +925,62 @@ pub(crate) fn apply_shell_timeout(args: Value, default_secs: u64, max_secs: u64)
     let timeout = parsed.unwrap_or(default_secs).min(max_secs.max(1));
     map.insert("timeout_secs".into(), Value::from(timeout));
     args
+}
+
+/// 回合内不等待：命令里以 `sleep`/`wait` 起头的段一律拒绝。
+///
+/// 只认命令位（段的第一个词，允许 `/bin/sleep`），引号里的 `sleep` 是普通文本。
+/// 这条不做语义猜测：`sleep` 只会把墙钟花在等上，等的对象该交给下一回合或任务。
+pub(crate) const SHELL_WAIT_DENIAL: &str =
+    "回合内不等待：去掉 sleep/wait。需要等外部结果就结束本回合、稍后再查，或拆到下一步任务。";
+
+pub(crate) fn waits_with_sleep(command: &str) -> bool {
+    // 段首可能是 shell 保留字（`do sleep 5`、`then sleep 1`），跳过再看命令位。
+    const LEADING_KEYWORDS: [&str; 9] = [
+        "do", "then", "else", "elif", "if", "while", "until", "!", "time",
+    ];
+    for segment in shell_segments(command) {
+        for word in segment.split_whitespace() {
+            if matches!(word, "sleep" | "wait") || word.ends_with("/sleep") {
+                return true;
+            }
+            if !LEADING_KEYWORDS.contains(&word) {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// 按未加引号的 `;` `|` `&` 换行 `(` `)` 切段；引号内与转义字符不切。
+fn shell_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            ';' | '|' | '&' | '\n' | '(' | ')' => {
+                segments.push(&command[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    segments.push(&command[start..]);
+    segments
 }
 
 /// 一次调用的结果。`result_type` 是 `"success"` 或 `"failure"`。
@@ -1220,6 +1283,32 @@ pub async fn handle_event(
 /// 上限＝本轮实测字节数＋一小截余量，不是软提示：要加句子就先把数字改大，
 /// 顺带想一遍这句子该不该进描述（能落到 schema 字段上的优先落字段）。
 /// 单篇上限防某一件工具无限膨胀，总和上限防「每件加一点」合起来吃掉窗口。
+#[cfg(test)]
+mod shell_wait_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_sleep_at_the_command_position() {
+        assert!(waits_with_sleep("sleep 30"));
+        assert!(waits_with_sleep("echo a; sleep 5"));
+        assert!(waits_with_sleep("/bin/sleep 2"));
+        assert!(waits_with_sleep("while true; do sleep 5; done"));
+        assert!(waits_with_sleep("(sleep 1)"));
+        assert!(waits_with_sleep("$(sleep 1)"));
+        assert!(waits_with_sleep("curl x & wait"));
+    }
+
+    #[test]
+    fn keeps_sleep_as_plain_text() {
+        assert!(!waits_with_sleep("echo sleep"));
+        assert!(!waits_with_sleep("grep -n sleep file"));
+        assert!(!waits_with_sleep("echo \"a; sleep 5\""));
+        assert!(!waits_with_sleep("echo 'sleep 5'"));
+        assert!(!waits_with_sleep("sleepwalk 1"));
+        assert!(!waits_with_sleep("waitress start"));
+    }
+}
+
 #[cfg(test)]
 mod tool_description_budget_tests {
     use super::*;

@@ -15,7 +15,7 @@
   - 权限门三处：广告过滤（`rig_tools_for` L402、`push_coding_tool` L679、`push_multi_root_coding_tool` L576 均 `policy.allow`）；执行入口 `invoke`（L939，先 `policy.allow` 再查注册表，未知/拒绝均不 `call`）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。`invoke_builtin_async`（L962）对 `rumi_task` 走 `task::call_async_task`。
   - 让位写锁：`push_coding_tool` 内对 `shell|write|edit` 查 `followup::write_lock(job_id)`，命中即 refused（两个 job 不能改同一 checkout）。
   - 工作区根：`coding_roots_from`（L506）＝cwd（confine=true）+ 配置 `tool_roots` 额外只读根；read/search 多根适配器按 path 选根（`select_root_for_path_arg` L621），目录外错误追加提示（`with_outside_root_guidance` L751：notes 路径→改用 rumi_note，其余→改用 shell）。
-  - `normalize_shell_args`（L833）：只认字符串 `command`，兼容 cmd/script 与 argv 数组；`apply_shell_timeout`（L865）：`timeout_secs` 缺省 default、上限 max。
+  - `normalize_shell_args`（L833）：只认字符串 `command`，兼容 cmd/script 与 argv 数组；`apply_shell_timeout`（L865）：`timeout_secs` 缺省 default、上限 max；`waits_with_sleep`（L940）：命令段以 `sleep`/`wait` 起头即 refused（`SHELL_WAIT_DENIAL`），回合内不等待。
   - `handle_event`（L1127）：协议 v3 `external_tool.requested`→`session.tools.handlePendingToolCall`；校验 sid/requestId/toolName；`read_access` 命中时 executor/task_read 走会话读路径，否则按 lane `invoke_builtin`；无 lane 报 `HEADLESS_TOOLS_DISABLED = "当前执行会话未启用该工具"`（L1125）。
   - `ToolReply`（L880 附近）：`result_type` "success"/"failure"，`wire()` 输出 `textResultForLlm/resultType/isError/content[/error]`（rmcp 格式）。
   - 描述预算测试（L1222）：`BUDGET = [("rumi_task",200,216),("rumi_note",271,288),("rumi_executor",256,272),("rumi_cron",202,208),("rumi_skill",179,192),("rumi_reach",163,176)]`（L1229），`TOTAL_BUDGET = 1290`（L1238）；task schema 测试上限 2800 字节（L347 附近）。
