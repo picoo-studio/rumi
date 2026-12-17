@@ -2942,6 +2942,47 @@ fn no_change_declaration_advances_finalize_and_converges_to_owner() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// B 收件人分流端到端：裁判首轮给出提出人决策类 gap（owner_gaps）→ 卡直接落
+/// todo＋owner_decision（finalize:await_owner），不续派执行器，不空转 4 轮。
+#[test]
+fn owner_gap_verdict_routes_to_owner_without_redispatch() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("owner-gap-route");
+    let created = create(&mut inner, "补完缺口", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.steps = vec![rumi_core::protocol::TaskStep {
+        n: 1,
+        title: "补死锁测试".into(),
+        status: rumi_core::protocol::StepStatus::Done,
+        ..Default::default()
+    }];
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into(), None);
+    // 执行结束≠结案：TODO 全勾，卡停 doing 等收尾判断。
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_eq!(rec.status, TaskStatus::Doing);
+    assert!(inner.jobs.is_empty(), "终态 job 已收口");
+    inner.on_local_job_event(LocalJobEvent::Finalize {
+        task_id: id.clone(),
+        output: Ok(r#"{"done":false,"gaps":[],"owner_gaps":["拍板是否恢复旧门禁"]}"#.into()),
+    });
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_eq!(rec.status, TaskStatus::Todo, "决策类 gap 直接待拍板");
+    assert_eq!(rec.finalize_failures, 1, "首轮即收敛，不空转到第 4 次");
+    let decision = rec.owner_decision.as_ref().expect("待拍板标记应落卡");
+    assert_eq!(decision.gaps, vec!["拍板是否恢复旧门禁".to_string()]);
+    assert!(rec.steps.is_empty(), "决策类 gap 不转执行器 TODO（已完成步骤已折进 result）");
+    assert!(inner.jobs.is_empty(), "不续派执行器");
+    let log =
+        std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
+    assert!(log.contains("finalize:await_owner"), "{log}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[test]
 fn restart_keeps_interrupted_dispatch_doing_without_replaying_it() {
     use crate::ledger::task::{self, TaskStatus};

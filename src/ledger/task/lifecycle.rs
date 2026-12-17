@@ -144,7 +144,7 @@ pub fn todos_all_checked(rec: &TaskRecord) -> bool {
 }
 
 /// 交付回执是否结构化声明本轮无事可做（RUMI_SELFCHECK.no_change）。
-/// 不要求依据充分——依据不足正是要交给收尾判断独立复核、判 gap 的情形，
+/// 不要求依据充分——收尾判断只做实质完成判断（不做证据审计），
 /// 所以这里只看声明是否存在，让收尾判断能被发起而不是静默停在 doing。
 pub fn delivery_declares_no_change(rec: &TaskRecord) -> bool {
     rec.self_check
@@ -153,7 +153,7 @@ pub fn delivery_declares_no_change(rec: &TaskRecord) -> bool {
 }
 
 /// 收尾判断触发前置：TODO 全了结，或回执结构化声明本轮无事可做。
-/// 不再以「TODO 全勾」为唯一硬前置——执行器声明无事可做时也要能发起独立复核，
+/// 不再以「TODO 全勾」为唯一硬前置——执行器声明无事可做时也要能发起收尾判断，
 /// 否则「声明无新改动 → TODO 未清 → 不发起收尾 → 静默停 doing」的断链会重现。
 pub fn finalize_ready(rec: &TaskRecord) -> bool {
     todos_all_checked(rec) || delivery_declares_no_change(rec)

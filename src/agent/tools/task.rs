@@ -1833,7 +1833,7 @@ mod tests {
         let mut card = load(&data, id).unwrap();
         assert!(crate::ledger::task::apply_verdict(
             &mut card,
-            crate::ledger::task::FinalizeVerdict { done: true, gaps: vec![] },
+            crate::ledger::task::FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] },
         ));
         save(&data, &card).unwrap();
         let receipt = execute_async(&data, &json!({"action": "wait", "task_id": id}), None)

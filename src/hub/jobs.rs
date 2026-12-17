@@ -3409,7 +3409,8 @@ impl Inner {
         }
     }
 
-    /// 收尾推理回灌：done 写 result 结案；gaps 转新 TODO 回到 doing 并续派；
+    /// 收尾推理回灌：done 写 result 结案；执行器类 gaps 转新 TODO 回到 doing 并续派；
+    /// 提出人决策／环境类 owner_gaps 直接落 todo＋owner_decision 待拍板，不续派；
     /// 连续第 4 次仍判未完成强制收尾，执行器连续声明无事可做则收敛到待提出人拍板（todo）。
     /// 调用/解析失败按「补 TODO」回退，不新增状态。
     fn finish_finalize(&mut self, task_id: &str, output: Result<String, String>) {
@@ -3432,6 +3433,7 @@ impl Inner {
             crate::ledger::task::FinalizeVerdict {
                 done: false,
                 gaps: vec![format!("收尾判断未能给出结论（{reason}），请对照目标补齐后重勾")],
+                owner_gaps: vec![],
             }
         });
         let closed = crate::ledger::task::apply_verdict(&mut record, verdict);
