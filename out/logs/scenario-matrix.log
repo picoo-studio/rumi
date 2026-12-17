@@ -1,0 +1,30 @@
+P2 场景测试矩阵交付日志（卡 1a281eb86b6-b43）
+输入：/Users/briefguo/Documents/GitHub/rumi origin/main@cf2ddbdf
+交付提交（land 前 worktree HEAD）：8656dd68
+改动文件：src/hub/dispatch/relay_record_tests.rs（+315 行，只新增测试，无产线行为改动）
+
+新增场景测试（7 条，全部位于 src/hub/dispatch/relay_record_tests.rs，可按测试名搜到）：
+[断线回排]（入口 src/hub/jobs.rs reconcile_running_task_liveness → settle_lost_task）
+  - lost_inflight_card_requeues_to_connected_runner：执行者接通时在途卡失联自动回排队，留 requeue_lost 痕，新 job 排队中下一轮不再判死
+  - lost_card_stays_paused_after_two_requeues：已回排 2 次再失联留在暂停（EXECUTION_LOST_REQUEUE_MAX），不再派新 job
+  - manually_paused_card_keeps_its_pause_note_when_lost：手动暂停卡失联后暂停文案不被盖写
+  - concluded_card_is_not_requeued_after_loss：卡上已有验收结论时失联不重跑，只写清下一步
+[补验超时·自动熔断并升级编排席]（入口 src/hub/dispatch.rs expire_verification_repairs，src/hub/scheduler.rs schedule tick 调用）
+  - inflight_repair_shields_card_from_verification_timeout：在途补验 job 不熔断；收口后超时升级 needs_orchestrator，留 verify_timeout 卡日志与 blocked job 归档行
+  - scheduler_tick_expires_only_overdue_repairs：调度 tick 只熔断超时补验卡，刚退回的不受影响
+[依赖阻塞]（入口 src/ledger/task/dependency.rs dependency_wait → src/hub/scheduler.rs schedule 派发闸门与投影）
+  - failed_dependency_blocks_dispatch_until_update_clears_it：前置失败时排队 job 不派发、状态「已阻塞」、卡投影 paused；重启重载队列后闸门仍在；update 清空依赖后卡与 job 同步放行并立即派发
+三条流程均有可测接缝，无需记录「无可测接缝」豁免。
+
+ targeted 验证（ land 前）：
+命令：cargo test --locked --lib -- lost_inflight_card_requeues lost_card_stays_paused manually_paused_card_keeps concluded_card_is_not_requeued inflight_repair_shields scheduler_tick_expires failed_dependency_blocks
+结果：7 passed; 0 failed; 0 ignored（exit 0）
+
+== 合入前全量套件（本卡 worktree HEAD 8656dd68）==
+命令：cargo test --locked --workspace
+退出码：0
+计数：712 passed / 0 failed / 4 ignored（rumi lib 702 passed + rumi bin 0 + rumi-core 10）
+各套件原样汇总行：
+test result: ok. 702 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
