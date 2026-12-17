@@ -521,7 +521,10 @@ enum PreparedTask {
 
 enum TaskReply {
     Forward,
-    Create { await_result: bool },
+    Create {
+        await_result: bool,
+        notes: Vec<String>,
+    },
     Reassign { task_id: String, runner: String },
 }
 
@@ -537,7 +540,16 @@ impl TaskReply {
 
     fn finish(self, value: Value) -> Value {
         match self {
-            Self::Forward | Self::Create { .. } => value,
+            Self::Forward => value,
+            Self::Create { notes, .. } => {
+                let mut value = value;
+                if !notes.is_empty() {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("create_notes".into(), json!(notes));
+                    }
+                }
+                value
+            }
             Self::Reassign { task_id, runner } => json!({
                 "task_id": task_id,
                 "phase": "reassign",
@@ -580,6 +592,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let dispatch = require_dispatch(&args)?;
             let runner = resolve_assignee(&args)?;
             let from = args.from.clone().unwrap_or_default();
+            let notes = create_receipt_notes(&acceptance, &dispatch.output.reference);
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
                     text,
@@ -594,6 +607,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                 },
                 TaskReply::Create {
                     await_result: args.await_result,
+                    notes,
                 },
             ))
         }
@@ -714,7 +728,139 @@ fn require_dispatch(args: &TaskArgs) -> Result<rumi_core::protocol::TaskDispatch
         .as_ref()
         .ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
     crate::ledger::task::validate_dispatch_spec(spec)?;
+    validate_output_reference(&spec.output.reference)?;
     Ok(spec.clone())
+}
+
+/// create 写侧的交付坐标校验：坐标应是相对本卡 worktree 的产物路径（或
+/// ledger: 卡清单）。机械可判的坏写法在建卡时拒绝——空坐标、`.worktrees/`
+/// 目录（含指向其他 worktree 的绝对路径）、明显分支名形态；「.」与 worktree
+/// 根是合法的整 worktree 交付。只判写法不判存在性；复核侧 fail-closed 逻辑
+/// 仍在 hub/jobs.rs，这里不重复实现。
+fn validate_output_reference(reference: &str) -> Result<(), String> {
+    let trimmed = reference.trim();
+    // ledger: 卡清单格式由 validate_dispatch_spec → ledger_targets 校验。
+    if trimmed.starts_with("ledger:") {
+        return Ok(());
+    }
+    let path = trimmed.strip_prefix("worktree:").unwrap_or(trimmed).trim();
+    if path.is_empty() {
+        return Err(
+            "create 的 dispatch.output.reference 是空坐标：请写本卡 worktree 内的产物相对路径\
+             （如 out/report.md），整 worktree 交付写 worktree:. ；本次未建卡"
+                .into(),
+        );
+    }
+    let reject = |reason: &str| {
+        Err(format!(
+            "create 的 dispatch.output.reference「{reference}」{reason}：\
+             请改成本卡 worktree 内的产物相对路径（如 out/report.md），\
+             整 worktree 交付写 worktree:. ；本次未建卡"
+        ))
+    };
+    // 相对前缀与绝对路径统一按路径分量判：任何一段是 .worktrees 都指向
+    // worktree 存放区，而本卡 worktree 建卡时尚未登记，必然是他卡坐标。
+    if Path::new(path)
+        .components()
+        .any(|part| part.as_os_str() == ".worktrees")
+    {
+        return reject("指向 .worktrees/ 下的其他 worktree，不是本卡交付坐标");
+    }
+    let branch_word = !path.contains('/')
+        && path
+            .split_whitespace()
+            .any(|token| token == "分支" || token.eq_ignore_ascii_case("branch"));
+    if path.starts_with("origin/") || path.starts_with("refs/") || branch_word {
+        return reject("是分支名写法，不是产物路径");
+    }
+    Ok(())
+}
+
+/// 整 worktree 根坐标（「.」「worktree:.」「worktree:./」）：合法，但回执
+/// 提示优先写具体产物相对路径，方便独立复核定位交付物。
+fn is_worktree_root_reference(reference: &str) -> bool {
+    let trimmed = reference.trim();
+    let path = trimmed.strip_prefix("worktree:").unwrap_or(trimmed).trim();
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| part == std::path::Component::CurDir)
+}
+
+/// create 侧提示镜像：与 hub/jobs.rs 复核侧 `independent_evidence_gap` 同款
+/// 规则。命中的验收项会被自动只读复核排除，建卡回执提示需独立验收方补验，
+/// 但不拒绝建卡。这里只提示、不参与判定；复核侧规则调整时同步本镜像。
+fn auto_review_excluded_reason(check: &str) -> Option<&'static str> {
+    if requires_execution_evidence(check) {
+        return Some("需要构建或测试回执：请在本卡交付版本运行约定命令，记录命令、退出码与输出");
+    }
+    if check.contains("worktree")
+        && check.contains("落地")
+        && check.contains("提交")
+        && ["哈希", "hash", "SHA", "改动文件清单"]
+            .iter()
+            .any(|hint| check.contains(hint))
+    {
+        return Some("需要独立验收方在本卡 worktree 核对 Git 提交和改动文件");
+    }
+    if check.contains("未提交")
+        && ["保持", "保留", "不动", "未动", "不改变", "未改"]
+            .iter()
+            .any(|word| check.contains(word))
+    {
+        return Some("需要对照变更前基线和 Git 差异");
+    }
+    None
+}
+
+/// 与 hub/jobs.rs 的 `requires_execution_evidence` 同构：命令词对
+/// （cargo test 等）、pytest/ctest 单词、「测试通过」类措辞。
+fn requires_execution_evidence(check: &str) -> bool {
+    let tokens: Vec<_> = check
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["cargo", "build" | "check" | "test" | "nextest" | "clippy"]
+                | ["npm" | "pnpm" | "yarn" | "go" | "make", "build" | "test"]
+        )
+    }) || tokens
+        .iter()
+        .any(|token| matches!(*token, "pytest" | "ctest"))
+        || [
+            "编译通过",
+            "编译成功",
+            "构建通过",
+            "构建成功",
+            "测试通过",
+            "测试成功",
+        ]
+        .iter()
+        .any(|hint| check.contains(hint))
+}
+
+/// 建卡回执附注：执行证据类验收项的排除提示＋整 worktree 根坐标的建议。
+fn create_receipt_notes(acceptance: &[String], output_reference: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (index, check) in acceptance.iter().enumerate() {
+        if let Some(reason) = auto_review_excluded_reason(check) {
+            notes.push(format!(
+                "验收项 {}「{}」：该项将被自动只读复核排除、需独立补验（{}）",
+                index + 1,
+                check,
+                reason
+            ));
+        }
+    }
+    if is_worktree_root_reference(output_reference) {
+        notes.push(
+            "交付坐标为整 worktree 根（合法形态）；建议优先写具体产物相对路径，便于独立复核定位交付物"
+                .into(),
+        );
+    }
+    notes
 }
 
 fn require_acceptance_result(
@@ -2434,7 +2580,10 @@ mod tests {
             "legacy-initial"
         );
         assert!(created_dispatch_id(&json!({"task_id": id})).is_err());
-        let reply = TaskReply::Create { await_result: true };
+        let reply = TaskReply::Create {
+            await_result: true,
+            notes: Vec::new(),
+        };
         assert_eq!(reply.awaited_task_id(&created), Some(id));
         assert!(reply
             .awaited_task_id(&json!({"phase": "reused", "task_id": id}))
@@ -2521,6 +2670,121 @@ mod tests {
             require_create_acceptance(&args).expect("有非空验收项就该放行"),
             vec!["回读卡片原文".to_string(), "跑定向测试".to_string()]
         );
+    }
+
+    fn create_args_with_output(reference: &str, acceptance: &[&str]) -> Value {
+        json!({
+            "action": "create",
+            "text": "交付一份报告",
+            "assignee": "copilot",
+            "acceptance": acceptance,
+            "dispatch": {
+                "input": {"reference": "origin/main", "version": "1936d6c9"},
+                "output": {"reference": reference, "subject": "报告"}
+            }
+        })
+    }
+
+    #[test]
+    fn create_rejects_out_of_worktree_output_coordinates() {
+        for reference in [
+            "worktree:",
+            "worktree:   ",
+            ".worktrees/other-card/out.md",
+            "worktree:.worktrees/other-card/out.md",
+            "/repo/.worktrees/other-card/out.md",
+            "worktree:/repo/.worktrees/other-card/out.md",
+            "origin/main",
+            "refs/heads/main",
+            "worktree:rumi 仓库 main 分支",
+            "main branch",
+        ] {
+            let args: TaskArgs =
+                serde_json::from_value(create_args_with_output(reference, &["回读报告"]))
+                    .unwrap();
+            let error = require_dispatch(&args).expect_err(reference);
+            assert!(error.contains("本次未建卡"), "{reference}: {error}");
+            assert!(error.contains("相对路径"), "{reference}: {error}");
+        }
+        // 纯空串由 validate_dispatch_spec 先拦，同样不建卡。
+        let args: TaskArgs =
+            serde_json::from_value(create_args_with_output("", &["回读报告"])).unwrap();
+        let error = require_dispatch(&args).expect_err("空坐标");
+        assert!(error.contains("本次未建卡"), "{error}");
+    }
+
+    #[test]
+    fn create_keeps_legal_output_coordinates() {
+        for reference in [
+            ".",
+            "worktree:.",
+            "worktree:./",
+            "out/logs/create-validation.log",
+            "worktree:out/report.md",
+            "分支报告.md",
+            "docs/branch.md",
+            "/tmp/shared/report.md",
+            "ledger:1a281df1dba-8bc,2b382ef2ebc-9cd",
+        ] {
+            let args: TaskArgs =
+                serde_json::from_value(create_args_with_output(reference, &["回读报告"]))
+                    .unwrap();
+            require_dispatch(&args).unwrap_or_else(|error| panic!("{reference}: {error}"));
+        }
+        assert!(is_worktree_root_reference("worktree:."));
+        assert!(is_worktree_root_reference("."));
+        assert!(!is_worktree_root_reference("worktree:out/report.md"));
+    }
+
+    #[test]
+    fn create_receipt_flags_execution_evidence_acceptance_without_rejecting() {
+        let data = temp_data("create-evidence-hint");
+        let args = create_args_with_output(
+            "worktree:out/report.md",
+            &[
+                "cargo test --locked -p rumi 全部通过",
+                "回读 out/report.md 内容",
+                "测试通过",
+            ],
+        );
+        let PreparedTask::Mutate(req, reply) =
+            prepare(&data, &args, None).expect("命中执行证据措辞不拒绝建卡")
+        else {
+            panic!("create 应进入派单请求");
+        };
+        assert!(matches!(req, TaskToolRequest::Create { .. }));
+        let receipt = reply.finish(json!({
+            "phase": "created", "task_id": "t1", "dispatch_id": "d1"
+        }));
+        let notes = receipt["create_notes"].as_array().expect("回执应带提示");
+        assert_eq!(notes.len(), 2, "{receipt}");
+        let first = notes[0].as_str().unwrap();
+        assert!(first.contains("验收项 1"), "{first}");
+        assert!(first.contains("该项将被自动只读复核排除、需独立补验"), "{first}");
+        assert!(notes[1].as_str().unwrap().contains("验收项 3"), "{receipt}");
+        assert_eq!(receipt["task_id"], json!("t1"));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn create_receipt_suggests_concrete_path_for_root_coordinate_only() {
+        let data = temp_data("create-root-hint");
+        let args = create_args_with_output("worktree:.", &["回读报告"]);
+        let PreparedTask::Mutate(_, reply) = prepare(&data, &args, None).unwrap() else {
+            panic!("create 应进入派单请求");
+        };
+        let receipt = reply.finish(json!({"phase": "created", "task_id": "t1"}));
+        let notes = receipt["create_notes"].as_array().expect("根坐标应带建议");
+        assert_eq!(notes.len(), 1, "{receipt}");
+        assert!(notes[0].as_str().unwrap().contains("具体产物相对路径"), "{receipt}");
+
+        let args = create_args_with_output("worktree:out/report.md", &["回读 out/report.md 内容"]);
+        let PreparedTask::Mutate(_, reply) = prepare(&data, &args, None).unwrap() else {
+            panic!("create 应进入派单请求");
+        };
+        let receipt = reply.finish(json!({"phase": "created", "task_id": "t2"}));
+        assert!(receipt.get("create_notes").is_none(), "{receipt}");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     /// 失败回执的口径：`result_type` 为 failure，错误文本原样带回给模型。
