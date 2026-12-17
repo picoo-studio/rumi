@@ -243,6 +243,67 @@ const DETAIL_CHAT_MIN_COLS: u16 = 120;
 const NOTES_DETAIL_CHAT_DETAIL_MIN_COLS: u16 = 120;
 const NOTES_DETAIL_CHAT_CHAT_MIN_COLS: u16 = 80;
 
+/// 响应式断点档位：只按运行时终端宽度判定，没有开关、配置项或启动参数。
+/// Compact（<80 列，手机 SSH 窄终端）改为上下堆叠；Regular 与 Wide 保持
+/// 既有左右分栏布局不变（Wide 是回归基线）。高度不参与档位判定，只在
+/// Compact 档内决定堆叠是否放得下两个可用面板（见 [`compact_stack`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Breakpoint {
+    Compact,
+    Regular,
+    Wide,
+}
+
+const COMPACT_MAX_COLS: u16 = 80;
+const WIDE_MIN_COLS: u16 = 160;
+
+fn breakpoint(width: u16) -> Breakpoint {
+    if width < COMPACT_MAX_COLS {
+        Breakpoint::Compact
+    } else if width < WIDE_MIN_COLS {
+        Breakpoint::Regular
+    } else {
+        Breakpoint::Wide
+    }
+}
+
+/// Compact 档 Split：列表在上方占的高度比例与上下限，详情在下方。
+const COMPACT_LIST_PERCENT: u16 = 40;
+const COMPACT_LIST_MIN_ROWS: u16 = 6;
+const COMPACT_LIST_MAX_ROWS: u16 = 14;
+/// 详情分到的最少行数（含详情列顶部固定的 1 行留白）。
+const COMPACT_DETAIL_MIN_ROWS: u16 = 8;
+/// Compact 档 DetailChat：详情在上方占的高度比例，对话在下方最少行数。
+const COMPACT_DETAIL_CHAT_PERCENT: u16 = 50;
+const COMPACT_CHAT_MIN_ROWS: u16 = 8;
+
+/// Compact 档上下堆叠：上段按百分比取高并夹在 [top_min, top_max]，下段保底
+/// bottom_min 行。高度放不下两段时返回 None，调用方退化为单栏（键位语义不变，
+/// 左右键仍按原 PaneMode 循环切换）。
+fn compact_stack(
+    area: Rect,
+    top_percent: u16,
+    top_min: u16,
+    top_max: u16,
+    bottom_min: u16,
+) -> Option<(Rect, Rect)> {
+    if area.width == 0 || area.height < top_min.saturating_add(bottom_min) {
+        return None;
+    }
+    let desired = (area.height as u32 * top_percent as u32 / 100) as u16;
+    let top = desired.clamp(top_min, area.height - bottom_min).min(top_max);
+    let top = Rect {
+        height: top,
+        ..area
+    };
+    let bottom = Rect {
+        y: area.y + top.height,
+        height: area.height - top.height,
+        ..area
+    };
+    Some((top, bottom))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListRow {
     Header(&'static str),
@@ -2036,8 +2097,19 @@ fn split_detail_chat_columns(total: Rect) -> (Rect, Rect) {
 }
 
 fn layout_task_columns(content: Rect, pane_mode: PaneMode, focus: ListFocus) -> (Rect, Rect, Rect) {
+    let compact = breakpoint(content.width) == Breakpoint::Compact;
     let notes_detail_chat = pane_mode == PaneMode::DetailChat && focus == ListFocus::Notes;
     let (list_column, raw_detail_column) = match pane_mode {
+        // 窄屏堆叠：列表在上、详情在下，各自独立滚动；高度不够时只画列表，
+        // 右键仍切到 DetailOnly 全宽看详情。
+        PaneMode::Split if compact => compact_stack(
+            content,
+            COMPACT_LIST_PERCENT,
+            COMPACT_LIST_MIN_ROWS,
+            COMPACT_LIST_MAX_ROWS,
+            COMPACT_DETAIL_MIN_ROWS,
+        )
+        .unwrap_or((content, Rect::default())),
         PaneMode::Split => {
             let list_width = list_column_width(content.width);
             let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
@@ -2061,7 +2133,18 @@ fn layout_task_columns(content: Rect, pane_mode: PaneMode, focus: ListFocus) -> 
         height: raw_detail_column.height.saturating_sub(1),
         ..raw_detail_column
     };
-    let (detail_column, chat_column) = if notes_detail_chat {
+    let (detail_column, chat_column) = if compact && pane_mode == PaneMode::DetailChat {
+        // 窄屏 DetailChat（含 Notes）：详情在上、对话在下；放不下对话时只画详情，
+        // 与宽屏放不下两栏时的退化口径一致。
+        compact_stack(
+            raw_detail_column,
+            COMPACT_DETAIL_CHAT_PERCENT,
+            COMPACT_DETAIL_MIN_ROWS,
+            u16::MAX,
+            COMPACT_CHAT_MIN_ROWS,
+        )
+        .unwrap_or((raw_detail_column, Rect::default()))
+    } else if notes_detail_chat {
         split_notes_detail_chat_columns(raw_detail_column)
     } else if pane_mode == PaneMode::DetailChat {
         split_detail_chat_columns(raw_detail_column)
@@ -5045,5 +5128,222 @@ mod tests {
         assert_eq!(ui.tasks.pane_mode, PaneMode::DetailChat);
         leave_notes_chat(&mut ui);
         assert_eq!(ui.tasks.pane_mode, PaneMode::DetailOnly);
+    }
+
+    #[test]
+    fn breakpoint_tiers_follow_terminal_width() {
+        assert_eq!(breakpoint(40), Breakpoint::Compact);
+        assert_eq!(breakpoint(COMPACT_MAX_COLS - 1), Breakpoint::Compact);
+        assert_eq!(breakpoint(COMPACT_MAX_COLS), Breakpoint::Regular);
+        assert_eq!(breakpoint(WIDE_MIN_COLS - 1), Breakpoint::Regular);
+        assert_eq!(breakpoint(WIDE_MIN_COLS), Breakpoint::Wide);
+        assert_eq!(breakpoint(400), Breakpoint::Wide);
+    }
+
+    #[test]
+    fn compact_split_stacks_list_above_detail() {
+        let content = Rect::new(0, 0, 50, 24);
+        let (list, detail, chat) = layout_task_columns(content, PaneMode::Split, ListFocus::Tasks);
+        assert!(chat.is_empty());
+        assert_eq!(list.x, content.x);
+        assert_eq!(list.width, content.width);
+        assert_eq!(list.y, content.y);
+        assert_eq!(detail.x, content.x);
+        assert_eq!(detail.width, content.width);
+        assert!(detail.y >= list.bottom(), "详情必须整段落在列表下方");
+        assert_eq!(detail.bottom(), content.bottom());
+        assert!(list.height >= COMPACT_LIST_MIN_ROWS);
+        assert!(detail.height + 1 >= COMPACT_DETAIL_MIN_ROWS);
+    }
+
+    #[test]
+    fn compact_split_caps_list_height_on_tall_terminals() {
+        let content = Rect::new(0, 0, 44, 60);
+        let (list, detail, _) = layout_task_columns(content, PaneMode::Split, ListFocus::Tasks);
+        assert_eq!(list.height, COMPACT_LIST_MAX_ROWS);
+        assert!(detail.height > list.height, "高终端把多余行让给详情阅读");
+    }
+
+    #[test]
+    fn compact_split_falls_back_to_list_only_when_too_short() {
+        let content = Rect::new(0, 0, 50, 10);
+        let (list, detail, chat) = layout_task_columns(content, PaneMode::Split, ListFocus::Tasks);
+        assert_eq!(list, content);
+        assert!(detail.is_empty());
+        assert!(chat.is_empty());
+    }
+
+    #[test]
+    fn compact_detail_chat_stacks_detail_above_chat_for_all_focuses() {
+        for focus in [ListFocus::Tasks, ListFocus::Cron, ListFocus::Notes] {
+            let content = Rect::new(0, 0, 50, 30);
+            let (list, detail, chat) = layout_task_columns(content, PaneMode::DetailChat, focus);
+            assert!(list.is_empty());
+            assert_eq!(detail.x, content.x);
+            assert_eq!(detail.width, content.width);
+            assert_eq!(chat.x, content.x);
+            assert_eq!(chat.width, content.width);
+            assert!(chat.y >= detail.bottom(), "{focus:?}: 对话必须整段落在详情下方");
+            assert_eq!(chat.bottom(), content.bottom());
+            assert!(detail.height >= COMPACT_DETAIL_MIN_ROWS);
+            assert!(chat.height >= COMPACT_CHAT_MIN_ROWS);
+        }
+    }
+
+    #[test]
+    fn compact_detail_chat_hides_chat_when_too_short() {
+        let content = Rect::new(0, 0, 50, 12);
+        let (_, detail, chat) =
+            layout_task_columns(content, PaneMode::DetailChat, ListFocus::Cron);
+        assert!(chat.is_empty());
+        assert_eq!(detail.width, content.width);
+    }
+
+    /// 窄屏 DetailChat 全帧渲染冒烟：Cron 与 Notes 两条绘制路径都不 panic，
+    /// 且详情只占上半段，下半段让给对话（证明堆叠真的落到绘制，不只是矩形计算）。
+    #[test]
+    fn compact_detail_chat_renders_without_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        for focus in [ListFocus::Cron, ListFocus::Notes] {
+            let mut terminal = Terminal::new(TestBackend::new(44, 30)).unwrap();
+            let mut ui = super::super::state::bare("tester");
+            set_page(&mut ui, Page::Tasks);
+            ui.tasks.focus = focus;
+            ui.tasks.pane_mode = PaneMode::DetailChat;
+            ui.tasks.cron.sync(vec![rumi_core::protocol::CronItem {
+                id: "c1".into(),
+                name: "定时一".into(),
+                owner: "tester".into(),
+                enabled: true,
+                goal: "目标".repeat(40),
+                ..Default::default()
+            }]);
+            ui.tasks.cron.selected = Some("c1".into());
+            if focus == ListFocus::Notes {
+                ui.tasks.notes.selected = Some("demo-note".into());
+            }
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(
+                ui.tasks.detail.bottom() < ui.tasks.page_area.bottom(),
+                "{focus:?}: 详情只占上半段，下半段留给对话"
+            );
+        }
+    }
+
+    #[test]
+    fn regular_and_wide_split_keep_side_by_side() {
+        for width in [COMPACT_MAX_COLS, 120, WIDE_MIN_COLS, 240] {
+            let content = Rect::new(0, 0, width, 24);
+            let (list, detail, chat) = layout_task_columns(content, PaneMode::Split, ListFocus::Tasks);
+            assert!(chat.is_empty());
+            assert_eq!(list.width, list_column_width(width), "{width} 列列表宽不变");
+            assert!(detail.x >= list.right(), "{width} 列仍是左右分栏");
+            assert_eq!(list.y, content.y);
+            assert_eq!(detail.y, content.y + 1);
+            assert_eq!(detail.right(), content.right());
+        }
+    }
+
+    /// resize 不重启：同一 Terminal 从宽屏缩到手机档，列表/详情命中区随帧重排。
+    #[test]
+    fn resize_relayouts_panes_without_restart() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.sync(vec![card("card", "blocked", Vec::new())]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let wide_list = ui.tasks.list;
+        let wide_detail = ui.tasks.detail;
+        assert!(!wide_list.is_empty() && !wide_detail.is_empty());
+        assert!(wide_detail.x >= wide_list.right(), "宽屏是左右分栏");
+
+        terminal.backend_mut().resize(44, 30);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.detail.y >= ui.tasks.list.bottom(), "窄屏改为上下堆叠");
+        assert_eq!(ui.tasks.detail.width, 44);
+        assert!(ui.tasks.list.width <= 44);
+
+        terminal.backend_mut().resize(120, 30);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.detail.x >= ui.tasks.list.right(), "拉宽后恢复左右分栏");
+    }
+
+    /// 窄屏详情长文按可用宽度折行，滚动上限回填真实内容高度并夹取（沿用
+    /// detail.rs 的 painted.max_scroll 口径），列表偏移同样夹在 list_max 内。
+    #[test]
+    fn compact_detail_and_list_scroll_clamp_to_real_content() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(44, 24)).unwrap();
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        let mut task = card("card", "blocked", Vec::new());
+        task.result = "很长的一段交付说明，需要在窄屏上完整可读。".repeat(20);
+        ui.tasks.sync(vec![task]);
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.detail_max > 0, "长文必须产生真实滚动上限");
+        ui.tasks.detail_scroll = usize::MAX;
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.detail_scroll, ui.tasks.detail_max);
+        assert!(
+            ui.selectable_lines.iter().any(|row| row.contains("完整可读")),
+            "滚到底能读到正文末尾，不被截断"
+        );
+
+        ui.tasks.pane_mode = PaneMode::Split;
+        ui.tasks.offset = usize::MAX;
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.offset <= ui.tasks.list_max);
+    }
+
+    /// 窄屏 cron 详情：滚动上限仍按实际绘制回填（不回退 ba966f17 的修复）。
+    #[test]
+    fn compact_cron_detail_scroll_backfill_survives() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(44, 24)).unwrap();
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Cron;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let item = rumi_core::protocol::CronItem {
+            id: "cron-1".into(),
+            name: "nightly".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            owner: "tester".into(),
+            enabled: true,
+            goal: "很长的一段定时任务说明，需要在窄屏上完整可读。".repeat(20),
+            ..Default::default()
+        };
+        ui.tasks.cron.sync(vec![item]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.cron.detail_max > 0);
+        assert!(ui.tasks.cron.detail_view > 0);
+        ui.tasks.cron.detail_scroll = usize::MAX;
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.cron.detail_scroll, ui.tasks.cron.detail_max);
     }
 }
