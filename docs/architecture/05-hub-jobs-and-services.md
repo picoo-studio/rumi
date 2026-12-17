@@ -57,7 +57,7 @@
 
 **失败/暂停/恢复/控制**
 - `finish_inflight`（4207）：终态收口总闸。isolated_stop 强制 Error/STOPPED；cron/复核直接 settle；`QUEUE_SKIPPED` 落 paused 不计失败；`EXECUTION_TOOLS_REQUIRED` → `reject_toolless_job`；`not_executed_report` 须 `check_not_executed` 且卡 Running、dispatch_id 匹配、独占批次才采纳为 not_executed，否则 failed；`unsupported_completion` 无成功工具回执的完成声明打回 Error；STOPPED 不进闭环；正常结束把未确认追问 `requeue_followups` 续跑。
-- `settle`（4365）：分流复核/cron/`manual-continue:`（结论回写卡 steps+`continue_result` 日志）/chat（`chat_task_report`、`reflect_on_chat` 反思）；`STARTUP_FAILED` 直接终态；Error 或空回执 → `mark_blocked`（4792，保留卡上「已做」段，pending 问题走 `pending_gate_notice`）+ `stop_chain_on_pending_gate`（4690 附近，仅卡真有待决才停同链）；成功且卡真 Done → `archive("accepted")` + `tell(Accepted)` + `retire_superseded_queued_jobs`（4652，清同卡更早 seq 的旧排队 job 防双答）。
+- `settle`（4365）：分流复核/cron/`manual-continue:`（结论回写卡 steps+`continue_result` 日志）/chat（`chat_task_report`）；`STARTUP_FAILED` 直接终态；Error 或空回执 → `mark_blocked`（4792，保留卡上「已做」段，pending 问题走 `pending_gate_notice`）+ `stop_chain_on_pending_gate`（4690 附近，仅卡真有待决才停同链）；成功且卡真 Done → `archive("accepted")` + `tell(Accepted)` + `retire_superseded_queued_jobs`（4652，清同卡更早 seq 的旧排队 job 防双答）。
 - `control_task`（2673）：Delete（软删+cleared 落盘）/Stop/Pause（排队 job pause 置 held、stop 移除；落盘失败回滚；在途发 Cancel）/Resume/Start（held 先释放；否则 `resume_prompt` 续派，reroute 交 RUMI，`pinned_runner_for_resume` 钉住原执行者；retired adapter、待回执复核拒绝）。
 - `cancel_job`（2588）：单 job 取消，仅发起人；唯一 job 时记 Stop；isolated_stop 不连坐卡。
 - `answer_task`/`withdraw_task_answer`：待决问题作答（拼 resume_prompt+答案头/选项/正文/验收脚注，`control::answer` 落盘续派）与撤回（仅 Queued 未执行可撤，撤后无 pending 落 Paused）；结案确认例外——问题号不是 job，直接 `control::answer` 同步收口（close→Done、continue→Paused），不进续跑队列。
@@ -113,7 +113,7 @@
 
 ---
 
-本组覆盖 `src/hub/` 中围绕连接与生命周期的 13 个服务面模块：入会与席位身份（join/presence/devices/editors）、对话历史的落盘与回放（history/clear/room_result）、后台定时与反思（cron/loop_intents）、数据目录清理（prune），以及执行侧的三块胶水（external_executor/execution_report/link_mcp）。它们都是 `Inner` 的 `impl` 扩展或纯函数模块，经 `super::*` 共享 Hub 状态，由 `dispatch.rs`（客户端消息）、`jobs.rs`（执行收口）、`mod.rs`（启动与定时器）驱动。共同原则与全仓一致：先落盘后回执、失败可见不静默、清理只收无引用数据且留证据。
+本组覆盖 `src/hub/` 中围绕连接与生命周期的 13 个服务面模块：入会与席位身份（join/presence/devices/editors）、对话历史的落盘与回放（history/clear/room_result）、后台定时与 Loop 意图存储（cron/loop_intents）、数据目录清理（prune），以及执行侧的三块胶水（external_executor/execution_report/link_mcp）。它们都是 `Inner` 的 `impl` 扩展或纯函数模块，经 `super::*` 共享 Hub 状态，由 `dispatch.rs`（客户端消息）、`jobs.rs`（执行收口）、`mod.rs`（启动与定时器）驱动。共同原则与全仓一致：先落盘后回执、失败可见不静默、清理只收无引用数据且留证据。
 
 ### `src/hub/cron.rs`（881 行）
 
@@ -208,17 +208,15 @@
   - 内部：`load_routes()`（L105，域名/能力归一排序去重，规则缺域名或缺 ID 规则报错）；`extract_id()`（L149，path_marker 后一段或 query 参数，ID 只许 ASCII 字母数字与 `-_.:`）；`normalize_capability()`（L180，保留尾部 `*` 通配）；`supports()`（L192，前缀通配或全等）。
 - 上下游：依赖 `crate::links`、`crate::client::device::{load_linked_devices, device_mcp_servers, normalize_mcp_server}`、`crate::prompts::runtime`、reqwest::Url。调用方：`dispatch.rs:2215–2216`（聊天链接路由）、`jobs.rs:3845`（执行器提示句）。
 
-### `src/hub/loop_intents.rs`（458 行）
+### `src/hub/loop_intents.rs`（144 行）
 
-- 读取深度：全文读取（1–458 行，含 L378–458 测试）。
-- 职责：聊天完成后的 Loop 反思：后台让模型判断一轮对话有没有值得重复的改进动作，产出 skip/match/propose 三态；提案进主人私有待审批词云，批准后匹配才建 Planned 草稿卡，绝不自动执行。
+- 读取深度：全文读取（1–144 行，含 L117–144 测试）。
+- 职责：Loop 意图的落盘与审批：读取待审批列表、批准进 active／拒绝进 rejected，只推给意图主人；不再在对话结束后自动分析或建卡。
 - 关键类型/函数/常量：
-  - 常量：`MAX_PENDING: usize = 40`（L9）、`MAX_ACTIVE: usize = 40`（L10）；`REFLECT` 系统提示词（L12–18，只输出一个 JSON：skip/match/propose）；字段上限 title 48（L110）、trigger 240（L111）、goal 500（L112）字符；evidence 截取 320（L132）；问答各截 2500（L181–182）。并发槽在 `mod.rs:272–273`：`loop_slots = Semaphore(4)`、`loop_backlog = Semaphore(64)`。
-  - 存储：`Intents{pending,active,rejected}`（L43）；路径 `ruminations/loop-intents/{sha256(owner)}.json`（L56–62，`mulling::storage_dir` 固定 `ruminations`）；`save()`（L72，tmp+rename）；`review()`（L82，批准进 active 记 approved_ms，拒绝进 rejected 归档）；`propose()`（L103，标题归一 key 或 source_id 去重——rejected 也参与去重）。
-  - 流程：`reflect_on_chat()`（L159，问答非空且非 `llm::secretish` 才入队，backlog try_acquire 满则记日志丢弃，spawn 后占 slot 调 `reflect`，结果经 `LocalJobEvent::LoopReflection` 回 Hub）；`finish_loop_reflection()`（L207，Propose 落盘并推 pending；Match 必须命中已批准且 `approved_ms < completed_ms` 的意图（L340，批准不追溯排队中的旧轮）才 `save_draft`）；`save_draft()`（L348，卡号 = sha256(owner\n turn_id) 前 24 hex 按 12-12 分段，一轮对话最多一张草稿，TaskStatus::Planned、runner=rumi、SourceKind::Agent）。
-  - 模型侧：`reflect()`（L321，`llm::SessionCompletion::configured` 无配置即 Skip；Match 的 ID 必须在提供的 active 列表内）；`ReflectionPrompt`（L291，只传 active 意图 id/title/trigger + 问答）。
-  - 订阅：`send_loop_intents()`（L246）、`review_loop_intent()`（L255）、`publish_loop_intents()`（L274，只推 owner 本人的 loop_subscribers 席位）。
-- 上下游：依赖 `crate::agent::llm`（SessionCompletion/secretish）、`crate::ledger::task`、`crate::mulling::storage_dir`、`rumi_core::protocol::LoopIntent`。调用方：`dispatch/mention.rs:672`（聊天完成后反思）、`jobs.rs:1235`（LoopReflection 事件收口）、`dispatch.rs:1079/1082`（LoopIntents/LoopIntentReview 消息）。
+  - 常量：`MAX_ACTIVE: usize = 40`（L8）。
+  - 存储：`Intents{pending,active,rejected}`（L11）；路径 `ruminations/loop-intents/{sha256(owner)}.json`（L24–30，`mulling::storage_dir` 固定 `ruminations`）；`save()`（L40，tmp+rename）；`review()`（L50，批准进 active 记 approved_ms，拒绝进 rejected 归档）。
+  - 订阅：`send_loop_intents()`（L73）、`review_loop_intent()`（L82）、`publish_loop_intents()`（L101，只推 owner 本人的 loop_subscribers 席位）。
+- 上下游：依赖 `crate::mulling::storage_dir`、`rumi_core::protocol::LoopIntent`。调用方：`dispatch.rs:885/889`（LoopIntents/ReviewLoopIntent 消息）。
 
 ### `src/hub/presence.rs`（327 行）
 
@@ -261,4 +259,4 @@
 - **历史与回放（history/clear/room_result）**：欢迎历史内存上限 `HISTORY=80`（mod.rs L35），落盘 `hist.json`（tmp+rename），归档追加 `log/chat`；先落盘成功才发 `chat-v1-` 收件回执（回执窗 120s），失败回滚内存。启动 `load_for_startup` 用 `HistoryReplay` 收集全量进度（含被裁掉的行）；损坏 hist.json 逐事故备份到 `log/backups/history-corrupt` 后从空历史启动，备份失败保留原件报错。`/clear` 只清内存与上下文并把 rig checkpoint 归档到 `memory/checkpoints-archive`，不动 `log/chat`。超长回复超 `INLINE_BYTES=24KiB` 落 `log/room-results/<nid>`（0o600），预览 600 字符，`rumi result` 按 16KiB 页回读。
 - **cron 到点调度（cron/execution_report）**：`TICK_MS=30_000`，定义在 `log/cron/*.json`；先原子写 `last_due` 再触发（跨重启同一时刻只触发一次），派不出去回滚 last_due 记 deferred 下轮补跑；错过多周期只补最近一次，`now-due > 2*TICK_MS` 算 Catchup。机器缺省即本机（RUMI_MACHINE/scutil/hostname/短名精确比对），不符到点落 Failed 不静默。运行不建任务卡，`submission_id="cron:{id}:{run_id}"` 走普通队列；任务线忙时按 `defer_when_busy` 跳过或延后。收口区分 STOPPED/QUEUE_SKIPPED/guard/结构化 progress::settle/完成声明核对/纯文本 Checked；失败不重试，连续失败到 `on_fail.pause_after` 自动暂停。权限：创建人、工作区主人、代主人的 rumi。
 - **清理与裁剪（prune，经 cron_tick 每日一次，间隔 24h，时间戳落 `log/prune-ms`）**：留存权威是落盘卡快照（`retention_ids`，含软删除与自动收口），不是投影状态；`log/jobs` 行、任务产物、工具事件只在卡被归档搬走且无排队/日志/归属引用时回收。事件回收四重引用核对 + 首行 job_id 交叉验证，不符只搬迁不回收，证据（sha256、引用核对、前后数量）追加 `log/event-reclaim.jsonl`。阈值：outbox 7 天、`log/chat` 10MiB 截尾（UTF-8/整行对齐）、error/reload.log 1MiB 轮转两代、spawn stderr 与 `bg-*` lane checkpoint 1 天；房间/私信/任务线 checkpoint 永不按 TTL 收。`log/` 总量上限（`runtime.log_total_max_bytes`，缺省 200MiB）每日清理与 Hub 启动各核一次：超限按类最旧优先回收可删数据（out→t-archive→archive→一天前的 t 整轮→plan，仍超截尾 index 保 1MiB），需保留数据永不按总量回收。
-- **外部执行器接入（external_executor）**：Python 适配器经 `python3 -IB -c`（内嵌 external_executor.py）拉起，stdin 传 `{job_id,text,transcript,duty}`（transcript 只留状态/续跑行），stdout 帧协议 note/done/error；1 小时超时、进程组 kill_on_drop，取消/超时/异常退出统一提示「请核对远端状态，勿盲目重发」——不自动重放未知副作用。链接路由（link_mcp）与 Loop 反思（loop_intents）同样不固化产品逻辑：前者全凭 `link-mcp-routes.json`，后者提案（上限 40）须主人批准，匹配才建 Planned 草稿卡（卡号由 owner+turn_id 哈希决定，一轮一张），存 `ruminations/loop-intents/{sha256(owner)}.json`。
+- **外部执行器接入（external_executor）**：Python 适配器经 `python3 -IB -c`（内嵌 external_executor.py）拉起，stdin 传 `{job_id,text,transcript,duty}`（transcript 只留状态/续跑行），stdout 帧协议 note/done/error；1 小时超时、进程组 kill_on_drop，取消/超时/异常退出统一提示「请核对远端状态，勿盲目重发」——不自动重放未知副作用。链接路由（link_mcp）不固化产品逻辑：全凭 `link-mcp-routes.json`；Loop 意图只保留待审批列表的读取与审批，存 `ruminations/loop-intents/{sha256(owner)}.json`，不再自动分析对话或建卡。

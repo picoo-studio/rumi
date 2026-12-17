@@ -612,7 +612,7 @@ impl Inner {
             text,
             images,
         } = mention;
-        let (display, reflection, action_receipt) = match route {
+        let (display, action_receipt) = match route {
             Ok(draft @ RoomMentionRoute::PreparedAction { .. }) => {
                 if let Err(error) = self.publish_action_draft(
                     id.clone(),
@@ -630,7 +630,6 @@ impl Inner {
             }
             Ok(RoomMentionRoute::ActionResult { action, body }) => (
                 room_result::for_query(&self.data, &format!("执行器动作 `{action}` 回执："), &body),
-                None,
                 true,
             ),
             Ok(RoomMentionRoute::ReadResult { receipt, markdown }) => {
@@ -646,14 +645,14 @@ impl Inner {
                     Some(markdown) => Ok(markdown),
                     None => room_result::for_query(&self.data, &receipt.label, &receipt.body),
                 };
-                (display, None, false)
+                (display, false)
             }
             Ok(RoomMentionRoute::Reply { text: answer }) => {
                 let answer =
                     crate::ledger::task::chat_task_report_without_events(&answer).unwrap_or(answer);
                 let display = room_result::for_chat(&self.data, &answer)
                     .map(|display| display.unwrap_or_else(|| answer.clone()));
-                (display, Some(answer), false)
+                (display, false)
             }
             Ok(RoomMentionRoute::Task { context, goal }) => {
                 let mut flags = AskFlags::task(None);
@@ -725,9 +724,6 @@ impl Inner {
             &room_mention_outcome(id.clone(), asker.clone(), runner, Phase::Done, display, ts),
             None,
         );
-        if let Some(answer) = reflection {
-            self.reflect_on_chat(&asker, &id, &text, &answer);
-        }
     }
 
     fn room_mention_failed(&mut self, asker: &str, runner: &str, id: String, text: String) {

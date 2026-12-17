@@ -66,7 +66,7 @@ src/（rumi 应用）
 | `log/room-results/` | 房间长回复分页结果（`PAGE_BYTES = 16 KiB`，result_page.rs:3） | hub/room_result.rs:11（`DIR`） |
 | `notes/` | 笔记 Markdown：`R-` 规则／`P-` 项目／`A-` 领域／`Archive-` 归档；单篇硬上限 32KB、软告警 5KB；琢磨联结存 `notes/思考云-<subject>-<key前24>.md` | agent/tools/note.rs:62；mulling.rs |
 | `skills/<技能>/` | **只读外部数据**：技能手册 `SKILL.md`（frontmatter 的 name/description ＋正文）与自带分册；rumi 不写这里。另一根是 `~/.agents/skills`（跨 agent 共享），同名以 `{data}/skills` 为准 | agent/skills.rs:74（发现）、:121（读取）；开场清单由 prompts/system.rs:143 注入 |
-| `ruminations/` | 琢磨词云 `<sha256(云名)>.json`；循环意图 `ruminations/loop-intents/` | mulling.rs:17；hub/loop_intents.rs:385 |
+| `ruminations/` | 琢磨词云 `<sha256(云名)>.json`；循环意图 `ruminations/loop-intents/` | mulling.rs:17；hub/loop_intents.rs:122 |
 | `runtime/` | 进程注册表 `<pid>.json`（Role/pid/sha/lstart，退出即删）；`runtime/notify/outbox/`（通知外发队列）；`runtime/hub-tunnel/`（SSH 隧道）；`runtime/cargo-target/<sha256(git-common-dir)>`（主仓与 worktree 共享编译目录）；`runtime/*.update-ready`（更新标记） | device_state.rs:161；notify.rs:239；hub_tunnel.rs；update.rs:191–202 |
 | `executors/<id>/` | 执行器清单 `executor.json`（0o600）+ 职责 `duty.md`；`executors/_runner/executor.py` 通用 Python 执行端 | executor.rs、executor/configuration.rs |
 | `memory/checkpoints/<key>.json` | 上下文压缩检查点（v2）；键 room／dm-a-b／task-<id>／bg-<job> | agent/rig_memory.rs L219–394 |
@@ -240,7 +240,7 @@ src/（rumi 应用）
 | `src/hub/join.rs` | 735 | 05-hub-jobs-and-services.md §`src/hub/join.rs` | 全文读取（1–735 行，分两页 1–500、501–735）。 |
 | `src/hub/lane_yield.rs` | 202 | 04-hub-dispatch.md §`src/hub/lane_yield.rs` | 全文读取（1–202 行）。 |
 | `src/hub/link_mcp.rs` | 245 | 05-hub-jobs-and-services.md §`src/hub/link_mcp.rs` | 全文读取（1–245 行，含 L206–245 测试）。 |
-| `src/hub/loop_intents.rs` | 458 | 05-hub-jobs-and-services.md §`src/hub/loop_intents.rs` | 全文读取（1–458 行，含 L378–458 测试）。 |
+| `src/hub/loop_intents.rs` | 144 | 05-hub-jobs-and-services.md §`src/hub/loop_intents.rs` | 全文读取（1–144 行，含 L117–144 测试）。 |
 | `src/hub/mod.rs` | 546 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（评审基线 1–545 行）；P1 轮复核 `mod task_publication;` 声明（现 546 行）。 |
 | `src/hub/outbox.rs` | 336 | 04-hub-dispatch.md §`src/hub/outbox.rs` | 全文读取（1–336 行）。 |
 | `src/hub/presence.rs` | 327 | 05-hub-jobs-and-services.md §`src/hub/presence.rs` | 全文读取（1–327 行）。 |
