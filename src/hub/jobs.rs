@@ -5001,11 +5001,19 @@ fn review_results(
                     ));
                 }
                 let output = output.ok_or("Hub 无法定位本地交付物；由验收方核对原产物")?;
-                let whole_repo = whole_repo_check(&check.text);
-                let scope = if explicit_worktree_search(&check.text) {
-                    worktree.unwrap_or(output)
+                // 交付坐标指向单个报告文件时，复核范围按所在交付目录算：验收项常点名
+                // 报告同目录的兄弟交付物（如 AGENTS.md、docs/、archive/），只回读报告本身
+                // 无法逐项独立核对。目录坐标仍按原目录；越出交付树的回执照旧拒绝。
+                let output_scope = if output.is_file() {
+                    output.parent().unwrap_or(output)
                 } else {
                     output
+                };
+                let whole_repo = whole_repo_check(&check.text);
+                let scope = if explicit_worktree_search(&check.text) {
+                    worktree.unwrap_or(output_scope)
+                } else {
+                    output_scope
                 };
                 let receipt = receipts
                     .iter()
@@ -5537,6 +5545,76 @@ mod tests {
         assert!(results[2].evidence.contains("Git 提交和改动文件"));
         assert!(results[3].evidence.contains("约定命令"));
         assert!(results[1..].iter().all(|row| row.result == "unverified"));
+    }
+
+    #[test]
+    fn file_output_review_covers_sibling_deliverables_named_by_checks() {
+        use crate::agent::llm::{ReviewReceipt, ReviewTool};
+        let root = std::env::temp_dir().join(format!("rumi-file-scope-{}", nid()));
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let report = root.join("docs-restructure-report.md");
+        std::fs::write(&report, "report\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "agents\n").unwrap();
+        std::fs::write(docs.join("ARCHITECTURE.md"), "arch\n").unwrap();
+        // 交付树之外的同名文件：回执引用它仍须被拒。
+        let outside = std::env::temp_dir().join(format!("rumi-file-scope-out-{}", nid()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("AGENTS.md"), "elsewhere\n").unwrap();
+
+        let checks = [
+            "`AGENTS.md` 含三节且内容可读",
+            "`docs/ARCHITECTURE.md` 内容保持完整可读",
+            "`AGENTS.md` 含三节（引用交付树外回执）",
+        ];
+        let record = crate::ledger::task::TaskRecord {
+            acceptance: checks.map(str::to_string).to_vec(),
+            ..Default::default()
+        };
+        let receipts = [
+            ReviewReceipt {
+                id: "read-agents".into(),
+                tool: ReviewTool::Read,
+                path: root.join("AGENTS.md"),
+                search_pattern: None,
+                unfiltered_no_matches: false,
+            },
+            ReviewReceipt {
+                id: "read-arch".into(),
+                tool: ReviewTool::Read,
+                path: docs.join("ARCHITECTURE.md"),
+                search_pattern: None,
+                unfiltered_no_matches: false,
+            },
+            ReviewReceipt {
+                id: "read-outside".into(),
+                tool: ReviewTool::Read,
+                path: outside.join("AGENTS.md"),
+                search_pattern: None,
+                unfiltered_no_matches: false,
+            },
+        ];
+        let reports = [
+            ("read-agents", checks[0]),
+            ("read-arch", checks[1]),
+            ("read-outside", checks[2]),
+        ]
+        .map(|(receipt_id, text)| ReviewResult {
+            check: rumi_core::protocol::AcceptanceResult {
+                text: text.into(),
+                result: "pass".into(),
+                evidence: "独立核对".into(),
+                step: 0,
+            },
+            receipt_id: receipt_id.into(),
+        });
+        let results = review_results(&record, &reports, &receipts, Some(&report), None);
+        assert_eq!(results[0].result, "pass", "{:?}", results[0]);
+        assert_eq!(results[1].result, "pass", "{:?}", results[1]);
+        assert_eq!(results[2].result, "unverified");
+        assert!(results[2].evidence.contains("指定交付物"));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 
     #[test]
