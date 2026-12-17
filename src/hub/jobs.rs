@@ -2,14 +2,11 @@
 //! Continue 仅更新任务状态并续派，不向房间发布终态正文或续跑提示。
 //! 边界：这里只负责 hub 侧实时派发/调度；派发留档、查询与任务模型在
 //! `src/ledger/mod.rs`。
-//! 职责分段：排队/抢占、runner 生命周期、任务发布投影。
+//! 职责分段：排队/抢占、runner 生命周期；任务发布投影下沉到 `task_publication`。
 
 const DISCONNECTED: &str = "断线取消";
 const MAX_SESSION_UPDATES: usize = 2;
 const SESSION_UPDATE_GAP: std::time::Duration = std::time::Duration::from_secs(12);
-/// 整表任务快照的最小推送间隔。快照即便瘦身过也有几百 KB，逐条进度都推一次会把
-/// 广域上行占满，对话只能排在后面。期间只保留最新一份，最终态必发。
-const TASK_SNAPSHOT_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 /// 终态回报里的失败摘要限长：一行看完，不把执行日志搬进聊天历史。
 const REPORT_REASON_CHARS: usize = 80;
 /// 判死租约。心跳通道没有发送方，活性只能靠进度行与受理时间，所以按同一个租约判。
@@ -46,217 +43,6 @@ pub(super) enum StartIndependentOutcome {
         task_id: String,
         phase: &'static str,
     },
-}
-
-struct TaskJobView {
-    runner: String,
-    device: String,
-    priority: i32,
-    resources: Vec<String>,
-    waiting: Option<String>,
-    queue_order: u64,
-}
-
-struct TaskPublication {
-    data: PathBuf,
-    person: String,
-    out: Outbox,
-    packed: bool,
-    jobs: HashMap<String, TaskJobView>,
-    active: HashMap<String, String>,
-    pool: rumi_core::protocol::TaskPool,
-}
-
-impl TaskPublication {
-    fn message(&self) -> Result<ServerMsg, String> {
-        let mut archived = HashMap::new();
-        let rows = crate::ledger::query(
-            &self.data,
-            &crate::ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let mut tasks = crate::ledger::task::view(&self.data, &rows, &self.person);
-        for task in &mut tasks {
-            if task.status == "blocked"
-                && crate::ledger::task::load(&self.data, &task.id)
-                    .is_some_and(|record| record.awaiting_receipt_review())
-            {
-                task.queue_order = 0;
-                continue;
-            }
-            if let Some(id) = self.active.get(&task.id) {
-                task.job_id = id.clone();
-                task.runner = self.jobs[id].runner.clone();
-                task.status = "inflight".into();
-            }
-            if let Some(job) = self.jobs.get(&task.job_id) {
-                task.execution_device = job.device.clone();
-                task.priority = job.priority;
-                task.resources = job.resources.clone();
-                if let Some(waiting) = &job.waiting {
-                    task.result = waiting.clone();
-                }
-                task.queue_order = job.queue_order;
-            } else {
-                task.queue_order = 0;
-            }
-            task.todos = crate::ledger::load_plan(&self.data, &task.job_id);
-            crate::ledger::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
-            apply_missing_assignee(&self.data, task, &mut archived);
-        }
-        if self.packed {
-            slim_ended_detail(&mut tasks);
-        }
-        let pool = Some(self.pool.clone());
-        if self.packed {
-            if let Some(payload) = rumi_core::protocol::pack_tasks(&tasks, &pool)? {
-                return Ok(ServerMsg::TasksPacked { payload });
-            }
-        }
-        Ok(ServerMsg::Tasks { tasks, pool })
-    }
-}
-
-type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
-
-/// 已结案的卡：列表里只要摘要，详情按需再拉。
-fn ended_status(status: &str) -> bool {
-    matches!(status, "done" | "cancelled" | "failed" | "not_executed")
-}
-
-/// 压缩订阅的是新客户端：列表快照只带摘要。结案卡的详情字段（`steps` 一项就占历史卡的
-/// 七成体积）不跟着每条进度重发，打开详情时再按需取 [`ClientMsg::TaskDetail`]。
-fn slim_ended_detail(tasks: &mut [rumi_core::protocol::Task]) {
-    for task in tasks.iter_mut().filter(|task| ended_status(&task.status)) {
-        task.steps = Vec::new();
-        task.goal.clear();
-        task.scope_note.clear();
-        task.no_go.clear();
-        task.acceptance.clear();
-        task.acceptance_result.clear();
-    }
-}
-
-fn queued_waiting_from_status(status: &str) -> Option<String> {
-    let marker = "（排队中：";
-    let (_, rest) = status.split_once(marker)?;
-    Some(rest.trim_end_matches('）').to_string())
-}
-
-fn apply_missing_assignee(
-    data: &std::path::Path,
-    task: &mut rumi_core::protocol::Task,
-    archived: &mut HashMap<String, bool>,
-) {
-    if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
-        return;
-    }
-    let archived = *archived
-        .entry(task.runner.clone())
-        .or_insert_with(|| crate::executor::is_archived_name(data, &task.runner));
-    if !archived {
-        return;
-    }
-    let marker = crate::ledger::task::MISSING_ASSIGNEE;
-    if task.result.contains(marker) {
-        return;
-    }
-    let waiting = task.result.contains("执行者不")
-        || task.result.contains("等待执行者")
-        || task.result.starts_with("排队：")
-        || task.result.trim().is_empty();
-    task.result = if waiting {
-        if task.status == "queued" && !task.result.starts_with("排队：") {
-            format!("排队：{marker}")
-        } else if task.result.starts_with("排队：") {
-            format!("排队：{marker}")
-        } else {
-            marker.to_string()
-        }
-    } else {
-        format!(
-            "{}
-{marker}",
-            task.result.trim()
-        )
-    };
-}
-
-fn queue_task_publication(snapshot: TaskPublication) {
-    struct PublicationGuard {
-        pending: &'static StdMutex<HashMap<usize, PendingPublication>>,
-        key: usize,
-        slot: PendingPublication,
-    }
-
-    impl Drop for PublicationGuard {
-        fn drop(&mut self) {
-            let mut entries = self.pending.lock().unwrap();
-            if entries
-                .get(&self.key)
-                .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
-            {
-                entries.remove(&self.key);
-            }
-        }
-    }
-
-    static PENDING: std::sync::OnceLock<StdMutex<HashMap<usize, PendingPublication>>> =
-        std::sync::OnceLock::new();
-    let pending = PENDING.get_or_init(StdMutex::default);
-    let key = Arc::as_ptr(&snapshot.out.inner) as usize;
-    let mut entries = pending.lock().unwrap();
-    if let Some(slot) = entries.get(&key) {
-        *slot.lock().unwrap() = Some(snapshot);
-        return;
-    }
-    let slot = Arc::new(StdMutex::new(Some(snapshot)));
-    entries.insert(key, slot.clone());
-    drop(entries);
-    // Runtime shutdown must not leave a coalescing slot with no publisher.
-    let guard = PublicationGuard {
-        pending,
-        key,
-        slot: slot.clone(),
-    };
-    tokio::spawn(async move {
-        let _guard = guard;
-        loop {
-            let snapshot = { slot.lock().unwrap().take() };
-            if let Some(snapshot) = snapshot {
-                let sent = tokio::task::spawn_blocking(move || match snapshot.message() {
-                    Ok(message) => match deliver_if_changed(&snapshot.out, &message) {
-                        Ok(sent) => sent,
-                        Err(error) => {
-                            crate::log_err_here(&format!("任务列表发布失败：{error}"));
-                            false
-                        }
-                    },
-                    Err(error) => {
-                        crate::log_err_here(&format!("任务列表编码失败：{error}"));
-                        false
-                    }
-                })
-                .await
-                .unwrap_or(false);
-                // 没变化的那份不占带宽，也就不必等；真发出去一份再按间隔歇。
-                if sent {
-                    tokio::time::sleep(TASK_SNAPSHOT_GAP).await;
-                }
-            }
-            let entries = pending.lock().unwrap();
-            let more = { slot.lock().unwrap().is_some() };
-            if !more {
-                let mut entries = entries;
-                entries.remove(&key);
-                break;
-            }
-            drop(entries);
-            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-        }
-    });
 }
 
 fn disconnect_pause_note(job: &Job, ts: u64) -> String {
@@ -1826,14 +1612,9 @@ impl Inner {
     pub(super) fn send_tasks(&self, name: &str) {
         if let Some(snapshot) = self.task_publication(name, &self.queue_positions()) {
             if tokio::runtime::Handle::try_current().is_ok() {
-                queue_task_publication(snapshot);
+                task_publication::queue_task_publication(snapshot);
             } else {
-                match snapshot.message() {
-                    Ok(message) => {
-                        deliver(&snapshot.out, &message);
-                    }
-                    Err(error) => crate::log_err_here(&format!("任务列表编码失败：{error}")),
-                }
+                task_publication::publish_now(snapshot);
             }
         }
     }
@@ -1842,7 +1623,7 @@ impl Inner {
         &self,
         name: &str,
         positions: &HashMap<&str, u64>,
-    ) -> Option<TaskPublication> {
+    ) -> Option<task_publication::TaskPublication> {
         let out = self.clients.get(name)?.clone();
         let person = self.person_of(name);
         let mut active = HashMap::new();
@@ -1857,7 +1638,7 @@ impl Inner {
                 }
                 (
                     id.clone(),
-                    TaskJobView {
+                    task_publication::TaskJobView {
                         runner: shown_runner(job),
                         device: job.execution_device.clone(),
                         priority: job.priority,
@@ -1868,7 +1649,7 @@ impl Inner {
                                     return reason;
                                 }
                             }
-                            match queued_waiting_from_status(&job.status) {
+                            match task_publication::queued_waiting_from_status(&job.status) {
                                 Some(reason) => format!("排队：{reason}"),
                                 None => self
                                     .waiting_reason(job)
@@ -1881,7 +1662,7 @@ impl Inner {
                 )
             })
             .collect();
-        Some(TaskPublication {
+        Some(task_publication::TaskPublication {
             data: self.data.clone(),
             pool: self.task_pool(&person),
             person,
@@ -1903,7 +1684,7 @@ impl Inner {
         let positions = self.queue_positions();
         for name in &self.task_subscribers {
             if let Some(snapshot) = self.task_publication(name, &positions) {
-                queue_task_publication(snapshot);
+                task_publication::queue_task_publication(snapshot);
             }
         }
     }
@@ -5301,33 +5082,6 @@ fn unsettled_card_report(record: &crate::ledger::task::TaskRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn packed_snapshot_keeps_detail_only_for_open_cards() {
-        let task = |id: &str, status: &str| -> rumi_core::protocol::Task {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "job_id": id, "scope": "room", "from": "alice", "runner": "mac/rumi",
-                "title": "标题", "status": status, "result": "", "updated_ms": 1,
-                "goal": "目标全文", "scope_note": "范围", "no_go": ["不要动线上"],
-                "acceptance": ["构建通过"],
-                "steps": [{"n": 1, "title": "第一步"}]
-            }))
-            .unwrap()
-        };
-        let mut tasks = vec![
-            task("done-card", "done"),
-            task("cancelled-card", "cancelled"),
-            task("running-card", "inflight"),
-        ];
-        slim_ended_detail(&mut tasks);
-
-        for ended in &tasks[..2] {
-            assert!(ended.steps.is_empty(), "{} 不该带 steps", ended.id);
-            assert!(ended.goal.is_empty() && ended.acceptance.is_empty());
-        }
-        assert_eq!(tasks[2].steps.len(), 1);
-        assert_eq!(tasks[2].goal, "目标全文");
-    }
 
     #[test]
     fn startup_pauses_live_rows_for_visible_cards_only() {

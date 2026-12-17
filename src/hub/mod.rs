@@ -535,6 +535,7 @@ mod scheduler;
 mod session_route;
 pub(crate) use session_route::{retired_command, RETIRED_COMMAND};
 mod task_pool;
+mod task_publication;
 mod types;
 mod util;
 

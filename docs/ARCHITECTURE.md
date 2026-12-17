@@ -1,10 +1,10 @@
 # Rumi 架构文档
 
-本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 178 个：`src/` 173 + `crates/` 5，合计 112424 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
+本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 179 个：`src/` 174 + `crates/` 5，合计 112939 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。
-- 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 178；`find src -name '*.rs' | wc -l` → 173；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 112424 total。
-- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 178 个文件的条目位置与读取深度见文末覆盖率核对表。
+- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。
+- 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 179；`find src -name '*.rs' | wc -l` → 174；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 112939 total。
+- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 179 个文件的条目位置与读取深度见文末覆盖率核对表。
 
 ## 1. 整体形状：一个 Hub，四种姿态
 
@@ -117,16 +117,16 @@ src/（rumi 应用）
 | [02-agent-runtime.md](architecture/02-agent-runtime.md) | agent 运行时：llm、model_gateway、rig_loop、rig_hook、archive、记忆/追问/MCP/规则笔记/技能发现等 | 15 |
 | [03-agent-tools-and-prompts.md](architecture/03-agent-tools-and-prompts.md) | agent/tools 全部 9 文件 + prompts 全部 9 文件 | 18 |
 | [04-hub-dispatch.md](architecture/04-hub-dispatch.md) | hub 派发与调度：dispatch*、scheduler、队列/执行位/让位 + 派发回归测试 | 13 |
-| [05-hub-jobs-and-services.md](architecture/05-hub-jobs-and-services.md) | hub/jobs.rs 执行收口 + 服务面（入会/在场/历史/cron/清理/外部执行器） | 14 |
+| [05-hub-jobs-and-services.md](architecture/05-hub-jobs-and-services.md) | hub/jobs.rs 执行收口 + 任务发布投影（task_publication）+ 服务面（入会/在场/历史/cron/清理/外部执行器） | 15 |
 | [06-ledger.md](architecture/06-ledger.md) | ledger 基础设施 + ledger/task 任务卡账本全部 | 20 |
 | [07-cli-presentation-security.md](architecture/07-cli-presentation-security.md) | cli 全部 7 文件 + presentation 全部 6 文件 + security 全部 3 文件 | 16 |
 | [08-client-transport.md](architecture/08-client-transport.md) | client 非 TUI 全部 13 文件（runner/execution/设备/HTTP/send 等） | 13 |
 | [09-tui.md](architecture/09-tui.md) | client/tui 全部 36 文件 | 36 |
 | [10-integrations.md](architecture/10-integrations.md) | integrations 全部 6 文件（cron 定义 + tailscale） | 6 |
 
-合计 178 个条目，与实测文件清单逐一对应（见下表）。
+合计 179 个条目，与实测文件清单逐一对应（见下表）。
 
-## 7. 覆盖率核对表（178 个文件）
+## 7. 覆盖率核对表（179 个文件）
 
 | 文件 | 行数（实测） | 条目位置 | 读取深度 |
 |---|---|---|---|
@@ -235,12 +235,12 @@ src/（rumi 应用）
 | `src/hub/execution_report.rs` | 41 | 05-hub-jobs-and-services.md §`src/hub/execution_report.rs` | 全文读取（1–41 行）。 |
 | `src/hub/external_executor.rs` | 150 | 05-hub-jobs-and-services.md §`src/hub/external_executor.rs` | 全文读取（1–150 行）。 |
 | `src/hub/history.rs` | 642 | 05-hub-jobs-and-services.md §`src/hub/history.rs` | 全文读取（1–642 行，分两页 1–595、596–642；含 L397–642 测试模块）。 |
-| `src/hub/jobs.rs` | 5611 | 05-hub-jobs-and-services.md §`src/hub/jobs.rs` | 全文读取（1–5611 行，view 分页至 EOF，含文件尾部测试模块与 `gateway_diag_archive_detail`） |
+| `src/hub/jobs.rs` | 5443 | 05-hub-jobs-and-services.md §`src/hub/jobs.rs` | 全文读取（评审基线 1–5611 行，view 分页至 EOF，含文件尾部测试模块与 `gateway_diag_archive_detail`）；P1 发布投影下沉轮复核发布入口与调用点（现 5443 行） |
 | `src/hub/join.rs` | 735 | 05-hub-jobs-and-services.md §`src/hub/join.rs` | 全文读取（1–735 行，分两页 1–500、501–735）。 |
 | `src/hub/lane_yield.rs` | 202 | 04-hub-dispatch.md §`src/hub/lane_yield.rs` | 全文读取（1–202 行）。 |
 | `src/hub/link_mcp.rs` | 245 | 05-hub-jobs-and-services.md §`src/hub/link_mcp.rs` | 全文读取（1–245 行，含 L206–245 测试）。 |
 | `src/hub/loop_intents.rs` | 458 | 05-hub-jobs-and-services.md §`src/hub/loop_intents.rs` | 全文读取（1–458 行，含 L378–458 测试）。 |
-| `src/hub/mod.rs` | 545 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（1–545 行）。 |
+| `src/hub/mod.rs` | 546 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（评审基线 1–545 行）；P1 轮复核 `mod task_publication;` 声明（现 546 行）。 |
 | `src/hub/outbox.rs` | 336 | 04-hub-dispatch.md §`src/hub/outbox.rs` | 全文读取（1–336 行）。 |
 | `src/hub/presence.rs` | 327 | 05-hub-jobs-and-services.md §`src/hub/presence.rs` | 全文读取（1–327 行）。 |
 | `src/hub/prune.rs` | 1352 | 05-hub-jobs-and-services.md §`src/hub/prune.rs` | 全文读取（1–1352 行；含 L844–1352 测试）。 |
@@ -249,6 +249,7 @@ src/（rumi 应用）
 | `src/hub/scheduler.rs` | 1772 | 04-hub-dispatch.md §`src/hub/scheduler.rs` | 全文读取（1–1772 行，分 1–475 / 476–950 / 951–1425 / 1426–1772 四段）。 |
 | `src/hub/session_route.rs` | 86 | 04-hub-dispatch.md §`src/hub/session_route.rs` | 全文读取（1–86 行）。 |
 | `src/hub/task_pool.rs` | 250 | 04-hub-dispatch.md §`src/hub/task_pool.rs` | 全文读取（1–250 行）。 |
+| `src/hub/task_publication.rs` | 427 | 05-hub-jobs-and-services.md §`src/hub/task_publication.rs` | 全文读取（1–427 行，含 L233–427 测试）。 |
 | `src/hub/types.rs` | 292 | 04-hub-dispatch.md §`src/hub/types.rs` | 全文读取（1–292 行）。 |
 | `src/hub/util.rs` | 221 | 04-hub-dispatch.md §`src/hub/util.rs` | 全文读取（1–221 行）。 |
 | `src/hub_tunnel.rs` | 300 | 01-core-and-foundation.md §`src/hub_tunnel.rs` | 全文读取（1–300 行） |
