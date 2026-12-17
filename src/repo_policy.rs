@@ -64,6 +64,81 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(text.trim().to_string())
 }
 
+/// fetch 重试间隔：3 次重试、递增等待，合计 17s（不含 git 自身耗时），上限有界。
+const FETCH_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// 仓库校验里唯一走网络的步骤是 fetch：本机 SSH 走代理隧道时可能被中途掐断
+/// （Connection closed / early EOF 等瞬时故障）。仅网络类错误重试；认证、权限、
+/// 仓库或分支不存在等非网络错误立即失败。重试耗尽仍失败时保留原报错格式并
+/// 追加已重试次数；绝不跳过校验或拿陈旧 origin/main 继续。
+fn git_fetch(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    fetch_with_retry(|| git(repo, args), std::thread::sleep, FETCH_RETRY_DELAYS)
+}
+
+fn fetch_with_retry(
+    mut run: impl FnMut() -> Result<Vec<u8>, String>,
+    mut sleep: impl FnMut(Duration),
+    delays: &[Duration],
+) -> Result<Vec<u8>, String> {
+    let mut retried = 0usize;
+    loop {
+        match run() {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                if retried >= delays.len() || !is_transient_network_error(&error) {
+                    return Err(if retried > 0 {
+                        format!("{error}（已重试 {retried} 次）")
+                    } else {
+                        error
+                    });
+                }
+                sleep(delays[retried]);
+                retried += 1;
+            }
+        }
+    }
+}
+
+/// 网络/连接类瞬时故障判定。先排除认证、权限、仓库不存在等重试无意义的错误
+/// （SSH 认证失败也常以连接关闭的形式出现），再匹配连接类标志。
+fn is_transient_network_error(error: &str) -> bool {
+    const FATAL: &[&str] = &[
+        "authentication failed",
+        "permission denied",
+        "access denied",
+        "repository not found",
+        "could not read username",
+        "terminal prompts disabled",
+        "invalid username or password",
+        "does not appear to be a git repository",
+    ];
+    const TRANSIENT: &[&str] = &[
+        "connection closed",
+        "connection reset",
+        "connection refused",
+        "connection timed out",
+        "connection aborted",
+        "operation timed out",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "no route to host",
+        "failed to connect",
+        "ssh: connect to host",
+        "ssh_exchange_identification",
+        "early eof",
+        "unexpected disconnect",
+        "rpc failed",
+    ];
+    let lower = error.to_lowercase();
+    !FATAL.iter().any(|marker| lower.contains(marker))
+        && TRANSIENT.iter().any(|marker| lower.contains(marker))
+}
+
 const ABS_COMMON_DIR: &[&str] = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
 
 pub(crate) fn absolute_common_dir(repo: &Path) -> Result<PathBuf, String> {
@@ -184,7 +259,7 @@ fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<Pat
         ));
     }
     let _guard = WorktreeGuard::acquire(&repo_root)?;
-    git(&repo_root, &["fetch", "origin", "--prune"])?;
+    git_fetch(&repo_root, &["fetch", "origin", "--prune"])?;
     git(
         repo_root.as_path(),
         &[
@@ -954,7 +1029,7 @@ pub(crate) fn land(repo: &Path) -> Result<String, String> {
     if !git(&root, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
         return Err("工作区有未提交改动，先提交再落地".into());
     }
-    git(&root, &["fetch", "origin", "--prune"])?;
+    git_fetch(&root, &["fetch", "origin", "--prune"])?;
     let ahead = git_text(&root, &["rev-list", "--count", "origin/main..HEAD"])?;
     if ahead == "0" {
         return Ok(format!("{branch} 已在 origin/main 上，无需落地"));
@@ -1010,7 +1085,7 @@ pub(crate) fn worktree_entry(args: &[String]) -> Result<(), Box<dyn std::error::
     };
     // Fresh remote refs are required only for deletion; dry-run never contacts the network.
     if apply {
-        git(&repo, &["fetch", "--all", "--prune"])?;
+        git_fetch(&repo, &["fetch", "--all", "--prune"])?;
     }
     let active = active_workdirs();
     let registry = common_dir(&repo)?.join("rumi-worktrees");
@@ -1139,5 +1214,131 @@ mod prune_tests {
     fn prune_missing_target_is_a_noop() {
         let root = std::env::temp_dir().join(format!("rumi-prune-missing-{}", rumi_core::protocol::nid()));
         assert_eq!(prune_stale_build_artifacts(&root.join("absent"), Duration::ZERO), 0);
+    }
+}
+
+#[cfg(test)]
+mod fetch_retry_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    // 与线上 cron 记录同形的真实报错（SSH 走代理隧道被掐断）。
+    fn network_error() -> String {
+        "仓库校验未通过：git fetch origin --prune（cwd=/repo）：Connection closed by 198.18.0.18 port 22".into()
+    }
+
+    fn auth_error() -> String {
+        "仓库校验未通过：git fetch origin --prune（cwd=/repo）：Permission denied (publickey).".into()
+    }
+
+    #[test]
+    fn transient_network_failure_retries_then_succeeds() {
+        let calls = RefCell::new(0);
+        let sleeps = RefCell::new(Vec::new());
+        let result = fetch_with_retry(
+            || {
+                let mut calls = calls.borrow_mut();
+                *calls += 1;
+                if *calls < 3 {
+                    Err(network_error())
+                } else {
+                    Ok(b"ok".to_vec())
+                }
+            },
+            |delay| sleeps.borrow_mut().push(delay),
+            FETCH_RETRY_DELAYS,
+        );
+        assert_eq!(result.unwrap(), b"ok");
+        assert_eq!(*calls.borrow(), 3);
+        // 间隔递增，且只等到成功为止。
+        assert_eq!(
+            *sleeps.borrow(),
+            vec![Duration::from_secs(2), Duration::from_secs(5)]
+        );
+    }
+
+    #[test]
+    fn non_network_failure_fails_immediately_without_retry() {
+        let calls = RefCell::new(0);
+        let result = fetch_with_retry(
+            || {
+                *calls.borrow_mut() += 1;
+                Err(auth_error())
+            },
+            |_| panic!("非网络错误不应等待重试"),
+            FETCH_RETRY_DELAYS,
+        );
+        assert_eq!(result.unwrap_err(), auth_error());
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    fn exhausted_retries_keep_original_format_and_report_count() {
+        let calls = RefCell::new(0);
+        let sleeps = RefCell::new(Vec::new());
+        let result = fetch_with_retry(
+            || {
+                *calls.borrow_mut() += 1;
+                Err(network_error())
+            },
+            |delay| sleeps.borrow_mut().push(delay),
+            FETCH_RETRY_DELAYS,
+        );
+        let error = result.unwrap_err();
+        // 首次 + 3 次重试；原报错格式保留，末尾追加已重试次数。
+        assert_eq!(*calls.borrow(), 1 + FETCH_RETRY_DELAYS.len());
+        assert_eq!(sleeps.borrow().len(), FETCH_RETRY_DELAYS.len());
+        assert!(error.starts_with("仓库校验未通过：git fetch origin --prune（cwd=/repo）"));
+        assert!(error.contains("Connection closed by 198.18.0.18 port 22"));
+        assert!(error.ends_with("（已重试 3 次）"));
+    }
+
+    #[test]
+    fn non_network_error_after_transient_retry_still_reports_count() {
+        let calls = RefCell::new(0);
+        let result = fetch_with_retry(
+            || {
+                let mut calls = calls.borrow_mut();
+                *calls += 1;
+                if *calls == 1 {
+                    Err(network_error())
+                } else {
+                    Err(auth_error())
+                }
+            },
+            |_| {},
+            FETCH_RETRY_DELAYS,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(*calls.borrow(), 2);
+        assert!(error.contains("Permission denied"));
+        assert!(error.ends_with("（已重试 1 次）"));
+    }
+
+    #[test]
+    fn classifier_separates_transient_network_from_fatal_errors() {
+        for error in [
+            "ssh: connect to host github.com port 22: Undefined error: 0",
+            "Connection closed by 198.18.0.18 port 22",
+            "ssh: connect to host github.com port 22: Connection timed out",
+            "fatal: unable to access 'https://github.com/…': Could not resolve host: github.com",
+            "fetch-pack: unexpected disconnect while reading sideband packet",
+            "fatal: early EOF",
+            "error: RPC failed; curl 56 OpenSSL SSL_read: Connection was reset",
+            "ssh: connect to host github.com port 22: Connection refused",
+        ] {
+            assert!(is_transient_network_error(error), "应判为瞬时网络错误：{error}");
+        }
+        for error in [
+            "Permission denied (publickey).",
+            "fatal: Authentication failed for 'https://github.com/…'",
+            "ERROR: Repository not found.",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            "fatal: 'origin' does not appear to be a git repository",
+            "fatal: couldn't find remote ref refs/heads/no-such-branch",
+            "仓库校验无法执行 Git：No such file or directory",
+        ] {
+            assert!(!is_transient_network_error(error), "不应重试：{error}");
+        }
     }
 }
