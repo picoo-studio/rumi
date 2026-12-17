@@ -103,6 +103,8 @@ struct ToolRun {
     name: Option<String>,
     keyword: Option<String>,
     path: Option<String>,
+    /// 步骤回执用的原始工具名与关键参数（命令/路径/搜索词），不做中文动作归类。
+    raw: Option<(String, String)>,
     started: Option<Instant>,
 }
 
@@ -465,7 +467,7 @@ fn feed(acc: &mut Acc, event: &Value, out: &mut Vec<Ev>) {
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
                 let fallback = tool_step(data);
-                let (action, target) = run.receipt.as_ref().cloned().unwrap_or_else(|| {
+                let (action, target) = run.receipt.as_ref().cloned().or_else(|| run.raw.clone()).unwrap_or_else(|| {
                     (
                         run.label.to_string(),
                         run.path
@@ -937,10 +939,93 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
             )
         }),
         name: safe_tool_name(&raw_name),
+        raw: raw_tool_step(data, &raw_name, name, &command, custom),
         keyword,
         path,
         started: None,
     }
+}
+
+/// Copilot 等执行器的工具步骤按原样记录：原始工具名 + 原始关键参数。
+/// 只做单行化、`secretish` 脱敏和长度裁剪（动作 ≤48 字、参数 ≤96 字，与账本字段约束一致）。
+/// 适配器自带 `display.label` 的仍用其结构化展示；任务/笔记/定时工具仍走原回执名。
+fn raw_tool_step(
+    data: Option<&Value>,
+    raw_name: &str,
+    name: &str,
+    command: &str,
+    custom: bool,
+) -> Option<(String, String)> {
+    if custom
+        || crate::agent::tools::task::is_task_tool(name)
+        || matches!(name, "rumi_note" | "rumi_cron")
+    {
+        return None;
+    }
+    let tool = one_line(raw_name.trim());
+    if tool.is_empty()
+        || tool.chars().count() > 48
+        || secretish(&tool)
+        || !crate::ledger::task::tool_event_action_valid(&tool)
+    {
+        return None;
+    }
+    Some((tool, raw_tool_target(data, name, command)))
+}
+
+fn raw_tool_target(data: Option<&Value>, name: &str, command: &str) -> String {
+    let clean = |text: &str| -> Option<String> {
+        let text = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() || secretish(&text) {
+            return None;
+        }
+        Some(if text.chars().count() > 96 {
+            let mut clipped: String = text.chars().take(95).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            text
+        })
+    };
+    let pick = |keys: &[&str]| keys.iter().find_map(|key| arg_str(data, key));
+    let target = if matches!(name, "bash" | "shell" | "powershell" | "run" | "exec") {
+        (!command.is_empty()).then(|| command.to_string())
+    } else if matches!(name, "apply_patch" | "patch") {
+        patch_paths(data).or_else(|| pick(&["path", "file", "filePath"]))
+    } else {
+        pick(&["path", "file", "filePath", "file_path"])
+            .or_else(|| pick(&["pattern", "glob", "query", "url"]))
+            .or_else(|| (!command.is_empty()).then(|| command.to_string()))
+    };
+    target.as_deref().and_then(clean).unwrap_or_default()
+}
+
+/// `apply_patch` 文本里涉及的全部文件路径，按出现顺序去重。
+fn patch_paths(data: Option<&Value>) -> Option<String> {
+    let args = data
+        .and_then(|d| d.get("arguments"))
+        .or_else(|| data.and_then(|d| d.get("input")));
+    let text = args.and_then(Value::as_str)?;
+    let mut paths: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let target = line
+            .strip_prefix("*** Move to: ")
+            .or_else(|| line.strip_prefix("*** Update File: "))
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "));
+        if let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) {
+            if !paths.contains(&target) {
+                paths.push(target);
+            }
+        }
+    }
+    (!paths.is_empty()).then(|| paths.join(" "))
 }
 
 /// 适配器展示标签须直接可作工具回执动作名：字符口径与账本校验一致，超长硬截断。

@@ -72,9 +72,13 @@ impl ArtifactReceipt {
         if !crate::ledger::task::tool_event_succeeded(result) {
             return;
         }
-        self.shell_succeeded |= matches!(action, "执行" | "执行命令");
-        self.write_recorded |= matches!(action, "写入文件" | "修改文件" | "修改")
+        self.shell_succeeded |= matches!(action, "执行" | "执行命令")
+            || crate::ledger::task::raw_tool_is_shell(action);
+        self.write_recorded |= (matches!(action, "写入文件" | "修改文件" | "修改")
+            || crate::ledger::task::raw_tool_is_write(action))
             && (Path::new(target) == Path::new(&self.event_target)
+                || (crate::ledger::task::raw_tool_is_write(action)
+                    && same_artifact_path(target, &self.event_target))
                 || matches!(&self.baseline, Baseline::PrivateTempAbsent(path) if path == target));
     }
 
@@ -103,6 +107,14 @@ impl ArtifactReceipt {
             result: "完成".into(),
         })
     }
+}
+
+/// 原始路径可能是绝对路径或只剩文件名：按路径分量后缀互为结尾也视为同一产物。
+fn same_artifact_path(target: &str, expected: &str) -> bool {
+    let (target, expected) = (Path::new(target), Path::new(expected));
+    !target.as_os_str().is_empty()
+        && !expected.as_os_str().is_empty()
+        && (target.ends_with(expected) || expected.ends_with(target))
 }
 
 fn report_snapshot<T>(

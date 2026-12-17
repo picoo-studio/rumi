@@ -306,6 +306,47 @@ pub(crate) fn tool_event_succeeded(result: &str) -> bool {
     tool_event_result_kind(result) == Some(ToolEventResultKind::Success)
 }
 
+/// 执行器工具步骤按原始工具名记录后，回执/验收判定仍按它原本对应的动作类别采信。
+fn raw_tool_kind(action: &str) -> Option<&'static str> {
+    let name = action.to_ascii_lowercase();
+    let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
+    Some(match name {
+        "view" | "read" | "read_file" | "cat" | "open" => "read",
+        "grep" | "glob" | "search" | "rg" | "find" | "list_dir" | "ls" => "search",
+        "bash" | "shell" | "powershell" | "run" | "exec" => "shell",
+        "edit" | "edit_file" | "str_replace" | "apply_patch" | "write" | "create" | "patch" => "write",
+        "web_search" | "web_fetch" | "fetch" | "search_web" => "web",
+        _ if name.contains("search") || name.contains("grep") || name.contains("glob") => "search",
+        _ if name.contains("read") || name.contains("view") => "read",
+        _ if name.contains("bash") || name.contains("shell") || name.contains("command") => "shell",
+        _ if name.contains("edit")
+            || name.contains("write")
+            || name.contains("patch")
+            || name.contains("create") =>
+        {
+            "write"
+        }
+        _ if name.contains("web") || name.contains("fetch") => "web",
+        _ => return None,
+    })
+}
+
+pub(crate) fn raw_tool_is_shell(action: &str) -> bool {
+    raw_tool_kind(action) == Some("shell")
+}
+
+pub(crate) fn raw_tool_is_write(action: &str) -> bool {
+    raw_tool_kind(action) == Some("write")
+}
+
+fn raw_tool_is_read(action: &str) -> bool {
+    raw_tool_kind(action) == Some("read")
+}
+
+fn raw_tool_is_check(action: &str) -> bool {
+    matches!(raw_tool_kind(action), Some("shell" | "search" | "web"))
+}
+
 impl ToolEvent {
     pub(super) fn succeeded(&self) -> bool {
         tool_event_succeeded(&self.result)
@@ -327,6 +368,7 @@ impl ToolEvent {
             (self.action.as_str(), self.operation()),
             ("管理笔记", "get") | ("管理任务" | "管理定时", "show")
         ) || self.action == "读取文件"
+            || raw_tool_is_read(&self.action)
     }
 
     /// 系统记下的写入类动作：文件写入/修改与笔记写入/编辑。
@@ -377,7 +419,7 @@ pub(crate) fn check_not_executed(
             (event.action.as_str(), event.operation()),
             ("写入文件" | "修改文件" | "修改" | "删除文件", _)
                 | ("管理笔记", "write" | "edit" | "rename" | "merge" | "delete")
-        )
+        ) || raw_tool_is_write(&event.action)
     }) {
         return Err("本轮记录到写操作，不能按未执行结案");
     }
@@ -388,7 +430,8 @@ pub(crate) fn check_not_executed(
                     event.action.as_str(),
                     "检索" | "检索代码" | "查询资料" | "执行" | "执行命令" | "检查/测试"
                 )
-                || (event.action == "管理笔记" && event.operation() == "list"))
+                || (event.action == "管理笔记" && event.operation() == "list")
+                || raw_tool_is_check(&event.action))
     }) {
         return Err("未执行回执缺少本轮成功的前置核对工具记录");
     }
@@ -681,6 +724,7 @@ pub(crate) fn unsupported_completion(
                     "回读" => event.is_readback(),
                     "写入" => {
                         matches!(event.action.as_str(), "写入文件" | "修改文件" | "修改")
+                            || raw_tool_is_write(&event.action)
                             || (event.action == "管理笔记"
                                 && matches!(event.operation(), "write" | "edit"))
                     }
