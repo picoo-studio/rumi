@@ -1,10 +1,10 @@
 # Rumi 架构文档
 
-本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 179 个：`src/` 174 + `crates/` 5，合计 112939 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
+本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 180 个：`src/` 175 + `crates/` 5，合计 113611 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。
-- 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 179；`find src -name '*.rs' | wc -l` → 174；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 112939 total。
-- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 179 个文件的条目位置与读取深度见文末覆盖率核对表。
+- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。P1 侧车抽离轮：新增 `src/ledger/task/spill.rs`，重测 ledger/task 的 mod/record/store/tests 行数与总文件数/行数（在含 task_publication 的 origin/main 上实测），其余条目沿用上一轮实测。
+- 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 180；`find src -name '*.rs' | wc -l` → 175；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 113611 total。
+- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 180 个文件的条目位置与读取深度见文末覆盖率核对表。
 
 ## 1. 整体形状：一个 Hub，四种姿态
 
@@ -59,7 +59,7 @@ src/（rumi 应用）
 | `hist.json` | 房间/DM 可见聊天历史（JSON）；写经 `hist.json.tmp`，损坏先备份 `log/backups/history-corrupt/`；对模型上下文**只读不重写** | hub/history.rs:187–327；rig_memory.rs L228 |
 | `log/chat` | 聊天归档 TSV：`ts\tscope\tfrom\t转义text`，追加写 | agent/archive.rs `keep`/`append_chat`（L245/L694） |
 | `log/jobs` | **执行历史**（非活跃索引）TSV 7–11 列：`ts id from runner phase task result [parent] [kind scope] [submission_id]`；inflight 同 id 同行去重；重启时 Paused 卡的未完结 phase 行改写为 paused | agent/archive.rs L277/L381/L466；hub/jobs.rs `project_paused_task_jobs`（919） |
-| `log/task/`（含 `log/task/job/`） | **任务卡快照**（当前状态权威）：`<id>.json`；归档动作追加 `<id>.filing.jsonl` | ledger/task/store.rs:10；ledger/filing.rs:143 |
+| `log/task/`（含 `log/task/job/`） | **任务卡快照**（当前状态权威）：`<id>.json`；归档动作追加 `<id>.filing.jsonl` | ledger/task/store.rs:12；ledger/filing.rs:143 |
 | `log/plan/` | 计划 `<job>.json` | ledger/plan.rs；ledger/cache.rs:338 |
 | `log/t/<ts:020>-<id>` | 轮次全文归档：头行 + `--- 节名` 分节 + `--- events`；prompt 只存 sha256/bytes/head/tail；超 256KiB 单条输出落 `log/out/<id>-<n>.txt`（留头尾各 2048B）；轮转 `log/t-archive/*.gz`（活跃 50MiB/归档 200MiB 默认线）；索引 `log/index` | agent/archive.rs（SPILL_BYTES L35、open_turn L175、enforce_turn_log_cap L587） |
 | `log/cron/<id>.json` | cron 定义（tmp+rename 写入）；运行记录追加 `log/cron/runs/<id>.jsonl` | integrations/cron/mod.rs:342–416 |
@@ -118,15 +118,15 @@ src/（rumi 应用）
 | [03-agent-tools-and-prompts.md](architecture/03-agent-tools-and-prompts.md) | agent/tools 全部 9 文件 + prompts 全部 9 文件 | 18 |
 | [04-hub-dispatch.md](architecture/04-hub-dispatch.md) | hub 派发与调度：dispatch*、scheduler、队列/执行位/让位 + 派发回归测试 | 13 |
 | [05-hub-jobs-and-services.md](architecture/05-hub-jobs-and-services.md) | hub/jobs.rs 执行收口 + 任务发布投影（task_publication）+ 服务面（入会/在场/历史/cron/清理/外部执行器） | 15 |
-| [06-ledger.md](architecture/06-ledger.md) | ledger 基础设施 + ledger/task 任务卡账本全部 | 20 |
+| [06-ledger.md](architecture/06-ledger.md) | ledger 基础设施 + ledger/task 任务卡账本全部 | 21 |
 | [07-cli-presentation-security.md](architecture/07-cli-presentation-security.md) | cli 全部 7 文件 + presentation 全部 6 文件 + security 全部 3 文件 | 16 |
 | [08-client-transport.md](architecture/08-client-transport.md) | client 非 TUI 全部 13 文件（runner/execution/设备/HTTP/send 等） | 13 |
 | [09-tui.md](architecture/09-tui.md) | client/tui 全部 36 文件 | 36 |
 | [10-integrations.md](architecture/10-integrations.md) | integrations 全部 6 文件（cron 定义 + tailscale） | 6 |
 
-合计 179 个条目，与实测文件清单逐一对应（见下表）。
+合计 180 个条目，与实测文件清单逐一对应（见下表）。
 
-## 7. 覆盖率核对表（179 个文件）
+## 7. 覆盖率核对表（180 个文件）
 
 | 文件 | 行数（实测） | 条目位置 | 读取深度 |
 |---|---|---|---|
@@ -272,12 +272,13 @@ src/（rumi 应用）
 | `src/ledger/task/events.rs` | 885 | 06-ledger.md §`src/ledger/task/events.rs` | 全文读取（1–885 行，view 分页 1–605、606–885 至 EOF）。 |
 | `src/ledger/task/ledger_receipt.rs` | 135 | 06-ledger.md §`src/ledger/task/ledger_receipt.rs` | 全文读取（1–135 行）。 |
 | `src/ledger/task/lifecycle.rs` | 794 | 06-ledger.md §`src/ledger/task/lifecycle.rs` | 全文读取（1–794 行，view 分页 1–530、531–794 至 EOF）。 |
-| `src/ledger/task/mod.rs` | 40 | 06-ledger.md §`src/ledger/task/mod.rs` | 全文读取（1–40 行）。 |
+| `src/ledger/task/mod.rs` | 42 | 06-ledger.md §`src/ledger/task/mod.rs` | 全文读取（1–42 行）。 |
 | `src/ledger/task/projection.rs` | 978 | 06-ledger.md §`src/ledger/task/projection.rs` | 全文读取（1–978 行，view 分页 1–500、501–978 至 EOF；含 L231–590 内嵌测试模块）。 |
-| `src/ledger/task/record.rs` | 970 | 06-ledger.md §`src/ledger/task/record.rs` | 全文读取（1–970 行，view 分页 1–500、501–970 至 EOF）。 |
+| `src/ledger/task/record.rs` | 959 | 06-ledger.md §`src/ledger/task/record.rs` | 全文读取（重构前基线 1–982 行）；P1 移出 maybe_push_external_link 后行号经 grep 复核。 |
 | `src/ledger/task/rules.rs` | 1468 | 06-ledger.md §`src/ledger/task/rules.rs` | 全文读取（1–1468 行，view 分页 1–550、551–1100、1101–1468 至 EOF）。 |
-| `src/ledger/task/store.rs` | 680 | 06-ledger.md §`src/ledger/task/store.rs` | 全文读取（1–680 行，view 分页 1–558、559–680 至 EOF）。 |
-| `src/ledger/task/tests.rs` | 1697 | 06-ledger.md §`src/ledger/task/tests.rs` | 全文读取（1–1697 行，view 分页 1–506、507–1015、1016–1535、1536–1697 至 EOF）。 |
+| `src/ledger/task/store.rs` | 467 | 06-ledger.md §`src/ledger/task/store.rs` | 全文读取（重构前 1–680 行；重构后 1–467 行逐行复核）。 |
+| `src/ledger/task/spill.rs` | 259 | 06-ledger.md §`src/ledger/task/spill.rs` | 全文读取（1–259 行；P1 新建，自 store.rs/record.rs 搬移）。 |
+| `src/ledger/task/tests.rs` | 1898 | 06-ledger.md §`src/ledger/task/tests.rs` | 全文读取（重构前基线 1–1760 行）；P1 新增 3 测试与移位行号经 grep 复核。 |
 | `src/ledger/task_fold.rs` | 409 | 06-ledger.md §`src/ledger/task_fold.rs` | 全文读取（1–409 行）。 |
 | `src/lib.rs` | 318 | 01-core-and-foundation.md §`src/lib.rs` | 全文读取（1–318 行，含内联测试） |
 | `src/limits.rs` | 149 | 01-core-and-foundation.md §`src/limits.rs` | 全文读取（1–149 行，含测试） |

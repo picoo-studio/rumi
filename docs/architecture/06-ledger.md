@@ -1,6 +1,6 @@
 # 06 · 任务账本（ledger 与 ledger/task）
 
-本册覆盖任务账本全部 20 个文件：`src/ledger/` 基础设施（缓存/控制/归档/计划/运行记录）与 `src/ledger/task/` 任务卡账本（状态机/生命周期/投影/规则/测试）。
+本册覆盖任务账本全部 21 个文件：`src/ledger/` 基础设施（缓存/控制/归档/计划/运行记录）与 `src/ledger/task/` 任务卡账本（状态机/生命周期/投影/规则/侧车策略/测试）。
 本组覆盖 `src/ledger/` 下任务卡子系统（`task/`）之外的 10 个基础设施文件：模块入口、执行批次归档（`log/jobs`）的写入/折叠/查询、Hub 与 TUI 的读缓存、TODO 快照（`log/plan`）、任务上下文渲染与字节度量、控制动作（暂停/停止/启动/续跑/删除）的纯判定与落盘、长卡收尾三段式折写、步骤摘要归一化、PARA 归档元数据，以及内置「每日归档清理」的数据流程。它们共同支撑「只写一本账」：任务卡快照（`log/task/<id>.json`）是当前状态权威，`log/jobs` 是执行历史，`hist.json` 只是旧会话镜像；缓存只是加速读，不是第二套状态机。
 
 ### `src/ledger/mod.rs`（28 行）
@@ -115,12 +115,12 @@
 
 ---
 
-本组是任务卡账本的模型与持久化层：`TaskRecord` 快照（`log/task/<id>.json`）是当前状态的唯一权威，写侧在 `on_job` 落盘前做一次投影归一（`written_status`），读侧统一回读快照、不再按 `log/jobs` 链重算。文件分工：`record.rs` 定义状态机与卡结构，`rules.rs` 收拢全部验收/完成判据与需求合并，`lifecycle.rs` 把 job/计划事件写进卡，`store.rs` 管锁、原子写、侧车与缓存，`projection.rs` 供任务板/详情读视图，`events.rs` 记录工具证据并做完成声明门禁，`dependency.rs`/`ledger_receipt.rs` 分别处理依赖等待与跨卡账本验收。损坏文件只记错误日志当作没有，不崩；旧数据经 `migrate_legacy` 幂等迁移。
+本组是任务卡账本的模型与持久化层：`TaskRecord` 快照（`log/task/<id>.json`）是当前状态的唯一权威，写侧在 `on_job` 落盘前做一次投影归一（`written_status`），读侧统一回读快照、不再按 `log/jobs` 链重算。文件分工：`record.rs` 定义状态机与卡结构，`rules.rs` 收拢全部验收/完成判据与需求合并，`lifecycle.rs` 把 job/计划事件写进卡，`store.rs` 管锁、原子写与缓存，`spill.rs` 管侧车压缩/裁剪与链接维护策略（事件侧车裁剪、外链去重、笔记链接重写），`projection.rs` 供任务板/详情读视图，`events.rs` 记录工具证据并做完成声明门禁，`dependency.rs`/`ledger_receipt.rs` 分别处理依赖等待与跨卡账本验收。损坏文件只记错误日志当作没有，不崩；旧数据经 `migrate_legacy` 幂等迁移。
 
-### `src/ledger/task/mod.rs`（40 行）
+### `src/ledger/task/mod.rs`（42 行）
 
-- 读取深度：全文读取（1–40 行）。
-- 职责：任务记录模块的兼容入口与文件布局说明。声明并 re-export 8 个子模块（dependency/events/ledger_receipt/lifecycle/projection/record/rules/store）与测试模块；从 `rumi_core::protocol` 转口 `StepStatus`/`TaskStep`。
+- 读取深度：全文读取（1–42 行）。
+- 职责：任务记录模块的兼容入口与文件布局说明。声明并 re-export 9 个子模块（dependency/events/ledger_receipt/lifecycle/projection/record/rules/spill/store）与测试模块；从 `rumi_core::protocol` 转口 `StepStatus`/`TaskStep`。
 - 关键类型/函数/常量：无自有逻辑。文件头注释（L1–L10）给出落盘契约：`log/task/<id>.json` 快照原子写（tmp+rename）、`log/task/<id>.log` JSONL 过程记录（只放事件和引用，正文在 `log/t`）、`log/task/job/<job_id>` job→task 归属索引、`log/plan/<job_id>.json` 兼容执行端计划上报（单向映射 steps/cursor，不回写）；没有记录的旧任务由 `jobs::task_list` 从 `log/jobs` 链现场推导。依赖方向注释：`ledger::task`（模型/持久化）← `task_ops`（读取投影/请求编码）。
 - 上下游：依赖 `std::io/path/sync::atomic`、`serde`、`rumi_core::protocol`（`Todo`/`TodoStatus` 供本模块内部用）。被 `crate::ledger`（父模块）挂载，全 crate 经 `ledger::task::*` 使用。
 
@@ -184,19 +184,19 @@
   - **内嵌测试**（L231–590，6 个）：派单快照不被过期 job 行推翻、列表/单卡读快照不按 job 行重算折写、列表截断旧事件文本（120/240）、单卡投影只建目标卡且忽略后续 error 行、忽略 review 行、Paused 旧快照不被 error 行翻成 Failed、跨卡 job 不影响本卡状态。
 - 上下游：依赖 `super::*`（store 的 snapshots/matching/all/load_current/owner、record、dependency）、`crate::ledger`（query/task_list/root/context/cache/control）、`rumi_core::protocol::{Task, Scope, STOPPED}`。被 `task_ops.rs`、`agent/tools/task_read*`、`client/tui/tasks.rs`、`hub`（列表推送/恢复）调用。
 
-### `src/ledger/task/record.rs`（982 行）
+### `src/ledger/task/record.rs`（959 行）
 
-- 读取深度：全文读取（1–970 行，view 分页 1–500、501–970 至 EOF）。
+- 读取深度：全文读取（重构前基线 1–982 行）；P1 抽离仅移出 `maybe_push_external_link`（原 L212–233，去 spill.rs），其后条目行号上移 23，本次经 grep 逐项复核。
 - 职责：任务卡的持久化模型与不变量——`TaskStatus` 状态机（执行结束 vs 任务结案的区分）、`TaskRecord` 全部字段、优先级档位、交付/补验/收口的派生判定、旧数据幂等迁移。
 - 关键类型/函数/常量（按功能块）：
-  - **常量（实测）**：`RETIRED_ADAPTER`（L7，旧适配器退出文案）、`MISSING_ASSIGNEE`（L10）、`VERIFY_MISSING_REASON`（L11）、`VERIFY_ESCALATE_THRESHOLD: u32 = 2`（L12，补验熔断阈值）、`AUTO_PRIORITY: i32 = i32::MIN`（L136，未显式指定优先级的线协议哨兵）、`CRON_SUBMISSION = "cron:"`（L312）、`AUDIT_SUBMISSION = "audit:"`（L313）、`WRITEBACK_ERROR_NOTE_PREFIX = "证据回写失败："`（L728）、`AUTO_ARCHIVED = "auto/done"`（L827）、`AUTO_CANCELLED = "auto/cancelled"`（L830，均仅供迁移识别）、`RETIRED_KERNEL_FIELDS: [&str; 4]`（L895：queue_seq、empty_continue_streak、technical_continue_streak、technical_continue_error）。
+  - **常量（实测）**：`RETIRED_ADAPTER`（L7，旧适配器退出文案）、`MISSING_ASSIGNEE`（L10）、`VERIFY_MISSING_REASON`（L11）、`VERIFY_ESCALATE_THRESHOLD: u32 = 2`（L12，补验熔断阈值）、`AUTO_PRIORITY: i32 = i32::MIN`（L136，未显式指定优先级的线协议哨兵）、`CRON_SUBMISSION = "cron:"`（L289）、`AUDIT_SUBMISSION = "audit:"`（L290）、`WRITEBACK_ERROR_NOTE_PREFIX = "证据回写失败："`（L717）、`AUTO_ARCHIVED = "auto/done"`（L816）、`AUTO_CANCELLED = "auto/cancelled"`（L819，均仅供迁移识别）、`RETIRED_KERNEL_FIELDS: [&str; 4]`（L884：queue_seq、empty_continue_streak、technical_continue_streak、technical_continue_error）。
   - **状态机**：`TaskStatus`（L36）8 态：Planned(默认)/Queued/Running/Paused/Done/Failed/NotExecuted/Cancelled；旧 `blocked` 经 `#[serde(alias)]` 读成 Paused，阻塞细分改由上下文派生。`from_name`（L56，blocked 仍作筛选别名）、`all() -> [Self; 8]`（L76）、`is_closed`（L90，Done|Cancelled＝已结案不进默认视图）、`is_execution_terminal`（L95，Done|Failed|NotExecuted|Cancelled＝执行已结束≠已结案）、`from_phase`（L116，job 阶段→状态：error+STOPPED→Cancelled、error+"断线取消"→Paused、blocked/paused/cleared→Paused、done/accepted→Done 等）。
   - **优先级**：`PriorityTier`（L139）P0 阻塞/P1 功能/P2 体验，`scheduler_value`（L166）P0=2/P1=1/P2=0；`tier_from_priority`（L175）、`infer_priority`（L185）关键词启发（阻塞词→P0，体验词→P2，默认 P1）。
-  - **来源与链接**：`TaskKind`（L291，Simple/Planned）、`SourceKind`（L299，chat/send/slash/audit/agent/api/cron）、`cron_of`（L316）、`audit_submission`（L51）；`maybe_push_external_link`（L212，trim+去重）、`detect_url_links`（L235，URL→pr/branch/other，剥敏感 query）、`auto_register_external_links`（L280）。
-  - **卡结构**：`TaskSource`（L337）、`RequirementUpdate`（L345）、`PendingContinuation`（L355，续接待办）、`ReassignReceipt`（L369）、`TaskRecord`（L377，约 60 字段：goal/original_request/requirement_updates、pending/confirmation、checkpoint、`historical_fields`（serde flatten 保留执行器业务键）、dispatch_spec/dispatch_id/delivery_dispatch_id/delivery_job/delivery_result、artifact_write、commit_sha/files/message、verification_repair_attempted/job/failures/rejected_ms/rejected_checks、needs_orchestrator、`dependency_blocked`（`#[serde(skip)]` 只读投影标记）、owner_closed、merged_from、steps/events/events_archived/cursor、jobs、pause_req/deleted/archived/auto_closed、created_ms/updated_ms）；`ArtifactWrite`（L488）、`TaskCheckpoint`（L706）。
-  - **派生判定**（L495–702）：`begin_dispatch`（L502，新批次清结论/提交/写入/收口标记）、`has_current_delivery`（L514，delivery_dispatch_id==dispatch_id 且回执非空）、`receipt_ref`（L520）、`awaiting_receipt_review`（L529）、`is_blocked`（L541，非终态且待决问题/回执补验/编排升级/依赖阻塞任一）、`display_status`（L551，阻塞派生 "blocked" 标签，落盘仍 8 态）、`acceptance_outdated`（L567，stale 且非 Done）、`completion_evidence`（L573，过期结论折成 unverified）、`current_acceptance_checks`（L597）、`verification_gap_summary`（L606）、`delivery_state`（L630，JSON：artifact_written/receipt/delivery 三态/completion 定论/acceptance_passed/gate_released/undeclared_results 未约定依据点名）、`delivery_label`（L665，none/awaiting/delivered）、`verification_return`（L677，补验引用 JSON）、`observe_artifact_write`（L692）。
-  - **提交回执与确认**：`parse_commit_receipt`（L730，`RUMI_COMMIT ` 标记行，sha 7–40 位 hex、files 非空）、`apply_commit_receipt_from_result`（L756）；`confirmation_step`（L764）/`bind_confirmation`（L782）/`archive_confirmation`（L801，已答确认归档进步骤，防后续问题覆盖决策）。
-  - **收口与迁移**：`auto_closed`/`archive_moved`/`closed_off`（L839/844/850）；`done_no_work_left`（L860，Done＋步骤全 done/skipped＋`completion_gate_error` 通过）、`should_auto_close`（L873，Done 没活干或 Cancelled；failed/blocked 不收口）、`sync_auto_archive`（L885，保存路径按条件置/撤 auto_closed）；`priority_at_rest`（L906）、`migrate_legacy`（L918，幂等三步：auto/* 标记搬进 auto_closed；不再排期的卡旧自由整数优先级归一 P1 留底 legacy_priority；清 4 个 retired 内核键，执行器业务键不动）；`answer_withdrawn`（L936）；`JobEvent`（L953，hub 留档时的一次 job 快照，lifecycle 的输入）。
+  - **来源与链接**：`TaskKind`（L268，Simple/Planned）、`SourceKind`（L276，chat/send/slash/audit/agent/api/cron）、`cron_of`（L293）、`audit_submission`（L51）；`detect_url_links`（L212，URL→pr/branch/other，剥敏感 query）、`auto_register_external_links`（L257）。外链归一＋去重原语 `maybe_push_external_link` 已移入 spill.rs（经 mod re-export 调用）。
+  - **卡结构**：`TaskSource`（L314）、`RequirementUpdate`（L322）、`PendingContinuation`（L332，续接待办）、`ReassignReceipt`（L346）、`TaskRecord`（L354，约 60 字段：goal/original_request/requirement_updates、pending/confirmation、checkpoint、`historical_fields`（serde flatten 保留执行器业务键）、dispatch_spec/dispatch_id/delivery_dispatch_id/delivery_job/delivery_result、artifact_write、commit_sha/files/message、verification_repair_attempted/job/failures/rejected_ms/rejected_checks、needs_orchestrator、`dependency_blocked`（`#[serde(skip)]` 只读投影标记）、owner_closed、merged_from、steps/events/events_archived/cursor、jobs、pause_req/deleted/archived/auto_closed、created_ms/updated_ms）；`ArtifactWrite`（L465）、`TaskCheckpoint`（L695）。
+  - **派生判定**（L472–687）：`begin_dispatch`（L479，新批次清结论/提交/写入/收口标记）、`has_current_delivery`（L491，delivery_dispatch_id==dispatch_id 且回执非空）、`receipt_ref`（L497）、`awaiting_receipt_review`（L506）、`is_blocked`（L518，非终态且待决问题/回执补验/编排升级/依赖阻塞任一）、`display_status`（L528，阻塞派生 "blocked" 标签，落盘仍 8 态）、`acceptance_outdated`（L544，stale 且非 Done）、`completion_evidence`（L550，过期结论折成 unverified）、`current_acceptance_checks`（L574）、`verification_gap_summary`（L583）、`delivery_state`（L607，JSON：artifact_written/receipt/delivery 三态/completion 定论/acceptance_passed/gate_released/undeclared_results 未约定依据点名）、`delivery_label`（L642，none/awaiting/delivered）、`verification_return`（L654，补验引用 JSON）、`observe_artifact_write`（L669）。
+  - **提交回执与确认**：`parse_commit_receipt`（L719，`RUMI_COMMIT ` 标记行，sha 7–40 位 hex、files 非空）、`apply_commit_receipt_from_result`（L745）；`confirmation_step`（L753）/`bind_confirmation`（L771）/`archive_confirmation`（L790，已答确认归档进步骤，防后续问题覆盖决策）。
+  - **收口与迁移**：`auto_closed`/`archive_moved`/`closed_off`（L828/833/839）；`done_no_work_left`（L849，Done＋步骤全 done/skipped＋`completion_gate_error` 通过）、`should_auto_close`（L862，Done 没活干或 Cancelled；failed/blocked 不收口）、`sync_auto_archive`（L874，保存路径按条件置/撤 auto_closed）；`priority_at_rest`（L895）、`migrate_legacy`（L907，幂等三步：auto/* 标记搬进 auto_closed；不再排期的卡旧自由整数优先级归一 P1 留底 legacy_priority；清 4 个 retired 内核键，执行器业务键不动）；`answer_withdrawn`（L925）；`JobEvent`（L942，hub 留档时的一次 job 快照，lifecycle 的输入）。
 - 上下游：依赖 `super::*`、`crate::ledger`（filing/control）、`crate::prompts::review`、`rumi_core::protocol`（AcceptanceResult/TaskReceiptRef/TaskDispatchSpec/TaskExternalLink/TaskConfirmation/acceptance_checks/device_agent_parts）。被本模块全部文件及 `ledger::{cache,control,filing,run}`、`hub`、`task_ops`、`agent/tools` 广泛使用。
 
 ### `src/ledger/task/rules.rs`（1460 行）
@@ -213,23 +213,33 @@
   - **验收写入**：`apply_acceptance_results`（L1014，cfg(test) 入口）→ `apply_verified_results`（L1022）；`map_verification_results`（L1051）归一匹配、拒未约定/重复项、步骤号校验；`apply_receipt_verification`（L1094）派单卡须携带匹配的 `delivery_state.receipt` 引用、排队/执行中拒收、pass 须新证据（`reuses_prior_evidence` L1325：非空、不照抄验收项、不与旧证据逐字同）；空结论＋提出人＝`confirm_owner_closure`（L1157，人工确认结案即 Done，不要求当前回执，清 pending/补验标记）；`fill_readonly_checks`（L1186）「只读」否定性验收按系统工具事件判（有写入 fail、无写入 pass、无事件不臆断）；`save_verification`（L1259）落结论、门禁不过则退回 Paused＋mark_verification_return，`settle_after_verify`（L1438）验收全过且步骤清空即自动结案 Done；`ensure_fresh_verification`（L1337）退回后须完整通过结论＋新证据＋退回时间之后的成功核对工具回执（`verification_return_ms` L1416；适配器自定义动作按真实成功回执采信）。
 - 上下游：依赖 `super::*`、`crate::ledger`（context/control/task_fold/step_summary）、`crate::prompts::review`、`crate::config::runtime`、`crate::agent::model_gateway::ChatConfig`、`rumi_core::protocol`（validate_acceptance_results/delivery_check_evidence/acceptance_checks/PlanMeta/Todo）。被 `lifecycle.rs`、`agent/tools/task.rs`（verify/create）、`hub/jobs.rs`（自动复核）、`task_ops.rs`、`ledger/control.rs` 调用。
 
-### `src/ledger/task/store.rs`（680 行）
+### `src/ledger/task/spill.rs`（259 行）
 
-- 读取深度：全文读取（1–680 行，view 分页 1–558、559–680 至 EOF）。
-- 职责：任务快照、索引与侧车的持久化——每卡 flock、落盘不变量校验、原子写（tmp+rename）、事件侧车溢出、缓存/通知联动、job 归属索引与卡变更 watch。
+- 读取深度：全文读取（1–259 行；P1 抽离新建文件，内容自 store.rs/record.rs 原样搬移＋调用点改写）。
+- 职责：侧车压缩/裁剪与链接维护策略的单一实现处（P1 自 store.rs 抽离）——事件侧车裁剪、外链归一＋去重合并、笔记链接重写；存储原语（锁/原子读写）留在 store.rs，本模块调用它们完成落盘。纯结构重构：账本格式、侧车布局与回放行为不变。
 - 关键类型/函数/常量（按功能块）：
-  - **路径与锁**：`dir`（L9）＝`log/task`；`safe`（L13）id 非空 ≤128 字节、ASCII 字母数字加 `-_.`、不以 `.` 开头；`cron_input`（L22）定时侧严格读（损坏即报错，不静默）；`snapshot_lock`（L43）每卡 `<id>.lock` flock，注释规定锁序：卡锁→（短暂叶级）缓存锁/SUBSCRIBERS/WAITERS，同线程不得嵌套两把卡锁，持锁内核走 `save_locked`。
-  - **写路径**：`save`（L58）取卡锁后与盘上/缓存旧快照合并（filing、historical_fields、legacy_priority 留底、external_links 并入）——过期 Hub 快照不得撤销 CLI 修正；`save_locked`（L83）补 created_ms、`check_invariants`（L93）：卡号合法、创建时间非零、最新 job 末行已终态（done/accepted/error/failed/cancelled）时卡不得声称 NotExecuted/Planned（`last_job_phase` L122 读 `log/jobs` 末行；写序「先落卡后补 job 行」的合法领先不判矛盾）；`save_snapshot`（L375）filing prepare/append、normalize steps、`spill_events`、`sync_auto_archive`、pretty JSON tmp+rename、`crate::notify::saved`、`ledger::cache::saved`，状态或 dispatch_id 变化时 `notify_watchers`。
-  - **侧车**：`CARD_LIMIT_BYTES: usize = 48 * 1024`（L236，单卡落盘上限 48KB）、`EVENTS_MIN_KEEP: usize = 3`（L238，窗口最少保留 3 条）；侧车 `log/task/event/sidecar/<id>.json`（L241–250，旧平铺 `event/<id>.json` 兼容）；`spill_events`（L262）超限时把最早整条事件移进侧车（预算＝上限−正文−512，单条宽度＝pretty 长度+16；移出的 Running 收成 Done；只移动不删，`events_archived` 计数；侧车写失败保持原样）；`migrate_legacy_sidecar`（L327）/`write_sidecar`（L350，原子写）/`archived_events`（L363，展示层拼回）。
-  - **读路径与排序**：`load`（L417）→`inspect`（L422，缓存锁内投影，不得再调账本）；`load_current`（L432）按盘上时间戳取新鲜快照；`load_disk`（L440）损坏记 `log_err` 当没有；`by_recent_update`（L455）updated_ms 倒序、同时间 id 升序；`snapshots`（L459）/`matching`（L465）/`all`（L501）/`all_disk`（L505）；`retention_ids`（L485）产物/job 行保留集合——快照仍在原处（含软删/自动收口）即保留，唯一回收路径是归档搬走（archive_moved）；`snapshot_stamp`（L408）。
-  - **过程日志与索引**：`append_log`（L531）`<id>.log` JSONL 追加 `{ts,event,step,job_id,note}`；`reject_plan`（L558）计划写入失败留痕；`read_log`（L578）/`read_log_text`（L586）；`owner`（L590）读 `log/task/job/<job_id>`（缓存优先）；`link`（L602）写归属索引并同步缓存。
-  - **变更订阅**：`WAITERS`（全局 OnceLock<Mutex<注册表>>，L618 附近）＋`TaskChanges`（L624 附近；`subscribe` L631 引用计数、`changed` L649 tokio watch await、Drop L658 减计数清理）；`notify_watchers`（L672）。
-  - **链接维护**：`note_receipt_review`（L136）补验提示写进 Paused 卡 result；`add_external_link`（L163）；`rewrite_note_links`（L185）笔记改名/合并后逐卡持锁改 `kind=note` 链接（保留 .md 写法、label 同步替换）。
-- 上下游：依赖 `tokio::sync::watch`、`super::*`、`crate::ledger`（cache/filing/step_summary）、`crate::notify`、`crate::agent::archive`（job_log 解析）、`rumi_core::protocol::{TaskReceiptRef, TaskExternalLink, now_ms}`。被本模块全部文件与 `ledger::{cache,control,run,archive_clean}`、`hub`、`agent/tools/note.rs`（rewrite_note_links）、`task_ops`（TaskChanges 等卡变更）使用。
+  - **侧车裁剪**：`CARD_LIMIT_BYTES: usize = 48 * 1024`（L16，单卡落盘上限 48KB）、`EVENTS_MIN_KEEP: usize = 3`（L18，窗口最少保留 3 条）；`spill_events`（L42，pub(super)，store::save_snapshot 落盘前回调）超限时把最早整条事件移进侧车（预算＝上限−正文−512，单条宽度＝pretty 长度+16；移出的 Running 收成 Done、ended_ms 补 started_ms；只移动不删，`events_archived` 计数；侧车写失败保持原样）。
+  - **侧车布局与读写**：侧车 `log/task/event/sidecar/<id>.json`（`event_sidecar` L21/`sidecar_dir` L25），旧平铺 `event/<id>.json`（`legacy_sidecar_path` L29）读兼容；`migrate_legacy_sidecar`（L107）旧平铺搬进 `sidecar/`，两者并存（混版窗口）旧内容并到新文件前面再移除旧文件；`write_sidecar`（L130，先搬迁再追加，tmp+rename 原子写）；`archived_events`（L143，已移出的早期事件按原顺序读回，展示层接在卡内窗口之前）。
+  - **外链去重**：`maybe_push_external_link`（L152，自 record.rs 移入；kind 小写、字段 trim，kind/ref/open 任一为空拒收，四字段全同复用已有项）、`merge_external_links`（L177，store::save 回调：盘上旧链接是历史事实沿用，带来的归一去重后追加）、`add_external_link`（L188，卡锁→读当前快照→去重追加→save_locked）。
+  - **笔记链接重写**：`note_stem`（L205，剥 `.md` 后缀）；`rewrite_note_links`（L214）笔记改名/合并后逐卡持锁改 `kind=note` 链接（保留 .md 写法、label 同步替换；先无锁扫候选，一次只持一把卡锁，读不到/写不进跳过不打断改名）。
+- 上下游：依赖 `super::store`（dir/safe/snapshot_lock/save_locked/load_current/all_disk）、`super::*`（TaskRecord/TaskStep/StepStatus/Serialize）、`rumi_core::protocol::{TaskExternalLink, now_ms}`、`crate::log_err`。被 `store.rs`（spill_events/merge_external_links）、`record.rs`（maybe_push_external_link，经 mod re-export）、`hub/prune.rs`（sidecar_dir/migrate_legacy_sidecar）、`hub/dispatch.rs`/`task_ops.rs`（add_external_link）、`agent/tools/note.rs`（rewrite_note_links）、`client/tui/tasks.rs`（archived_events）调用。
 
-### `src/ledger/task/tests.rs`（1760 行）
+### `src/ledger/task/store.rs`（467 行）
 
-- 读取深度：全文读取（1–1697 行，view 分页 1–506、507–1015、1016–1535、1536–1697 至 EOF）。
+- 读取深度：全文读取（重构前 1–680 行；重构后 1–467 行，删移与调用点改写逐行复核）。
+- 职责：任务快照与索引的持久化——每卡 flock、落盘不变量校验、原子写（tmp+rename）、缓存/通知联动、job 归属索引与卡变更 watch。侧车压缩/裁剪与链接维护策略已移入 `spill.rs`（P1），本文件只保留存储原语，落盘前回调 `spill::spill_events`/`spill::merge_external_links`。
+- 关键类型/函数/常量（按功能块）：
+  - **路径与锁**：`dir`（L12）＝`log/task`；`safe`（L16）id 非空 ≤128 字节、ASCII 字母数字加 `-_.`、不以 `.` 开头；`cron_input`（L25）定时侧严格读（损坏即报错，不静默）；`snapshot_lock`（L46，pub(super)，spill 亦用）每卡 `<id>.lock` flock，注释规定锁序：卡锁→（短暂叶级）缓存锁/SUBSCRIBERS/WAITERS，同线程不得嵌套两把卡锁，持锁内核走 `save_locked`。
+  - **写路径**：`save`（L61）取卡锁后与盘上/缓存旧快照合并（filing、historical_fields、legacy_priority 留底；外链经 `spill::merge_external_links` 并入）——过期 Hub 快照不得撤销 CLI 修正；`save_locked`（L82，pub(super)，spill 亦用）补 created_ms、`check_invariants`（L92）：卡号合法、创建时间非零、最新 job 末行已终态（done/accepted/error/failed/cancelled）时卡不得声称 NotExecuted/Planned（`last_job_phase` L121 读 `log/jobs` 末行；写序「先落卡后补 job 行」的合法领先不判矛盾）；`save_snapshot`（L162）filing prepare/append、normalize steps、`spill::spill_events`、`sync_auto_archive`、pretty JSON tmp+rename、`crate::notify::saved`、`ledger::cache::saved`，状态或 dispatch_id 变化时 `notify_watchers`。
+  - **读路径与排序**：`load`（L204）→`inspect`（L209，缓存锁内投影，不得再调账本）；`load_current`（L219）按盘上时间戳取新鲜快照；`load_disk`（L227）损坏记 `log_err` 当没有；`by_recent_update`（L242）updated_ms 倒序、同时间 id 升序；`snapshots`（L246）/`matching`（L252）/`all`（L288）/`all_disk`（L292）；`retention_ids`（L272）产物/job 行保留集合——快照仍在原处（含软删/自动收口）即保留，唯一回收路径是归档搬走（archive_moved）；`snapshot_stamp`（L195）。
+  - **过程日志与索引**：`append_log`（L318）`<id>.log` JSONL 追加 `{ts,event,step,job_id,note}`；`reject_plan`（L345）计划写入失败留痕；`read_log`（L365）/`read_log_text`（L373）；`owner`（L377）读 `log/task/job/<job_id>`（缓存优先）；`link`（L389）写归属索引并同步缓存。
+  - **变更订阅**：`WAITERS`（全局 OnceLock<Mutex<注册表>>，L409）＋`TaskChanges`（L411；`subscribe` L418 引用计数、`changed` L436 tokio watch await、Drop L444 减计数清理）；`notify_watchers`（L459）。
+  - **回执评审**：`note_receipt_review`（L135）补验提示写进 Paused 卡 result。
+- 上下游：依赖 `tokio::sync::watch`、`super::*`、`super::spill`（spill_events/merge_external_links）、`crate::ledger`（cache/filing/step_summary）、`crate::notify`、`crate::agent::archive`（job_log 解析）、`rumi_core::protocol::{TaskReceiptRef, now_ms}`。被本模块全部文件与 `ledger::{cache,control,run,archive_clean}`、`hub`、`task_ops`（TaskChanges 等卡变更）使用；存储原语（dir/safe/snapshot_lock/save_locked/load_current/all_disk）供 `spill.rs` 调用。
+
+### `src/ledger/task/tests.rs`（1898 行）
+
+- 读取深度：全文读取（重构前基线 1–1760 行，view 分页至 EOF）；P1 新增 3 个测试（L1656/L1711/L1740）与移位后的既有测试行号经 grep 复核。
 - 职责：任务账本回归测试，全部用临时数据目录（`std::env::temp_dir`），不碰真实 `~/.rumi`。按测试行为分组概述：
   - **旧数据兼容与迁移**（L6–202、L1625）：checkpoint 旧形态往返、retired dispatch 字段（store_session）可读不可写、4 个 retired 内核键被清而执行器业务键（aide_sessions/workflow_id）保留、auto/done·auto/cancelled 标记迁移不改可见性、归档路径不被误判、旧自由整数优先级仅对不再排期的卡归一 P1 留底（活跃卡/合法档位/AUTO 哨兵不动、幂等）、旧 `"blocked"` 状态 serde alias 读成 Paused 且规范态恰 8 个。
   - **建卡尺寸配置**（`card_goal_max_chars_tests` L204）：默认 4000、llm.json 覆盖、0＝关闭检查、格式错/缺失回落、rumi.config.json runtime 节优先。
@@ -241,17 +251,18 @@
   - **单一完成判据**（`single_completion_criterion_tests` L1290）：Done 卡残留 stale/repair 标记不推翻结案、旧协议 Done 缺结构化结论保住结案但不自动收口、干净 Done 自动收口、未结案 stale/补验卡仍被门禁挡、未约定依据不关门（读侧点名）、Done 卡补验交 fail 仍重开。
   - **计划落卡**（`plan_lands_steps_tests` L1411）：任务 lane 的 Plan 上报写进 steps/cursor/kind=Planned。
   - **保存不变量**（L1464、L1484）：补 created_ms、拒非法 id（空/`../evil`/`a/b`）、已交付末行与 NotExecuted/Planned 矛盾拒落盘（合法过渡与无 job 行放行）。
-  - **目录迁移与链接**（L1514–1622）：工具事件/侧车搬进类型目录并合并混版残留（旧内容在前）、轮次事件不进账本读侧按时间合并、笔记改名只改匹配的 note 链接。
-  - **完成定论**（L1647）：完成→complete+terminal；熔断/未执行→未完成但 terminal；依赖终态失败→给出解除依赖终止条件且 display_status="blocked"。
+  - **目录迁移与链接**（L1514–1651、L1792–1843）：工具事件/侧车搬进类型目录并合并混版残留（旧内容在前）、轮次事件不进账本读侧按时间合并、笔记改名只改匹配的 note 链接。
+  - **P1 侧车策略兼容**（L1653–1790，spill.rs 抽离回归）：超卡事件整条进侧车且「侧车＋窗口」回放与溢出前逐字节一致、移出的 Running 收 Done、二次溢出顺序保持、卡落盘 ≤48KB；窗口 ≤3 条即使超限也不溢出；save 过期快照合并不丢外链历史不重复（kind/ref 归一去重）、add_external_link 复用已有项且空 ref 拒收。
+  - **完成定论**（L1848）：完成→complete+terminal；熔断/未执行→未完成但 terminal；依赖终态失败→给出解除依赖终止条件且 display_status="blocked"。
 - 上下游：依赖 `super::*` 全部转口、`rumi_core::protocol`（AcceptanceResult/TaskStep/Todo/StepStatus）、`crate::ledger::control`（resume_prompt/record）、`crate::task_ops::continue_request`；仅测试编译（`#[cfg(test)]`）。
 
 ## 本组要点 · 06b（供主文档）
 
-- **TaskStatus 状态机：执行结束 ≠ 任务结案。** 收敛后 8 态（record.rs L36）：planned/queued/running/paused/done/failed/not_executed/cancelled；旧 `blocked` 经 serde alias 迁移读成 Paused，阻塞细分（待决问题/回执补验/编排升级/依赖终态失败）由 `is_blocked`（L541）派生，仅展示层 `display_status` 出 "blocked" 标签，落盘不写。`is_execution_terminal`（L95）＝Done|Failed|NotExecuted|Cancelled；`is_closed`（L90）＝Done|Cancelled——失败/未执行的卡执行虽结束但仍待处理，不进「已结案」也不自动收口。
+- **TaskStatus 状态机：执行结束 ≠ 任务结案。** 收敛后 8 态（record.rs L36）：planned/queued/running/paused/done/failed/not_executed/cancelled；旧 `blocked` 经 serde alias 迁移读成 Paused，阻塞细分（待决问题/回执补验/编排升级/依赖终态失败）由 `is_blocked`（L518）派生，仅展示层 `display_status` 出 "blocked" 标签，落盘不写。`is_execution_terminal`（L95）＝Done|Failed|NotExecuted|Cancelled；`is_closed`（L90）＝Done|Cancelled——失败/未执行的卡执行虽结束但仍待处理，不进「已结案」也不自动收口。
 - **单一完成判据。** `completion_error`（rules.rs L257）：Done 卡以快照为权威，残留 stale/补验标记不推翻结案；其余走前瞻门禁 `completion_gate_error`（L234）：无 pending/待决问题、派单卡须有当前批次回执（delivery_dispatch_id==dispatch_id）、验收逐项 pass 且证据非空、无重复依据；未约定依据只由 `delivery_state.undeclared_results` 点名，不关门；`owner_closed`（提出人 verify 空结论或 /close）直接放行，不要求回执。`CompletionVerdict`（L270）给「完成/未完成＋原因＋终止条件」，避免无限 blocked 循环。
 - **生命周期与写侧投影。** `on_job_with_acceptance`（lifecycle.rs L249）是唯一 job→卡写入口：归属沿 `log/task/job/<job_id>` 索引与 parent 链解析；`written_status`（L172）在落盘前把 phase 与控制字段归一，读侧（projection.rs）一律回读快照、不再按 `log/jobs` 重算。补验回环：done 但门禁不过→Paused＋`mark_verification_return`，连续失败达 `VERIFY_ESCALATE_THRESHOLD: u32 = 2`（record.rs L12）熔断置 `needs_orchestrator`；补验须新证据＋退回时间后的成功核对工具回执（ensure_fresh_verification）。
 - **验收回执与证据。** 派单卡验收必须携带 `delivery_state.receipt`（dispatch_id+receipt_id）引用；字面验收项（「回执中包含字符串「…」」）与「全程只读」由 Hub 按真实回执/工具事件自动核对；跨卡账本验收 `ledger:卡=状态`（ledger_receipt.rs，`MAX_TARGETS = 20`，L10）由 Hub 独立回读目标卡快照出证据。验收比对口径 `normalize_check` 写入与门禁共用。
-- **读写排序与读侧投影。** 排序统一 updated_ms 倒序、同时间 id 升序（store.rs `by_recent_update` L455；projection.rs 视图同口径）。单卡 `projected` 按盘上时间戳即时回读；列表步骤截断 title 120 / summary 240 字符（projection.rs L18–19）；依赖等待只对 Queued 叠加（Pending 保持排队、Blocked→Paused＋dependency_blocked，显示 blocked）。
-- **落盘与容量。** 每卡 flock（`<id>.lock`）→不变量校验→pretty JSON tmp+rename；单卡上限 `CARD_LIMIT_BYTES = 48 * 1024`（store.rs L236），超限最早事件整条移侧车（最少留 `EVENTS_MIN_KEEP = 3` 条，L238），`events_archived` 计数、读时拼回不丢。落盘路径：快照 `log/task/<id>.json`、过程 `log/task/<id>.log`（JSONL）、归属 `log/task/job/<job_id>`、任务工具事件 `log/task/event/tool/<job_id>.jsonl`、事件侧车 `log/task/event/sidecar/<id>.json`、轮次工具事件 `log/t/event/<job_id>.jsonl`；旧平铺位置读写均兼容并自动搬迁合并。
+- **读写排序与读侧投影。** 排序统一 updated_ms 倒序、同时间 id 升序（store.rs `by_recent_update` L242；projection.rs 视图同口径）。单卡 `projected` 按盘上时间戳即时回读；列表步骤截断 title 120 / summary 240 字符（projection.rs L18–19）；依赖等待只对 Queued 叠加（Pending 保持排队、Blocked→Paused＋dependency_blocked，显示 blocked）。
+- **落盘与容量。** 每卡 flock（`<id>.lock`）→不变量校验→pretty JSON tmp+rename；单卡上限 `CARD_LIMIT_BYTES = 48 * 1024`（spill.rs L16，P1 前位于 store.rs），超限最早事件整条移侧车（最少留 `EVENTS_MIN_KEEP = 3` 条，spill.rs L18），`events_archived` 计数、读时拼回不丢。落盘路径：快照 `log/task/<id>.json`、过程 `log/task/<id>.log`（JSONL）、归属 `log/task/job/<job_id>`、任务工具事件 `log/task/event/tool/<job_id>.jsonl`、事件侧车 `log/task/event/sidecar/<id>.json`、轮次工具事件 `log/t/event/<job_id>.jsonl`；旧平铺位置读写均兼容并自动搬迁合并。
 - **依赖与规则校验。** 前置 Done/已删除跳过；NotExecuted/Failed/Cancelled 使依赖卡停止等待（Blocked）；其余 Pending。建卡尺寸只警告不拒绝：目标默认 `DEFAULT_CARD_GOAL_MAX_CHARS = 4000`（rules.rs L511，runtime 配置＞llm.json＞默认，0＝关闭）、验收 `CARD_ACCEPTANCE_MAX = 5`（L512）、步骤 `CARD_STEPS_MAX = 6`（L513）；目标硬上限 `GOAL_MAX_BYTES = 16KB`（L499）；计划 ≤32 步、同时仅一步 InProgress（L959）；步骤重合阈值 `STEP_OVERLAP_THRESHOLD = 0.5`（L786）。优先级 P0/P1/P2＝调度值 2/1/0，`AUTO_PRIORITY = i32::MIN` 哨兵；旧自由整数只对不再排期的卡归一 P1 留底。
 - **收口与保留。** 自动收口 `auto_closed`（Done 且证据齐＋步骤清空，或 Cancelled）与归档搬走 `archive_moved` 正交于软删 `deleted`；`retention_ids`：快照仍在原处（含软删/收口）其 job 行与产物一律保留，唯一回收路径是归档清理搬走文件。

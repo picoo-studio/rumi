@@ -33,6 +33,8 @@ mod record;
 pub use record::*;
 mod rules;
 pub use rules::*;
+mod spill;
+pub use spill::*;
 mod store;
 pub use store::*;
 

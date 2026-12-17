@@ -1650,6 +1650,144 @@ fn sidecars_move_to_typed_dir_and_merge_legacy_leftovers() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 兼容回放：超限裁剪只移动不删——侧车（原顺序）＋卡内窗口拼回后与压缩前事件流一致；
+/// 移出的 Running 事件收成 Done；二次裁剪侧车按序追加、计数累加。
+#[test]
+fn oversized_card_spills_oldest_events_and_replays_identically() {
+    let dir = std::env::temp_dir().join(format!("rumi-spill-replay-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let step = |n: usize, filler: char| TaskStep {
+        title: format!("step-{n}"),
+        summary: filler.to_string().repeat(1024),
+        status: StepStatus::Done,
+        started_ms: n as u64 + 1,
+        ..Default::default()
+    };
+    let mut events: Vec<TaskStep> = (0..60).map(|n| step(n, 'x')).collect();
+    events[0].status = StepStatus::Running;
+    let record = TaskRecord {
+        id: "spill-card".into(),
+        events: events.clone(),
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    let loaded = load(&dir, "spill-card").unwrap();
+    assert!(loaded.events.len() < events.len(), "超限应裁剪");
+    assert!(loaded.events.len() >= 3, "窗口最少保留 3 条");
+    assert_eq!(loaded.events_archived as usize, events.len() - loaded.events.len());
+    assert!(sidecar_dir(&dir).join("spill-card.json").exists());
+    let archived = archived_events(&dir, "spill-card");
+    assert_eq!(archived.len(), loaded.events_archived as usize);
+    let mut replay = archived.clone();
+    replay.extend(loaded.events.clone());
+    assert_eq!(replay.len(), events.len());
+    for (got, want) in replay.iter().zip(&events) {
+        assert_eq!(got.title, want.title);
+        assert_eq!(got.summary, want.summary);
+    }
+    // 移出的 Running 事件不留永远 running 的侧车记录。
+    assert_eq!(archived[0].status, StepStatus::Done);
+    assert_eq!(archived[0].ended_ms, archived[0].started_ms);
+    let bytes = std::fs::read(dir.join("log/task/spill-card.json")).unwrap();
+    assert!(bytes.len() <= 48 * 1024, "卡本身降回上限内：{}", bytes.len());
+    // 二次裁剪：侧车按原顺序追加，计数累加，拼回仍无损。
+    let mut more = loaded.clone();
+    more.events.extend((60..90).map(|n| step(n, 'y')));
+    save(&dir, &more).unwrap();
+    let loaded2 = load(&dir, "spill-card").unwrap();
+    let archived2 = archived_events(&dir, "spill-card");
+    assert!(archived2.len() > archived.len());
+    assert_eq!(archived2.len(), loaded2.events_archived as usize);
+    let mut replay2 = archived2;
+    replay2.extend(loaded2.events.clone());
+    let titles: Vec<&str> = replay2.iter().map(|e| e.title.as_str()).collect();
+    let want: Vec<String> = (0..90).map(|n| format!("step-{n}")).collect();
+    assert_eq!(titles, want.iter().map(String::as_str).collect::<Vec<_>>());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 窗口不超过 EVENTS_MIN_KEEP 时即使超限也不裁剪——宁可卡片大一点，不能清空窗口。
+#[test]
+fn tiny_event_window_never_spills_even_over_limit() {
+    let dir = std::env::temp_dir().join(format!("rumi-spill-min-keep-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let record = TaskRecord {
+        id: "tiny-window".into(),
+        events: (0..3)
+            .map(|n| TaskStep {
+                title: format!("big-{n}"),
+                summary: "x".repeat(30 * 1024),
+                status: StepStatus::Done,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    let loaded = load(&dir, "tiny-window").unwrap();
+    assert_eq!(loaded.events.len(), 3);
+    assert_eq!(loaded.events_archived, 0);
+    assert!(archived_events(&dir, "tiny-window").is_empty());
+    assert!(!sidecar_dir(&dir).join("tiny-window.json").exists());
+    let bytes = std::fs::read(dir.join("log/task/tiny-window.json")).unwrap();
+    assert!(bytes.len() > 48 * 1024);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 外链合并兼容：盘上旧链接是历史事实不随新快照丢失；归一后全同的链接去重，
+/// 新链接追加；add_external_link 复用已有项、缺有效字段拒收。
+#[test]
+fn save_merges_external_links_without_losing_history_or_duplicating() {
+    let dir = std::env::temp_dir().join(format!("rumi-link-merge-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let link = |r#ref: &str| rumi_core::protocol::TaskExternalLink {
+        kind: "pr".into(),
+        r#ref: r#ref.into(),
+        open: format!("https://example.com/pull/{ref}"),
+        label: "PR".into(),
+    };
+    let record = TaskRecord {
+        id: "link-card".into(),
+        external_links: vec![link("1")],
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    // 过期 Hub 快照只带一条旧链接（含待归一的空白/大小写）和一条新链接。
+    let stale = TaskRecord {
+        id: "link-card".into(),
+        external_links: vec![
+            rumi_core::protocol::TaskExternalLink {
+                kind: " PR ".into(),
+                r#ref: " 1 ".into(),
+                open: " https://example.com/pull/1 ".into(),
+                label: " PR ".into(),
+            },
+            link("2"),
+        ],
+        ..Default::default()
+    };
+    save(&dir, &stale).unwrap();
+    let loaded = load(&dir, "link-card").unwrap();
+    assert_eq!(loaded.external_links.len(), 2);
+    assert_eq!(loaded.external_links[0].r#ref, "1");
+    assert_eq!(loaded.external_links[1].r#ref, "2");
+    let again = add_external_link(&dir, "link-card", link("2")).unwrap();
+    assert_eq!(again.r#ref, "2");
+    assert_eq!(load(&dir, "link-card").unwrap().external_links.len(), 2);
+    let bad = add_external_link(
+        &dir,
+        "link-card",
+        rumi_core::protocol::TaskExternalLink {
+            kind: "pr".into(),
+            r#ref: "  ".into(),
+            open: "https://example.com".into(),
+            label: String::new(),
+        },
+    );
+    assert!(bad.is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn rewrite_note_links_updates_only_matching_note_links() {
     let dir = std::env::temp_dir().join(format!("rumi-note-rewrite-{}", rumi_core::protocol::nid()));
