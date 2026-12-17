@@ -8,6 +8,28 @@ use super::paint::PROMPT;
 use super::{selected, UiState};
 
 pub(super) const INPUT_MAX_ROWS: usize = 6;
+
+/// 最近一次 `draw_lines` 记下的光标位置：(可见行, 列)。
+thread_local! {
+    static LAST_CURSOR: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// 输入框光标在 `lines()` 结果里的位置：(第几行, 列)。与绘制共用同一套折行。
+pub(super) fn cursor_offset(ui: &UiState, cols: usize) -> (usize, usize) {
+    let _ = lines(ui, cols);
+    LAST_CURSOR.with(|c| c.get())
+}
+
+/// 追问行光标在 `followup_lines()` 结果里的位置：(第几行, 列)。
+pub(super) fn followup_cursor_offset(
+    ui: &UiState,
+    cols: usize,
+    text: &str,
+    cursor: usize,
+) -> (usize, usize) {
+    let _ = followup_lines(ui, cols, text, cursor);
+    LAST_CURSOR.with(|c| c.get())
+}
 /// 详情页追问行的占位（只有预约行这种只读行才落到这里）。
 const FOLLOWUP_HOLD: &str = "这张卡不能追问 · 换一张卡";
 /// 追问行聚焦后的占位：这时候该说怎么提交、怎么退。
@@ -121,6 +143,7 @@ fn draw_lines(
     let room = cols.saturating_sub(prompt_w).max(1);
     let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
     if text.is_empty() {
+        LAST_CURSOR.with(|c| c.set((0, prompt_w)));
         return vec![Line::from(vec![
             Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
             Span::styled(" ", cursor_style),
@@ -132,6 +155,7 @@ fn draw_lines(
     let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
     let mut used = 0usize;
     let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
     let push_break = |rows: &mut Vec<Vec<Span<'static>>>, used: &mut usize| {
         if !rows.last().is_some_and(|r| r.is_empty()) {
             rows.push(Vec::new());
@@ -142,6 +166,7 @@ fn draw_lines(
         if *ch == '\n' {
             if i == cursor {
                 cursor_row = rows.len() - 1;
+                cursor_col = used;
                 rows.last_mut()
                     .unwrap()
                     .push(Span::styled(" ", cursor_style));
@@ -156,6 +181,7 @@ fn draw_lines(
         }
         if i == cursor {
             cursor_row = rows.len() - 1;
+            cursor_col = used;
         }
         let style = if i == cursor {
             cursor_style
@@ -172,6 +198,7 @@ fn draw_lines(
             push_break(&mut rows, &mut used);
         }
         cursor_row = rows.len() - 1;
+        cursor_col = used;
         rows.last_mut()
             .unwrap()
             .push(Span::styled(" ", cursor_style));
@@ -200,7 +227,8 @@ fn draw_lines(
             .saturating_sub(show - 1)
             .min(total.saturating_sub(show))
     };
-    rows.into_iter()
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
         .enumerate()
         .skip(start)
         .take(show)
@@ -221,7 +249,9 @@ fn draw_lines(
             spans.extend(row);
             Line::from(spans)
         })
-        .collect()
+        .collect();
+    LAST_CURSOR.with(|c| c.set((cursor_row.saturating_sub(start), prompt_w + cursor_col)));
+    lines
 }
 
 fn ghost_suffix(ui: &UiState) -> Option<String> {

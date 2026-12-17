@@ -11,6 +11,8 @@ use super::paint::scrollbar_always;
 use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
+    ui.input_cursor = None;
+    ui.followup_cursor = None;
     let area = frame.area();
     if tasks::notes_chat_mode(ui) {
         frame.render_widget(Clear, area);
@@ -34,6 +36,13 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     } else {
         footer(ui, area.width)
     };
+    if ui.tasks.page == tasks::Page::Current || tasks::notes_detail_chat(ui) {
+        let (row, col) = composer::cursor_offset(ui, chunks[1].width as usize);
+        let y = chunks[1].y.saturating_add((composer_lead(ui, chunks[1].width) + row) as u16);
+        if y < chunks[1].bottom() {
+            ui.input_cursor = Some((chunks[1].x.saturating_add(col as u16), y));
+        }
+    }
     frame.render_widget(Paragraph::new(foot), chunks[1]);
     super::progress::draw_hint(
         frame,
@@ -50,6 +59,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         super::progress::draw_drawer(frame, ui);
     }
     super::mull::draw(frame, &mut ui.mull, ui.palette);
+    // 追问行聚焦时键盘进追问行，终端光标也跟过去。
+    if super::task_followup::focused(ui) {
+        ui.input_cursor = ui.followup_cursor;
+    }
 }
 
 fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
@@ -97,6 +110,16 @@ pub(super) fn draw_detail_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) 
             ..area
         },
     );
+    if !super::task_followup::focused(ui) {
+        let (row, col) = composer::cursor_offset(ui, area.width as usize);
+        let line = composer_lead(ui, area.width) + row;
+        if line >= hidden {
+            ui.input_cursor = Some((
+                area.x.saturating_add(col as u16),
+                area.y + chat_height + (line - hidden) as u16,
+            ));
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines.into_iter().skip(hidden).collect::<Vec<_>>()),
         Rect {
@@ -353,6 +376,16 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let mut lines = composer_bar(ui, width);
     lines.push(status::hint(ui, cols));
     lines
+}
+
+/// 输入框各行之前，输入栏里还有几行（补全列表与其上的空行、分隔线）。
+fn composer_lead(ui: &UiState, width: u16) -> usize {
+    let suggest = suggest::lines(ui, width).len();
+    if suggest == 0 {
+        1
+    } else {
+        suggest + 2
+    }
 }
 
 fn composer_bar(ui: &UiState, width: u16) -> Vec<Line<'static>> {

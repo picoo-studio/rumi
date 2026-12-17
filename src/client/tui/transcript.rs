@@ -2033,7 +2033,29 @@ const READABLE_WIDTH: usize = 48;
 /// 长句收到一眼能读完的长度：超出上限就截断并补「…」。
 /// 尽量截在空格或标点处；落在英文单词中间时退到这个单词之前，不把单词拦腰切断。
 /// 只按宽度和空格、标点截，不按词表判断内容。
+/// 标点或符号：不是字母、数字、汉字，也不是空白。
+fn is_punct_char(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace()
+}
+
+/// 去掉结尾的标点、符号和空白，加载行不以标点结尾。
+fn trim_tail_punct(text: &str) -> &str {
+    text.trim_end_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// 整段没有字母、数字或汉字，或第一个字符就是标点、符号（如撇号缩写碎片）：不能当动词或名词。
+fn punct_fragment(text: &str) -> bool {
+    let text = text.trim();
+    !text.chars().any(char::is_alphanumeric) || text.chars().next().is_some_and(is_punct_char)
+}
+
 fn readable_line(line: String) -> String {
+    let trimmed = trim_tail_punct(&line);
+    let line = if trimmed.is_empty() || trimmed == "正在" {
+        "正在思考中".to_string()
+    } else {
+        trimmed.to_string()
+    };
     if UnicodeWidthStr::width(line.as_str()) <= READABLE_WIDTH {
         return line;
     }
@@ -2079,9 +2101,14 @@ fn readable_line(line: String) -> String {
             cut = end;
         }
     }
-    let head = line[..cut].trim_end();
+    let head = trim_tail_punct(&line[..cut]);
     if head.is_empty() || head == "正在" {
-        format!("{}…", line[..hard].trim_end())
+        let hard = trim_tail_punct(&line[..hard]);
+        if hard.is_empty() || hard == "正在" {
+            "正在思考中".to_string()
+        } else {
+            format!("{hard}…")
+        }
     } else {
         format!("{head}…")
     }
@@ -2176,6 +2203,13 @@ fn pos_words(excerpt: &str) -> Vec<PosWord> {
                         || t.word.chars().all(|c| !c.is_alphanumeric()),
                     latin: false,
                 });
+                if let Some(last) = out.last_mut() {
+                    if punct_fragment(&last.text) {
+                        last.verb = false;
+                        last.noun = false;
+                        last.skippable = true;
+                    }
+                }
             }
         } else if run.chars().any(|c| c.is_ascii_alphabetic()) {
             let english = ENGLISH.get_or_init(english_pos_tagger::Tagger::new);
@@ -2191,6 +2225,14 @@ fn pos_words(excerpt: &str) -> Vec<PosWord> {
                     latin: t.value.chars().any(|c| c.is_ascii_alphanumeric()),
                     text: t.value,
                 });
+                if let Some(last) = out.last_mut() {
+                    // `/` 这类符号会被标成 NN，`'s`、`'re` 这类撇号碎片会被标成 VBZ/VBP。
+                    if punct_fragment(&last.text) {
+                        last.verb = false;
+                        last.noun = false;
+                        last.skippable = true;
+                    }
+                }
             }
         }
     }
@@ -2204,7 +2246,7 @@ fn thinking_action(excerpt: &str) -> String {
     let words = pos_words(excerpt.trim());
     let mut fallback: Option<usize> = None;
     for (i, w) in words.iter().enumerate() {
-        if !w.verb {
+        if !w.verb || trim_tail_punct(&w.text).is_empty() {
             continue;
         }
         fallback = Some(i);
@@ -2214,22 +2256,30 @@ fn thinking_action(excerpt: &str) -> String {
             j += 1;
         }
         if j < words.len() && words[j].noun {
-            let mut phrase = w.text.clone();
+            let mut phrase = trim_tail_punct(&w.text).to_string();
             let mut prev_latin = w.latin;
             let mut k = j;
             let mut taken = 0;
             while k < words.len() && words[k].noun && taken < 2 {
+                // 去掉结尾标点后为空的名词（如单独的 `/`）跳过，继续看下一个名词。
+                let noun = trim_tail_punct(&words[k].text);
+                if noun.is_empty() {
+                    k += 1;
+                    continue;
+                }
                 phrase.push_str(if prev_latin || words[k].latin { " " } else { "" });
-                phrase.push_str(&words[k].text);
+                phrase.push_str(noun);
                 prev_latin = words[k].latin;
                 taken += 1;
                 k += 1;
             }
-            return with_zhengzai(&phrase);
+            if taken > 0 {
+                return with_zhengzai(&phrase);
+            }
         }
     }
     match fallback {
-        Some(i) => with_zhengzai(&words[i].text),
+        Some(i) => with_zhengzai(trim_tail_punct(&words[i].text)),
         None => "正在思考中".into(),
     }
 }

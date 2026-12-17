@@ -91,7 +91,6 @@ pub(super) struct UiState {
     pub(super) queued: usize,
     /// 交互 lane 正在排队的条目（逐条列出，不再只给计数）。
     pub(super) queued_items: Vec<String>,
-    pub(super) spin: usize,
     pub(super) login: String,
     pub(super) host_name: String,
     /// 本机执行位配置快照：开机读一次，之后只查内存；配置坏了 background 返回 0。
@@ -125,6 +124,10 @@ pub(super) struct UiState {
     pub(super) palette: Palette,
     pub(super) selectable_lines: Vec<String>,
     pub(super) transcript_origin: (u16, u16),
+    /// 本帧输入光标的屏幕位置；画完后把终端光标停在这里，输入法候选框才跟着输入框。
+    pub(super) input_cursor: Option<(u16, u16)>,
+    /// 本帧追问行光标的屏幕位置（追问行聚焦时使用）。
+    pub(super) followup_cursor: Option<(u16, u16)>,
     pub(super) transcript_size: (u16, u16),
     pub(super) selection_anchor: Option<(u16, u16)>,
     pub(super) selection_end: Option<(u16, u16)>,
@@ -176,7 +179,6 @@ pub(super) fn bare(name: &str) -> UiState {
         allow_tools: Default::default(),
         queued: Default::default(),
         queued_items: Default::default(),
-        spin: Default::default(),
         login: Default::default(),
         host_name: Default::default(),
         limits: Default::default(),
@@ -201,6 +203,8 @@ pub(super) fn bare(name: &str) -> UiState {
         palette: crate::client::theme::load(),
         selectable_lines: Default::default(),
         transcript_origin: Default::default(),
+        input_cursor: Default::default(),
+        followup_cursor: Default::default(),
         transcript_size: Default::default(),
         selection_anchor: Default::default(),
         selection_end: Default::default(),

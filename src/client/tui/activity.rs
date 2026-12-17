@@ -388,13 +388,15 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     Line::from(paint::clip_spans(spans, cols)).left_aligned()
 }
 
-/// 加载行扫光：按字分亮度，亮段随 `ui.spin` 从左往右移，其余字保持暗。只用现有亮度档。
+/// 加载行扫光：按字分亮度，亮段随真实时间从左往右移，其余字保持暗。只用现有亮度档。
+/// 帧位只看时钟，每 80 毫秒走一格；滚动、按键等引起的重绘不会让它变快。
 fn spotlight_spans(ui: &UiState, text: &str) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     // 亮心从行首左侧外进入，走到行尾右侧外再从头开始。
     let period = n + 8;
-    let center = (ui.spin % period.max(1)) as isize - 4;
+    let step = (rumi_core::protocol::now_ms() / 80) as usize;
+    let center = (step % period.max(1)) as isize - 4;
     let p = &ui.palette;
     let mut out: Vec<(ratatui::style::Color, String)> = Vec::new();
     for (i, ch) in chars.iter().enumerate() {

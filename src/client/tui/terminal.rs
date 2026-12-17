@@ -180,6 +180,19 @@ impl RawTerm {
         );
         self.links = links.into_iter().map(|(rect, _)| rect).collect();
         emit_links(self.terminal.backend_mut(), &runs)?;
+        // 终端光标虽然隐藏，输入法仍按它的位置摆候选框和预编辑文字。
+        // ratatui 画完后光标停在最后改动的格子上；进行中加载行每 80 毫秒重画，
+        // 光标就落在加载行，输入法文字跟着跑到那里。这里把它放回输入光标处。
+        if let Some((x, y)) = ui.input_cursor {
+            let area = completed.area;
+            if area.width > 0 && area.height > 0 {
+                let x = x.min(area.right() - 1);
+                let y = y.min(area.bottom() - 1);
+                self.terminal
+                    .backend_mut()
+                    .set_cursor_position(ratatui::layout::Position { x, y })?;
+            }
+        }
         Ok(())
     }
 }

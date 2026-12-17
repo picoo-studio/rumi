@@ -142,7 +142,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         allow_tools: opts.allow_tools,
         queued: 0,
         queued_items: Vec::new(),
-        spin: 0,
         login,
         host_name,
         linked_device_count: crate::client::device::linked_device_count(&opts.data),
@@ -167,6 +166,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         palette: theme::load(),
         selectable_lines: Vec::new(),
         transcript_origin: (0, 0),
+        input_cursor: None,
+        followup_cursor: None,
         transcript_size: (0, 0),
         selection_anchor: None,
         selection_end: None,
@@ -364,7 +365,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 request.map(Note::TermOpen)
             }
             _ = tokio::time::sleep(Duration::from_millis(80)), if thinking => {
-                ui.spin = ui.spin.wrapping_add(1);
                 dirty = true;
                 continue;
             }
@@ -379,7 +379,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 continue;
             }
         };
-        ui.spin = ui.spin.wrapping_add(1);
         let Some(note) = note else { break };
         dirty = true;
         match note {

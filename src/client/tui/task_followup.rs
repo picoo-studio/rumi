@@ -304,7 +304,7 @@ fn delete_word(text: &mut String, cursor: &mut usize) {
 ///
 /// `cols` 是折行宽度，由调用方按正文宽（`detail_inner(strip).width`）给：
 /// 绘制区为了放下提示符往左加宽了一截，折行不能跟着加宽，否则右缘会压到右留白。
-pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect, cols: u16) {
+pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, row: Rect, cols: u16) {
     let inner = paint::detail_inner(row);
     if inner.is_empty() {
         return;
@@ -319,6 +319,19 @@ pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect, cols: u16) {
         Some(draft) => vec![composer::followup_idle(ui, &draft.text)],
         None => vec![composer::followup_hold(ui)],
     };
+    let focused_draft = ui
+        .tasks
+        .followup
+        .as_ref()
+        .filter(|draft| draft.focused)
+        .map(|draft| (draft.text.clone(), draft.cursor));
+    if let Some((text, cursor)) = focused_draft {
+        let (crow, ccol) = composer::followup_cursor_offset(ui, cols, &text, cursor);
+        let y = band.y.saturating_add(crow as u16);
+        if y < band.bottom() {
+            ui.followup_cursor = Some((band.x.saturating_add(ccol as u16), y));
+        }
+    }
     frame.render_widget(Paragraph::new(lines), band);
 }
 
