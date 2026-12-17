@@ -3895,9 +3895,13 @@ mod tests {
         opts.asker = "alice".into();
         opts.history_key = "room".into();
         let access = task_read::Access::for_turn(&opts).unwrap();
-        let denied = crate::security::perm::Policy::AllowList { patterns: vec![] };
+        let denied = crate::security::perm::Policy::AllowList {
+            patterns: vec![],
+            shell: Vec::new(),
+        };
         let allowed = crate::security::perm::Policy::AllowList {
             patterns: vec!["rumi_note".into(), "rumi_executor".into()],
+            shell: Vec::new(),
         };
         for kind in ["chat", "foreground"] {
             opts.kind = kind;

@@ -179,9 +179,11 @@ fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
     };
     let deny = Policy::AllowList {
         patterns: vec!["rumi_task".into()],
+        shell: Vec::new(),
     };
     let allow = Policy::AllowList {
         patterns: vec!["rumi_task".into(), "rumi_executor".into()],
+        shell: Vec::new(),
     };
     for kind in ["chat", "foreground"] {
         opts.kind = kind;
@@ -260,6 +262,7 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
     };
     let configured = crate::security::perm::Policy::AllowList {
         patterns: ["rumi_note", "edit"].map(str::to_owned).into(),
+        shell: Vec::new(),
     };
     for kind in ["chat", "foreground"] {
         assert_eq!(
@@ -276,8 +279,42 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
     assert!(task.contains("write") && task.contains("shell"));
     let legacy_list_only = crate::security::perm::Policy::AllowList {
         patterns: vec!["list".into()],
+        shell: Vec::new(),
     };
     assert!(names("workspace", &legacy_list_only).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
+    let dir = std::env::temp_dir().join(format!(
+        "rumi-tool-shell-rules-{}-{}",
+        std::process::id(),
+        rumi_core::protocol::nid()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::config::CONFIG_FILE),
+        r#"{"permissions":{"session":{"allow":["read","rumi_skill"],"shell":["dws"]}}}"#,
+    )
+    .unwrap();
+    let policy = crate::security::perm::load(Some(&dir), Lane::Session);
+    let names: Vec<_> = advertised_rig_for_session_with_policy(
+        &policy,
+        "chat",
+        true,
+        Path::new("."),
+        ShellTimeoutSettings::default(),
+        None,
+        None,
+    )
+    .iter()
+    .map(|tool| tool.name().as_str().to_string())
+    .collect();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(names.iter().any(|name| name == "shell"), "{names:?}");
+    assert!(names.iter().any(|name| name == "rumi_skill"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "write"), "{names:?}");
 }
 
 #[cfg(test)]
@@ -325,6 +362,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
 fn task_action_catalog_is_the_only_definition_on_both_bridges() {
     let policy = crate::security::perm::Policy::AllowList {
         patterns: vec!["rumi_task".to_owned()],
+        shell: Vec::new(),
     };
     let workerone = advertised_for(&policy);
     let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);

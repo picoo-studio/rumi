@@ -224,6 +224,26 @@ rumi config show
 
 普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
+#### shell 只开给指定命令（`<lane>.shell`）
+
+想放开 `dws` 这类外部 CLI 而不放开整个 shell，在 lane 里写 `shell` 命令前缀规则：
+
+```json
+"permissions": {
+  "session": {
+    "allow": ["read", "search", "rumi_skill"],
+    "shell": ["dws", "git status"]
+  }
+}
+```
+
+- 写了非空 `shell` 规则就等于授权该 lane 的 `shell` 工具（不用再把 `shell` 写进 `allow`），但**每次执行前**整条命令拆出的每个子命令（`;`／`&&`／管道／`$()`／反引号／`sh -c` 嵌套／未引号 heredoc 替换）都必须命中一条规则，否则拒绝并报出允许的规则。
+- 规则按空白切成 token，逐 token 用 `*` 通配（`dws * --json`），第一个 token 比命令名（`/usr/local/bin/dws` 也算 `dws`）；规则比命令短即前缀命中（`dws` 放行 `dws chat send …`）。
+- `allow` 里同时写了裸 `shell` 时，规则更严者生效。`env`／`command`／`nohup` 前缀会剥掉后核对，`sudo` 不剥（`sudo dws` 不命中 `dws`）。
+- 引号不完整、嵌套过深一律拒绝；硬拒黑名单（`rumi channel` 等人工专用通道）永远先于规则。
+- 写成对象（旧的 `{"commands":[…]}`）、非字符串数组、多余字段，或超过 64 条／单条 128 字符／8 个 `*`，该 lane 整节判为 Broken，工具全部拒绝。
+- `permissions.shell`（节顶层）仍是已移除的旧字段，写了照样拒绝；新规则只在 `session`／`task` 里写。
+
 #### task 动作能力面（复用 `task.allow`）
 
 `rumi_task` 展示哪些 action、运行时允许哪些 action，不再单独配置，而是复用 `task` lane 的 `allow` 名单（同一套 glob 匹配）：按 `rumi_task`（整工具）或 `rumi_task/<动作>` 判定。

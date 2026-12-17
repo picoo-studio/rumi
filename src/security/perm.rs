@@ -65,6 +65,9 @@ pub enum Policy {
     AllowAll,
     AllowList {
         patterns: Vec<String>,
+        /// `permissions.<lane>.shell` 的命令前缀规则；非空时 shell 工具照常广告，
+        /// 但每次执行前整条命令（拆出的每个子命令）都必须命中其中一条。
+        shell: Vec<String>,
     },
     /// 文件在，但读不了或不是约定的形状。拒绝全部。
     Broken {
@@ -77,8 +80,18 @@ impl PermissionPolicy for Policy {
         match self {
             Policy::AllowAll => true,
             Policy::Broken { .. } => false,
-            Policy::AllowList { patterns, .. } => {
-                !patterns.is_empty() && expand(tool).iter().any(|key| listed(patterns, key))
+            Policy::AllowList { patterns, shell } => {
+                if patterns.is_empty() {
+                    return false;
+                }
+                if expand(tool).iter().any(|key| listed(patterns, key)) {
+                    return true;
+                }
+                // 配了 shell 命令规则就等于授权 shell 工具本身，命令范围由规则收口。
+                !shell.is_empty()
+                    && expand(tool)
+                        .iter()
+                        .any(|key| matches!(key.as_str(), "shell" | "bash"))
             }
         }
     }
@@ -86,7 +99,7 @@ impl PermissionPolicy for Policy {
 
 impl Policy {
     pub(crate) fn explicitly_allows(&self, key: &str) -> bool {
-        let Self::AllowList { patterns } = self else {
+        let Self::AllowList { patterns, .. } = self else {
             return false;
         };
         let key = normalize(key);
@@ -98,7 +111,7 @@ impl Policy {
     /// 点名（`mcp/mind_**` 放行 `mind_<任意后缀>`，工具段规则不变、可省略）。
     /// `mcp`、`mcp/*`、`mcp/**` 这类没点名服务器的条目不开门。
     pub(crate) fn explicitly_allows_mcp_server(&self, server: &str) -> bool {
-        let Self::AllowList { patterns } = self else {
+        let Self::AllowList { patterns, .. } = self else {
             return false;
         };
         let server = normalize(server);
@@ -131,7 +144,7 @@ impl Policy {
     /// 会话 MCP 的工具透出：服务器先过 [`Self::explicitly_allows_mcp_server`]，
     /// 再按 `mcp/<服务器>/<工具>` 匹配 allow 名单，`*` 通配与精确条目都可用。
     pub(crate) fn allows_mcp_tool(&self, server: &str, tool: &str) -> bool {
-        let Self::AllowList { patterns } = self else {
+        let Self::AllowList { patterns, .. } = self else {
             return false;
         };
         self.explicitly_allows_mcp_server(server)
@@ -175,6 +188,7 @@ fn default_for_lane(lane: Lane) -> Policy {
             patterns: ["read", "search", "rumi_task", "rumi_executor", "rumi_cron", "rumi_skill"]
                 .map(str::to_owned)
                 .into(),
+            shell: Vec::new(),
         },
     }
 }
@@ -186,8 +200,12 @@ pub fn describe(policy: &Policy) -> String {
         Policy::AllowList { patterns, .. } if patterns.is_empty() => {
             "permissions 允许名单是空的，工具调用全部拒绝".into()
         }
-        Policy::AllowList { patterns } => {
-            format!("工具允许名单：{}", patterns.join("、"))
+        Policy::AllowList { patterns, shell } => {
+            let mut line = format!("工具允许名单：{}", patterns.join("、"));
+            if !shell.is_empty() {
+                line.push_str(&format!("；shell 仅限命令：{}", shell.join("、")));
+            }
+            line
         }
         Policy::Broken { message } => {
             format!("permissions 配置无效，工具调用全部拒绝：{message}")
@@ -285,17 +303,65 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
         }
         return parse_value(value);
     };
-    let Some(allow) = config
-        .as_object()
-        .filter(|lane| lane.len() == 1)
-        .and_then(|lane| lane.get("allow"))
-        .and_then(Value::as_array)
-    else {
+    let Some(config) = config.as_object() else {
         return Policy::Broken {
-            message: format!("{key} 必须是仅含 allow 字符串数组的对象"),
+            message: format!("{key} 必须是仅含 allow 与可选 shell 的对象"),
         };
     };
-    parse_allow(allow)
+    if let Some(unknown) = config
+        .keys()
+        .find(|name| !matches!(name.as_str(), "allow" | "shell"))
+    {
+        return Policy::Broken {
+            message: format!("{key} 有未知字段 {unknown}"),
+        };
+    }
+    let Some(allow) = config.get("allow").and_then(Value::as_array) else {
+        return Policy::Broken {
+            message: format!("{key}.allow 必须是字符串数组"),
+        };
+    };
+    let shell = match config.get("shell") {
+        None => Vec::new(),
+        Some(value) => match parse_shell_rules(value) {
+            Ok(rules) => rules,
+            Err(message) => {
+                return Policy::Broken {
+                    message: format!("{key}.shell：{message}"),
+                }
+            }
+        },
+    };
+    parse_allow_with(allow, shell)
+}
+
+/// `permissions.<lane>.shell`：命令前缀规则数组。规则按空白切成 token，逐 token
+/// 用 `*` 通配；第一个 token 比命令名（去掉目录前缀）。写坏就整节拒绝。
+fn parse_shell_rules(value: &Value) -> Result<Vec<String>, String> {
+    let Some(items) = value.as_array() else {
+        return Err("必须是命令前缀字符串数组，如 [\"dws\"]".into());
+    };
+    let mut rules = Vec::new();
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return Err("数组里只能写字符串".into());
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.chars().count() > MAX_RULE_CHARS {
+            return Err("单条规则超过 128 个字符".into());
+        }
+        if text.chars().filter(|c| *c == '*').count() > MAX_STARS {
+            return Err("单条规则里的 * 太多".into());
+        }
+        rules.push(text.to_string());
+    }
+    if rules.len() > MAX_RULES {
+        return Err("shell 规则超过 64 条".into());
+    }
+    Ok(rules)
 }
 
 /// 一次批准答复。`result` 原样回给执行端；`denial` 有字时房间和任务要报这句中文。
@@ -321,15 +387,20 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
             let seen = inspect(request);
             Reply::deny(&empty_line(seen.label.as_deref()))
         }
-        Policy::AllowList { .. } => {
+        Policy::AllowList { shell, .. } => {
             let seen = inspect(request);
             if seen.keys.is_empty() {
                 return Reply::deny("已拒绝未识别的工具调用：不在 permissions 允许名单里");
             }
-            if seen.keys.iter().any(|key| policy.allow(key)) {
-                return Reply::allow();
+            if !seen.keys.iter().any(|key| policy.allow(key)) {
+                return Reply::deny(&not_listed(seen.label.as_deref().unwrap_or("工具调用")));
             }
-            Reply::deny(&not_listed(seen.label.as_deref().unwrap_or("工具调用")))
+            if !shell.is_empty() {
+                if let Some(message) = shell_rule_denial(request, shell) {
+                    return Reply::deny(&message);
+                }
+            }
+            Reply::allow()
         }
     }
 }
@@ -905,6 +976,10 @@ fn obsolete_shell_policy(value: &Value) -> Option<Policy> {
 }
 
 fn parse_allow(allow: &[Value]) -> Policy {
+    parse_allow_with(allow, Vec::new())
+}
+
+fn parse_allow_with(allow: &[Value], shell: Vec<String>) -> Policy {
     let mut patterns = Vec::new();
     for item in allow {
         let Some(s) = item.as_str() else {
@@ -933,7 +1008,69 @@ fn parse_allow(allow: &[Value]) -> Policy {
             message: "allow 超过 64 条".into(),
         };
     }
-    Policy::AllowList { patterns }
+    Policy::AllowList { patterns, shell }
+}
+
+/// 配了 `permissions.<lane>.shell` 时的命令核对：整条命令拆出的每个子命令
+/// （含 `sh -c` 嵌套、命令替换、管道与分号）都要命中一条规则，否则拒绝。
+fn shell_rule_denial(request: &Value, rules: &[String]) -> Option<String> {
+    for command in shell_commands(request) {
+        if let Some(message) = command_rule_denial(&command, rules, 0) {
+            return Some(message);
+        }
+    }
+    None
+}
+
+fn command_rule_denial(command: &str, rules: &[String], depth: usize) -> Option<String> {
+    if depth > 8 {
+        return Some("已拒绝 shell：嵌套过深，无法核对 permissions 的 shell 规则".into());
+    }
+    let Some(commands) = shell_tokens(command) else {
+        return Some("已拒绝 shell：引号或转义不完整，无法核对 permissions 的 shell 规则".into());
+    };
+    for tokens in commands {
+        let tokens = unwrapped_command(&tokens);
+        if !rules.iter().any(|rule| rule_matches(rule, tokens)) {
+            let listed = rules.iter().take(5).cloned().collect::<Vec<_>>().join("、");
+            return Some(format!(
+                "已拒绝 shell：{} 不在 permissions 的 shell 规则里（允许：{listed}{}）",
+                tokens.join(" "),
+                if rules.len() > 5 { "…" } else { "" }
+            ));
+        }
+        if tokens.first().is_some_and(|token| {
+            matches!(command_name(token), "sh" | "bash" | "zsh" | "dash" | "ksh")
+        }) {
+            if let Some(index) = tokens.iter().position(|token| {
+                token.starts_with('-') && !token.starts_with("--") && token[1..].contains('c')
+            }) {
+                if let Some(script) = tokens.get(index + 1) {
+                    if let Some(message) = command_rule_denial(script, rules, depth + 1) {
+                        return Some(message);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 一条规则是一个命令前缀：按空白切成 token，逐 token 用 `*` 通配，
+/// 第一个 token 比命令名（去掉目录前缀），规则比命令短即视为前缀命中。
+fn rule_matches(rule: &str, tokens: &[String]) -> bool {
+    let parts: Vec<&str> = rule.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > tokens.len() {
+        return false;
+    }
+    parts.iter().enumerate().all(|(index, part)| {
+        let token = if index == 0 {
+            command_name(&tokens[0])
+        } else {
+            tokens[index].as_str()
+        };
+        glob_match(part, token)
+    })
 }
 
 struct Seen {
@@ -1137,7 +1274,7 @@ mod tests {
         )
         .expect("写配置");
         match load(Some(&dir), Lane::Task) {
-            Policy::AllowList { patterns } => {
+            Policy::AllowList { patterns, .. } => {
                 assert_eq!(patterns.len(), 2);
             }
             _ => panic!("期望读合并文件的 permissions 节"),
@@ -1542,6 +1679,94 @@ mod tests {
         assert!(session_denial(&policy, "git status").is_none());
         let all = default_policy();
         assert!(all.allow("shell"));
+    }
+
+    /// `permissions.<lane>.shell` 是命令前缀规则：shell 工具照常广告，
+    /// 但每次执行的每个子命令都要命中规则，规则优先于 allow 里的裸 `shell`。
+    #[test]
+    fn lane_shell_rules_open_shell_and_confine_commands() {
+        let session = resolve_lane_policy(
+            &json!({"session":{"allow":["read"],"shell":["dws","git status"]}}),
+            Lane::Session,
+        );
+        assert!(session.allow("shell"), "配了规则就该广告 shell 工具");
+        assert!(session.allow("read") && !session.allow("write"));
+        for command in [
+            "dws chat send --to me --text hi",
+            "/usr/local/bin/dws doc read abc",
+            "git status",
+            "dws chat send x && dws contact list",
+        ] {
+            assert!(
+                reply(&session, &shell_request(command)).denial.is_none(),
+                "{command} 应放行"
+            );
+        }
+        for command in [
+            "git push",
+            "rm -rf x",
+            "dws chat send x; rm -rf x",
+            "dws chat send x && git push",
+            "bash -c \"git push\"",
+            "dws chat send $(git push)",
+            "env git push",
+            "sudo dws chat send x",
+        ] {
+            let denial = reply(&session, &shell_request(command)).denial.unwrap();
+            assert!(denial.contains("shell 规则"), "{command}: {denial}");
+        }
+        // 硬拒黑名单仍先于规则。
+        assert!(reply(&session, &shell_request("dws x; rumi channel cron"))
+            .denial
+            .unwrap()
+            .contains("仅供人工"));
+        // 引号不完整照样 fail-closed。
+        assert!(reply(&session, &shell_request("dws chat send 'x"))
+            .denial
+            .unwrap()
+            .contains("引号或转义不完整"));
+        // 规则比 allow 里的裸 shell 更严。
+        let both = resolve_lane_policy(
+            &json!({"session":{"allow":["shell"],"shell":["dws"]}}),
+            Lane::Session,
+        );
+        assert!(reply(&both, &shell_request("git push")).denial.is_some());
+        // 规则只作用于本 lane。
+        let task = resolve_lane_policy(
+            &json!({"session":{"allow":["read"],"shell":["dws"]},"task":{"allow":["shell"]}}),
+            Lane::Task,
+        );
+        assert!(reply(&task, &shell_request("git push")).denial.is_none());
+    }
+
+    /// 通配 token 与写坏的 `shell` 规则。
+    #[test]
+    fn lane_shell_rules_take_globs_and_fail_closed_when_malformed() {
+        let session = resolve_lane_policy(
+            &json!({"session":{"allow":["read"],"shell":["dws * --json","rumi-*"]}}),
+            Lane::Session,
+        );
+        assert!(reply(&session, &shell_request("dws chat --json"))
+            .denial
+            .is_none());
+        assert!(reply(&session, &shell_request("dws chat")).denial.is_some());
+        assert!(reply(&session, &shell_request("rumi-task list"))
+            .denial
+            .is_none());
+
+        for bad in [
+            json!({"session":{"allow":["read"],"shell":{"commands":["git status"]}}}),
+            json!({"session":{"allow":["read"],"shell":["dws",1]}}),
+            json!({"session":{"allow":["read"],"shell":"dws"}}),
+            json!({"session":{"allow":["read"],"shell":["dws"],"extra":[]}}),
+        ] {
+            let policy = resolve_lane_policy(&bad, Lane::Session);
+            assert!(
+                matches!(policy, Policy::Broken { .. }),
+                "{bad} 写坏应整节拒绝"
+            );
+            assert!(!policy.allow("shell"));
+        }
     }
 
     #[test]

@@ -278,6 +278,7 @@ mod tests {
         ));
         let read = Policy::AllowList {
             patterns: vec![NAME.into()],
+            shell: Vec::new(),
         };
         assert_eq!(
             execute(&data, &read, &json!({"action":"get","id":"rumi"}), false).unwrap()["id"],
@@ -307,6 +308,7 @@ mod tests {
         std::fs::write(&manifest, r#"{"id":"draft","archived":true,"duty":"duty.md","private_setting":"fixture-private"}"#).unwrap();
         let policy = Policy::AllowList {
             patterns: vec![NAME.into(), CONFIGURE.into()],
+            shell: Vec::new(),
         };
         let args = json!({"action":"configure","id":"draft",
             "runtime":{"kind":"headless","command":"worker","inherit_mcp":false}});
@@ -390,6 +392,7 @@ mod tests {
         std::os::unix::fs::symlink(&data, root.join("escape")).unwrap();
         let policy = Policy::AllowList {
             patterns: vec![NAME.into(), CONFIGURE.into()],
+            shell: Vec::new(),
         };
         let inventory = execute(&data, &policy, &json!({"action":"files"}), true).unwrap();
         assert_eq!(
@@ -428,6 +431,7 @@ mod tests {
         std::fs::write(dir.join("executor.json"), source).unwrap();
         let policy = Policy::AllowList {
             patterns: vec![NAME.into(), CONFIGURE.into()],
+            shell: Vec::new(),
         };
         let change = |path| {
             json!({"action":"configure","id":"draft",

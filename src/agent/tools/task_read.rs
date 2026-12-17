@@ -492,7 +492,10 @@ mod tests {
             .unwrap();
         assert_eq!(result["total"], 1);
         assert_eq!(result["tasks"][0]["task_id"], "private");
-        let denied = Policy::AllowList { patterns: vec![] };
+        let denied = Policy::AllowList {
+            patterns: vec![],
+            shell: Vec::new(),
+        };
         assert!(execute(&fixture.0, &denied, &dm, &board).await.is_err());
         assert_eq!(task::list(&fixture.0).len(), 7);
     }
@@ -627,6 +630,7 @@ mod tests {
         let list = json!({"action":"tasks","channel":"custom-runner"});
         let denied = Policy::AllowList {
             patterns: vec!["rumi_executor".into()],
+            shell: Vec::new(),
         };
         assert!(execute(&fixture.0, &denied, &access, &list)
             .await
@@ -713,6 +717,7 @@ mod tests {
         }
         let denied = Policy::AllowList {
             patterns: vec!["rumi_executor".into()],
+            shell: Vec::new(),
         };
         assert_eq!(
             execute(&fixture.0, &denied, &alice, &show)

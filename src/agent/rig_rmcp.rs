@@ -824,6 +824,7 @@ mod tests {
             std::env::temp_dir().join(format!("rumi-session-mcp-{}", rumi_core::protocol::nid()));
         let policy = Policy::AllowList {
             patterns: vec!["mcp/reviewer/allowed".into()],
+            shell: Vec::new(),
         };
         let tools = load_mention_tools(&data, "reviewer", &policy)
             .await
@@ -989,6 +990,7 @@ mod tests {
 
         let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["mcp/test/allowed".into()],
+            shell: Vec::new(),
         };
         let mut restricted = Loaded::default();
         restricted.admit(
@@ -1009,6 +1011,7 @@ mod tests {
         );
         let next_policy = Policy::AllowList {
             patterns: vec!["mcp/test/other".into()],
+            shell: Vec::new(),
         };
         let next = select_mention_tools("test", &cfg, &next_policy, cached);
         assert_eq!(
@@ -1039,6 +1042,7 @@ mod tests {
 
         let wildcard = Policy::AllowList {
             patterns: vec!["mcp/test/**".into()],
+            shell: Vec::new(),
         };
         let mut loaded = Loaded::default();
         loaded.admit(
@@ -1068,6 +1072,7 @@ mod tests {
 
         let exact = Policy::AllowList {
             patterns: vec!["mcp/test/allowed".into()],
+            shell: Vec::new(),
         };
         let mut loaded = Loaded::default();
         loaded.admit(
@@ -1083,6 +1088,7 @@ mod tests {
 
         let unnamed = Policy::AllowList {
             patterns: vec!["mcp/**".into()],
+            shell: Vec::new(),
         };
         let mut loaded = Loaded::default();
         loaded.admit(
