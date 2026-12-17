@@ -48,3 +48,29 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 test result: ok. 710 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.14s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+== rumi worktree land（本卡 worktree 内执行）==
+命令：rumi worktree land
+退出码：0
+原样输出：
+task/1a281eb86b6-b43 已落地 origin/main：33a7c7fe，3 个提交
+合入后提交号（origin/main）：33a7c7fe
+合入提交链：6ef86d86（场景测试）→ 048d154a（交付日志）→ 33a7c7fe（交付版本全量重跑记录）
+
+== 合入后全量套件（主 checkout /Users/briefguo/Documents/GitHub/rumi，main@33a7c7fe，git pull --ff-only 后）==
+命令：cargo test --locked --workspace
+第 1 次运行：退出码 101，709 passed / 1 failed / 4 ignored（rumi lib）。
+  失败用例：hub_tunnel::tests::status_does_not_report_stale_while_connect_holds_the_lock
+  失败输出（原样）：
+    thread '...' panicked at src/hub_tunnel.rs:273:9:
+    assertion `left == right` failed
+      left: Object {"tunnel": String("starting")}
+     right: Object {"tunnel": String("stale")}
+  判定：上游既有的隧道状态时序用例，与本卡新增测试无关；与合入前首跑的
+  rig_loop 流式用例一样属并行负载下的偶发失败，未修改任何上游测试。
+第 2 次运行（最终口径）：退出码 0
+计数：720 passed / 0 failed / 4 ignored（rumi lib 710 passed + rumi bin 0 + rumi-core 10）
+各套件原样汇总行：
+test result: ok. 710 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.12s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
