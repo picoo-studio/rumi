@@ -9,7 +9,6 @@ use super::{selected, UiState};
 
 pub(super) const INPUT_MAX_ROWS: usize = 6;
 
-/// 最近一次 `draw_lines` 记下的光标位置：(可见行, 列)。
 thread_local! {
     static LAST_CURSOR: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
