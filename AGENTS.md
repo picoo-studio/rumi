@@ -2,6 +2,25 @@
 
 Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、帧编解码和 TCP 客户端。
 
+## 架构索引
+
+架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束，附 176 个 `.rs` 文件的覆盖率核对表。逐文件职责与关键类型/常量见十个分册：
+
+| 分册 | 覆盖范围 |
+|---|---|
+| [01-core-and-foundation](docs/architecture/01-core-and-foundation.md) | rumi-core 全部 5 文件 + src 顶层基础设施与执行器登记 |
+| [02-agent-runtime](docs/architecture/02-agent-runtime.md) | agent 运行时：llm、model_gateway、rig_loop、archive、记忆/追问/MCP 等 |
+| [03-agent-tools-and-prompts](docs/architecture/03-agent-tools-and-prompts.md) | agent/tools 全部 + prompts 全部 |
+| [04-hub-dispatch](docs/architecture/04-hub-dispatch.md) | hub 派发与调度：dispatch*、scheduler、队列/执行位/让位 |
+| [05-hub-jobs-and-services](docs/architecture/05-hub-jobs-and-services.md) | hub/jobs.rs 执行收口 + 服务面（入会/在场/历史/cron/清理/外部执行器） |
+| [06-ledger](docs/architecture/06-ledger.md) | ledger 基础设施 + ledger/task 任务卡账本 |
+| [07-cli-presentation-security](docs/architecture/07-cli-presentation-security.md) | cli + presentation + security |
+| [08-client-transport](docs/architecture/08-client-transport.md) | client 非 TUI（runner/execution/设备/HTTP/send 等） |
+| [09-tui](docs/architecture/09-tui.md) | client/tui 全部 36 文件 |
+| [10-integrations](docs/architecture/10-integrations.md) | integrations（cron 定义 + tailscale） |
+
+要改什么 → 从哪里读：
+
 | 要改什么 | 从哪里读 |
 |---|---|
 | 客户端消息与派发路由 | `src/hub/dispatch.rs`；房间／静默 RPC 的工作区操作与本地工具请求看 `src/hub/dispatch/workspace.rs` |
@@ -22,6 +41,14 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 **执行器外部注入。** 内核不固化执行器 ID、业务逻辑或产品路由。外部执行器按 [rumi-executor-python](https://github.com/picoo-studio/rumi-executor-python) 的适配器契约接入。
 
+## rumi 用法
+
+配置与启动见 [快速开始](docs/GETTING-STARTED.md)：环境依赖与编译（§一）、起 Hub／桌面端／runner（§二）、`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime` 配置（§三）。CLI 子命令速查见 §4.10；任务卡的建卡、派单、验收与结案见 §4.3；定时任务（`rumi_cron` 对话入口、`rumi channel cron` 人工入口）见 §4.6。持久数据、清理安全性与兼容边界见 [维护手册](docs/MAINTENANCE.md)。验证用临时数据目录，不碰真实 `~/.rumi`。
+
+## 贡献指引
+
 **验证从小到大。** `cargo test --locked --lib hub::dispatch::` 覆盖派发与工作区回归，测试在 `src/hub/dispatch/relay_record_tests.rs`。其他改动用相应模块过滤；跨模块或改协议时跑 `cargo test --locked --workspace`。CI 跑 `cargo build --locked` 和 `cargo check --locked --all-targets`。
 
-配置与使用见 [快速开始](docs/GETTING-STARTED.md)，持久数据与兼容边界见 [维护手册](docs/MAINTENANCE.md)。验证用临时数据目录，不碰真实 `~/.rumi`。
+**在任务 worktree 内合入。** 代码任务一任务一 worktree，改动只落在 worktree 内；提交后在任务 worktree 内用 `rumi worktree land` rebase 到 origin/main 并推远端。不在主 checkout 做 merge／rebase／cherry-pick，不裸跑 rumi 交互界面。
+
+**docs/ 准入规则。** `docs/` 只放三类文档：事实（`ARCHITECTURE.md` + `architecture/01..10`、`MAINTENANCE.md`）、引导（`GETTING-STARTED.md`）、贡献（本节）。过程计划、决策记录与一次性裁定不进 `docs/`，移入 `archive/docs-process/` 并逐字节保留正文。其他文档复述架构分层、模块职责、依赖方向时，改成指向 `ARCHITECTURE.md` 对应分册的相对链接；配置项、路径、命令、兼容边界等事实内容保留。

@@ -43,7 +43,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 联想（mulling）的线上形状已冻结：`ruminate` 请求携带 `prompt_template` 与一对词条（`label/source/excerpt/kind`；`kind` 缺省 `keyword`，取值 keyword/conversation/note/task/executor/reflection），回执 `rumination_result` 的 `result` 为 `Ok({label,insight,evidence?})` 或 `Err(原因)`；模板占位符固定为 `{{词A}}`、`{{词B}}`、`{{描述A}}`、`{{描述B}}`。琢磨产物是强制检索型：Hub 先从账本卡、笔记和 git 回读真实依据（`evidence` 数组，每项 `kind`∈task/note/git、`reference` 为卡号／笔记名／提交 sha、`excerpt` 由 Hub 检索填充），模型只能引用检索清单里的 reference；检索不到依据就回 `Err`，不凭印象生成，模型未挂依据的产物 `evidence` 为空、按推断对待。`evidence` 缺省省略，旧 `{label,insight}` 形状仍可解析。知识内容（词条、模板、Loop 意图、笔记）是数据，随执行器调优迭代；改 schema 属协议变更，须跑全工作区测试并保持旧形状可解析（见 rumi-core 的 mull 往返测试）。
 
-`src/prompts/` 按三层划界。**协议**：决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、独立验收的 JSON 数组（`text/result/receipt_id/evidence`）、`not_executed`、`task_statuses`、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`）、联想 `MULL_LINK`；这些冻结，改动须跑全工作区测试并保持解析兼容。**内核策略与口径**：工程交办路由判据、进程证据口径、会话追问、会话进展播报、工具装载/拒绝反馈、验收修复指令、回复口径（`presentation::REPLY_STYLE`）；由内核固定持有，是 Hub 的路由与验收职责，不随执行器调优。**数据**：执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、联想模板与词条、规则笔记、cron 卡内容；运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
+`src/prompts/` 按协议／内核策略／数据三层划界，各层归属与逐文件职责见 [03-agent-tools-and-prompts](architecture/03-agent-tools-and-prompts.md)。**协议**层（决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、独立验收的 JSON 数组（`text/result/receipt_id/evidence`）、`not_executed`、`task_statuses`、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`）、联想 `MULL_LINK`）冻结，改动须跑全工作区测试并保持解析兼容。**数据**层（执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、联想模板与词条、规则笔记、cron 卡内容）运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
 
 带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 的身份是**执行历史**（不是活跃索引）：只要卡片快照仍在原处，它的 job 行就保留，软删除与自动收口都不触发回收；唯一的自动回收路径是归档清理把文件搬走并校验摘录（`archive_moved`）。它同时为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
 
@@ -61,7 +61,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 ### 旧数值优先级与历史遗留字段
 
-- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 `docs/LEDGER-IDENTITY-20261217.md`。
+- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 `archive/docs-process/LEDGER-IDENTITY-20261217.md`（历史定案记录，已移出 docs/）。
 - **`historical_fields`**：上一轮字段清理 retired 的 4 个只写内核键 `queue_seq`、`empty_continue_streak`、`technical_continue_streak`、`technical_continue_error` 由 `migrate_legacy` 清除，不再随保存原样保留。执行器注入的业务键（`aide_sessions`、`workflow_id`、`iteration`、`aide_execution_session` 等）**保留**：内核不固化也不删除执行器业务字段（见「执行器外部注入」原则）。
 
 ### 恢复副本
