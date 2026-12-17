@@ -162,9 +162,9 @@
 - 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L7）；`task_result_history_line`（L16，标题截 40、首行截 80）；`write_denial`（L29）：「写入权已转任务 X（这一轮让位后只读）」；`followup_message_text`（L33）；`tool_activated_feedback`（L40）/`deferred_tools_block`（L44，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L54）/`missing_tool_feedback`（L60）/`unavailable_tool_feedback`（L64）。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用；`write_denial` 与 mod.rs 写锁拒绝配套。
 
-### `src/prompts/system.rs`（184 行）
-- 读取深度：全文读取（1–184 行）
-- 职责：系统提示词组装中心：执行助手 preamble＋duty＋规则笔记块＋可用技能清单；房间点名决策 prompt（ROOM_MENTION）、联想 MULL_LINK、会话追问、进程证据、独立验收员 prompt；按轮类型决定回复口径是否附加。
+### `src/prompts/system.rs`（232 行）
+- 读取深度：全文读取（1–232 行）
+- 职责：系统提示词组装中心：执行助手 preamble＋优先级行＋duty＋规则笔记块＋可用技能清单；房间点名决策 prompt（ROOM_MENTION）、联想 MULL_LINK、会话追问、进程证据、独立验收员 prompt；按轮类型决定回复口径是否附加。所有分区经 `sections` 统一拼接：固定顺序、空区跳过、标题统一二级（`##`），`# ` 一级标题不进入拼装结果。
 - 关键类型/函数/常量：
   - `PREAMBLE_LINE`（L9）：「你是 rumi 的执行助手。输出可读结论，必要时给出下一步。」；`RULE_NOTES_HEADER`（L10）/`RULE_NOTES_HINT`（L11）。
   - `SKILLS_HEADER`（L13「## 可用技能」）/`SKILLS_HINT`（L14，内核策略）：技能是外部投放的操作手册，清单只给名字与适用场景；命中先用 rumi_skill 读正文再按正文与分册执行，不凭描述行动、不臆造清单外技能。清单内容由 `agent::skills::preamble_block` 现读磁盘（数据层）。
@@ -173,7 +173,9 @@
   - `MULL_LINK`（L42，协议）：联想结论 JSON `{"label","insight","evidence":["依据reference"]}`；evidence 只能引用清单给出的 reference（卡号/笔记名/git sha），不足以支撑就留空明说。
   - `SESSION_FOLLOWUP`（L44，内核策略）：查进展有卡号 show、只有名称 board；tasks 只列在途不是全部；rumi_executor list 的 usage 只是参考不授权；会话能做的不建卡不重派。
   - `receipt_review_system_prompt()`（L77，协议＋内核策略）：独立只读验收员，仅 read/search；仅返回 JSON 数组 `{"text","result":"pass|fail|unverified","receipt_id","evidence"}`；运行结果无独立回执标 unverified。
-  - `system_prompt`（L130）：RECEIPT_REVIEW 轮直接用验收员 prompt；否则 preamble+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block()` 的可用技能清单（L142）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+PROCESS_EVIDENCE+「## 回复口径」+REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`（use 见 L7），task/receipt_review 轮不附加**（测试 L163 起验证）。
+  - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
+  - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
+  - `system_prompt`：RECEIPT_REVIEW 轮直接用验收员 prompt；否则 preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block()` 的可用技能清单；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`（use 见 L7），task/receipt_review 轮不附加**（测试 L163 起验证）。
   - `compose_prompt`（L87）/`rule_notes_block`（L105，cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`（L122）/`duty_body_in`（L53，opts.duty→盘上 duty→内嵌）/`executor_scope`（L68，rumi-tui 归一到 RUMI）/`for_chat_reply`（L22，kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`agent::skills`（技能清单）；被 agent::llm 各轮与 Hub 房间路由/联想调用。
 
