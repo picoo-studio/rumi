@@ -1183,7 +1183,8 @@ fn build_top_bar(
 
     // 弱化类型微标 + 强对比粗体主标题，主次一眼分明。
     let mut title_budget = total_title_budget;
-    if !kind_tag.is_empty() {
+    // 任务详情顶栏不再印「任务 ·」类型前缀，标题直接从目标句开始。
+    if !kind_tag.is_empty() && kind_tag != "任务" {
         let prefix = format!("{kind_tag} · ");
         let prefix_w = UnicodeWidthStr::width(prefix.as_str());
         if total_title_budget > prefix_w + 4 {
@@ -1905,7 +1906,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     } else {
         task.title.trim()
     };
-    let title = clean_task_title(raw_title);
+    let title = task_goal_title(raw_title, task.goal.trim());
     let (state_label, state_color) = task_state(ui, task);
 
     // 副标题只放高信号状态元信息（状态 · 耗时 · 步数 · 设备），绝不复读标题文字。
@@ -2237,6 +2238,85 @@ fn clean_task_title(raw: &str) -> String {
     s.to_string()
 }
 
+/// 标题约束句判定：派单时常把「只读任务，不要修改任何文件…」这类约束写在任务书首行，
+/// 账本标题取的正是首行，于是约束句顶替了真正的目标。
+fn looks_like_constraint(line: &str) -> bool {
+    let s = clean_task_title(line);
+    const HEADS: [&str; 8] = [
+        "只读",
+        "不要",
+        "不得",
+        "禁止",
+        "请勿",
+        "勿",
+        "注意",
+        "约束",
+    ];
+    HEADS.iter().any(|h| s.starts_with(h))
+        || s.contains("不要修改")
+        || s.contains("不要改")
+}
+
+/// 从一行里取出「目标：」后面的内容；「目标」可以不在行首（如「本轮目标：…」）。
+fn goal_marker_tail(line: &str) -> Option<&str> {
+    let s = line.trim().trim_start_matches('#').trim();
+    for marker in ["目标：", "目标:", "Goal:", "goal:", "GOAL:"] {
+        if let Some(pos) = s.find(marker) {
+            // 只接受出现在行首附近的标记，避免正文里顺嘴提到「目标：」。
+            if s[..pos].chars().count() <= 6 {
+                let tail = s[pos + marker.len()..].trim();
+                if !tail.is_empty() {
+                    return Some(tail);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 目标句很长时截成一行干净短标题：优先取第一个句末标点前的那句。
+fn short_title_sentence(text: &str) -> String {
+    let s = first_line(text);
+    let mut end = None;
+    for (idx, ch) in s.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '；') && idx > 0 {
+            end = Some(idx);
+            break;
+        }
+    }
+    match end {
+        Some(idx) => s[..idx].trim().to_string(),
+        None => s.trim_end_matches(['。', '！', '？']).trim().to_string(),
+    }
+}
+
+/// 任务详情标题：优先用任务书里「目标：」那句；没有显式目标时，
+/// 若账本标题是约束/开场句，则改用任务书里第一条非约束内容；否则沿用清洗后的标题。
+fn task_goal_title(raw_title: &str, goal: &str) -> String {
+    for line in goal.lines() {
+        if let Some(tail) = goal_marker_tail(line) {
+            let t = short_title_sentence(tail);
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    let cleaned = clean_task_title(raw_title);
+    if looks_like_constraint(&cleaned) {
+        for line in goal.lines() {
+            let l = line.trim().trim_start_matches('#').trim();
+            if l.is_empty() || looks_like_constraint(l) {
+                continue;
+            }
+            let t = short_title_sentence(&clean_task_title(l));
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    cleaned
+}
+
 /// 判断正文目标是否只是标题的复读（去掉前缀与空白后完全一致）。
 fn goal_duplicates_title(clean_title: &str, raw_goal: &str) -> bool {
     let trimmed = raw_goal.trim();
@@ -2288,14 +2368,51 @@ fn short_device_label(device: &str) -> String {
 }
 
 fn step_duration_ms(step: &TaskStep) -> Option<u64> {
-    if step.started_ms > 0 && step.ended_ms >= step.started_ms {
-        return Some(step.ended_ms - step.started_ms);
+    let stamped = if step.started_ms > 0 && step.ended_ms >= step.started_ms {
+        Some(step.ended_ms - step.started_ms)
+    } else {
+        None
+    };
+    if let Some(ms) = stamped {
+        if ms > 0 {
+            return Some(ms);
+        }
     }
-    // 兼容执行器把耗时写在 summary 里，如 "完成 (86ms)"。
-    let s = step.summary.trim();
-    let start = s.rfind('(')?;
-    let end = s[start..].find("ms)")?;
-    s[start + 1..start + end].trim().parse::<u64>().ok()
+    // 兼容执行器把耗时写在 summary 里，如 "完成 (86ms)" / "完成（27ms）"。
+    summary_duration_ms(&step.summary).or(stamped)
+}
+
+/// 从步骤 summary 末尾的「(86ms)」「（27ms）」「（已截断，5ms）」里取毫秒数。
+fn summary_duration_ms(summary: &str) -> Option<u64> {
+    let s = summary.trim();
+    let head = s.strip_suffix(')')
+        .or_else(|| s.strip_suffix('）'))?
+        .trim_end();
+    let head = head.strip_suffix("ms")?.trim_end();
+    let digits: String = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+/// 步骤 summary 是否只是「完成 (86ms)」「完成（27ms）」「失败（…）」这类状态样板。
+fn is_status_boilerplate(summary: &str) -> bool {
+    let s = summary.trim();
+    let Some(open) = s.find(['(', '（']) else {
+        return false;
+    };
+    let word = s[..open].trim();
+    let closed = s.ends_with(')') || s.ends_with('）');
+    closed
+        && matches!(
+            word,
+            "完成" | "失败" | "未确认" | "进行中" | "已跳过" | "done" | "failed"
+        )
 }
 
 fn steps_total_duration_ms(steps: &[TaskStep]) -> Option<u64> {
@@ -2361,7 +2478,111 @@ fn compact_step_title(raw: &str) -> String {
     s
 }
 
-/// 进行中任务的一两行当前进展摘要：不铺满屏工具流水。
+/// 把命令里的绝对路径（/Users/…、/home/…、/tmp/…、~/…）缩成最后一段，避免详情里铺满机器路径。
+fn shorten_abs_paths(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let is_end = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ';' | ')' | '）' | '(' | '（' | '|' | '&' | ',' | '，' | '<' | '>'
+            )
+    };
+    while i < chars.len() {
+        let boundary = i == 0
+            || chars[i - 1].is_whitespace()
+            || matches!(chars[i - 1], '"' | '\'' | '=' | '(' | '（' | ';' | ':' | '：');
+        let starts = boundary
+            && (chars[i] == '/'
+                || (chars[i] == '~' && i + 1 < chars.len() && chars[i + 1] == '/'));
+        if starts {
+            let mut j = i;
+            while j < chars.len() && !is_end(chars[j]) {
+                j += 1;
+            }
+            let path: String = chars[i..j].iter().collect();
+            let trimmed = path.trim_end_matches('/');
+            let last = trimmed.rsplit('/').next().unwrap_or("");
+            if path.matches('/').count() >= 2 && !last.is_empty() {
+                out.push_str(last);
+            } else if path == "/" {
+                out.push('/');
+            } else {
+                out.push_str(trimmed.trim_start_matches('/'));
+                if trimmed.is_empty() {
+                    out.push('/');
+                }
+            }
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 去掉「第 N 轮推理 → 」这类轮次前缀，只留后面的动作。
+fn strip_round_prefix(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("第") {
+        let rest = rest.trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let tail = rest[digits.len()..].trim_start();
+            if tail.starts_with("轮推理") || tail.starts_with("轮思路") {
+                return tail
+                    .split_once('→')
+                    .map(|(_, a)| a.trim())
+                    .unwrap_or("");
+            }
+        }
+    }
+    t
+}
+
+/// 步骤的展示文本：去轮次前缀、去 worktree 样板、绝对路径缩成末段。
+fn step_display_text(raw: &str) -> String {
+    let base = compact_step_title(raw);
+    let stripped = strip_round_prefix(&base);
+    let text = shorten_abs_paths(stripped);
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        "推理".to_string()
+    } else {
+        text
+    }
+}
+
+/// 当前进展里用的人话动作：只取动作名，不带命令与路径。
+fn human_step_action(raw: &str) -> String {
+    let base = compact_step_title(raw);
+    let stripped = strip_round_prefix(&base).trim();
+    if stripped.is_empty() {
+        return "思考".to_string();
+    }
+    let first = stripped.split_whitespace().next().unwrap_or(stripped);
+    if first.chars().any(|c| !c.is_ascii()) {
+        // 中文动作名（执行命令 / 读取文件 / 检索代码 …）本身就是人话。
+        return first
+            .trim_end_matches(['：', ':'])
+            .chars()
+            .take(12)
+            .collect();
+    }
+    let name = first.rsplit('/').next().unwrap_or(first);
+    match name {
+        "bash" | "sh" | "zsh" | "shell" => "执行命令".to_string(),
+        "view" | "cat" | "head" | "tail" | "sed" | "read" => "查看文件".to_string(),
+        "grep" | "rg" | "find" | "search" => "检索内容".to_string(),
+        "edit" | "write" | "apply_patch" => "修改文件".to_string(),
+        other => other.chars().take(16).collect(),
+    }
+}
+
+/// 进行中任务的当前进展：一句人话，只说做到哪了，不贴原始命令、绝对路径和单步状态耗时。
 fn task_progress_summary(task: &Task) -> String {
     if !task.steps.is_empty() {
         let total = task.steps.len();
@@ -2371,23 +2592,15 @@ fn task_progress_summary(task: &Task) -> String {
             .enumerate()
             .find(|(_, s)| matches!(s.status, StepStatus::Running))
         {
-            let cmd = compact_step_title(&running.title);
-            return format!("正在执行第 {}/{total} 步：{cmd}", idx + 1);
+            let action = human_step_action(&running.title);
+            return format!("正在做第 {}/{total} 步：{action}", idx + 1);
         }
         if let Some(last) = task.steps.last() {
-            let cmd = compact_step_title(&last.title);
-            let st = step_status_label(&last.status);
-            let mut tail = st.to_string();
-            if let Some(ms) = step_duration_ms(last) {
-                if !tail.is_empty() {
-                    tail.push_str(" · ");
-                }
-                tail.push_str(&format_duration_ms(ms));
+            let action = human_step_action(&last.title);
+            if matches!(last.status, StepStatus::Failed) {
+                return format!("已做到第 {total} 步，最近一步{action}失败");
             }
-            if tail.is_empty() {
-                return format!("已执行 {total} 步 · 最近：{cmd}");
-            }
-            return format!("已执行 {total} 步 · 最近：{cmd}（{tail}）");
+            return format!("已做到第 {total} 步，最近在{action}");
         }
     }
     if !task.todos.is_empty() {
@@ -2402,11 +2615,57 @@ fn task_progress_summary(task: &Task) -> String {
             .iter()
             .find(|t| matches!(t.status, TodoStatus::InProgress | TodoStatus::Pending))
         {
-            return format!("已完成 {done}/{total} 项 · 当前：{}", cur.title.trim());
+            return format!("已完成 {done}/{total} 项 · 当前：{}", first_line(&cur.title));
         }
         return format!("已完成 {done}/{total} 项");
     }
     "进行中，等待执行器回传进展…".to_string()
+}
+
+/// 把一行 spans 截到指定宽度内，超出部分截断并以省略号结尾，保证只占一行。
+fn fit_spans_links_one_line(
+    spans: Vec<Span<'static>>,
+    links: Vec<Option<DictLink>>,
+    width: usize,
+) -> (Vec<Span<'static>>, Vec<Option<DictLink>>) {
+    let total: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if total <= width {
+        return (spans, links);
+    }
+    let budget = width.saturating_sub(1);
+    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    let mut out_links: Vec<Option<DictLink>> = Vec::new();
+    let mut used = 0usize;
+    for (idx, span) in spans.into_iter().enumerate() {
+        let link = links.get(idx).cloned().flatten();
+        let w = UnicodeWidthStr::width(span.content.as_ref());
+        if used + w <= budget {
+            used += w;
+            out_spans.push(span);
+            out_links.push(link);
+            continue;
+        }
+        let mut buf = String::new();
+        for ch in span.content.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > budget {
+                break;
+            }
+            buf.push(ch);
+            used += cw;
+        }
+        if !buf.is_empty() {
+            out_spans.push(Span::styled(buf, span.style));
+            out_links.push(link);
+        }
+        break;
+    }
+    out_spans.push(Span::raw("…"));
+    out_links.push(None);
+    (out_spans, out_links)
 }
 
 /// 紧凑单行步骤：去掉每条重复的执行器与冗长 worktree 路径，状态与耗时跟在行尾。
@@ -2420,7 +2679,7 @@ fn push_step_compact(
     width: usize,
 ) {
     let n = if step.n == 0 { at + 1 } else { step.n as usize };
-    let cmd = compact_step_title(&step.title);
+    let cmd = step_display_text(&step.title);
     let label = step_status_label(&step.status);
     let dur = step_duration_ms(step).map(format_duration_ms);
 
@@ -2455,26 +2714,23 @@ fn push_step_compact(
         ));
         links.push(None);
     }
-    for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 5) {
-        rows.push(BodyRow::plain(RenderedLine::from_spans_links(
-            wrapped.spans,
-            wrapped.links,
-        )));
-    }
-
-    // 仅在步骤有实质补充说明（失败原因、非纯「完成 (86ms)」样板）时补一行缩进说明。
+    // 失败步骤的原因接在同一行行尾；状态样板（完成（27ms）等）与模型自言自语一律不另起一行。
     let summary = step.summary.trim();
-    let is_boilerplate = summary.is_empty()
-        || summary == label
-        || (summary.starts_with("完成") && summary.ends_with("ms)"));
-    if !is_boilerplate {
-        let style = if matches!(step.status, StepStatus::Failed) {
-            Style::default().fg(ui.palette.err)
-        } else {
-            dim_style(ui)
-        };
-        push_indented(rows, summary, style, 5, width);
+    if matches!(step.status, StepStatus::Failed)
+        && !summary.is_empty()
+        && summary != label
+        && !is_status_boilerplate(summary)
+    {
+        let reason = shorten_abs_paths(first_line(summary));
+        spans.push(Span::styled(
+            format!(" · {reason}"),
+            Style::default().fg(ui.palette.err),
+        ));
+        links.push(None);
     }
+    // 每步固定一行：超宽直接截断加省略号，不再折到下一行。
+    let (spans, links) = fit_spans_links_one_line(spans, links, width.max(1));
+    rows.push(BodyRow::plain(RenderedLine::from_spans_links(spans, links)));
     if let Some(note) = &step.no_change {
         push_indented(
             rows,
@@ -3065,8 +3321,11 @@ mod tests {
             .join("\n");
         // 进行中首屏给当前进展，不把多行工具流水与长任务书摊满屏。
         assert!(text.contains("▍当前进展"), "{text}");
-        assert!(text.contains("已执行 2 步"), "{text}");
+        assert!(text.contains("已做到第 2 步，最近在查看文件"), "{text}");
+        assert!(!text.contains("git log"), "当前进展不贴原始命令：{text}");
         assert!(text.contains("▸ 任务说明（6 行）"), "{text}");
+        // 折叠态（▸）下任务说明正文必须收起。
+        assert!(!text.contains("任务卡上的信息要集中"), "{text}");
         assert!(text.contains("▸ 执行过程（2 步 · 100ms）"), "{text}");
         assert!(
             !text.contains("*/briefguodeMac-Studio/copilot"),
@@ -3125,6 +3384,113 @@ mod tests {
             meta_expanded.contains("LLM 会话：llm --resume 5eabcb2d-4c46"),
             "{meta_expanded}"
         );
+    }
+
+    #[test]
+    fn task_detail_titles_by_goal_and_keeps_each_step_on_one_line() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-figma",
+            "job_id": "job-figma",
+            "scope": "room",
+            "peer": null,
+            "from": "mac",
+            "runner": "rumi",
+            "execution_device": "briefguodeMac-Studio",
+            "source": "chat",
+            "title": "只读任务，不要修改任何文件、不要注册、不要重启 hub。",
+            "status": "running",
+            "result": "",
+            "created_ms": 1_000u64,
+            "updated_ms": 24_000u64,
+            "goal": "只读任务，不要修改任何文件、不要注册、不要重启 hub。\n\n目标：搞清楚 Mac Studio 上 figma 执行器的配置到底长什么样。为什么登记里没有探活命令。\n\n步骤：\n1. 列出目录。",
+            "steps": [
+                {
+                    "n": 1,
+                    "title": "第 1 轮推理 → 执行命令",
+                    "status": "done",
+                    "summary": "This is a read-only investigation task. Let me start."
+                },
+                {
+                    "n": 2,
+                    "title": "执行命令 ls -laR /Users/briefguo/.rumi/executors/ 2>&1 | head -100",
+                    "status": "done",
+                    "started_ms": 5_000u64,
+                    "ended_ms": 5_000u64,
+                    "summary": "完成（27ms）"
+                }
+            ]
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-figma", None);
+
+        // 标题取任务书里「目标：」那句的第一句，而不是首行约束。
+        let view = build_view(&ui, 100);
+        assert_eq!(
+            view.title,
+            "搞清楚 Mac Studio 上 figma 执行器的配置到底长什么样"
+        );
+
+        let text: String = view
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 当前进展是一句人话，不贴命令、路径，也不带与「在做」打架的单步「完成 · 0ms」。
+        assert!(text.contains("已做到第 2 步，最近在执行命令"), "{text}");
+        assert!(!text.contains("ls -laR"), "{text}");
+        assert!(!text.contains("/Users/"), "{text}");
+        assert!(!text.contains("完成 · 0ms"), "{text}");
+        // 默认折叠：▸ 任务说明下面不摊开正文。
+        assert!(text.contains("▸ 任务说明（6 行）"), "{text}");
+        assert!(!text.contains("列出目录"), "{text}");
+        assert!(text.contains("▸ 执行过程"), "{text}");
+
+        // 按 g 展开任务说明。
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            None,
+            |_, _, _| {}
+        ));
+        let opened: String = build_view(&ui, 100)
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(opened.contains("▾ 任务说明（6 行）"), "{opened}");
+        assert!(opened.contains("列出目录"), "{opened}");
+
+        // 按 s 展开执行过程：每步一行，去掉轮次前缀、英文自言自语和另起一行的「完成（27ms）」。
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            None,
+            |_, _, _| {}
+        ));
+        let steps: Vec<String> = build_view(&ui, 100)
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.clone())
+            .collect();
+        let joined = steps.join("\n");
+        assert!(
+            steps.iter().any(|l| l.trim() == "1. 执行命令 · 完成"),
+            "{joined}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|l| l.trim() == "2. 执行命令 ls -laR executors 2>&1 | head -100 · 完成 27ms"),
+            "{joined}"
+        );
+        assert!(!joined.contains("轮推理"), "{joined}");
+        assert!(!joined.contains("read-only investigation"), "{joined}");
+        assert!(!joined.contains("完成（27ms）"), "{joined}");
+        assert!(!joined.contains("/Users/"), "{joined}");
     }
 
     #[test]
