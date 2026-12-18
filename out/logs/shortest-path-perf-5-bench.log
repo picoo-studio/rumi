@@ -1,9 +1,0 @@
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
-     Running unittests src/lib.rs (/Users/briefguo/.rumi/runtime/cargo-target/7affce0899d10e3199f7b7abebccd9628b7c5b62384cdff4229015c51eadeb45/debug/deps/rumi-f993d83d9b670a64)
-
-running 1 test
-test ledger::task::perf_bench::shortest_path_5_ab_at_scale ... [perf] 5 jobs bytes=100000961 rows=59087 rounds=20 (interleaved, same process): full old=2719ms new=315ms (cold old=141ms new=157ms) | selected old=1648ms new=160ms (cold old=82ms new=8ms)
-ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 741 filtered out; finished in 5.46s
-
