@@ -376,8 +376,9 @@ mod tests {
             })
             .expect("draw");
         assert!(ui.detail.area.width > 0);
-        assert!(ui.detail.area.x > 50, "面板在右侧：{:?}", ui.detail.area);
-        assert!(ui.transcript_size.0 < 70);
+        assert_eq!(ui.detail.area.x, 35, "面板在右侧：{:?}", ui.detail.area);
+        assert_eq!(ui.transcript_size.0, 33);
+        assert!(ui.detail.area.width > ui.transcript_size.0);
         let wide = buffer_text(&terminal);
         assert!(wide.contains("笔记·P-决策板"), "{wide}");
         assert!(wide.contains("正文内容"), "{wide}");

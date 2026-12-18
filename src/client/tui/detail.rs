@@ -18,8 +18,9 @@ use super::{markdown, UiState};
 
 /// 低于这个总宽度就隐藏右侧面板，把整行留给对话流与输入框。
 pub(super) const MIN_TOTAL_WIDTH: u16 = 64;
+/// 对话占整行的比例，其余归详情；沿用旧「笔记＋对话」视图的 36/64。
+const CHAT_PERCENT: u16 = 36;
 const PANEL_MIN: u16 = 30;
-const PANEL_MAX: u16 = 56;
 const MIN_TRANSCRIPT: u16 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +98,7 @@ impl State {
 /// 详情区宽度：总宽足够的右侧按比例给宽，窄了隐藏。
 pub(super) fn panel_width(total: u16) -> u16 {
     let max_by_left = total.saturating_sub(MIN_TRANSCRIPT);
-    let desired = (total * 2 / 5).clamp(PANEL_MIN, PANEL_MAX);
+    let desired = total * (100 - CHAT_PERCENT) / 100;
     desired.min(max_by_left).max(PANEL_MIN.min(total))
 }
 
@@ -819,10 +820,12 @@ mod tests {
 
     #[test]
     fn panel_width_keeps_room_for_transcript() {
-        assert_eq!(panel_width(100), 40);
-        assert_eq!(panel_width(200), PANEL_MAX);
-        assert_eq!(panel_width(MIN_TOTAL_WIDTH), PANEL_MIN);
+        assert_eq!(panel_width(100), 64);
+        assert_eq!(panel_width(200), 128);
+        assert_eq!(panel_width(300), 192);
+        assert_eq!(panel_width(MIN_TOTAL_WIDTH), 34);
         assert!(panel_width(100).saturating_add(MIN_TRANSCRIPT) <= 100);
+        assert!(panel_width(MIN_TOTAL_WIDTH).saturating_add(MIN_TRANSCRIPT) <= MIN_TOTAL_WIDTH);
     }
 
     #[test]
