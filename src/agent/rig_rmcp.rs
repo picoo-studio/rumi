@@ -205,6 +205,8 @@ struct ServerTimeouts {
 struct Catalog {
     connection: McpConnection,
     tools: Vec<McpTool>,
+    /// 加载期清洗记录（当前只有被剔除的坏 `pattern`），供调用面转成告警。
+    notes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -345,6 +347,9 @@ pub(crate) async fn load_mention_tools(
     };
     let cache = CACHE.get_or_init(CatalogCache::default);
     let catalog = catalog(cache, server, cfg, fetch_catalog).await?;
+    for note in &catalog.notes {
+        crate::log_err_here(note);
+    }
     Ok(select_mention_tools(server, cfg, policy, catalog))
 }
 
@@ -443,7 +448,10 @@ pub(crate) async fn load(
             continue;
         }
         match catalog(cache, server, cfg, fetch_catalog).await {
-            Ok(catalog) => loaded.admit(server, cfg, policy, lane, &mut used_names, &catalog.tools),
+            Ok(catalog) => {
+                loaded.warnings.extend(catalog.notes.iter().cloned());
+                loaded.admit(server, cfg, policy, lane, &mut used_names, &catalog.tools)
+            }
             Err(error) => loaded
                 .warnings
                 .push(format!("rig-rmcp 连接 {server} 失败：{error}")),
@@ -507,6 +515,7 @@ where
 async fn fetch_catalog(server: &str, cfg: &ServerConfig) -> Result<Catalog, String> {
     let timeouts = cfg.timeouts()?;
     let connection = connect(server, cfg, &timeouts).await?;
+    let mut notes = Vec::new();
     let tools = connection
         .list_tools(timeouts.list_tools)
         .await
@@ -517,9 +526,66 @@ async fn fetch_catalog(server: &str, cfg: &ServerConfig) -> Result<Catalog, Stri
             )
         })?
         .into_iter()
-        .map(|definition| McpTool::new(definition, &connection))
+        .map(|definition| {
+            let name = definition.name.to_string();
+            let (definition, dropped) = sanitize_tool_schema(definition);
+            for pattern in dropped {
+                notes.push(format!(
+                    "rig-rmcp {server} 工具 {name} 的 schema pattern 无效已忽略：{pattern}"
+                ));
+            }
+            McpTool::new(definition, &connection)
+        })
         .collect();
-    Ok(Catalog { connection, tools })
+    Ok(Catalog {
+        connection,
+        tools,
+        notes,
+    })
+}
+
+/// provider 会校验工具 schema，外部 MCP server 下发的一个坏 `pattern` 就能让整份请求
+/// 400（实测 AIDE 的 `^(default|[a-z0-9][a-z0-9-]{0,31}$` 括号不配对）。这里在目录
+/// 落地前递归剔除编译不过的 `pattern`，其余约束原样保留，工具照常注册。
+fn sanitize_tool_schema(mut tool: Tool) -> (Tool, Vec<String>) {
+    let mut dropped = Vec::new();
+    let mut schema = tool.input_schema.as_ref().clone();
+    sanitize_schema_object(&mut schema, &mut dropped);
+    if !dropped.is_empty() {
+        tool.input_schema = Arc::new(schema);
+    }
+    (tool, dropped)
+}
+
+fn sanitize_schema_object(schema: &mut Map<String, Value>, dropped: &mut Vec<String>) {
+    let invalid: Vec<String> = schema
+        .iter()
+        .filter_map(|(key, value)| match value {
+            Value::String(pattern) if key == "pattern" && regex::Regex::new(pattern).is_err() => {
+                Some(pattern.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for pattern in invalid {
+        schema.remove("pattern");
+        dropped.push(pattern);
+    }
+    for value in schema.values_mut() {
+        sanitize_schema_value(value, dropped);
+    }
+}
+
+fn sanitize_schema_value(value: &mut Value, dropped: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => sanitize_schema_object(map, dropped),
+        Value::Array(items) => {
+            for item in items {
+                sanitize_schema_value(item, dropped);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Loaded {
@@ -949,6 +1015,7 @@ mod tests {
         let shared = Catalog {
             tools: connection.tools().await.unwrap(),
             connection,
+            notes: Vec::new(),
         };
         let discoveries = Cell::new(0);
         let first = catalog(&cache, "test", &cfg, |_, _| async {
@@ -991,7 +1058,11 @@ mod tests {
                 .tools()
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(Catalog { connection, tools })
+            Ok(Catalog {
+                connection,
+                tools,
+                notes: Vec::new(),
+            })
         })
         .await
         .unwrap();
@@ -1095,7 +1166,11 @@ mod tests {
             .await
             .map_err(|error| error.to_string())
             .unwrap();
-        let catalog = Arc::new(Catalog { connection, tools });
+        let catalog = Arc::new(Catalog {
+            connection,
+            tools,
+            notes: Vec::new(),
+        });
         let _server = server.await.unwrap().unwrap();
         let cfg = ServerConfig::default();
 
@@ -1162,6 +1237,70 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&select_mention_tools("test", &cfg, &unnamed, catalog)).unwrap(),
             "[]"
+        );
+    }
+
+    #[test]
+    fn invalid_schema_patterns_are_dropped_without_touching_the_rest() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^(default|[a-z0-9][a-z0-9-]{0,31}$"
+                },
+                "session_id": {
+                    "type": "string",
+                    "pattern": "^SES_[0-9]{6,}$"
+                },
+                "nested": {
+                    "anyOf": [
+                        {"type": "string", "pattern": "([a-z"},
+                        {"type": "integer"}
+                    ]
+                }
+            }
+        });
+        let tool = Tool::new(
+            "switch_workspace",
+            "切换工作区",
+            Arc::new(schema.as_object().unwrap().clone()),
+        );
+        let (sanitized, dropped) = sanitize_tool_schema(tool);
+        assert_eq!(dropped, vec!["^(default|[a-z0-9][a-z0-9-]{0,31}$", "([a-z"]);
+        let schema = Value::Object(sanitized.input_schema.as_ref().clone());
+        assert_eq!(
+            schema["properties"]["name"]["minLength"],
+            serde_json::json!(1)
+        );
+        assert!(schema["properties"]["name"].get("pattern").is_none());
+        // 合法 pattern 原样保留。
+        assert_eq!(
+            schema["properties"]["session_id"]["pattern"],
+            serde_json::json!("^SES_[0-9]{6,}$")
+        );
+        assert!(schema["properties"]["nested"]["anyOf"][0]
+            .get("pattern")
+            .is_none());
+    }
+
+    #[test]
+    fn schema_without_pattern_is_left_byte_identical() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"pattern": {"type": "string"}}
+        });
+        let tool = Tool::new(
+            "search",
+            "搜索",
+            Arc::new(schema.as_object().unwrap().clone()),
+        );
+        let (sanitized, dropped) = sanitize_tool_schema(tool);
+        assert!(dropped.is_empty());
+        assert_eq!(
+            Value::Object(sanitized.input_schema.as_ref().clone()),
+            schema
         );
     }
 }
