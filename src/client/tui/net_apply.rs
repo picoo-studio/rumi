@@ -412,6 +412,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         if !text.is_empty() {
                             b.text = text;
                         }
+                        ui.detail.mark_note_stale();
                         b.status.clear();
                         b.ts = ts;
                         b.tag = tag;
@@ -471,6 +472,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 };
                 if phase == Phase::Done {
                     park_above_live(ui, bubble);
+                    ui.detail.mark_note_stale();
                 } else {
                     ui.bubbles.push(bubble);
                 }

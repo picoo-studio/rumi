@@ -1,22 +1,28 @@
-//! 右侧详情面板：只读展示笔记、定时任务与任务卡，不改变对话流和输入框。
+//! 右侧详情阅读面板：笔记、定时任务与任务卡共用四段阅读骨架
+//! （固定顶栏 + 副标题/摘要行 + 正文阅读区 + 底部提示栏），不改变对话流和输入框。
+
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use rumi_core::protocol::{
     ClientMsg, CronItem, CronRunItem, StepStatus, Task, TaskStep, Todo, TodoStatus,
 };
 use crate::ledger::task::{public_state_label, TaskStatus};
+use crate::presentation::links::{DictLink, LinkKind};
 
-use super::paint::{self, scrollbar_always};
-use super::{markdown, UiState};
+use super::detail_doc::{self, RenderedLine, TocEntry};
+use super::paint::{self, link_cells, scrollbar_always, wrap_spans_links_hanging};
+use super::{LinkHit, UiState};
 
-/// 低于这个总宽度就隐藏右侧面板，把整行留给对话流与输入框。
+/// 低于这个总宽度就隐藏右侧面板（非全屏模式），把整行留给对话流与输入框。
 pub(super) const MIN_TOTAL_WIDTH: u16 = 64;
 /// 对话占整行的比例，其余归详情；沿用旧「笔记＋对话」视图的 36/64。
 const CHAT_PERCENT: u16 = 36;
@@ -34,7 +40,71 @@ pub(super) enum Target {
     Task(String),
 }
 
-/// 面板的交互与最后一帧布局；内容本身从 `UiState` 的缓存/笔记目录读取。
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    target: Target,
+    scroll: usize,
+    toc_open: bool,
+    meta_open: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedNote {
+    name: String,
+    content: Result<String, String>,
+    sha256: Option<String>,
+    fetched_at: Instant,
+    stale: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ActionKind {
+    Back,
+    Forward,
+    ToggleFullscreen,
+    Close,
+    ToggleToc,
+    JumpLine(usize),
+    ToggleMeta,
+}
+
+#[derive(Clone, Debug)]
+struct ActionHit {
+    x: u16,
+    y: u16,
+    w: u16,
+    kind: ActionKind,
+}
+
+struct BodyRow {
+    rendered: RenderedLine,
+    action: Option<ActionKind>,
+}
+
+impl BodyRow {
+    fn plain(rendered: RenderedLine) -> Self {
+        Self {
+            rendered,
+            action: None,
+        }
+    }
+
+    fn with_action(rendered: RenderedLine, action: ActionKind) -> Self {
+        Self {
+            rendered,
+            action: Some(action),
+        }
+    }
+}
+
+struct DetailView {
+    title: String,
+    summary: Option<Line<'static>>,
+    body: Vec<BodyRow>,
+    toc: Vec<TocEntry>,
+}
+
+/// 面板的交互与最后一帧布局；内容本身从 UiState 的缓存/Hub 回填。
 #[derive(Default)]
 pub(super) struct State {
     pub(super) open: Option<Target>,
@@ -42,12 +112,21 @@ pub(super) struct State {
     pub(super) max_scroll: usize,
     pub(super) view_h: usize,
     pub(super) area: Rect,
-    /// 正文区（不含留白与滚动条）的屏幕原点与尺寸；选区坐标换算用。
-    text_origin: (u16, u16),
-    text_size: (u16, u16),
-    /// 当前可见正文的纯文本行（高亮前），复制选区时按列切片。
-    selectable_lines: Vec<String>,
-    note: Option<(String, Result<String, String>)>,
+    pub(super) body_area: Rect,
+    pub(super) fullscreen: bool,
+    pub(super) link_marks: Vec<LinkHit>,
+    pub(super) selectable_lines: Vec<String>,
+    action_marks: Vec<ActionHit>,
+    back_stack: Vec<HistoryEntry>,
+    forward_stack: Vec<HistoryEntry>,
+    search_active: bool,
+    search_query: String,
+    search_hits: Vec<usize>,
+    search_cursor: usize,
+    toc_open: bool,
+    toc_entries: Vec<TocEntry>,
+    meta_open: bool,
+    note: Option<CachedNote>,
     task_detail: Option<(String, Task)>,
 }
 
@@ -64,13 +143,12 @@ impl State {
         }
     }
 
-    /// 面板缓存的笔记正文（`Ok` 正文 / `Err` 读不到的原因）。
-    /// 正文由 `super::notes` 向 hub 取回填，绘制不再自己读盘。
+    /// 面板缓存的笔记正文（Ok 正文 / Err 读不到的原因）。
     pub(super) fn note_result(&self, name: &str) -> Option<&Result<String, String>> {
         self.note
             .as_ref()
-            .filter(|(cached, _)| cached == name)
-            .map(|(_, result)| result)
+            .filter(|cached| cached.name == name)
+            .map(|cached| &cached.content)
     }
 
     pub(super) fn has_note(&self, name: &str) -> bool {
@@ -84,7 +162,54 @@ impl State {
 
     /// 回填笔记正文：hub 回执与本地回落都走这里。
     pub(super) fn set_note(&mut self, name: &str, content: Result<String, String>) {
-        self.note = Some((name.to_string(), content));
+        let _ = self.set_note_with_sha(name, content, None);
+    }
+
+    /// 带 sha256 回填笔记正文；sha256 未变时只更新时间戳且保持滚动位置，返回是否变化。
+    pub(super) fn set_note_with_sha(
+        &mut self,
+        name: &str,
+        content: Result<String, String>,
+        sha256: Option<String>,
+    ) -> bool {
+        if let Some(existing) = self.note.as_mut().filter(|c| c.name == name) {
+            let same_sha = sha256.is_some() && existing.sha256 == sha256;
+            let same_ok = matches!((&existing.content, &content), (Ok(a), Ok(b)) if a == b);
+            if same_sha || same_ok {
+                existing.fetched_at = Instant::now();
+                existing.stale = false;
+                if sha256.is_some() {
+                    existing.sha256 = sha256;
+                }
+                return false;
+            }
+        }
+        self.note = Some(CachedNote {
+            name: name.to_string(),
+            content,
+            sha256,
+            fetched_at: Instant::now(),
+            stale: false,
+        });
+        true
+    }
+
+    /// 已缓存的笔记是否到了后台静默校验 sha256 的时机。
+    pub(super) fn note_needs_refresh(&self, name: &str, interval: Duration) -> bool {
+        self.note.as_ref().is_some_and(|cached| {
+            cached.name == name
+                && cached.content.is_ok()
+                && (cached.stale || cached.fetched_at.elapsed() >= interval)
+        })
+    }
+
+    /// 标记当前打开的笔记可能需要刷新（如 rumi 回复落屏后），下一轮静默比对 sha256。
+    pub(super) fn mark_note_stale(&mut self) {
+        if let Some(cached) = self.note.as_mut() {
+            if cached.content.is_ok() {
+                cached.stale = true;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -96,16 +221,38 @@ impl State {
         self.task_detail = Some((task.id.clone(), task.clone()));
     }
 
+    pub(super) fn has_toc(&self) -> bool {
+        self.toc_entries.len() >= 3
+    }
+
     pub(super) fn close(&mut self) {
         self.open = None;
         self.scroll = 0;
         self.max_scroll = 0;
         self.view_h = 0;
         self.area = Rect::default();
-        self.text_origin = (0, 0);
-        self.text_size = (0, 0);
+        self.body_area = Rect::default();
+        self.fullscreen = false;
+        self.link_marks.clear();
         self.selectable_lines.clear();
+        self.action_marks.clear();
+        self.back_stack.clear();
+        self.forward_stack.clear();
+        self.search_active = false;
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.search_cursor = 0;
+        self.toc_open = false;
+        self.toc_entries.clear();
+        self.meta_open = false;
         self.note = None;
+    }
+
+    fn clear_search(&mut self) {
+        self.search_active = false;
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.search_cursor = 0;
     }
 
     fn scroll_by(&mut self, n: usize, up: bool) {
@@ -114,6 +261,25 @@ impl State {
         } else {
             self.scroll = self.scroll.saturating_add(n).min(self.max_scroll);
         }
+    }
+
+    fn jump_to_search_hit(&mut self) {
+        if let Some(&line) = self.search_hits.get(self.search_cursor) {
+            self.scroll = line.saturating_sub(2).min(self.max_scroll);
+        }
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_hits.is_empty() {
+            return;
+        }
+        let len = self.search_hits.len();
+        self.search_cursor = if forward {
+            (self.search_cursor + 1) % len
+        } else {
+            (self.search_cursor + len - 1) % len
+        };
+        self.jump_to_search_hit();
     }
 }
 
@@ -124,19 +290,18 @@ pub(super) fn panel_width(total: u16) -> u16 {
     desired.min(max_by_left).max(PANEL_MIN.min(total))
 }
 
+/// 从对话区打开笔记（清空旧跳转栈）。
 pub(super) fn open_note(ui: &mut UiState, name: &str) {
     let name = name.trim();
     if name.is_empty() {
         return;
     }
-    drop_detail_selection(ui);
-    ui.detail.open = Some(Target::Note(name.to_string()));
-    ui.detail.scroll = 0;
-    ui.detail.max_scroll = 0;
-    ui.detail.note = None;
-    ui.notice_focus = None;
+    ui.detail.back_stack.clear();
+    ui.detail.forward_stack.clear();
+    switch_target(ui, Target::Note(name.to_string()), None);
 }
 
+/// 从对话区打开定时任务（清空旧跳转栈）。
 pub(super) fn open_cron(
     ui: &mut UiState,
     target: &str,
@@ -146,22 +311,12 @@ pub(super) fn open_cron(
     if target.is_empty() {
         return;
     }
-    drop_detail_selection(ui);
-    ui.detail.open = Some(Target::Cron(target.to_string()));
-    ui.detail.scroll = 0;
-    ui.detail.max_scroll = 0;
-    ui.notice_focus = None;
-    if !ui
-        .cron_items
-        .iter()
-        .any(|item| item.name == target || item.id == target)
-    {
-        if let Some(net) = net {
-            let _ = net.try_send(ClientMsg::Crons);
-        }
-    }
+    ui.detail.back_stack.clear();
+    ui.detail.forward_stack.clear();
+    switch_target(ui, Target::Cron(target.to_string()), net);
 }
 
+/// 从对话区打开任务卡（清空旧跳转栈）。
 pub(super) fn open_task(
     ui: &mut UiState,
     target: &str,
@@ -171,19 +326,158 @@ pub(super) fn open_task(
     if target.is_empty() {
         return;
     }
+    ui.detail.back_stack.clear();
+    ui.detail.forward_stack.clear();
+    switch_target(ui, Target::Task(target.to_string()), net);
+}
+
+/// 面板内点击互链跳转：把当前视图压入后退栈，清空前进栈。
+pub(super) fn navigate_note(ui: &mut UiState, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let next = Target::Note(name.to_string());
+    if ui.detail.open.as_ref() == Some(&next) {
+        return;
+    }
+    push_back_history(&mut ui.detail);
+    switch_target(ui, next, None);
+}
+
+pub(super) fn navigate_cron(
+    ui: &mut UiState,
+    target: &str,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) {
+    let target = target.trim();
+    if target.is_empty() {
+        return;
+    }
+    let next = Target::Cron(target.to_string());
+    if ui.detail.open.as_ref() == Some(&next) {
+        return;
+    }
+    push_back_history(&mut ui.detail);
+    switch_target(ui, next, net);
+}
+
+pub(super) fn navigate_task(
+    ui: &mut UiState,
+    target: &str,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) {
+    let target = target.trim();
+    if target.is_empty() {
+        return;
+    }
+    let next = Target::Task(target.to_string());
+    if ui.detail.open.as_ref() == Some(&next) {
+        return;
+    }
+    push_back_history(&mut ui.detail);
+    switch_target(ui, next, net);
+}
+
+pub(super) fn go_back(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) -> bool {
+    let Some(prev) = ui.detail.back_stack.pop() else {
+        return false;
+    };
+    if let Some(current) = ui.detail.open.clone() {
+        ui.detail.forward_stack.push(HistoryEntry {
+            target: current,
+            scroll: ui.detail.scroll,
+            toc_open: ui.detail.toc_open,
+            meta_open: ui.detail.meta_open,
+        });
+    }
+    restore_entry(ui, prev, net);
+    true
+}
+
+pub(super) fn go_forward(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) -> bool {
+    let Some(next) = ui.detail.forward_stack.pop() else {
+        return false;
+    };
+    if let Some(current) = ui.detail.open.clone() {
+        ui.detail.back_stack.push(HistoryEntry {
+            target: current,
+            scroll: ui.detail.scroll,
+            toc_open: ui.detail.toc_open,
+            meta_open: ui.detail.meta_open,
+        });
+    }
+    restore_entry(ui, next, net);
+    true
+}
+
+fn push_back_history(detail: &mut State) {
+    if let Some(current) = detail.open.clone() {
+        detail.back_stack.push(HistoryEntry {
+            target: current,
+            scroll: detail.scroll,
+            toc_open: detail.toc_open,
+            meta_open: detail.meta_open,
+        });
+    }
+    detail.forward_stack.clear();
+}
+
+fn switch_target(ui: &mut UiState, target: Target, net: Option<&mpsc::Sender<ClientMsg>>) {
     drop_detail_selection(ui);
-    ui.detail.open = Some(Target::Task(target.to_string()));
+    request_target_data(ui, &target, net);
+    if matches!(target, Target::Note(_)) {
+        if ui.detail.open.as_ref() != Some(&target) {
+            ui.detail.note = None;
+        }
+    }
+    ui.detail.open = Some(target);
     ui.detail.scroll = 0;
     ui.detail.max_scroll = 0;
+    ui.detail.toc_open = false;
+    ui.detail.meta_open = false;
+    ui.detail.clear_search();
     ui.notice_focus = None;
-    if let Some(net) = net {
-        let _ = net.try_send(ClientMsg::TaskDetail {
-            id: target.to_string(),
-        });
+}
+
+fn restore_entry(ui: &mut UiState, entry: HistoryEntry, net: Option<&mpsc::Sender<ClientMsg>>) {
+    drop_detail_selection(ui);
+    request_target_data(ui, &entry.target, net);
+    if let Target::Note(ref name) = entry.target {
+        if !ui.detail.has_note(name) {
+            ui.detail.note = None;
+        }
+    }
+    ui.detail.open = Some(entry.target);
+    ui.detail.scroll = entry.scroll;
+    ui.detail.toc_open = entry.toc_open;
+    ui.detail.meta_open = entry.meta_open;
+    ui.detail.clear_search();
+    ui.notice_focus = None;
+}
+
+fn request_target_data(ui: &UiState, target: &Target, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(net) = net else {
+        return;
+    };
+    match target {
+        Target::Cron(name) => {
+            if !ui
+                .cron_items
+                .iter()
+                .any(|item| item.name == *name || item.id == *name)
+            {
+                let _ = net.try_send(ClientMsg::Crons);
+            }
+        }
+        Target::Task(id) => {
+            let _ = net.try_send(ClientMsg::TaskDetail { id: id.clone() });
+        }
+        Target::Note(_) => {}
     }
 }
 
-/// 面板打开且正在看笔记时，把 `#笔记名` 带到问话前面；已带则不重复。
+/// 面板打开且正在看笔记时，把 #笔记名 带到问话前面；已带则不重复。
 pub(super) fn carry_note(ui: &UiState, text: &str) -> String {
     let Some(name) = ui.detail.note_name() else {
         return text.to_string();
@@ -199,57 +493,112 @@ pub(super) fn carry_note(ui: &UiState, text: &str) -> String {
     }
 }
 
-/// 面板命中时的键盘响应：Esc 关闭（先清选区），PgUp/PgDn 滚动，
-/// Ctrl+G 键盘选中可见正文，Ctrl+Y 复制选区或全文；其余键仍交给输入框。
+/// 面板命中时的键盘响应：
+/// - 搜索态接管输入（字符 / Backspace / Enter / Esc）
+/// - Esc 分级返回：退出搜索 → 清除搜索高亮 → 后退上一篇 → 关闭面板
+/// - PgUp / PgDn 滚动正文
+/// - 输入框为空时：/ 进入搜索，f 全屏切换，n/N 搜索跳转，[/] 后退前进，t 目录，i 工程字段
 pub(super) fn key(
     ui: &mut UiState,
     key: &ratatui::crossterm::event::KeyEvent,
+    net: Option<&mpsc::Sender<ClientMsg>>,
     mut copy: impl FnMut(&mut UiState, String, &str),
 ) -> bool {
-    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-    if !ui.detail.is_open() {
+    use ratatui::crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if !ui.detail.is_open() || key.kind == KeyEventKind::Release {
         return false;
     }
+    // 选区快捷键先于搜索态：Ctrl+G 选中可见正文，Ctrl+Y 复制选区或全文，选区中 ↑↓ 调整。
     let selecting = has_select(ui);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::SUPER);
     match key.code {
-        KeyCode::Esc if selecting => {
-            ui.selection_anchor = None;
-            ui.selection_end = None;
-            ui.toast = "已取消选择".into();
-            true
+        KeyCode::Char('y' | 'Y') if ctrl => {
+            return match copy_payload(ui) {
+                Some(text) => {
+                    copy(ui, text, "已复制详情正文");
+                    drop_detail_selection(ui);
+                    true
+                }
+                None => false,
+            };
         }
-        KeyCode::Esc => {
-            drop_detail_selection(ui);
-            ui.detail.close();
-            true
-        }
-        KeyCode::Char('y' | 'Y') if ctrl => match copy_payload(ui) {
-            Some(text) => {
-                copy(ui, text, "已复制详情正文");
-                drop_detail_selection(ui);
-                true
-            }
-            None => false,
-        },
         KeyCode::Char('g' | 'G') if ctrl => {
             if select_visible(ui) {
-                ui.toast = "已选中可见正文：↑↓ 调整 · Shift+↑↓ 移起点 · Ctrl+Y 复制 · Esc 取消".into();
-                true
-            } else {
-                false
+                ui.toast =
+                    "已选中可见正文：↑↓ 调整 · Shift+↑↓ 移起点 · Ctrl+Y 复制 · Esc 取消".into();
+                return true;
             }
+            return false;
         }
         KeyCode::Up | KeyCode::Down
-            if selecting
-                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            if selecting && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
         {
             adjust_select(
                 ui,
                 key.code == KeyCode::Up,
                 key.modifiers.contains(KeyModifiers::SHIFT),
             );
+            return true;
+        }
+        _ => {}
+    }
+
+    if ui.detail.search_active {
+        match key.code {
+            KeyCode::Esc => {
+                ui.detail.clear_search();
+                return true;
+            }
+            KeyCode::Enter => {
+                ui.detail.search_active = false;
+                ui.detail.jump_to_search_hit();
+                return true;
+            }
+            KeyCode::Backspace => {
+                ui.detail.search_query.pop();
+                ui.detail.search_cursor = 0;
+                return true;
+            }
+            KeyCode::PageUp => {
+                let step = ui.detail.view_h.max(1);
+                ui.detail.scroll_by(step, true);
+                return true;
+            }
+            KeyCode::PageDown => {
+                let step = ui.detail.view_h.max(1);
+                ui.detail.scroll_by(step, false);
+                return true;
+            }
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                ui.detail.search_query.push(c);
+                ui.detail.search_cursor = 0;
+                return true;
+            }
+            _ => return true,
+        }
+    }
+
+    if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        ui.detail.search_active = true;
+        ui.detail.search_query.clear();
+        ui.detail.search_cursor = 0;
+        return true;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            if selecting {
+                // 有选区时 Esc 先只取消选择，不动搜索高亮与跳转栈。
+                ui.selection_anchor = None;
+                ui.selection_end = None;
+                ui.toast = "已取消选择".into();
+            } else if !ui.detail.search_query.is_empty() {
+                ui.detail.clear_search();
+            } else if !go_back(ui, net) {
+                drop_detail_selection(ui);
+                ui.detail.close();
+            }
             true
         }
         KeyCode::PageUp => {
@@ -262,20 +611,78 @@ pub(super) fn key(
             ui.detail.scroll_by(step, false);
             true
         }
+        KeyCode::Char('/')
+            if ui.input.is_empty()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.search_active = true;
+            ui.detail.search_query.clear();
+            ui.detail.search_cursor = 0;
+            true
+        }
+        KeyCode::Char('f')
+            if ui.input.is_empty()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.fullscreen = !ui.detail.fullscreen;
+            true
+        }
+        KeyCode::Char('n')
+            if ui.input.is_empty()
+                && !ui.detail.search_query.is_empty()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.step_search(true);
+            true
+        }
+        KeyCode::Char('N')
+            if ui.input.is_empty()
+                && !ui.detail.search_query.is_empty()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.step_search(false);
+            true
+        }
+        KeyCode::Char('[')
+            if ui.input.is_empty()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            go_back(ui, net)
+        }
+        KeyCode::Char(']')
+            if ui.input.is_empty()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            go_forward(ui, net)
+        }
+        KeyCode::Char('t')
+            if ui.input.is_empty()
+                && ui.detail.has_toc()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.toc_open = !ui.detail.toc_open;
+            true
+        }
+        KeyCode::Char('i')
+            if ui.input.is_empty()
+                && matches!(ui.detail.open, Some(Target::Task(_) | Target::Cron(_)))
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.meta_open = !ui.detail.meta_open;
+            true
+        }
         _ => false,
     }
 }
 
 /// 点是否落在详情正文区；右边界放宽一列，容纳键盘整页选区的收尾坐标。
 pub(super) fn in_text(ui: &UiState, x: u16, y: u16) -> bool {
-    let (ox, oy) = ui.detail.text_origin;
-    let (width, height) = ui.detail.text_size;
-    width > 0
-        && height > 0
-        && x >= ox
-        && x <= ox.saturating_add(width)
-        && y >= oy
-        && y < oy.saturating_add(height)
+    let area = ui.detail.body_area;
+    !area.is_empty()
+        && x >= area.x
+        && x <= area.x.saturating_add(area.width)
+        && y >= area.y
+        && y < area.y.saturating_add(area.height)
 }
 
 fn has_select(ui: &UiState) -> bool {
@@ -284,7 +691,7 @@ fn has_select(ui: &UiState) -> bool {
         .is_some_and(|(a, b)| a != b && in_text(ui, a.0, a.1) && in_text(ui, b.0, b.1))
 }
 
-/// 换对象或关面板时丢掉落在旧正文上的选区；对话区的选区不受影响。
+/// 换对象、跳转或关面板时丢掉落在旧正文上的选区；对话区的选区不受影响。
 fn drop_detail_selection(ui: &mut UiState) {
     if has_select(ui) {
         ui.selection_anchor = None;
@@ -295,36 +702,42 @@ fn drop_detail_selection(ui: &mut UiState) {
 /// 详情选区的纯文本：按屏幕坐标从可见行切片，去掉样式，保留换行与缩进。
 pub(super) fn selected_text(ui: &UiState) -> Option<String> {
     let (start, end) = ui.selection_anchor.zip(ui.selection_end)?;
+    selected_text_between(ui, start, end)
+}
+
+/// 指定屏幕坐标区间内的详情正文纯文本（选区两端相同或区间不在正文内时为 None）。
+pub(super) fn selected_text_between(
+    ui: &UiState,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> Option<String> {
     if start == end {
         return None;
     }
+    let area = ui.detail.body_area;
     super::frame::selected_text_in(
         &ui.detail.selectable_lines,
-        ui.detail.text_origin,
-        ui.detail.text_size,
+        (area.x, area.y),
+        (area.width, area.height),
         start,
         end,
     )
     .filter(|text| !text.is_empty())
 }
 
-/// Ctrl+Y 的复制内容：有选区复制选区，否则复制整个面板正文（含滚动不可见部分）。
-pub(super) fn copy_payload(ui: &UiState) -> Option<String> {
+/// Ctrl+Y 的复制内容：有选区复制选区，否则复制整个阅读正文（含滚动不可见部分）。
+fn copy_payload(ui: &UiState) -> Option<String> {
     if let Some(text) = selected_text(ui) {
         return Some(text);
     }
-    let width = ui.detail.text_size.0 as usize;
+    let width = ui.detail.body_area.width as usize;
     if !ui.detail.is_open() || width == 0 {
         return None;
     }
-    let text = build_lines(ui, width)
+    let text = build_view(ui, width)
+        .body
         .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
+        .map(|row| row.rendered.plain.clone())
         .collect::<Vec<_>>()
         .join("\n");
     let text = text.trim_end().to_string();
@@ -333,23 +746,26 @@ pub(super) fn copy_payload(ui: &UiState) -> Option<String> {
 
 /// 键盘选择模式入口：整页可见正文选中，起点在首行行首、终点在末行行尾。
 fn select_visible(ui: &mut UiState) -> bool {
-    let (ox, oy) = ui.detail.text_origin;
-    let (width, height) = ui.detail.text_size;
-    if width == 0 || height == 0 {
+    let area = ui.detail.body_area;
+    if area.is_empty() {
         return false;
     }
-    ui.selection_anchor = Some((ox, oy));
-    ui.selection_end = Some((ox.saturating_add(width), oy.saturating_add(height - 1)));
+    ui.selection_anchor = Some((area.x, area.y));
+    ui.selection_end = Some((
+        area.x.saturating_add(area.width),
+        area.y.saturating_add(area.height - 1),
+    ));
     true
 }
 
 /// ↑↓ 移动选区终点一行，Shift+↑↓ 移动起点；都收敛在可见正文内。
 fn adjust_select(ui: &mut UiState, up: bool, move_anchor: bool) {
-    let (_, oy) = ui.detail.text_origin;
-    let height = ui.detail.text_size.1;
-    if height == 0 {
+    let area = ui.detail.body_area;
+    if area.height == 0 {
         return;
     }
+    let oy = area.y;
+    let height = area.height;
     let point = if move_anchor {
         &mut ui.selection_anchor
     } else {
@@ -363,6 +779,58 @@ fn adjust_select(ui: &mut UiState, up: bool, move_anchor: bool) {
         };
         *point = Some((x, y));
     }
+}
+
+/// 鼠标点击详情面板里的控件（返回/前进/全屏/关闭/目录/章节跳转/工程字段折叠）。
+pub(super) fn click_action(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    col: u16,
+    row: u16,
+) -> bool {
+    let Some(kind) = ui
+        .detail
+        .action_marks
+        .iter()
+        .find(|hit| row == hit.y && col >= hit.x && col < hit.x.saturating_add(hit.w))
+        .map(|hit| hit.kind.clone())
+    else {
+        return false;
+    };
+    match kind {
+        ActionKind::Back => {
+            let _ = go_back(ui, net);
+        }
+        ActionKind::Forward => {
+            let _ = go_forward(ui, net);
+        }
+        ActionKind::ToggleFullscreen => {
+            ui.detail.fullscreen = !ui.detail.fullscreen;
+        }
+        ActionKind::Close => {
+            drop_detail_selection(ui);
+            ui.detail.close();
+        }
+        ActionKind::ToggleToc => {
+            ui.detail.toc_open = !ui.detail.toc_open;
+        }
+        ActionKind::JumpLine(line) => {
+            ui.detail.scroll = line.min(ui.detail.max_scroll);
+        }
+        ActionKind::ToggleMeta => {
+            ui.detail.meta_open = !ui.detail.meta_open;
+        }
+    }
+    true
+}
+
+/// 鼠标点击详情正文中的可点链接，返回命中的 DictLink。
+pub(super) fn click_link(ui: &UiState, col: u16, row: u16) -> Option<DictLink> {
+    ui.detail
+        .link_marks
+        .iter()
+        .find(|hit| row == hit.y && col >= hit.x && col < hit.x.saturating_add(hit.w))
+        .map(|hit| hit.link.clone())
 }
 
 /// 鼠标在面板区域内滚轮时滚面板；否则返回 false 交给对话流。
@@ -392,9 +860,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         ui.detail.view_h = 0;
         ui.detail.max_scroll = 0;
         ui.detail.area = Rect::default();
-        ui.detail.text_origin = (0, 0);
-        ui.detail.text_size = (0, 0);
+        ui.detail.body_area = Rect::default();
+        ui.detail.link_marks.clear();
         ui.detail.selectable_lines.clear();
+        ui.detail.action_marks.clear();
         return;
     };
     ui.detail.area = area;
@@ -408,62 +877,295 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     if inner.is_empty() {
         ui.detail.view_h = 0;
         ui.detail.max_scroll = 0;
-        ui.detail.text_origin = (0, 0);
-        ui.detail.text_size = (0, 0);
+        ui.detail.body_area = Rect::default();
+        ui.detail.link_marks.clear();
         ui.detail.selectable_lines.clear();
+        ui.detail.action_marks.clear();
         return;
     }
-    let text_width = inner.width.saturating_sub(TEXT_RESERVE).max(1) as usize;
-    let lines = build_lines(ui, text_width);
-    let total = lines.len();
-    let height = inner.height as usize;
+
+    let text_w = inner.width.saturating_sub(TEXT_RESERVE).max(1);
+    let text_width = text_w as usize;
+    let view = build_view(ui, text_width);
+    ui.detail.toc_entries = view.toc;
+
+    // 搜索命中统计
+    if ui.detail.search_query.is_empty() {
+        ui.detail.search_hits.clear();
+        ui.detail.search_cursor = 0;
+    } else {
+        let needle = ui.detail.search_query.to_lowercase();
+        ui.detail.search_hits = view
+            .body
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.rendered.plain.to_lowercase().contains(&needle))
+            .map(|(idx, _)| idx)
+            .collect();
+        if ui.detail.search_hits.is_empty() {
+            ui.detail.search_cursor = 0;
+        } else {
+            ui.detail.search_cursor = ui
+                .detail
+                .search_cursor
+                .min(ui.detail.search_hits.len() - 1);
+        }
+    }
+
+    ui.detail.action_marks.clear();
+    ui.detail.link_marks.clear();
+    ui.detail.selectable_lines.clear();
+
+    // 四段纵向切分：固定顶栏(1) + 副标题摘要(0/1) + 正文阅读区(剩余) + 底部提示栏(0/1)
+    let mut top_y = inner.y;
+    let mut remain_h = inner.height;
+
+    // 1. 固定顶栏
+    let top_rect = Rect::new(inner.x, top_y, text_w, 1);
+    let (top_line, top_actions) = build_top_bar(ui, &view.title, text_width, top_rect.x, top_rect.y);
+    frame.render_widget(Paragraph::new(vec![top_line]), top_rect);
+    ui.detail.action_marks.extend(top_actions);
+    top_y = top_y.saturating_add(1);
+    remain_h = remain_h.saturating_sub(1);
+
+    // 2. 副标题 / 状态摘要行（空间足够时固定展示）
+    if let Some(summary_line) = view.summary {
+        if remain_h >= 3 {
+            let sum_rect = Rect::new(inner.x, top_y, text_w, 1);
+            frame.render_widget(Paragraph::new(vec![summary_line]), sum_rect);
+            top_y = top_y.saturating_add(1);
+            remain_h = remain_h.saturating_sub(1);
+        }
+    }
+
+    // 4. 底部极简提示栏（先预留 1 行，空间不足时让位给正文）
+    let show_footer = remain_h >= 2;
+    let body_h = if show_footer {
+        remain_h.saturating_sub(1)
+    } else {
+        remain_h
+    };
+
+    // 3. 正文阅读区
+    let total = view.body.len();
+    let height = body_h as usize;
     let max_scroll = total.saturating_sub(height);
     ui.detail.max_scroll = max_scroll;
     ui.detail.view_h = height;
     ui.detail.scroll = ui.detail.scroll.min(max_scroll);
     let start = ui.detail.scroll;
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
-    let text_area = Rect {
-        width: inner.width.saturating_sub(TEXT_RESERVE),
-        ..inner
-    };
-    ui.detail.text_origin = (text_area.x, text_area.y);
-    ui.detail.text_size = (text_area.width, text_area.height);
-    ui.detail.selectable_lines = visible
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect()
-        })
-        .collect();
-    let visible = visible
-        .into_iter()
-        .enumerate()
-        .map(|(at, line)| {
-            super::frame::highlight_selection_in(
-                ui,
-                (text_area.x, text_area.y),
-                text_area.width,
-                at,
+    let body_area = Rect::new(inner.x, top_y, text_w, body_h);
+    ui.detail.body_area = body_area;
+
+    let current_hit_line = ui.detail.search_hits.get(ui.detail.search_cursor).copied();
+    let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(height);
+    for (vis_idx, row) in view.body.into_iter().enumerate().skip(start).take(height) {
+        let screen_y = body_area.y.saturating_add((vis_idx - start) as u16);
+        ui.detail.selectable_lines.push(row.rendered.plain.clone());
+        if let Some(action) = row.action {
+            let w = UnicodeWidthStr::width(row.rendered.plain.as_str()).min(text_width) as u16;
+            if w > 0 {
+                ui.detail.action_marks.push(ActionHit {
+                    x: body_area.x,
+                    y: screen_y,
+                    w,
+                    kind: action,
+                });
+            }
+        }
+        let linked = paint::LinkedRow {
+            spans: row.rendered.spans,
+            links: row.rendered.links,
+        };
+        for (col_off, w, link) in link_cells(&linked) {
+            ui.detail.link_marks.push(LinkHit {
+                x: body_area.x.saturating_add(col_off),
+                y: screen_y,
+                w,
+                link,
+            });
+        }
+        let mut line = Line::from(linked.spans);
+        if !ui.detail.search_query.is_empty() {
+            line = highlight_search_line(
                 line,
-            )
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(visible), text_area);
+                &ui.detail.search_query,
+                current_hit_line == Some(vis_idx),
+                &ui.palette,
+            );
+        }
+        line = super::frame::highlight_selection_in(
+            ui,
+            (body_area.x, body_area.y),
+            body_area.width,
+            vis_idx - start,
+            line,
+        );
+        visible_lines.push(line);
+    }
+    if !body_area.is_empty() {
+        frame.render_widget(Paragraph::new(visible_lines), body_area);
+    }
+
+    if show_footer {
+        let foot_y = top_y.saturating_add(body_h);
+        let foot_rect = Rect::new(inner.x, foot_y, text_w, 1);
+        let foot_line = build_footer_bar(ui, text_width);
+        frame.render_widget(Paragraph::new(vec![foot_line]), foot_rect);
+    }
+
     scrollbar_always(frame, inner, total, start, &ui.palette);
 }
 
-fn build_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    match ui.detail.open.as_ref() {
-        Some(Target::Note(name)) => note_lines(ui, name, width, &mut lines),
-        Some(Target::Cron(target)) => cron_lines(ui, target, width, &mut lines),
-        Some(Target::Task(target)) => task_lines(ui, target, width, &mut lines),
-        None => {}
+fn build_top_bar(
+    ui: &UiState,
+    title: &str,
+    width: usize,
+    x: u16,
+    y: u16,
+) -> (Line<'static>, Vec<ActionHit>) {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut actions: Vec<ActionHit> = Vec::new();
+    let mut left_used = 0usize;
+
+    let ctrl_style = dim_style(ui);
+    if !ui.detail.back_stack.is_empty() {
+        let label = "‹ ";
+        let w = UnicodeWidthStr::width(label);
+        actions.push(ActionHit {
+            x: x.saturating_add(left_used as u16),
+            y,
+            w: w as u16,
+            kind: ActionKind::Back,
+        });
+        spans.push(Span::styled(label.to_string(), ctrl_style));
+        left_used += w;
     }
-    lines
+    if !ui.detail.forward_stack.is_empty() {
+        let label = "› ";
+        let w = UnicodeWidthStr::width(label);
+        actions.push(ActionHit {
+            x: x.saturating_add(left_used as u16),
+            y,
+            w: w as u16,
+            kind: ActionKind::Forward,
+        });
+        spans.push(Span::styled(label.to_string(), ctrl_style));
+        left_used += w;
+    }
+
+    let fs_label = if ui.detail.fullscreen { "还原" } else { "全屏" };
+    let close_label = "×";
+    let right_w = UnicodeWidthStr::width(fs_label) + 2 + UnicodeWidthStr::width(close_label);
+    let show_right = width > left_used + right_w + 6;
+    let title_budget = if show_right {
+        width.saturating_sub(left_used + right_w + 1)
+    } else {
+        width.saturating_sub(left_used)
+    };
+    let shown_title = truncate_to_width(title, title_budget);
+    let title_w = UnicodeWidthStr::width(shown_title.as_str());
+    spans.push(Span::styled(shown_title, title_style(ui)));
+    left_used += title_w;
+
+    if show_right {
+        let gap = width.saturating_sub(left_used + right_w);
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            left_used += gap;
+        }
+        let fs_w = UnicodeWidthStr::width(fs_label);
+        actions.push(ActionHit {
+            x: x.saturating_add(left_used as u16),
+            y,
+            w: fs_w as u16,
+            kind: ActionKind::ToggleFullscreen,
+        });
+        spans.push(Span::styled(fs_label.to_string(), ctrl_style));
+        left_used += fs_w;
+
+        spans.push(Span::raw("  "));
+        left_used += 2;
+
+        let close_w = UnicodeWidthStr::width(close_label);
+        actions.push(ActionHit {
+            x: x.saturating_add(left_used as u16),
+            y,
+            w: close_w as u16,
+            kind: ActionKind::Close,
+        });
+        spans.push(Span::styled(close_label.to_string(), ctrl_style));
+    }
+
+    (Line::from(spans), actions)
+}
+
+fn build_footer_bar(ui: &UiState, width: usize) -> Line<'static> {
+    if ui.detail.search_active {
+        let total = ui.detail.search_hits.len();
+        let cur = if total == 0 { 0 } else { ui.detail.search_cursor + 1 };
+        let text = format!("/{}█  ({cur}/{total}) · Enter 确认 · Esc 退出", ui.detail.search_query);
+        return Line::from(Span::styled(
+            truncate_to_width(&text, width),
+            Style::default().fg(ui.palette.accent),
+        ));
+    }
+    if !ui.detail.search_query.is_empty() {
+        let total = ui.detail.search_hits.len();
+        let cur = if total == 0 { 0 } else { ui.detail.search_cursor + 1 };
+        let text = format!(
+            "搜索 \"{}\" ({cur}/{total}) · n/N 跳转 · Esc 清除",
+            ui.detail.search_query
+        );
+        return Line::from(Span::styled(
+            truncate_to_width(&text, width),
+            Style::default().fg(ui.palette.gold),
+        ));
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(if ui.detail.back_stack.is_empty() {
+        "Esc 关闭".to_string()
+    } else {
+        "Esc 返回".to_string()
+    });
+    parts.push("/ 搜索".to_string());
+    parts.push(if ui.detail.fullscreen {
+        "f 还原".to_string()
+    } else {
+        "f 全屏".to_string()
+    });
+    if ui.detail.has_toc() {
+        parts.push("t 目录".to_string());
+    }
+    if matches!(ui.detail.open, Some(Target::Task(_) | Target::Cron(_))) {
+        parts.push("i 详情".to_string());
+    }
+    if !ui.detail.back_stack.is_empty() || !ui.detail.forward_stack.is_empty() {
+        parts.push("[/] 跳转".to_string());
+    }
+    if matches!(ui.detail.open, Some(Target::Note(_))) {
+        parts.push("直接输入即可让 rumi 改这篇".to_string());
+    }
+    let joined = parts.join(" · ");
+    Line::from(Span::styled(
+        truncate_to_width(&joined, width),
+        dim_style(ui),
+    ))
+}
+
+fn build_view(ui: &UiState, width: usize) -> DetailView {
+    match ui.detail.open.as_ref() {
+        Some(Target::Note(name)) => build_note_view(ui, name, width),
+        Some(Target::Cron(target)) => build_cron_view(ui, target, width),
+        Some(Target::Task(target)) => build_task_view(ui, target, width),
+        None => DetailView {
+            title: String::new(),
+            summary: None,
+            body: Vec::new(),
+            toc: Vec::new(),
+        },
+    }
 }
 
 fn title_style(ui: &UiState) -> Style {
@@ -480,37 +1182,51 @@ fn dim_style(ui: &UiState) -> Style {
     Style::default().fg(ui.palette.dim)
 }
 
-fn push_text(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
+fn push_text(rows: &mut Vec<BodyRow>, text: &str, style: Style, width: usize) {
     if text.is_empty() {
-        lines.push(Line::default());
+        rows.push(BodyRow::plain(RenderedLine::empty()));
         return;
     }
-    for row in paint::wrap_spans_hanging(vec![Span::styled(text.to_string(), style)], width.max(1), 0) {
-        lines.push(Line::from(row));
+    for row in wrap_spans_links_hanging(
+        vec![Span::styled(text.to_string(), style)],
+        vec![None],
+        width.max(1),
+        0,
+    ) {
+        rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+            row.spans, row.links,
+        )));
     }
 }
 
-fn push_markdown(ui: &UiState, lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
-    let base = body_style(ui);
-    for md in markdown::paint_markdown_with_note_check(ui, text, base, width, false, None) {
-        for row in paint::wrap_spans_hanging(md.spans, width.max(1), md.hang) {
-            lines.push(Line::from(row));
-        }
+fn push_markdown(ui: &UiState, rows: &mut Vec<BodyRow>, text: &str, width: usize) {
+    for line in detail_doc::render_markdown_lines(ui, text, width) {
+        rows.push(BodyRow::plain(line));
     }
 }
 
-fn push_section(lines: &mut Vec<Line<'static>>, text: &str, ui: &UiState) {
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        format!("▍{text}"),
-        Style::default()
-            .fg(ui.palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
+fn push_section(rows: &mut Vec<BodyRow>, text: &str, ui: &UiState) {
+    if !rows.is_empty() && !rows.last().is_some_and(|r| r.rendered.plain.is_empty()) {
+        rows.push(BodyRow::plain(RenderedLine::empty()));
+    }
+    rows.push(BodyRow::plain(RenderedLine::from_spans(vec![
+        Span::styled(
+            "▍".to_string(),
+            Style::default()
+                .fg(ui.palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            text.to_string(),
+            Style::default()
+                .fg(ui.palette.self_corner)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])));
 }
 
 fn push_indented(
-    lines: &mut Vec<Line<'static>>,
+    rows: &mut Vec<BodyRow>,
     text: &str,
     style: Style,
     indent: usize,
@@ -518,64 +1234,124 @@ fn push_indented(
 ) {
     let avail = width.saturating_sub(indent).max(1);
     let pad = " ".repeat(indent);
-    for row in paint::wrap_spans_hanging(vec![Span::styled(text.to_string(), style)], avail, 0) {
-        let mut out = vec![Span::raw(pad.clone())];
-        out.extend(row);
-        lines.push(Line::from(out));
+    for row in wrap_spans_links_hanging(
+        vec![Span::styled(text.to_string(), style)],
+        vec![None],
+        avail,
+        0,
+    ) {
+        let mut spans = vec![Span::raw(pad.clone())];
+        let mut links = vec![None];
+        spans.extend(row.spans);
+        links.extend(row.links);
+        rows.push(BodyRow::plain(RenderedLine::from_spans_links(spans, links)));
     }
 }
 
-fn note_lines(ui: &UiState, name: &str, width: usize, lines: &mut Vec<Line<'static>>) {
-    push_text(lines, &format!("笔记 · {name}"), title_style(ui), width);
-    lines.push(Line::default());
+fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
+    let title = format!("笔记 · {name}");
+    let mut rows = Vec::new();
     match ui.detail.note_result(name) {
-        Some(Ok(text)) => push_markdown(ui, lines, &text.clone(), width),
-        Some(Err(error)) => push_text(
-            lines,
-            &error.clone(),
-            Style::default().fg(ui.palette.err),
-            width,
-        ),
-        // 正文还没回填：直说在等 hub，不拿本地盘的结果顶上去。
-        None => push_text(
-            lines,
-            "读取中…（正在向 Hub 请求笔记正文）",
-            Style::default().fg(ui.palette.dim),
-            width,
-        ),
+        Some(Ok(text)) => {
+            let doc = detail_doc::render_note_doc(ui, name, text, width);
+            let summary = doc.frontmatter.summary_text().map(|s| {
+                Line::from(Span::styled(truncate_to_width(&s, width), dim_style(ui)))
+            });
+            let toc = doc.toc;
+            if toc.len() >= 3 {
+                let marker = if ui.detail.toc_open { "▾" } else { "▸" };
+                let header = format!("{marker} 目录（{}）", toc.len());
+                rows.push(BodyRow::with_action(
+                    RenderedLine::from_spans(vec![Span::styled(
+                        header,
+                        Style::default().fg(ui.palette.accent),
+                    )]),
+                    ActionKind::ToggleToc,
+                ));
+                let toc_offset = if ui.detail.toc_open {
+                    1 + toc.len() + 1
+                } else {
+                    2
+                };
+                if ui.detail.toc_open {
+                    for entry in &toc {
+                        let indent = match entry.level {
+                            1 => "  ",
+                            2 => "  · ",
+                            _ => "    · ",
+                        };
+                        let label = truncate_to_width(&format!("{indent}{}", entry.title), width);
+                        rows.push(BodyRow::with_action(
+                            RenderedLine::from_spans(vec![Span::styled(label, dim_style(ui))]),
+                            ActionKind::JumpLine(entry.line + toc_offset),
+                        ));
+                    }
+                }
+                rows.push(BodyRow::plain(RenderedLine::empty()));
+            }
+            for line in doc.lines {
+                rows.push(BodyRow::plain(line));
+            }
+            DetailView {
+                title,
+                summary,
+                body: rows,
+                toc,
+            }
+        }
+        Some(Err(error)) => {
+            push_text(
+                &mut rows,
+                error,
+                Style::default().fg(ui.palette.err),
+                width,
+            );
+            DetailView {
+                title,
+                summary: None,
+                body: rows,
+                toc: Vec::new(),
+            }
+        }
+        None => {
+            push_text(
+                &mut rows,
+                "读取中…（正在向 Hub 请求笔记正文）",
+                dim_style(ui),
+                width,
+            );
+            DetailView {
+                title,
+                summary: None,
+                body: rows,
+                toc: Vec::new(),
+            }
+        }
     }
 }
 
-fn cron_lines(ui: &UiState, target: &str, width: usize, lines: &mut Vec<Line<'static>>) {
+fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let Some(item) = ui
         .cron_items
         .iter()
         .find(|item| item.name == target || item.id == target)
     else {
-        push_text(lines, &format!("定时任务 · {target}"), title_style(ui), width);
-        lines.push(Line::default());
+        let mut rows = Vec::new();
         push_text(
-            lines,
+            &mut rows,
             "未找到该定时任务；已向 Hub 请求定时列表，稍候再试。",
             dim_style(ui),
             width,
         );
-        return;
+        return DetailView {
+            title: format!("定时任务 · {target}"),
+            summary: None,
+            body: rows,
+            toc: Vec::new(),
+        };
     };
-    push_text(
-        lines,
-        &format!("定时任务 · {}", display_or(&item.name, &item.id)),
-        title_style(ui),
-        width,
-    );
-    lines.push(Line::default());
-    if !item.id.is_empty() {
-        push_text(lines, &format!("编号：{}", item.id), dim_style(ui), width);
-    }
-    let plan = join_nonempty(&[item.human.as_str(), item.expr.as_str(), item.tz.as_str()], " · ");
-    if !plan.is_empty() {
-        push_text(lines, &format!("计划：{plan}"), body_style(ui), width);
-    }
+
+    let title = format!("定时任务 · {}", display_or(&item.name, &item.id));
     let status = cron_status_text(item);
     let status_color = if !item.enabled {
         ui.palette.gold
@@ -584,34 +1360,25 @@ fn cron_lines(ui: &UiState, target: &str, width: usize, lines: &mut Vec<Line<'st
     } else {
         ui.palette.online
     };
-    push_text(
-        lines,
-        &format!("状态：{status}"),
-        Style::default().fg(status_color),
-        width,
-    );
     let next = if item.next_run > 0 {
         crate::ledger::format_ts(item.next_run as u64)
     } else {
         "未排期".to_string()
     };
-    push_text(lines, &format!("下次运行：{next}"), dim_style(ui), width);
-    let mut where_parts = Vec::new();
-    if !item.runner.is_empty() {
-        where_parts.push(format!("执行器 {}", item.runner));
-    }
-    if !item.owner.is_empty() {
-        where_parts.push(format!("创建人 {}", item.owner));
-    }
-    if !where_parts.is_empty() {
-        push_text(lines, &where_parts.join(" · "), dim_style(ui), width);
-    }
-    if item.dry_run {
-        push_text(lines, "模式：试跑（不动数据）", dim_style(ui), width);
-    }
+    let summary = Some(Line::from(vec![
+        Span::styled(status.clone(), Style::default().fg(status_color)),
+        Span::styled(
+            truncate_to_width(&format!(" · 下次 {next}"), width.saturating_sub(UnicodeWidthStr::width(status.as_str()))),
+            dim_style(ui),
+        ),
+    ]));
+
+    let mut rows = Vec::new();
+
+    // 1. 置顶：异常/暂停原因与最近一次结论
     if item.fail_streak > 0 {
         push_text(
-            lines,
+            &mut rows,
             &format!("连续未推进：{} 轮", item.fail_streak),
             Style::default().fg(ui.palette.err),
             width,
@@ -619,37 +1386,100 @@ fn cron_lines(ui: &UiState, target: &str, width: usize, lines: &mut Vec<Line<'st
     }
     if !item.paused_reason.is_empty() {
         push_text(
-            lines,
+            &mut rows,
             &format!("暂停原因：{}", item.paused_reason),
             Style::default().fg(ui.palette.gold),
             width,
         );
     }
+    if let Some(latest) = item.runs.last() {
+        let reason = first_line(&latest.reason);
+        if !reason.is_empty() {
+            let style = if matches!(latest.status.as_str(), "failed" | "blocked") {
+                Style::default().fg(ui.palette.err)
+            } else {
+                body_style(ui)
+            };
+            push_text(
+                &mut rows,
+                &format!("最近结果：{} · {reason}", cron_run_label(&latest.status)),
+                style,
+                width,
+            );
+        }
+    }
+
+    // 2. 中间：目标、步骤、最近运行（按次成块）
     if !item.goal.trim().is_empty() {
-        push_section(lines, "目标", ui);
-        push_markdown(ui, lines, item.goal.trim(), width);
+        push_section(&mut rows, "目标", ui);
+        push_markdown(ui, &mut rows, item.goal.trim(), width);
     }
     if !item.steps.is_empty() {
-        push_section(lines, "步骤", ui);
+        push_section(&mut rows, "步骤", ui);
         for (at, step) in item.steps.iter().enumerate() {
-            let text = format!("{}. {}", at + 1, step.trim());
-            push_indented(lines, &text, body_style(ui), 2, width);
+            push_indented(
+                &mut rows,
+                &format!("{}. {}", at + 1, step.trim()),
+                body_style(ui),
+                2,
+                width,
+            );
         }
     }
-    push_section(lines, &format!("最近运行（{} 次）", item.runs.len()), ui);
+    push_section(&mut rows, &format!("最近运行（{} 次）", item.runs.len()), ui);
     if item.runs.is_empty() {
-        push_text(lines, "暂无运行记录", dim_style(ui), width);
+        push_text(&mut rows, "暂无运行记录", dim_style(ui), width);
     } else {
         for run in item.runs.iter().rev() {
-            for row in cron_run_lines(ui, run, width) {
-                lines.push(row);
-            }
+            push_cron_run(&mut rows, ui, run, width);
         }
+    }
+
+    // 3. 沉底折叠：工程字段（编号、表达式、执行器、创建人）
+    rows.push(BodyRow::plain(RenderedLine::empty()));
+    let marker = if ui.detail.meta_open { "▾" } else { "▸" };
+    rows.push(BodyRow::with_action(
+        RenderedLine::from_spans(vec![Span::styled(
+            format!("{marker} 工程字段（编号 · 计划 · 执行器）"),
+            dim_style(ui),
+        )]),
+        ActionKind::ToggleMeta,
+    ));
+    if ui.detail.meta_open {
+        if !item.id.is_empty() {
+            push_indented(&mut rows, &format!("编号：{}", item.id), dim_style(ui), 2, width);
+        }
+        let plan = join_nonempty(
+            &[item.human.as_str(), item.expr.as_str(), item.tz.as_str()],
+            " · ",
+        );
+        if !plan.is_empty() {
+            push_indented(&mut rows, &format!("计划：{plan}"), dim_style(ui), 2, width);
+        }
+        let mut where_parts = Vec::new();
+        if !item.runner.is_empty() {
+            where_parts.push(format!("执行器 {}", item.runner));
+        }
+        if !item.owner.is_empty() {
+            where_parts.push(format!("创建人 {}", item.owner));
+        }
+        if !where_parts.is_empty() {
+            push_indented(&mut rows, &where_parts.join(" · "), dim_style(ui), 2, width);
+        }
+        if item.dry_run {
+            push_indented(&mut rows, "模式：试跑（不动数据）", dim_style(ui), 2, width);
+        }
+    }
+
+    DetailView {
+        title,
+        summary,
+        body: rows,
+        toc: Vec::new(),
     }
 }
 
-fn cron_run_lines(ui: &UiState, run: &CronRunItem, width: usize) -> Vec<Line<'static>> {
-    let mut rows = Vec::new();
+fn push_cron_run(rows: &mut Vec<BodyRow>, ui: &UiState, run: &CronRunItem, width: usize) {
     let ms = if run.fired_at > 0 {
         run.fired_at
     } else {
@@ -660,22 +1490,56 @@ fn cron_run_lines(ui: &UiState, run: &CronRunItem, width: usize) -> Vec<Line<'st
     } else {
         "未记录时间".to_string()
     };
-    let mut text = format!("{when} · {}", cron_run_label(&run.status));
+    let status_style = match run.status.as_str() {
+        "failed" | "blocked" => Style::default().fg(ui.palette.err),
+        "progress" | "ok" => Style::default().fg(ui.palette.online),
+        _ => body_style(ui),
+    };
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(format!("{when} · "), dim_style(ui)),
+        Span::styled(cron_run_label(&run.status).to_string(), status_style),
+    ];
+    let mut links: Vec<Option<DictLink>> = vec![None, None, None];
     if !run.trigger.is_empty() {
-        text.push_str(&format!(" · {}", cron_trigger(&run.trigger)));
+        spans.push(Span::styled(
+            format!(" · {}", cron_trigger(&run.trigger)),
+            dim_style(ui),
+        ));
+        links.push(None);
     }
     if !run.task_id.is_empty() {
-        text.push_str(&format!(" · 卡 {}", run.task_id));
+        spans.push(Span::styled(" · ".to_string(), dim_style(ui)));
+        links.push(None);
+        spans.push(Span::styled(
+            format!("卡 {}", run.task_id),
+            Style::default()
+                .fg(ui.palette.mention)
+                .add_modifier(Modifier::UNDERLINED),
+        ));
+        links.push(Some(DictLink {
+            kind: LinkKind::Task,
+            target: run.task_id.clone(),
+        }));
+    }
+    for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 4) {
+        rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+            wrapped.spans,
+            wrapped.links,
+        )));
     }
     let reason = first_line(&run.reason);
     if !reason.is_empty() {
-        text.push_str(&format!(" · {reason}"));
+        let style = if matches!(run.status.as_str(), "failed" | "blocked") {
+            Style::default().fg(ui.palette.err)
+        } else {
+            dim_style(ui)
+        };
+        push_indented(rows, reason, style, 4, width);
     }
-    push_indented(&mut rows, &text, body_style(ui), 2, width);
-    rows
 }
 
-fn task_lines(ui: &UiState, target: &str, width: usize, lines: &mut Vec<Line<'static>>) {
+fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let cached = ui
         .detail
         .task_detail
@@ -688,119 +1552,237 @@ fn task_lines(ui: &UiState, target: &str, width: usize, lines: &mut Vec<Line<'st
             .find(|task| task_matches(task, target))
     });
     let Some(task) = record else {
-        push_text(lines, &format!("任务 · {target}"), title_style(ui), width);
-        lines.push(Line::default());
+        let mut rows = Vec::new();
         push_text(
-            lines,
+            &mut rows,
             "未找到该任务卡；已向 Hub 请求详情，稍候再试。",
             dim_style(ui),
             width,
         );
-        return;
+        return DetailView {
+            title: format!("任务 · {target}"),
+            summary: None,
+            body: rows,
+            toc: Vec::new(),
+        };
     };
-    let heading = if task.title.trim().is_empty() {
+
+    let title = if task.title.trim().is_empty() {
         format!("任务 · {}", task.id)
     } else {
         format!("任务 · {}", task.title.trim())
     };
-    push_text(lines, &heading, title_style(ui), width);
-    lines.push(Line::default());
-    push_text(lines, &format!("卡号：{}", task.id), dim_style(ui), width);
     let (state_label, state_color) = task_state(ui, task);
-    push_text(
-        lines,
-        &format!("状态：{state_label}"),
-        Style::default().fg(state_color),
-        width,
-    );
-    let mut meta = Vec::new();
-    if !task.runner.is_empty() {
-        meta.push(format!("执行器 {}", task.runner));
+    let brief = if !task.delivery_result.trim().is_empty() {
+        first_line(&task.delivery_result)
+    } else if !task.result.trim().is_empty() {
+        first_line(&task.result)
+    } else {
+        first_line(&task.goal)
+    };
+    let summary = Some(Line::from(vec![
+        Span::styled(state_label.clone(), Style::default().fg(state_color)),
+        if brief.is_empty() {
+            Span::raw(String::new())
+        } else {
+            Span::styled(
+                truncate_to_width(
+                    &format!(" · {brief}"),
+                    width.saturating_sub(UnicodeWidthStr::width(state_label.as_str())),
+                ),
+                dim_style(ui),
+            )
+        },
+    ]));
+
+    let mut rows = Vec::new();
+
+    // 1. 置顶：结论/回执与下一步
+    if !task.delivery_result.trim().is_empty() || !task.result.trim().is_empty() {
+        push_section(&mut rows, "回执", ui);
+        if !task.delivery_result.trim().is_empty() {
+            push_text(&mut rows, "交付结果：", dim_style(ui), width);
+            push_markdown(ui, &mut rows, task.delivery_result.trim(), width);
+        }
+        if !task.result.trim().is_empty() {
+            if !task.delivery_result.trim().is_empty() {
+                rows.push(BodyRow::plain(RenderedLine::empty()));
+            }
+            push_text(&mut rows, "执行结果：", dim_style(ui), width);
+            push_markdown(ui, &mut rows, task.result.trim(), width);
+        }
     }
-    if !task.execution_device.is_empty() {
-        meta.push(format!("设备 {}", task.execution_device));
+    if let Some(next_text) = task_next_step(task) {
+        push_section(&mut rows, "下一步", ui);
+        push_text(
+            &mut rows,
+            &next_text,
+            if task.await_owner {
+                Style::default().fg(ui.palette.gold)
+            } else {
+                body_style(ui)
+            },
+            width,
+        );
     }
-    if !task.source.is_empty() {
-        meta.push(format!("来源 {}", task.source));
-    }
-    if !task.cron.is_empty() {
-        meta.push(format!("定时 {}", task.cron));
-    }
-    if !meta.is_empty() {
-        push_text(lines, &meta.join(" · "), dim_style(ui), width);
-    }
-    let mut times = Vec::new();
-    if task.created_ms > 0 {
-        times.push(format!("创建 {}", crate::ledger::format_ts(task.created_ms)));
-    }
-    if task.updated_ms > 0 {
-        times.push(format!("更新 {}", crate::ledger::format_ts(task.updated_ms)));
-    }
-    if !times.is_empty() {
-        push_text(lines, &times.join(" · "), dim_style(ui), width);
-    }
+
+    // 2. 中间：目标、步骤、范围、禁止事项、外部链接
     let goal = if task.goal.trim().is_empty() {
         task.title.trim()
     } else {
         task.goal.trim()
     };
     if !goal.is_empty() {
-        push_section(lines, "目标", ui);
-        push_markdown(ui, lines, goal, width);
+        push_section(&mut rows, "目标", ui);
+        push_markdown(ui, &mut rows, goal, width);
+    }
+    if !task.steps.is_empty() {
+        push_section(&mut rows, &format!("步骤（{}）", task.steps.len()), ui);
+        for (at, step) in task.steps.iter().enumerate() {
+            push_step(&mut rows, ui, at, step, width);
+        }
+    } else if !task.todos.is_empty() {
+        push_section(&mut rows, &format!("步骤（{}）", task.todos.len()), ui);
+        for (at, todo) in task.todos.iter().enumerate() {
+            push_todo(&mut rows, ui, at, todo, width);
+        }
     }
     if !task.scope_note.trim().is_empty() {
-        push_section(lines, "范围与落点", ui);
-        push_markdown(ui, lines, task.scope_note.trim(), width);
+        push_section(&mut rows, "范围与落点", ui);
+        push_markdown(ui, &mut rows, task.scope_note.trim(), width);
     }
     if !task.no_go.is_empty() {
-        push_section(lines, "禁止事项", ui);
+        push_section(&mut rows, "禁止事项", ui);
         for item in &task.no_go {
-            push_indented(lines, &format!("· {}", item.trim()), body_style(ui), 2, width);
+            push_indented(&mut rows, &format!("· {}", item.trim()), body_style(ui), 2, width);
         }
     }
     if !task.external_links.is_empty() {
-        push_section(lines, "外部链接", ui);
+        push_section(&mut rows, "外部链接", ui);
         for link in &task.external_links {
             let label = if link.label.is_empty() {
                 link.r#ref.as_str()
             } else {
                 link.label.as_str()
             };
-            let text = join_nonempty(&[label, link.open.as_str()], " · ");
-            push_indented(lines, &text, body_style(ui), 2, width);
-        }
-    }
-    if !task.steps.is_empty() {
-        push_section(lines, &format!("步骤（{}）", task.steps.len()), ui);
-        for (at, step) in task.steps.iter().enumerate() {
-            push_step(lines, ui, at, step, width);
-        }
-    } else if !task.todos.is_empty() {
-        push_section(lines, &format!("步骤（{}）", task.todos.len()), ui);
-        for (at, todo) in task.todos.iter().enumerate() {
-            push_todo(lines, ui, at, todo, width);
-        }
-    }
-    push_section(lines, "回执", ui);
-    if task.result.trim().is_empty() && task.delivery_result.trim().is_empty() {
-        push_text(lines, "暂无回执", dim_style(ui), width);
-    } else {
-        if !task.result.trim().is_empty() {
-            push_text(lines, "执行结果：", dim_style(ui), width);
-            push_markdown(ui, lines, task.result.trim(), width);
-        }
-        if !task.delivery_result.trim().is_empty() {
-            if !task.result.trim().is_empty() {
-                lines.push(Line::default());
+            if link.open.starts_with("http://") || link.open.starts_with("https://") {
+                let shown = if label.is_empty() {
+                    detail_doc::short_url_label(&link.open)
+                } else {
+                    format!("{label} ↗")
+                };
+                let spans = vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        shown,
+                        Style::default()
+                            .fg(ui.palette.mention)
+                            .add_modifier(Modifier::UNDERLINED),
+                    ),
+                ];
+                let links = vec![
+                    None,
+                    Some(DictLink {
+                        kind: LinkKind::Url,
+                        target: link.open.clone(),
+                    }),
+                ];
+                for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 2) {
+                    rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                        wrapped.spans,
+                        wrapped.links,
+                    )));
+                }
+            } else {
+                let text = join_nonempty(&[label, link.open.as_str()], " · ");
+                push_indented(&mut rows, &text, body_style(ui), 2, width);
             }
-            push_text(lines, "交付结果：", dim_style(ui), width);
-            push_markdown(ui, lines, task.delivery_result.trim(), width);
         }
+    }
+    if task.delivery_result.trim().is_empty() && task.result.trim().is_empty() {
+        push_section(&mut rows, "回执", ui);
+        push_text(&mut rows, "暂无回执", dim_style(ui), width);
+    }
+
+    // 3. 沉底折叠：工程字段（卡号、执行器、设备、来源、时间）
+    rows.push(BodyRow::plain(RenderedLine::empty()));
+    let marker = if ui.detail.meta_open { "▾" } else { "▸" };
+    rows.push(BodyRow::with_action(
+        RenderedLine::from_spans(vec![Span::styled(
+            format!("{marker} 工程字段（卡号 · 执行器 · 设备 · 时间）"),
+            dim_style(ui),
+        )]),
+        ActionKind::ToggleMeta,
+    ));
+    if ui.detail.meta_open {
+        push_indented(&mut rows, &format!("卡号：{}", task.id), dim_style(ui), 2, width);
+        let mut meta = Vec::new();
+        if !task.runner.is_empty() {
+            meta.push(format!("执行器 {}", task.runner));
+        }
+        if !task.execution_device.is_empty() {
+            meta.push(format!("设备 {}", task.execution_device));
+        }
+        if !task.source.is_empty() {
+            meta.push(format!("来源 {}", task.source));
+        }
+        if !task.cron.is_empty() {
+            meta.push(format!("定时 {}", task.cron));
+        }
+        if !meta.is_empty() {
+            push_indented(&mut rows, &meta.join(" · "), dim_style(ui), 2, width);
+        }
+        let mut times = Vec::new();
+        if task.created_ms > 0 {
+            times.push(format!("创建 {}", crate::ledger::format_ts(task.created_ms)));
+        }
+        if task.updated_ms > 0 {
+            times.push(format!("更新 {}", crate::ledger::format_ts(task.updated_ms)));
+        }
+        if !times.is_empty() {
+            push_indented(&mut rows, &times.join(" · "), dim_style(ui), 2, width);
+        }
+    }
+
+    DetailView {
+        title,
+        summary,
+        body: rows,
+        toc: Vec::new(),
     }
 }
 
+fn task_next_step(task: &Task) -> Option<String> {
+    if task.await_owner {
+        return Some("等你拍板".to_string());
+    }
+    if let Some(step) = task
+        .steps
+        .iter()
+        .find(|s| matches!(s.status, StepStatus::Running | StepStatus::Pending))
+    {
+        return Some(format!(
+            "{} · {}",
+            step.title.trim(),
+            step_status_label(&step.status)
+        ));
+    }
+    if let Some(todo) = task
+        .todos
+        .iter()
+        .find(|t| matches!(t.status, TodoStatus::InProgress | TodoStatus::Pending))
+    {
+        return Some(format!(
+            "{} · {}",
+            todo.title.trim(),
+            todo_status_label(&todo.status)
+        ));
+    }
+    None
+}
+
 fn push_step(
-    lines: &mut Vec<Line<'static>>,
+    rows: &mut Vec<BodyRow>,
     ui: &UiState,
     at: usize,
     step: &TaskStep,
@@ -812,16 +1794,16 @@ fn push_step(
     if !label.is_empty() {
         head.push_str(&format!(" · {label}"));
     }
-    push_indented(lines, &head, body_style(ui), 2, width);
+    push_indented(rows, &head, body_style(ui), 2, width);
     if !step.agent.is_empty() {
-        push_indented(lines, &format!("执行器：{}", step.agent), dim_style(ui), 5, width);
+        push_indented(rows, &format!("执行器：{}", step.agent), dim_style(ui), 5, width);
     }
     if !step.summary.trim().is_empty() {
-        push_indented(lines, step.summary.trim(), dim_style(ui), 5, width);
+        push_indented(rows, step.summary.trim(), dim_style(ui), 5, width);
     }
     if let Some(note) = &step.no_change {
         push_indented(
-            lines,
+            rows,
             &format!("无需改动：{} · 依据：{}", note.reason, note.evidence),
             dim_style(ui),
             5,
@@ -830,20 +1812,20 @@ fn push_step(
     }
 }
 
-fn push_todo(lines: &mut Vec<Line<'static>>, ui: &UiState, at: usize, todo: &Todo, width: usize) {
+fn push_todo(rows: &mut Vec<BodyRow>, ui: &UiState, at: usize, todo: &Todo, width: usize) {
     let n = todo.n.map(|n| n as usize).unwrap_or(at + 1);
     let label = todo_status_label(&todo.status);
     let mut head = format!("{n}. {}", todo.title.trim());
     if !label.is_empty() {
         head.push_str(&format!(" · {label}"));
     }
-    push_indented(lines, &head, body_style(ui), 2, width);
+    push_indented(rows, &head, body_style(ui), 2, width);
     if !todo.summary.trim().is_empty() {
-        push_indented(lines, todo.summary.trim(), dim_style(ui), 5, width);
+        push_indented(rows, todo.summary.trim(), dim_style(ui), 5, width);
     }
     if let Some(note) = &todo.no_change {
         push_indented(
-            lines,
+            rows,
             &format!("无需改动：{} · 依据：{}", note.reason, note.evidence),
             dim_style(ui),
             5,
@@ -852,7 +1834,100 @@ fn push_todo(lines: &mut Vec<Line<'static>>, ui: &UiState, at: usize, todo: &Tod
     }
 }
 
-fn task_state(ui: &UiState, task: &Task) -> (String, ratatui::style::Color) {
+fn highlight_search_line(
+    mut line: Line<'static>,
+    query: &str,
+    is_current: bool,
+    palette: &crate::client::theme::Palette,
+) -> Line<'static> {
+    let needle_chars: Vec<char> = query.to_lowercase().chars().collect();
+    if needle_chars.is_empty() {
+        return line;
+    }
+    let mut chars: Vec<(char, Style)> = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            chars.push((ch, span.style));
+        }
+    }
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|(ch, _)| ch.to_lowercase().next().unwrap_or(*ch))
+        .collect();
+    let nlen = needle_chars.len();
+    if lower.len() < nlen {
+        return line;
+    }
+    let mut matched = vec![false; chars.len()];
+    let mut idx = 0;
+    while idx + nlen <= lower.len() {
+        if lower[idx..idx + nlen] == needle_chars[..] {
+            for flag in &mut matched[idx..idx + nlen] {
+                *flag = true;
+            }
+            idx += nlen;
+        } else {
+            idx += 1;
+        }
+    }
+    if !matched.iter().any(|&m| m) {
+        return line;
+    }
+    let hi_style = if palette.gold == Color::Reset {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else if is_current {
+        Style::default()
+            .fg(palette.ink)
+            .bg(palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.ink).bg(palette.gold)
+    };
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut buf = String::new();
+    let mut cur_style: Option<Style> = None;
+    for ((ch, base), is_hit) in chars.into_iter().zip(matched) {
+        let st = if is_hit { base.patch(hi_style) } else { base };
+        if cur_style == Some(st) {
+            buf.push(ch);
+        } else {
+            if !buf.is_empty() {
+                out.push(Span::styled(std::mem::take(&mut buf), cur_style.unwrap()));
+            }
+            buf.push(ch);
+            cur_style = Some(st);
+        }
+    }
+    if !buf.is_empty() {
+        out.push(Span::styled(buf, cur_style.unwrap()));
+    }
+    line.spans = out;
+    line
+}
+
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
     match TaskStatus::from_name(&task.status) {
         Some(status) => (
             public_state_label(status, task.await_owner).to_string(),
@@ -925,9 +2000,11 @@ fn cron_problem(item: &CronItem) -> Option<String> {
     if item.fail_streak > 0 {
         return Some(format!("连续 {} 轮未推进", item.fail_streak));
     }
-    let last = item.runs.iter().rev().find(|run| {
-        matches!(run.status.as_str(), "failed" | "blocked")
-    });
+    let last = item
+        .runs
+        .iter()
+        .rev()
+        .find(|run| matches!(run.status.as_str(), "failed" | "blocked"));
     if let Some(run) = last {
         let reason = first_line(&run.reason);
         let reason = if reason.is_empty() {
@@ -988,11 +2065,11 @@ fn join_nonempty(parts: &[&str], sep: &str) -> String {
         .join(sep)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::tui::state;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
     fn carry_note_follows_open_note_only() {
@@ -1019,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_renders_note_and_scrolls_within_panel_area() {
+    fn draw_renders_fixed_header_and_scrolls_body_within_panel() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
@@ -1038,7 +2115,7 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, Some(area)))
             .expect("draw");
         assert_eq!(ui.detail.area, area);
-        assert_eq!(ui.detail.view_h, 9);
+        assert_eq!(ui.detail.view_h, 7);
         assert!(ui.detail.max_scroll > 0);
         let before = buffer_text(&terminal);
         assert!(before.contains("笔记·P-决策板"), "{before}");
@@ -1052,7 +2129,8 @@ mod tests {
             .expect("draw");
         assert_eq!(ui.detail.scroll, 5);
         let after = buffer_text(&terminal);
-        assert!(!after.contains("笔记·P-决策板"), "{after}");
+        assert!(after.contains("笔记·P-决策板"), "固定顶栏不随正文滚走：{after}");
+        assert!(!after.contains("第1行内容"), "{after}");
         assert_eq!(ui.input, "正在输入");
     }
 
@@ -1090,7 +2168,52 @@ mod tests {
     }
 
     #[test]
-    fn cron_detail_shows_definition_and_latest_run() {
+    fn history_stack_and_graded_esc_work() {
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-一");
+        ui.detail.scroll = 12;
+        navigate_note(&mut ui, "P-二");
+        assert_eq!(ui.detail.note_name(), Some("P-二"));
+        assert_eq!(ui.detail.scroll, 0);
+
+        // 搜索态下第一次 Esc 退出搜索，不退栈
+        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), None, |_, _, _| {}));
+        assert!(ui.detail.search_active);
+        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, |_, _, _| {}));
+        assert!(!ui.detail.search_active);
+        assert_eq!(ui.detail.note_name(), Some("P-二"));
+
+        // 下一次 Esc 回退到上一篇并恢复滚动位置
+        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, |_, _, _| {}));
+        assert_eq!(ui.detail.note_name(), Some("P-一"));
+        assert_eq!(ui.detail.scroll, 12);
+
+        // ] 前进回 P-二
+        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), None, |_, _, _| {}));
+        assert_eq!(ui.detail.note_name(), Some("P-二"));
+
+        // 连续两次 Esc：回退 P-一，再关闭面板
+        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, |_, _, _| {}));
+        assert_eq!(ui.detail.note_name(), Some("P-一"));
+        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, |_, _, _| {}));
+        assert!(!ui.detail.is_open());
+    }
+
+    #[test]
+    fn sha256_refresh_preserves_scroll_and_detects_change() {
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-一");
+        assert!(ui.detail.set_note_with_sha("P-一", Ok("v1".into()), Some("aaa".into())));
+        ui.detail.scroll = 7;
+        assert!(!ui.detail.set_note_with_sha("P-一", Ok("v1".into()), Some("aaa".into())));
+        assert_eq!(ui.detail.scroll, 7);
+        assert!(ui.detail.set_note_with_sha("P-一", Ok("v2".into()), Some("bbb".into())));
+        assert_eq!(ui.detail.scroll, 7);
+        assert_eq!(ui.detail.note_result("P-一"), Some(&Ok("v2".into())));
+    }
+
+    #[test]
+    fn cron_detail_inverts_priority_and_folds_engineering_meta() {
         let mut ui = state::bare("tester");
         ui.cron_items.push(CronItem {
             id: "cron-1".into(),
@@ -1112,42 +2235,37 @@ mod tests {
             ..Default::default()
         });
         open_cron(&mut ui, "每日巡检", None);
-        let text: String = build_lines(&ui, 80)
+        let view = build_view(&ui, 80);
+        assert_eq!(view.title, "定时任务 · 每日巡检");
+        let collapsed: String = view
+            .body
             .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
+            .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for expected in [
-            "定时任务 · 每日巡检",
-            "计划：每天 03:00 · 0 3 * * * · Asia/Shanghai",
-            "目标",
-            "巡检磁盘与进程",
-            "步骤",
-            "检查磁盘",
-            "最近运行（1 次）",
-            "失败",
-            "卡 card-9",
-            "网络超时",
-        ] {
-            assert!(text.contains(expected), "缺「{expected}」：\n{text}");
-        }
+        assert!(collapsed.contains("最近结果：失败 · 网络超时"), "{collapsed}");
+        assert!(collapsed.contains("巡检磁盘与进程"), "{collapsed}");
+        assert!(collapsed.contains("检查磁盘"), "{collapsed}");
+        assert!(collapsed.contains("卡 card-9"), "{collapsed}");
+        assert!(collapsed.contains("▸ 工程字段"), "{collapsed}");
+        assert!(!collapsed.contains("编号：cron-1"), "默认应折叠工程字段：{collapsed}");
+
+        ui.detail.meta_open = true;
+        let expanded: String = build_view(&ui, 80)
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("编号：cron-1"), "{expanded}");
+        assert!(expanded.contains("计划：每天 03:00 · 0 3 * * * · Asia/Shanghai"), "{expanded}");
     }
 
     #[test]
-    fn task_detail_shows_goal_steps_and_receipt() {
+    fn task_detail_inverts_receipt_above_goal_and_folds_meta() {
         let mut ui = state::bare("tester");
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "card-1",
-            "job_id": "job-1",
-            "scope": "room",
-            "peer": null,
-            "from": "mac",
-            "runner": "rumi",
             "title": "修复面板",
             "status": "done",
             "result": "已修复并通过测试",
@@ -1164,31 +2282,30 @@ mod tests {
         .expect("task");
         ui.detail.apply_task_detail(&task);
         open_task(&mut ui, "card-1", None);
-        let text: String = build_lines(&ui, 80)
+        let view = build_view(&ui, 80);
+        assert_eq!(view.title, "任务 · 修复面板");
+        let text: String = view
+            .body
             .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
+            .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for expected in [
-            "任务 · 修复面板",
-            "卡号：card-1",
-            "目标",
-            "恢复右侧详情",
-            "1. 加面板 · 完成",
-            "2. 写测试 · 无需改动",
-            "无需改动：已有覆盖 · 依据：tests::panel",
-            "执行结果：",
-            "已修复并通过测试",
-            "交付结果：",
-            "提交 abc123",
-        ] {
-            assert!(text.contains(expected), "缺「{expected}」：\n{text}");
-        }
+        let receipt_pos = text.find("交付结果：").expect("receipt");
+        let goal_pos = text.find("恢复右侧详情").expect("goal");
+        assert!(receipt_pos < goal_pos, "回执应置顶在目标之前：{text}");
+        assert!(text.contains("1. 加面板 · 完成"), "{text}");
+        assert!(text.contains("2. 写测试 · 无需改动"), "{text}");
+        assert!(text.contains("无需改动：已有覆盖 · 依据：tests::panel"), "{text}");
+        assert!(!text.contains("卡号：card-1"), "默认应折叠工程字段：{text}");
+
+        ui.detail.meta_open = true;
+        let expanded: String = build_view(&ui, 80)
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("卡号：card-1"), "{expanded}");
     }
 
     fn draw_panel(ui: &mut UiState, width: u16, height: u16) {
@@ -1215,10 +2332,12 @@ mod tests {
     }
 
     fn select_visible_all(ui: &mut UiState) {
-        let (ox, oy) = ui.detail.text_origin;
-        let (width, height) = ui.detail.text_size;
-        ui.selection_anchor = Some((ox, oy));
-        ui.selection_end = Some((ox.saturating_add(width), oy.saturating_add(height - 1)));
+        let area = ui.detail.body_area;
+        ui.selection_anchor = Some((area.x, area.y));
+        ui.selection_end = Some((
+            area.x.saturating_add(area.width),
+            area.y.saturating_add(area.height - 1),
+        ));
     }
 
     #[test]
@@ -1241,7 +2360,8 @@ mod tests {
         open_note(&mut ui, "P-决策板");
         ui.detail.seed_note("P-决策板", "第一行内容");
         draw_panel(&mut ui, 60, 12);
-        let (ox, oy) = ui.detail.text_origin;
+        let body = ui.detail.body_area;
+        let (ox, oy) = (body.x, body.y);
         let first = ui
             .detail
             .selectable_lines
@@ -1276,7 +2396,7 @@ mod tests {
         select_visible_all(&mut ui);
         let text = selected_text(&ui).expect("应有选区文本");
         assert_plain(&text);
-        assert!(text.contains("每日巡检"), "{text}");
+        // 名称在固定顶栏，不在可选正文里；正文应含目标与步骤。
         assert!(text.contains("巡检磁盘与进程"), "{text}");
         assert!(text.contains("检查磁盘"), "{text}");
     }
@@ -1306,15 +2426,13 @@ mod tests {
         select_visible_all(&mut ui);
         let text = selected_text(&ui).expect("应有选区文本");
         assert_plain(&text);
-        assert!(text.contains("修复面板"), "{text}");
+        // 标题在固定顶栏；正文应含目标与回执。
         assert!(text.contains("恢复右侧详情"), "{text}");
         assert!(text.contains("已修复并通过测试"), "{text}");
     }
 
     #[test]
     fn ctrl_g_selects_visible_and_ctrl_y_copies_it() {
-        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
         let mut ui = state::bare("tester");
         open_note(&mut ui, "P-决策板");
         ui.detail.seed_note("P-决策板", "第一行内容\n第二行内容");
@@ -1327,12 +2445,14 @@ mod tests {
         assert!(key(
             &mut ui,
             &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            None,
             &mut copy
         ));
         assert!(has_select(&ui));
         assert!(key(
             &mut ui,
             &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            None,
             &mut copy
         ));
         let text = copied.expect("应复制出文本");
@@ -1343,8 +2463,6 @@ mod tests {
 
     #[test]
     fn ctrl_y_without_selection_copies_whole_detail_body() {
-        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
         let mut ui = state::bare("tester");
         open_note(&mut ui, "P-决策板");
         let body = (1..=40)
@@ -1362,6 +2480,7 @@ mod tests {
         assert!(key(
             &mut ui,
             &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            None,
             &mut copy
         ));
         let text = copied.expect("应复制出全文");
@@ -1371,8 +2490,6 @@ mod tests {
 
     #[test]
     fn esc_cancels_selection_before_closing_panel() {
-        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
         let mut ui = state::bare("tester");
         open_note(&mut ui, "P-决策板");
         ui.detail.seed_note("P-决策板", "第一行内容");
@@ -1382,6 +2499,7 @@ mod tests {
         assert!(key(
             &mut ui,
             &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
             &mut copy
         ));
         assert!(ui.detail.is_open(), "第一次 Esc 只取消选择");
@@ -1389,6 +2507,7 @@ mod tests {
         assert!(key(
             &mut ui,
             &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
             &mut copy
         ));
         assert!(!ui.detail.is_open(), "第二次 Esc 关闭面板");

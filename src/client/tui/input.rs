@@ -354,6 +354,15 @@ pub(super) fn handle_key(
                         return false;
                     }
                     if !moved
+                        && ui.detail.is_open()
+                        && ui.detail.area.contains((mouse.column, mouse.row).into())
+                    {
+                        if !super::detail::click_action(ui, net_tx, mouse.column, mouse.row) {
+                            click_detail_link(ui, net_tx, mouse.column, mouse.row);
+                        }
+                        return false;
+                    }
+                    if !moved
                         && frame::in_transcript(ui, mouse.column, mouse.row)
                         && !hand_error(ui, net_tx, mouse.column, mouse.row)
                         && !click_notice(ui, mouse.column, mouse.row)
@@ -437,7 +446,7 @@ fn room_key_tracked(
     if super::progress::key(ui, key) {
         return false;
     }
-    if super::detail::key(ui, &key, copy_text) {
+    if super::detail::key(ui, &key, net_tx, copy_text) {
         return false;
     }
 
@@ -602,6 +611,34 @@ pub(super) fn click_link(
     };
     follow_link(ui, net_tx, &link);
     true
+}
+
+/// 点详情面板正文里的可点链接：内部对象在面板内跳转并压入历史栈，外部网址交浏览器。
+pub(super) fn click_detail_link(
+    ui: &mut UiState,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    col: u16,
+    row: u16,
+) -> bool {
+    let Some(link) = super::detail::click_link(ui, col, row) else {
+        return false;
+    };
+    follow_detail_link(ui, net_tx, &link);
+    true
+}
+
+fn follow_detail_link(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    link: &crate::presentation::links::DictLink,
+) {
+    use crate::presentation::links::LinkKind;
+    match &link.kind {
+        LinkKind::Note => super::detail::navigate_note(ui, link.target.trim()),
+        LinkKind::Cron => super::detail::navigate_cron(ui, link.target.trim(), net),
+        LinkKind::Task => super::detail::navigate_task(ui, link.target.trim(), net),
+        _ => follow_link(ui, net, link),
+    }
 }
 
 fn follow_link(
@@ -1188,6 +1225,25 @@ mod tests {
             ui.detail.open,
             Some(super::super::detail::Target::Cron(ref name)) if name == "每日巡检"
         ));
+    }
+
+    #[test]
+    fn clicking_link_inside_detail_panel_navigates_with_history() {
+        let mut ui = bare("tester");
+        super::super::detail::open_note(&mut ui, "P-入口");
+        ui.detail.link_marks.push(super::super::state::LinkHit {
+            x: 40,
+            y: 3,
+            w: 6,
+            link: crate::presentation::links::DictLink {
+                kind: crate::presentation::links::LinkKind::Note,
+                target: "P-目标".into(),
+            },
+        });
+        assert!(click_detail_link(&mut ui, None, 42, 3));
+        assert_eq!(ui.detail.note_name(), Some("P-目标"));
+        assert!(super::super::detail::go_back(&mut ui, None));
+        assert_eq!(ui.detail.note_name(), Some("P-入口"));
     }
 
     #[test]

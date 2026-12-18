@@ -23,6 +23,9 @@ pub(super) const WAIT: Duration = Duration::from_secs(8);
 /// 清单保鲜期：过期就重取一次，期间继续用旧清单判定，不让新写的笔记一直被标成查无此篇。
 const REFRESH: Duration = Duration::from_secs(60);
 
+/// 打开中的笔记正文静默校验 sha256 的周期。
+const BODY_REFRESH: Duration = Duration::from_secs(60);
+
 /// 一条在途请求：id 用来对齐回执，`at` 用来判超时。
 struct Req {
     id: String,
@@ -267,7 +270,8 @@ fn sync_body(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, notes: &Pa
         ui.hub_notes.read = None;
         return false;
     };
-    if ui.detail.has_note(&name) {
+    let refreshing = ui.detail.has_note(&name);
+    if refreshing && !ui.detail.note_needs_refresh(&name, BODY_REFRESH) {
         ui.hub_notes.read = None;
         return false;
     }
@@ -277,12 +281,18 @@ fn sync_body(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, notes: &Pa
                 return false;
             }
             ui.hub_notes.read = None;
+            if refreshing {
+                return false;
+            }
             fall_back(ui, &name, "Hub 迟迟没有回执笔记正文", notes);
             return true;
         }
         ui.hub_notes.read = None;
     }
     let Some(net) = net else {
+        if refreshing {
+            return false;
+        }
         fall_back(ui, &name, "", notes);
         return true;
     };
@@ -293,6 +303,9 @@ fn sync_body(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, notes: &Pa
         args: json!({ "action": "get", "name": name }),
     });
     if sent.is_err() {
+        if refreshing {
+            return false;
+        }
         fall_back(ui, &name, "笔记请求没能发出去", notes);
         return true;
     }
@@ -348,6 +361,15 @@ pub(super) fn apply_result_with(
         let Some((name, _)) = ui.hub_notes.read.take() else {
             return false;
         };
+        let refreshing = ui.detail.has_note(&name);
+        if refreshing && error.as_deref().is_some_and(hub_unreachable) {
+            return true;
+        }
+        let sha256 = result
+            .as_ref()
+            .and_then(|value| value.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let content = match error {
             Some(message) if hub_unreachable(&message) => {
                 crate::agent::tools::note::read_note(notes, &name)
@@ -363,7 +385,7 @@ pub(super) fn apply_result_with(
                 .map(str::to_string)
                 .ok_or_else(|| "Hub 回执里没有笔记正文".to_string()),
         };
-        ui.detail.set_note(&name, content);
+        let _ = ui.detail.set_note_with_sha(&name, content, sha256);
         return true;
     }
     if ui.hub_notes.list.as_ref().is_some_and(|req| req.id == id) {

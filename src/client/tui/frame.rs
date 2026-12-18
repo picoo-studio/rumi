@@ -61,9 +61,9 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
 }
 
 fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let (left_w, detail_area) = if ui.detail.is_open()
-        && area.width >= super::detail::MIN_TOTAL_WIDTH
-    {
+    let (left_w, detail_area) = if ui.detail.is_open() && ui.detail.fullscreen {
+        (0, Some(area))
+    } else if ui.detail.is_open() && area.width >= super::detail::MIN_TOTAL_WIDTH {
         let panel_w = super::detail::panel_width(area.width);
         let left_w = area.width.saturating_sub(panel_w);
         (
@@ -431,5 +431,30 @@ mod tests {
         assert_eq!(ui.transcript_size.0, 48);
         assert_eq!(ui.input, "打字");
         assert!(!buffer_text(&narrow).contains("笔记·P-决策板"));
+    }
+
+    #[test]
+    fn detail_fullscreen_fills_panel_and_supports_region_selection() {
+        let mut ui = super::super::state::bare("tester");
+        super::super::detail::open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "第一行abc\n\n第二行def");
+        ui.detail.fullscreen = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                draw_panel(frame, &mut ui, Rect::new(0, 0, 50, 12));
+            })
+            .expect("draw");
+        assert_eq!(ui.detail.area, Rect::new(0, 0, 50, 12));
+        assert_eq!(ui.transcript_size.0, 0);
+        let body = ui.detail.body_area;
+        assert!(!body.is_empty());
+        let picked = super::super::detail::selected_text_between(
+            &ui,
+            (body.x, body.y),
+            (body.x + 10, body.y),
+        );
+        assert!(picked.as_deref().is_some_and(|s| s.contains("第一行")), "{picked:?}");
     }
 }
