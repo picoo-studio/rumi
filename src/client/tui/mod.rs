@@ -68,6 +68,7 @@ mod jobs_queue;
 mod jobs_run;
 mod mentions;
 mod net_apply;
+mod notes;
 mod reconnect;
 mod state;
 mod terminal;
@@ -120,6 +121,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         agents: Vec::new(),
         backends: Vec::new(),
         bubbles: Vec::new(),
+        hub_notes: Default::default(),
         task_pool: None,
         packed_tasks: false,
         input: String::new(),
@@ -267,6 +269,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             .map(|job| crate::agent::llm::one_line(&job.text))
             .collect();
         ui.queued = queue.len();
+        // 面板的笔记正文与「查无此篇」判定都向 hub 要；超时的请求在这一步回落本地盘。
+        if notes::sync(&mut ui, net_tx.as_ref()) {
+            dirty = true;
+        }
         if dirty && frame_due(drawn_at) {
             term.draw(&mut ui)?;
             dirty = false;
@@ -849,6 +855,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 hub_identity = None;
                 net_tx = None;
                 ui.hub_connected_index = None;
+                ui.hub_notes.on_disconnect();
                 if !ui.want_restart {
                     let up_for = up_at.take().map(|t| t.elapsed());
                     if reset_fail_streak(up_for) {

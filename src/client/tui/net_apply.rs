@@ -166,6 +166,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             ui.task_pool = None;
             ui.packed_tasks = packed_tasks;
+            // 登录（含重连、切链）：笔记清单与正文改向这个 hub 重新要。
+            ui.hub_notes.on_login();
+            ui.detail.drop_note();
             ui.name = name;
             ui.chat_epoch = chat_epoch;
             crate::agent::tools::task::set_owner(&ui.name);
@@ -464,9 +467,12 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
             }
         }
+        ServerMsg::NoteResult { id, result, error } => {
+            // 详情面板的笔记正文与清单回执：按请求 id 对齐，不是本模块发的就忽略。
+            super::notes::apply_result(ui, &id, result, error);
+        }
         ServerMsg::Job { .. }
         | ServerMsg::Compact { .. }
-        | ServerMsg::NoteResult { .. }
         | ServerMsg::RoomResult { .. } => {}
         ServerMsg::Compacted { .. } => {}
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
