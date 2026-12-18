@@ -116,13 +116,13 @@ pub(crate) fn task_acceptance_assemble(
         .as_str()
         .unwrap_or("");
     let instruction = if has_dispatch {
-        "涉及改写或删除，先在允许的范围内留存稳定的变更前基线。文件优先用写入或编辑工具交付；脚本生成文件时，写到约定的工作目录内产物，或明确约定的私有临时目录中新建文件。交付坐标 worktree: 后面的路径相对本卡 worktree，不含此前缀。其他位置须用允许写到该位置、会记录文件写入回执的工具。回执写清实际交付物与验证结果，供出问题时回读。收工前对本轮涉及的每条 TODO 二选一写回账本：标 completed 并带摘要，或标 no_change 并附 no_change:{\"reason\":\"具体理由\",\"evidence\":\"依据(文件:行/测试名/命令输出)\"}；不允许只在回执自由文本里说「本轮无新改动」而 TODO 留空。no_change 缺依据会被降级回 pending，不当作已了结，留待重跑。写回通道：有计划上报工具的执行器走计划上报；命令式执行器（无计划上报工具）在回执 RUMI_SELFCHECK 的 todos 字段写回，按 n 或 title 匹配已有步骤，只更新状态/摘要/no_change，不新建不删除步骤。"
+        "涉及改写或删除，先留变更前基线。交付坐标 worktree: 后的路径相对本卡 worktree。回执写清实际交付物。收工前把本轮每条 TODO 写回：completed 并带摘要，或 no_change 并附理由和依据。只在回执里说无改动、TODO 留空，不算了结。有计划上报工具就走计划上报；否则写在 RUMI_SELFCHECK 的 todos 里，按 n 或 title 匹配已有步骤，不新建、不删除。"
     } else {
         "回执写清实际做了什么、结果如何；卡住就把原因一行写进结果或 TODO 备注，不新增结构化字段。"
     };
     let worktree_receipt = if has_dispatch && output.starts_with("worktree:") {
         r#"
-交付前固定自验：跑相关测试、用 git stash（或等价方式）实测当前基线（不引用历史报告里的测试总数）、核对交付物确在盘上且与目标一致。用非交互测试或基准验证，使用隔离的数据目录，不要启动 Rumi TUI 或重启工作区 Hub。自验结果另起一行输出 RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线通过数,"diff_note":"改后与基线差异(新增/回归)","artifacts":["交付物相对路径"],"commit":"交付commit","command":"可复跑验证命令","todos":[{"n":步骤号,"status":"completed|skipped|no_change","summary":"实际结果或跳过理由","no_change":{"reason":"具体理由","evidence":"依据"}}]}；todos 按 n 或 title 匹配已有步骤写回（completed/skipped 须带 summary，no_change 须带依据），本轮确实无事可做时再加 "no_change":{"reason":"具体理由","evidence":"依据"}。若交付包含实际 Git 提交，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。写明可在同一提交复跑的实际验证命令、结果及未验证项。"#
+交付前核对交付物在盘上且与目标一致。不要启动 Rumi TUI 或重启工作区 Hub。另起一行输出 RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线通过数,"diff_note":"改后与基线差异","artifacts":["交付物相对路径"],"commit":"交付commit","command":"可复跑验证命令","todos":[{"n":步骤号,"status":"completed|skipped|no_change","summary":"实际结果或跳过理由","no_change":{"reason":"具体理由","evidence":"依据"}}]}。有实际提交时，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。"#
     } else {
         ""
     };

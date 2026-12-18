@@ -1,8 +1,8 @@
 use crate::integrations::cron::{CronDef, CronRun, Trigger};
 
 pub(crate) const REPORT: &str = r#"
-只用一个 JSON 对象返回结论：{"kind":"checked|no_change|progress|blocked","reason":"结论（有变化就写清变了什么）","evidence":"核对依据（不是复述目标）","next_step":"下一步及负责人"}。
-只选一个 kind。checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻。完成巡检、例行记账不算 progress。没有下一步时可省略 next_step，但 progress 和 blocked 必填。
+只返回一个 JSON：{"kind":"checked|no_change|progress|blocked","reason":"结论","evidence":"核对依据","next_step":"下一步及负责人"}。
+checked 是核对完但业务没推进，no_change 是无变化，blocked 是受阻。例行核对不算 progress。progress 和 blocked 必须有 next_step。
 "#;
 
 pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
@@ -24,7 +24,7 @@ pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
         "来源：定时任务「{}」（{}，{}），运行 {}。\n",
         def.name, def.id, def.schedule.human, run.run_id
     ));
-    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。对照目标核对；没有业务变化不更新例行账本。\n");
+    out.push_str("本轮只记入 Cron，不为本轮建任务卡。没有业务变化不更新例行账本。\n");
     if dry {
         out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
     }
