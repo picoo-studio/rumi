@@ -360,11 +360,12 @@ fn send_chat(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     runner: Option<&str>,
 ) {
+    let text = super::detail::carry_note(ui, text);
     let intent = outbound::Intent {
-        text,
+        text: &text,
         runner,
         note: None,
-        mention: super::mentions::find_mention(ui, text),
+        mention: super::mentions::find_mention(ui, &text),
     };
     let payload = outbound::compose_say(&intent);
     queue_chat(ui, &intent, &payload, net_tx);
@@ -517,6 +518,41 @@ mod tests {
         };
         let payload = outbound::compose_say(&intent);
         queue_chat(ui, &intent, &payload, net)
+    }
+
+    #[test]
+    fn open_note_is_carried_with_chat_and_stopped_after_switch_or_close() {
+        let mut ui = super::super::state::bare("smc");
+        let (tx, mut rx) = mpsc::channel(8);
+        ui.detail.open = Some(super::super::detail::Target::Note("P-决策板".into()));
+        send_chat(&mut ui, "请总结", Some(&tx), Some(RUMI));
+        let text = match rx.try_recv().expect("问话") {
+            ClientMsg::Say { text, .. } => text,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(text.contains("#P-决策板"), "{text}");
+        assert!(text.contains("请总结"), "{text}");
+        assert_eq!(
+            ui.pending_send.back().map(|p| p.text.as_str()),
+            Some("#P-决策板 请总结")
+        );
+
+        ui.detail.open = Some(super::super::detail::Target::Cron("每日巡检".into()));
+        send_chat(&mut ui, "再看", Some(&tx), Some(RUMI));
+        let text = match rx.try_recv().expect("问话") {
+            ClientMsg::Say { text, .. } => text,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(!text.contains("#P-决策板"), "{text}");
+
+        ui.detail.close();
+        send_chat(&mut ui, "关闭后", Some(&tx), Some(RUMI));
+        let text = match rx.try_recv().expect("问话") {
+            ClientMsg::Say { text, .. } => text,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(!text.contains("#P-决策板"), "{text}");
+        assert!(!text.contains("#"), "{text}");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use rumi_core::protocol::{valid_name, RUMI};
 
 use crate::presentation::glossary::{hash_term_start, marked_term_at};
 use crate::presentation::links::{
-    bare_link_at, dict_link_from_dest, note_name_at, rule_code_link,
+    bare_link_at, cron_name_at, dict_link_from_dest, note_name_at, rule_code_link,
     task_id_at, DictLink, LinkKind,
 };
 use crate::presentation::markdown::DisplayMarkdown;
@@ -678,6 +678,19 @@ fn append_inline_code(
                 })
             })
             .or_else(|| {
+                ui.cron_items
+                    .iter()
+                    .find(|item| item.name == trimmed || item.id == trimmed)
+                    .map(|item| DictLink {
+                        kind: LinkKind::Cron,
+                        target: if item.name.is_empty() {
+                            item.id.clone()
+                        } else {
+                            item.name.clone()
+                        },
+                    })
+            })
+            .or_else(|| {
                 task_id_at(trimmed, 0)
                     .filter(|(end, _)| *end == trimmed.len())
                     .map(|(_, id)| DictLink {
@@ -785,6 +798,29 @@ fn paint_inline(
                 ));
                 i = end;
                 plain = i;
+                continue;
+            }
+        }
+        if autolink && text[i..].starts_with("定时任务「") {
+            if let Some((end, name)) = cron_name_at(text, i)
+                .filter(|(_, name)| ui.cron_items.iter().any(|item| item.name == *name))
+            {
+                if plain < i {
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
+                }
+                let name_start = i + "定时任务「".len();
+                let name_end = name_start + name.len();
+                spans.push((Span::styled(text[i..name_start].to_string(), base), None));
+                spans.push((
+                    Span::styled(text[name_start..name_end].to_string(), term_style),
+                    Some(DictLink {
+                        kind: LinkKind::Cron,
+                        target: name.to_string(),
+                    }),
+                ));
+                spans.push((Span::styled(text[name_end..end].to_string(), base), None));
+                i = end;
+                plain = end;
                 continue;
             }
         }

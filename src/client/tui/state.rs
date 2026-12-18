@@ -143,6 +143,10 @@ pub(super) struct UiState {
     pub(super) note_links: bool,
     /// Hub 下发的任务快照：只供对话流的通知折叠与在办状态条读，不再有任务面板。
     pub(super) task_records: Vec<rumi_core::protocol::Task>,
+    /// Hub 下发的定时任务列表：右侧详情面板按名字查定义与运行结果。
+    pub(super) cron_items: Vec<rumi_core::protocol::CronItem>,
+    /// 右侧详情面板：当前对象、滚动位置、已读到的笔记/任务详情。
+    pub(super) detail: super::detail::State,
     pub(super) progress: super::progress::State,
     /// 对话页的段落缓存：每段按内容签名记住折行结果，滚动不重算。
     pub(super) transcript_cache: super::transcript::Cache,
@@ -211,6 +215,8 @@ pub(super) fn bare(name: &str) -> UiState {
         dictionary: Default::default(),
         note_links: Default::default(),
         task_records: Default::default(),
+        cron_items: Default::default(),
+        detail: Default::default(),
         progress: Default::default(),
         transcript_cache: Default::default(),
     }

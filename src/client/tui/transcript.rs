@@ -15,7 +15,10 @@ use crate::ledger::phase_name;
 use crate::presentation::links::{task_id_at, DictLink, LinkKind};
 use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
-use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
+use super::paint::{
+    fit, link_cells, pad_spans, push_side, span_width, wrap_spans, wrap_spans_links_hanging,
+    PROMPT,
+};
 use super::progress::TaskIndex;
 use super::{visible, Bubble, Kind, UiState};
 
@@ -303,6 +306,13 @@ fn global_key(ui: &UiState, check: &RefCheck<'_>) -> u64 {
     ui.name.hash(&mut hasher);
     ui.peers.hash(&mut hasher);
     ui.dictionary.fingerprint().hash(&mut hasher);
+    let mut cron_names: Vec<&str> = ui
+        .cron_items
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    cron_names.sort_unstable();
+    cron_names.hash(&mut hasher);
     check.hash_known_refs(&mut hasher);
     // 行内链接开关会影响正文里的可点词条，关掉与开着必须分开缓存。
     ui.note_links.hash(&mut hasher);
@@ -957,6 +967,98 @@ fn notice_row_spans(
     }
 }
 
+/// 把通知文本里命中的 cron 名挂成可点链接；其余文字照旧。
+fn notice_with_cron_links(
+    ui: &UiState,
+    spans: Vec<Span<'static>>,
+) -> (Vec<Span<'static>>, Vec<Option<DictLink>>) {
+    let mut names: Vec<&str> = ui
+        .cron_items
+        .iter()
+        .map(|item| item.name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let mut out_spans = Vec::new();
+    let mut out_links = Vec::new();
+    for span in spans {
+        let style = span.style;
+        let text = span.content.into_owned();
+        let mut i = 0;
+        let mut plain = 0;
+        let mut push = |slice: &str, style: Style, link: Option<DictLink>| {
+            if slice.is_empty() {
+                return;
+            }
+            out_spans.push(Span::styled(slice.to_string(), style));
+            out_links.push(link);
+        };
+        while i < text.len() {
+            if let Some(name) = names.iter().copied().find(|name| text[i..].starts_with(name)) {
+                let end = i + name.len();
+                push(&text[plain..i], style, None);
+                push(
+                    &text[i..end],
+                    style.add_modifier(Modifier::UNDERLINED),
+                    Some(DictLink {
+                        kind: LinkKind::Cron,
+                        target: name.to_string(),
+                    }),
+                );
+                i = end;
+                plain = end;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        push(&text[plain..], style, None);
+    }
+    if out_spans.is_empty() {
+        out_spans.push(Span::raw(String::new()));
+        out_links.push(None);
+    }
+    (out_spans, out_links)
+}
+
+fn notice_row_linked(
+    ui: &UiState,
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<LinkMark>,
+    text: String,
+    style: Style,
+    pad: usize,
+    width: usize,
+) {
+    notice_row_spans_linked(
+        ui,
+        lines,
+        links,
+        vec![Span::styled(text, style)],
+        pad,
+        width,
+    );
+}
+
+fn notice_row_spans_linked(
+    ui: &UiState,
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<LinkMark>,
+    spans: Vec<Span<'static>>,
+    pad: usize,
+    width: usize,
+) {
+    let (spans, row_links) = notice_with_cron_links(ui, spans);
+    for row in wrap_spans_links_hanging(spans, row_links, width.max(1), 0) {
+        let cells = link_cells(&row);
+        let mut out = Vec::with_capacity(row.spans.len() + 1);
+        out.push(Span::raw(" ".repeat(pad)));
+        out.extend(row.spans);
+        lines.push(Line::from(out));
+        remember_links(links, lines, pad, cells);
+    }
+}
+
 /// 起首记号的颜色：结果回来了用绿色，与既有勾号同色；其余仍 dim，方向靠字形表达。
 fn notice_mark_style(ui: &UiState, tag: &str) -> Style {
     match tag {
@@ -1014,6 +1116,7 @@ fn render_notice(
     // 追问回执形态是定案：`<< 追问 <卡名> · 卡 <卡号>`，不带钟点也不带次数。
     let followup = tag == rumi_core::protocol::TAG_FOLLOWUP;
     let mut lines = Vec::new();
+    let mut links = Vec::new();
     // 折叠行只以箭头起首，图标已表意；类别词下沉到展开的次行——追问是例外，
     // 它认的是「往里加了一条要求」这件事本身，两格箭头不足以表意，类别词留在头里。
     let mut head = if followup {
@@ -1035,8 +1138,10 @@ fn render_notice(
     if open {
         // 展开：标题整行给全，卡号另起一行，正文按时间追在后面。
         head.push_str(&title);
-        notice_row_spans(
+        notice_row_spans_linked(
+            ui,
             &mut lines,
+            &mut links,
             notice_head_spans(&head, mark, mark_style, style),
             indent,
             wrap_w,
@@ -1062,16 +1167,26 @@ fn render_notice(
             sub.push_str(&format!("共 {count} 次"));
         }
         if !sub.is_empty() {
-            notice_row(&mut lines, sub, style, indent, wrap_w);
+            notice_row_linked(ui, &mut lines, &mut links, sub, style, indent, wrap_w);
         }
         let body_pad = indent + 2;
         let body_w = wrap_w.saturating_sub(2);
         for (at, bubble) in group.iter().enumerate() {
             if at > 0 {
-                notice_row(&mut lines, String::new(), style, body_pad, body_w);
+                notice_row_linked(
+                    ui,
+                    &mut lines,
+                    &mut links,
+                    String::new(),
+                    style,
+                    body_pad,
+                    body_w,
+                );
             }
-            notice_row(
+            notice_row_linked(
+                ui,
                 &mut lines,
+                &mut links,
                 format!("{} ·", hhmmss(bubble.ts)),
                 style,
                 body_pad,
@@ -1080,9 +1195,25 @@ fn render_notice(
             for line in notice_body(bubble).lines() {
                 let text = line.trim_end();
                 if text.trim().is_empty() {
-                    notice_row(&mut lines, String::new(), style, body_pad, body_w);
+                    notice_row_linked(
+                        ui,
+                        &mut lines,
+                        &mut links,
+                        String::new(),
+                        style,
+                        body_pad,
+                        body_w,
+                    );
                 } else {
-                    notice_row(&mut lines, text.to_string(), style, body_pad, body_w);
+                    notice_row_linked(
+                        ui,
+                        &mut lines,
+                        &mut links,
+                        text.to_string(),
+                        style,
+                        body_pad,
+                        body_w,
+                    );
                 }
             }
         }
@@ -1092,8 +1223,10 @@ fn render_notice(
         let budget = wrap_w.saturating_sub(used).max(8);
         head.push_str(&notice_brief(&title, budget));
         head.push_str(&tail);
-        notice_row_spans(
+        notice_row_spans_linked(
+            ui,
             &mut lines,
+            &mut links,
             notice_head_spans(&head, mark, mark_style, style),
             indent,
             wrap_w,
@@ -1115,7 +1248,7 @@ fn render_notice(
                 key: notice_key(index, group[0]),
             }]
         },
-        links: Vec::new(),
+        links,
     }
 }
 
@@ -2449,6 +2582,33 @@ mod tests {
         assert!(
             open.iter().any(|row| row.contains(TEXT)),
             "正文要能展开：{open:?}"
+        );
+    }
+
+    #[test]
+    fn cron_name_in_notice_is_linked_to_cron_detail() {
+        let mut ui = ui();
+        ui.cron_items.push(rumi_core::protocol::CronItem {
+            id: "cron-1".into(),
+            name: TITLE.into(),
+            ..Default::default()
+        });
+        sys(&mut ui, rumi_core::protocol::TAG_DISPATCH, CARD);
+        let b = ui.bubbles.last().expect("气泡");
+        let index = TaskIndex::new(&ui);
+        let folded = render_notice(&ui, &index, &[b], 120, false);
+        assert!(
+            folded.links.iter().any(|mark| {
+                mark.link.kind == LinkKind::Cron && mark.link.target == TITLE
+            }),
+            "折叠行也要挂 cron 链接"
+        );
+        let open = render_notice(&ui, &index, &[b], 120, true);
+        assert!(
+            open.links.iter().any(|mark| {
+                mark.link.kind == LinkKind::Cron && mark.link.target == TITLE
+            }),
+            "展开行也要挂 cron 链接"
         );
     }
 

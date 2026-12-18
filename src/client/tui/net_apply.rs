@@ -146,8 +146,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             Ok(message) => apply_server(ui, message),
             Err(error) => ui.toast = format!("任务快照解压失败：{error}"),
         },
-        // 面板已退役：删除清单、按需详情与 cron 列表不再进 TUI。
-        ServerMsg::DeletedTasks { .. } | ServerMsg::TaskDetail { .. } | ServerMsg::Crons { .. } => {}
+        ServerMsg::DeletedTasks { .. } => {}
+        ServerMsg::TaskDetail { task } => ui.detail.apply_task_detail(&task),
+        ServerMsg::Crons { crons } => ui.cron_items = crons,
         ServerMsg::Plan { .. } => {}
         ServerMsg::Cancel { .. } => {}
         ServerMsg::Followup { .. } => {}

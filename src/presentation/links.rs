@@ -8,6 +8,7 @@ pub(crate) enum LinkKind {
     Url,
     Note,
     Task,
+    Cron,
     External,
     Cmd,
     ExecutorActionConfirm,
@@ -20,6 +21,7 @@ impl LinkKind {
             "url" => Self::Url,
             "note" => Self::Note,
             "task" => Self::Task,
+            "cron" => Self::Cron,
             "cmd" => Self::Cmd,
             other => Self::Other(other.to_string()),
         }
@@ -131,8 +133,8 @@ fn is_ascii_ref_word(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
 }
 
-/// 规则产物只允许这五种 schema：白名单之外的协议一律不产出链接。
-const ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "rumi-note", "rumi-task", "aide"];
+/// 规则产物只允许这六种 schema：白名单之外的协议一律不产出链接。
+const ALLOWED_SCHEMES: [&str; 6] = ["http", "https", "rumi-note", "rumi-task", "rumi-cron", "aide"];
 
 fn allowed_scheme(value: &str) -> Option<&str> {
     let (scheme, _) = value.split_once(':')?;
@@ -147,7 +149,7 @@ fn link_from_rule_url(value: &str) -> Option<DictLink> {
     }
     let scheme = allowed_scheme(value)?;
     match scheme {
-        "rumi-note" | "rumi-task" => builtin_dest(value),
+        "rumi-note" | "rumi-task" | "rumi-cron" => builtin_dest(value),
         _ => {
             let parsed = url::Url::parse(value).ok()?;
             if !value.starts_with(&format!("{scheme}://"))
@@ -227,6 +229,17 @@ fn builtin_dest(value: &str) -> Option<DictLink> {
         return Some(DictLink {
             kind: LinkKind::Task,
             target: id.to_string(),
+        });
+    }
+    if let Some(name) = value.strip_prefix("rumi-cron:") {
+        let name = name.replace("%20", " ");
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(DictLink {
+            kind: LinkKind::Cron,
+            target: name.to_string(),
         });
     }
     if value.starts_with("http://") || value.starts_with("https://") {
@@ -345,6 +358,20 @@ pub(crate) fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
     Some((at + end, &text[at..at + end]))
 }
 
+/// 定时任务引用形态：`定时任务「名称」`，返回（整段结束字节位置，名称）。
+pub(crate) fn cron_name_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    const LEAD: &str = "定时任务「";
+    let rest = text.get(at..)?;
+    let after = rest.strip_prefix(LEAD)?;
+    let len = after.find('」')?;
+    let name = &after[..len];
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    let end = at + LEAD.len() + len + '」'.len_utf8();
+    Some((end, name))
+}
+
 pub(crate) fn bare_link_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
     rule_link_at(text, at).or_else(|| builtin_bare_at(text, at))
 }
@@ -456,7 +483,7 @@ mod tests {
         );
     }
 
-    /// 负对照：白名单（http/https/rumi-note/rumi-task/aide）之外的 schema 一律不产出链接。
+    /// 负对照：白名单（http/https/rumi-note/rumi-task/rumi-cron/aide）之外的 schema 一律不产出链接。
     #[test]
     fn schemes_outside_the_whitelist_never_produce_links() {
         for value in [
@@ -474,6 +501,7 @@ mod tests {
         for (value, kind) in [
             ("http://example.test/1", LinkKind::Url),
             ("https://example.test/1", LinkKind::Url),
+            ("rumi-cron:每日巡检", LinkKind::Cron),
             ("aide://session/1", LinkKind::External),
         ] {
             let link = link_from_rule_url(value).unwrap_or_else(|| panic!("{value} 应产出链接"));
@@ -548,5 +576,29 @@ mod tests {
             resolver.dest("SES_42").unwrap().target,
             "aide://newer/42"
         );
+    }
+
+    #[test]
+    fn cron_links_parse_scheme_and_bracketed_name() {
+        assert_eq!(
+            parse_link("link:cron:每日巡检"),
+            Some(DictLink {
+                kind: LinkKind::Cron,
+                target: "每日巡检".into(),
+            })
+        );
+        assert_eq!(
+            builtin_dest("rumi-cron:每日%20巡检").unwrap(),
+            DictLink {
+                kind: LinkKind::Cron,
+                target: "每日 巡检".into(),
+            }
+        );
+        let text = "⏰ 定时任务「每日巡检」开始运行";
+        let at = text.find("定时任务").unwrap();
+        let (end, name) = cron_name_at(text, at).unwrap();
+        assert_eq!(name, "每日巡检");
+        assert_eq!(&text[end..], "开始运行");
+        assert!(cron_name_at("定时任务「」", 0).is_none());
     }
 }

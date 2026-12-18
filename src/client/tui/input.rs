@@ -159,6 +159,7 @@ pub(super) fn submit_images(
         ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
         return false;
     }
+    let raw = super::detail::carry_note(ui, &raw);
     let mention_empty =
         find_mention(ui, &raw).is_some_and(|hit| mention_body(&raw, hit.start, hit.end).is_empty());
     let segments = super::outbound::ask_segments(&raw, mention_empty);
@@ -339,7 +340,7 @@ pub(super) fn handle_key(
                         click_name(ui, mouse.column, mouse.row);
                     }
                 }
-                _ => wheel(ui, mouse.kind),
+                _ => wheel(ui, mouse.column, mouse.row, mouse.kind),
             }
             false
         }
@@ -409,6 +410,9 @@ fn room_key_tracked(
     inflight: &mut Option<Inflight>,
 ) -> bool {
     if super::progress::key(ui, key) {
+        return false;
+    }
+    if super::detail::key(ui, &key) {
         return false;
     }
 
@@ -556,7 +560,7 @@ pub(super) fn click_notice(ui: &mut UiState, col: u16, row: u16) -> bool {
     true
 }
 
-/// 点聊天正文里的可点词条：网址外部打开；任务/笔记词条就地展开对应通知。
+/// 点聊天正文里的可点词条：网址外部打开；笔记/定时任务/任务词条在右侧展开详情。
 pub(super) fn click_link(
     ui: &mut UiState,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
@@ -609,18 +613,15 @@ fn follow_link(
             };
         }
         LinkKind::Note => {
-            let name = link.target.trim();
-            if !name.is_empty() {
-                ui.input = format!("#{name}");
-                ui.cursor = ui.input.chars().count();
-                ui.comp_key.clear();
-                ui.comp_i = 0;
-                ui.notice_focus = None;
-            }
+            super::detail::open_note(ui, link.target.trim());
         }
-        // 面板已退役：任务词条不再切页，就地展开对话流里的对应通知。
+        LinkKind::Cron => {
+            super::detail::open_cron(ui, link.target.trim(), net);
+        }
+        // 任务词条：打开右侧详情；对话流里有对应通知时仍顺手就地展开。
         LinkKind::Task => {
             let target = link.target.trim();
+            super::detail::open_task(ui, target, net);
             let index = super::progress::TaskIndex::new(ui);
             let key = ui
                 .bubbles
@@ -628,12 +629,9 @@ fn follow_link(
                 .filter(|bubble| super::transcript::is_notice(ui, &index, bubble))
                 .find(|bubble| super::transcript::notice_card(&index, bubble) == target)
                 .map(|bubble| super::transcript::notice_key(&index, bubble));
-            match key {
-                Some(key) => {
-                    ui.notice_open.insert(key);
-                    ui.notice_focus = Some(key);
-                }
-                None => ui.toast = "详情已并入对话流，直接问 rumi 即可".into(),
+            if let Some(key) = key {
+                ui.notice_open.insert(key);
+                ui.notice_focus = Some(key);
             }
         }
         LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
@@ -822,7 +820,10 @@ pub(super) fn recall(ui: &mut UiState, history: &[String], pos: &mut Option<usiz
     ui.cursor = ui.input.chars().count();
 }
 
-pub(super) fn wheel(ui: &mut UiState, kind: MouseEventKind) {
+pub(super) fn wheel(ui: &mut UiState, col: u16, row: u16, kind: MouseEventKind) {
+    if super::detail::wheel(ui, col, row, kind) {
+        return;
+    }
     match kind {
         MouseEventKind::ScrollUp => {
             reset_hint(ui);
@@ -1070,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_note_link_fills_hash_input_without_toast() {
+    fn clicking_note_link_opens_detail_panel_without_touching_input() {
         let mut ui = bare("tester");
         ui.input = "旧内容".into();
         ui.cursor = 3;
@@ -1087,16 +1088,20 @@ mod tests {
             },
         });
         assert!(click_link(&mut ui, None, 1, 0));
-        assert_eq!(ui.input, "#P-决策板");
-        assert_eq!(ui.cursor, "#P-决策板".chars().count());
+        assert_eq!(ui.input, "旧内容");
+        assert_eq!(ui.cursor, 3);
         assert!(ui.toast.is_empty());
-        assert!(ui.comp_key.is_empty());
-        assert_eq!(ui.comp_i, 0);
+        assert_eq!(ui.comp_key, "#旧");
+        assert_eq!(ui.comp_i, 2);
         assert!(ui.notice_focus.is_none());
+        assert!(matches!(
+            ui.detail.open,
+            Some(super::super::detail::Target::Note(ref name)) if name == "P-决策板"
+        ));
     }
 
     #[test]
-    fn clicking_task_link_keeps_stream_notice_behavior() {
+    fn clicking_task_link_opens_detail_panel_without_toast() {
         let mut ui = bare("tester");
         ui.link_marks.push(super::super::state::LinkHit {
             x: 0,
@@ -1108,8 +1113,53 @@ mod tests {
             },
         });
         assert!(click_link(&mut ui, None, 1, 0));
-        assert_eq!(ui.toast, "详情已并入对话流，直接问 rumi 即可");
+        assert!(ui.toast.is_empty());
         assert!(ui.input.is_empty());
+        assert!(matches!(
+            ui.detail.open,
+            Some(super::super::detail::Target::Task(ref id)) if id == "1a25d522e35-2b61"
+        ));
+    }
+
+    #[test]
+    fn clicking_cron_link_opens_detail_panel() {
+        let mut ui = bare("tester");
+        ui.link_marks.push(super::super::state::LinkHit {
+            x: 0,
+            y: 0,
+            w: 3,
+            link: crate::presentation::links::DictLink {
+                kind: crate::presentation::links::LinkKind::Cron,
+                target: "每日巡检".into(),
+            },
+        });
+        assert!(click_link(&mut ui, None, 1, 0));
+        assert!(ui.toast.is_empty());
+        assert!(ui.input.is_empty());
+        assert!(matches!(
+            ui.detail.open,
+            Some(super::super::detail::Target::Cron(ref name)) if name == "每日巡检"
+        ));
+    }
+
+    #[test]
+    fn esc_closes_detail_panel_before_interrupting_run() {
+        let mut ui = bare("tester");
+        ui.detail.open = Some(super::super::detail::Target::Note("P-决策板".into()));
+        let mut history = Vec::new();
+        let mut hist_pos = None;
+        let mut inflight = None;
+        let quit = room_key_tracked(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut history,
+            &mut hist_pos,
+            None,
+            &mut inflight,
+        );
+        assert!(!quit);
+        assert!(!ui.detail.is_open());
+        assert!(ui.toast.is_empty());
     }
 
     #[test]

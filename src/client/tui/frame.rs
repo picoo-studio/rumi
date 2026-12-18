@@ -60,9 +60,30 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
 }
 
 fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let scrollbar_area = area;
+    let (left_w, detail_area) = if ui.detail.is_open()
+        && area.width >= super::detail::MIN_TOTAL_WIDTH
+    {
+        let panel_w = super::detail::panel_width(area.width);
+        let left_w = area.width.saturating_sub(panel_w).saturating_sub(1);
+        // 详情区含左侧分隔列，面板内部再让出一列画正文。
+        (
+            left_w,
+            Some(Rect {
+                x: area.x.saturating_add(left_w),
+                y: area.y,
+                width: area.width.saturating_sub(left_w),
+                height: area.height,
+            }),
+        )
+    } else {
+        (area.width, None)
+    };
+    let scrollbar_area = Rect {
+        width: left_w,
+        ..area
+    };
     let transcript_area = Rect {
-        width: area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
+        width: left_w.saturating_sub(super::paint::SCROLLBAR_RESERVE),
         ..area
     };
     ui.view_h = transcript_area.height;
@@ -75,6 +96,7 @@ fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         ui.notice_marks.clear();
         ui.link_marks.clear();
         ui.selectable_lines.clear();
+        super::detail::draw(frame, ui, detail_area);
         return;
     }
     let layout = transcript::layout(ui, transcript_area.width);
@@ -163,6 +185,7 @@ fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         start,
         &ui.palette,
     );
+    super::detail::draw(frame, ui, detail_area);
 }
 
 pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
@@ -317,4 +340,59 @@ fn composer_bar(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     lines.extend(composer::lines(ui, cols));
     lines.push(rule);
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let mut out = String::new();
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        out.retain(|c| !c.is_whitespace());
+        out
+    }
+
+    #[test]
+    fn detail_panel_takes_right_side_and_hides_on_narrow_width() {
+        let mut ui = super::super::state::bare("tester");
+        super::super::detail::open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "正文内容");
+        ui.input = "打字".into();
+        ui.cursor = 2;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                draw_panel(frame, &mut ui, Rect::new(0, 0, 100, 20));
+            })
+            .expect("draw");
+        assert!(ui.detail.area.width > 0);
+        assert!(ui.detail.area.x > 50, "面板在右侧：{:?}", ui.detail.area);
+        assert!(ui.transcript_size.0 < 70);
+        let wide = buffer_text(&terminal);
+        assert!(wide.contains("笔记·P-决策板"), "{wide}");
+        assert!(wide.contains("正文内容"), "{wide}");
+        assert_eq!(ui.input, "打字");
+
+        let mut narrow = Terminal::new(TestBackend::new(50, 20)).expect("terminal");
+        narrow
+            .draw(|frame| {
+                draw_panel(frame, &mut ui, Rect::new(0, 0, 50, 20));
+            })
+            .expect("draw");
+        assert!(ui.detail.is_open(), "收窄只隐藏面板，不丢当前对象");
+        assert!(ui.detail.area.is_empty(), "隐藏后滚轮不再落在面板上");
+        assert_eq!(ui.transcript_size.0, 48);
+        assert_eq!(ui.input, "打字");
+        assert!(!buffer_text(&narrow).contains("笔记·P-决策板"));
+    }
 }

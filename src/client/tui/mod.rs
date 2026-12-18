@@ -41,6 +41,7 @@ mod activity;
 mod attachments;
 mod clipboard;
 mod composer;
+mod detail;
 mod dictionary;
 mod frame;
 mod markdown;
@@ -171,6 +172,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         dictionary: dictionary::Dictionary::default(),
         note_links: note_inline_links(),
         task_records: Vec::new(),
+        cron_items: Vec::new(),
+        detail: detail::State::default(),
         progress: progress::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
@@ -606,6 +609,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             if net.try_send(tasks_request(&ui)).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
                             }
+                            let _ = net.try_send(ClientMsg::Crons);
                         }
                     }
                     Err(e) => {
@@ -817,6 +821,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Down(why) => {
                 ui.task_pool = None;
+                ui.cron_items.clear();
                 if ui.chat_epoch.is_empty() {
                     commands::restore_pending_sends(&mut ui);
                 }
