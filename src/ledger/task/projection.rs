@@ -822,6 +822,11 @@ fn view_in_repo_recs(
     tasks.retain(|task| {
         !deleted.contains(&task.id)
             && !merged.contains(&task.id)
+            && !recs
+                .get(&task.id)
+                .is_some_and(|rec| rec.archive_moved())
+            && (recs.contains_key(&task.id)
+                || matches!(task.status.as_str(), "inflight" | "running" | "queued"))
             && (task.status != "cleared"
                 || recs
                     .get(&task.id)

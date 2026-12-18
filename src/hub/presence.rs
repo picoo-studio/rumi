@@ -40,11 +40,6 @@ impl Inner {
             return Some(format!("执行器 {name} 已归档"));
         }
         let hosts = self.executor_hosts(name);
-        if hosts.len() > 1 {
-            return Some(format!(
-                "执行器 {name} 在多台设备上存在，请用 owner/device/{name} 指定设备"
-            ));
-        }
         if !hosts.is_empty() || self.runner_host_unselected(name).is_some() {
             return None;
         }
@@ -472,10 +467,85 @@ impl Inner {
             return Some(HUB_CHAT_HOST.into());
         }
         let hosts = self.executor_hosts(runner);
-        if hosts.len() == 1 {
-            return hosts.into_iter().next();
+        if hosts.iter().any(|host| host == HUB_CHAT_HOST) {
+            return Some(HUB_CHAT_HOST.into());
         }
-        None
+        hosts.into_iter().next()
+    }
+
+    /// 为裸执行器名挑选唯一首选设备：优先 Hub 本机，其次首个在线上报该执行器的设备。
+    pub(super) fn preferred_executor_device(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() || rumi_core::protocol::is_rumi(name) {
+            return self.local_execution_device().map(str::to_owned);
+        }
+        let hosts = self.executor_hosts(name);
+        if hosts.iter().any(|host| host == HUB_CHAT_HOST) {
+            if let Some(device) = self.local_execution_device() {
+                return Some(device.to_string());
+            }
+        }
+        let mut devices: Vec<String> = self
+            .seats
+            .iter()
+            .filter(|(key, seat)| {
+                self.clients.contains_key(*key)
+                    && !seat.device.is_empty()
+                    && seat
+                        .executors
+                        .iter()
+                        .any(|card| card.id == name && !card.archived)
+            })
+            .map(|(_, seat)| seat.device.clone())
+            .collect();
+        devices.sort();
+        devices.dedup();
+        devices.into_iter().next()
+    }
+
+    /// 规范化执行者目标：不同身份前缀（mac/、hub/）统一收成 */device/agent；
+    /// 多设备同名裸执行器自动定死到首选设备，避免模型自己猜身份写法。
+    pub(super) fn canonical_runner(&self, runner: &str) -> String {
+        let name = runner.trim();
+        if name.is_empty() {
+            return String::new();
+        }
+        if rumi_core::protocol::is_rumi(name) {
+            return RUMI.to_string();
+        }
+        if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(name) {
+            let agent = if rumi_core::protocol::is_rumi(&agent) {
+                RUMI.to_string()
+            } else {
+                agent
+            };
+            return rumi_core::protocol::device_agent_target("*", &device, &agent);
+        }
+        let hosts = self.executor_hosts(name);
+        if hosts.len() > 1 {
+            if let Some(device) = self.preferred_executor_device(name) {
+                return rumi_core::protocol::device_agent_target("*", &device, name);
+            }
+        }
+        name.to_string()
+    }
+
+    /// 提取规范化的 (device, agent) 键，用于去重与合并判断（忽略 mac/ 与 hub/ 前缀差异）。
+    pub(super) fn executor_identity_key(&self, runner: &str) -> (String, String) {
+        let name = runner.trim();
+        if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(name) {
+            return (device.to_ascii_lowercase(), agent.to_ascii_lowercase());
+        }
+        let device = self
+            .preferred_executor_device(name)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        (device, name.to_ascii_lowercase())
+    }
+
+    pub(super) fn same_executor_target(&self, left: &str, right: &str) -> bool {
+        left.trim() == right.trim()
+            || self.executor_identity_key(left) == self.executor_identity_key(right)
     }
 
     fn runner_host_unselected(&self, runner: &str) -> Option<String> {

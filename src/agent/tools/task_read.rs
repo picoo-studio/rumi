@@ -363,7 +363,7 @@ fn read_board(
         access.can_read(record)
             && !record.archive_moved()
             && statuses.as_ref().map_or_else(
-                || query.is_some() || !record.status.is_closed(),
+                || query.is_some() || !record.is_inactive_for_session(),
                 |statuses| statuses.contains(&record.status),
             )
             && query.as_ref().is_none_or(|query| {

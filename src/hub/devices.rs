@@ -186,11 +186,21 @@ impl Inner {
                     )
                 })
         });
-        let endpoint = endpoints.next();
-        if endpoints.next().is_some() {
+        let mut matched: Vec<Endpoint> = endpoints.collect();
+        if selected.is_some() && matched.len() > 1 {
+            // 同一设备以不同身份前缀（如 mac/ 与 hub/）连上时，按宿主去重并优先 Hub 本机。
+            matched.sort_by(|a, b| {
+                let a_local = a.host == HUB_CHAT_HOST;
+                let b_local = b.host == HUB_CHAT_HOST;
+                b_local.cmp(&a_local).then_with(|| a.host.cmp(&b.host))
+            });
+            matched.dedup_by(|a, b| a.host == b.host);
+            return Ok(matched.into_iter().next());
+        }
+        if matched.len() > 1 {
             return Err(format!("{target} 对应多个连接，不能确定执行设备"));
         }
-        Ok(endpoint)
+        Ok(matched.into_iter().next())
     }
 
     /// An absent seat can reconnect; only ambiguity blocks assignment.
@@ -204,6 +214,14 @@ impl Inner {
         }
         if self.local_turn_alias(target).is_some() {
             return Ok(HUB_CHAT_HOST.into());
+        }
+        if let Some((owner, device, agent)) = rumi_core::protocol::device_agent_parts(target) {
+            if owner == "*"
+                && self.local_execution_device() == Some(device.as_str())
+                && crate::executor::is_registered_active(&self.data, &agent)
+            {
+                return Ok(HUB_CHAT_HOST.into());
+            }
         }
         Err(format!("{target} 不在线或没有此 agent"))
     }

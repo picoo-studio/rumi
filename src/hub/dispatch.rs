@@ -1969,12 +1969,7 @@ impl Inner {
             if let Some(why) = self.assignee_rejection(name) {
                 return Err(why);
             }
-            return Ok(if rumi_core::protocol::is_rumi(name) {
-                RUMI
-            } else {
-                name
-            }
-            .to_string());
+            return Ok(self.canonical_runner(name));
         }
         let background: Vec<_> = self
             .jobs
@@ -2027,7 +2022,12 @@ impl Inner {
                 return Err(unknown_device(&requested));
             }
             self.validate_device_target(target)?;
-            return Ok(target.to_string());
+            let agent = if rumi_core::protocol::is_rumi(&agent) {
+                RUMI
+            } else {
+                &agent
+            };
+            return Ok(rumi_core::protocol::device_agent_target("*", &requested, agent));
         }
         let requested = requested.trim().trim_end_matches('.');
         let mut matches: Vec<_> = known

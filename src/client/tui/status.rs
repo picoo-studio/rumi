@@ -1,6 +1,6 @@
 //! 在线行和底栏提示。
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -79,7 +79,81 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if link.is_none() {
         actions.extend([("/", "命令")]);
     }
-    shortcuts(ui, cols, &labels, &actions)
+    let mut line = shortcuts(ui, cols, &labels, &actions);
+    append_task_counts(ui, cols, &mut line);
+    line
+}
+
+/// 统计后台任务：返回 (在做 N, 异常/待拍板 M)。
+/// 仅计未结案的后台任务（排除普通对话、已结案、以及未待拍板的已停止任务）。
+pub(super) fn background_task_counts(ui: &UiState) -> (usize, usize) {
+    let mut doing = 0usize;
+    let mut anomaly = 0usize;
+    for task in &ui.task_records {
+        if task.source == "chat" {
+            continue;
+        }
+        if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
+            continue;
+        }
+        let r = task.result.trim();
+        let stopped = r == rumi_core::protocol::STOPPED
+            || r.starts_with("已停止：")
+            || r.starts_with("已停止:");
+        if stopped && !task.await_owner {
+            continue;
+        }
+        let is_anomaly = task.await_owner
+            || task.status == "error"
+            || task.status == "failed"
+            || task.result.contains("执行端失联")
+            || task.result.contains("进程已不在")
+            || task.result.contains("客户端断线")
+            || task.result.contains("未自动排队");
+        if is_anomaly {
+            anomaly += 1;
+        } else if matches!(
+            task.status.as_str(),
+            "doing" | "inflight" | "running" | "queued" | "todo"
+        ) {
+            doing += 1;
+        }
+    }
+    (doing, anomaly)
+}
+
+fn append_task_counts(ui: &UiState, cols: usize, line: &mut Line<'static>) {
+    let (doing, anomaly) = background_task_counts(ui);
+    if doing == 0 && anomaly == 0 {
+        return;
+    }
+    let mut used = line.width();
+    let mut need_dot = used > 1;
+    let mut push_badge = |text: String, style: Style| {
+        let w = UnicodeWidthStr::width(text.as_str());
+        let dot = if need_dot { 3 } else { 0 };
+        if used + dot + w > cols {
+            return;
+        }
+        if need_dot {
+            line.spans
+                .push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
+        }
+        line.spans.push(Span::styled(text, style));
+        used += dot + w;
+        need_dot = true;
+    };
+    if doing > 0 {
+        push_badge(format!("在做 {doing}"), Style::default().fg(ui.palette.summary));
+    }
+    if anomaly > 0 {
+        push_badge(
+            format!("异常 {anomaly}"),
+            Style::default()
+                .fg(ui.palette.err)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
 }
 
 pub(super) fn shortcuts(
@@ -142,5 +216,56 @@ mod tests {
         ui.notice_focus = Some(1);
 
         assert_eq!(hint(&ui, 80).to_string(), " / 命令");
+    }
+
+    #[test]
+    fn room_hint_shows_lightweight_doing_and_anomaly_counts() {
+        let mut ui = super::super::state::bare("mac");
+        let make = |id: &str, source: &str, status: &str, await_owner: bool, result: &str| {
+            rumi_core::protocol::Task {
+                id: id.into(),
+                job_id: id.into(),
+                jobs: Vec::new(),
+                scope: rumi_core::protocol::Scope::Room,
+                peer: None,
+                from: "mac".into(),
+                runner: rumi_core::protocol::RUMI.into(),
+                execution_device: String::new(),
+                context_bytes: None,
+                title: id.into(),
+                status: status.into(),
+                await_owner,
+                result: result.into(),
+                delivery_result: String::new(),
+                created_ms: 0,
+                updated_ms: 0,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                queue_order: 0,
+                todos: Vec::new(),
+                kind: "simple".into(),
+                source: source.into(),
+                cursor: 0,
+                steps: Vec::new(),
+                goal: String::new(),
+                scope_note: String::new(),
+                no_go: Vec::new(),
+                cron: String::new(),
+                external_links: Vec::new(),
+            }
+        };
+        ui.task_records = vec![
+            make("t-chat", "chat", "doing", false, ""),
+            make("t-done", "slash", "done", false, "ok"),
+            make("t-stop", "slash", "todo", false, "已停止"),
+            make("t-run1", "slash", "inflight", false, ""),
+            make("t-run2", "slash", "queued", false, ""),
+            make("t-err1", "slash", "todo", true, "执行端失联；未自动排队"),
+        ];
+        assert_eq!(background_task_counts(&ui), (2, 1));
+        let rendered = hint(&ui, 80).to_string();
+        assert!(rendered.contains("在做 2"), "{rendered}");
+        assert!(rendered.contains("异常 1"), "{rendered}");
     }
 }

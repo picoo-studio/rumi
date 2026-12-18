@@ -383,6 +383,25 @@ impl TaskRecord {
         })
     }
 
+    /// 结果文本是否表示已手动停止。
+    pub(crate) fn is_stopped_result(&self) -> bool {
+        let r = self.result.trim();
+        r == rumi_core::protocol::STOPPED
+            || r.starts_with("已停止：")
+            || r.starts_with("已停止:")
+    }
+
+    /// 是否已退出默认会话活跃视图：已完成、已删除、已归档、自动收口，或已停止（且未待拍板）。
+    pub(crate) fn is_inactive_for_session(&self) -> bool {
+        self.deleted
+            || self.archive_moved()
+            || self.auto_closed
+            || self.status.is_closed()
+            || (self.status == TaskStatus::Todo
+                && self.owner_decision.is_none()
+                && self.is_stopped_result())
+    }
+
     /// 交付状态三态枚举，供只读枚举按交付状态筛任务。
     pub(crate) fn delivery_label(&self) -> &'static str {
         if self.has_delivery() {
