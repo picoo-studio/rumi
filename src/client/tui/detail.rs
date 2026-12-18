@@ -59,22 +59,32 @@ impl State {
         }
     }
 
-    fn ensure_note(&mut self, name: &str) {
-        if self
-            .note
+    /// 面板缓存的笔记正文（`Ok` 正文 / `Err` 读不到的原因）。
+    /// 正文由 `super::notes` 向 hub 取回填，绘制不再自己读盘。
+    pub(super) fn note_result(&self, name: &str) -> Option<&Result<String, String>> {
+        self.note
             .as_ref()
-            .is_some_and(|(cached, _)| cached == name)
-        {
-            return;
-        }
-        let notes = crate::agent::tools::note::notes_dir();
-        let content = crate::agent::tools::note::read_note(&notes, name).map(|(_, text)| text);
+            .filter(|(cached, _)| cached == name)
+            .map(|(_, result)| result)
+    }
+
+    pub(super) fn has_note(&self, name: &str) -> bool {
+        self.note_result(name).is_some()
+    }
+
+    /// 换了 hub 就把缓存的正文丢掉：那份正文属于上一个 hub。
+    pub(super) fn drop_note(&mut self) {
+        self.note = None;
+    }
+
+    /// 回填笔记正文：hub 回执与本地回落都走这里。
+    pub(super) fn set_note(&mut self, name: &str, content: Result<String, String>) {
         self.note = Some((name.to_string(), content));
     }
 
     #[cfg(test)]
     pub(super) fn seed_note(&mut self, name: &str, body: &str) {
-        self.note = Some((name.to_string(), Ok(body.to_string())));
+        self.set_note(name, Ok(body.to_string()));
     }
 
     pub(super) fn apply_task_detail(&mut self, task: &Task) {
@@ -233,9 +243,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         return;
     };
     ui.detail.area = area;
-    if let Some(Target::Note(name)) = ui.detail.open.clone() {
-        ui.detail.ensure_note(&name);
-    }
     frame.render_widget(Clear, area);
     let inner = Rect {
         x: area.x.saturating_add(PAD_X),
@@ -338,14 +345,22 @@ fn push_indented(
 
 fn note_lines(ui: &UiState, name: &str, width: usize, lines: &mut Vec<Line<'static>>) {
     push_text(lines, &format!("笔记 · {name}"), title_style(ui), width);
-    let content = match ui.detail.note.as_ref() {
-        Some((cached, result)) if cached == name => result.clone(),
-        _ => Err("笔记尚未读取".to_string()),
-    };
     lines.push(Line::default());
-    match content {
-        Ok(text) => push_markdown(ui, lines, &text, width),
-        Err(error) => push_text(lines, &error, Style::default().fg(ui.palette.err), width),
+    match ui.detail.note_result(name) {
+        Some(Ok(text)) => push_markdown(ui, lines, &text.clone(), width),
+        Some(Err(error)) => push_text(
+            lines,
+            &error.clone(),
+            Style::default().fg(ui.palette.err),
+            width,
+        ),
+        // 正文还没回填：直说在等 hub，不拿本地盘的结果顶上去。
+        None => push_text(
+            lines,
+            "读取中…（正在向 Hub 请求笔记正文）",
+            Style::default().fg(ui.palette.dim),
+            width,
+        ),
     }
 }
 

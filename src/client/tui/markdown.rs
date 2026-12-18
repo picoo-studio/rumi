@@ -672,9 +672,9 @@ fn append_inline_code(
         let trimmed = text.trim();
         rule_code_link(trimmed)
             .or_else(|| {
-                ui.dictionary.note_named(&text).map(|name| DictLink {
+                ui.note_named(&text).map(|name| DictLink {
                     kind: LinkKind::Note,
-                    target: name.to_string(),
+                    target: name,
                 })
             })
             .or_else(|| {

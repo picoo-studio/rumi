@@ -2051,6 +2051,8 @@ struct RefCheck<'a> {
     task_cache: HashMap<String, bool>,
     note_cache: HashMap<String, bool>,
     data: Option<&'a std::path::Path>,
+    /// hub 侧笔记清单：远端 hub 时本地盘上没有这些篇，按盘判会把它们全标成查无此篇。
+    hub: super::notes::Snapshot,
 }
 
 impl<'a> RefCheck<'a> {
@@ -2067,6 +2069,7 @@ impl<'a> RefCheck<'a> {
             task_cache: HashMap::new(),
             note_cache: HashMap::new(),
             data: crate::data_dir(),
+            hub: ui.hub_notes.snapshot(),
         }
     }
 
@@ -2074,6 +2077,8 @@ impl<'a> RefCheck<'a> {
         let mut sorted: Vec<_> = self.known_tasks.iter().collect();
         sorted.sort_unstable();
         sorted.hash(hasher);
+        // hub 清单到货或模式切换：缺失判定变了，旧缓存要失效。
+        self.hub.fingerprint().hash(hasher);
     }
 
     fn missing_marker(&mut self, link: &DictLink) -> Option<(MissingKind, String, &'static str)> {
@@ -2106,6 +2111,11 @@ impl<'a> RefCheck<'a> {
 
     fn missing_note(&mut self, name: &str) -> bool {
         if let Some(&missing) = self.note_cache.get(name) {
+            return missing;
+        }
+        // hub 清单说了算（远端 hub 时本地盘不作数）；没有清单才回落本地盘。
+        if let Some(missing) = self.hub.missing(name) {
+            self.note_cache.insert(name.to_owned(), missing);
             return missing;
         }
         let Some(data) = self.data else {
