@@ -608,8 +608,18 @@ fn follow_link(
                 "确认未提交（未连接或队列已满）".into()
             };
         }
-        // 面板已退役：任务/笔记词条不再切页，就地展开对话流里的对应通知。
-        LinkKind::Note | LinkKind::Task => {
+        LinkKind::Note => {
+            let name = link.target.trim();
+            if !name.is_empty() {
+                ui.input = format!("#{name}");
+                ui.cursor = ui.input.chars().count();
+                ui.comp_key.clear();
+                ui.comp_i = 0;
+                ui.notice_focus = None;
+            }
+        }
+        // 面板已退役：任务词条不再切页，就地展开对话流里的对应通知。
+        LinkKind::Task => {
             let target = link.target.trim();
             let index = super::progress::TaskIndex::new(ui);
             let key = ui
@@ -1057,6 +1067,49 @@ mod tests {
         assert_eq!(history, vec!["hello".to_string()]);
         assert!(ui.pending_send.back().is_some_and(|p| p.text == "hello"));
         assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { .. })));
+    }
+
+    #[test]
+    fn clicking_note_link_fills_hash_input_without_toast() {
+        let mut ui = bare("tester");
+        ui.input = "旧内容".into();
+        ui.cursor = 3;
+        ui.comp_key = "#旧".into();
+        ui.comp_i = 2;
+        ui.notice_focus = Some(7);
+        ui.link_marks.push(super::super::state::LinkHit {
+            x: 0,
+            y: 0,
+            w: 3,
+            link: crate::presentation::links::DictLink {
+                kind: crate::presentation::links::LinkKind::Note,
+                target: "P-决策板".into(),
+            },
+        });
+        assert!(click_link(&mut ui, None, 1, 0));
+        assert_eq!(ui.input, "#P-决策板");
+        assert_eq!(ui.cursor, "#P-决策板".chars().count());
+        assert!(ui.toast.is_empty());
+        assert!(ui.comp_key.is_empty());
+        assert_eq!(ui.comp_i, 0);
+        assert!(ui.notice_focus.is_none());
+    }
+
+    #[test]
+    fn clicking_task_link_keeps_stream_notice_behavior() {
+        let mut ui = bare("tester");
+        ui.link_marks.push(super::super::state::LinkHit {
+            x: 0,
+            y: 0,
+            w: 3,
+            link: crate::presentation::links::DictLink {
+                kind: crate::presentation::links::LinkKind::Task,
+                target: "1a25d522e35-2b61".into(),
+            },
+        });
+        assert!(click_link(&mut ui, None, 1, 0));
+        assert_eq!(ui.toast, "详情已并入对话流，直接问 rumi 即可");
+        assert!(ui.input.is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::paint::{clip_spans, fit, PROMPT, SUGGEST_MAX_WIDTH};
+use super::paint::{clip_spans, fit, wrap_spans_hanging, PROMPT};
 use super::{hits, slot, Hit, Slot, UiState};
 
 pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
@@ -33,40 +33,35 @@ pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         .map(|h| UnicodeWidthStr::width(h.show.as_str()))
         .max()
         .unwrap_or(0);
-    let label_room = if hash {
-        room.min(SUGGEST_MAX_WIDTH)
-    } else {
-        room
-    };
-    let mut lines: Vec<_> = found
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(show)
-        .map(|(i, h)| {
-            let on = i == ui.comp_i;
-            let color = if on {
-                ui.palette.accent
-            } else {
-                ui.palette.dim
-            };
-            let mut spans = Vec::new();
-            if indent > 0 {
-                spans.push(Span::raw(" ".repeat(indent)));
-            }
-            if at {
-                let name = h.show.trim_start_matches('@');
-                let label = device_target_label(ui, name);
-                spans.extend(mention_spans(&label, &query, color, room));
-            } else {
-                spans.push(Span::styled(
-                    fit(&aligned_hit(h, label_w), label_room),
-                    Style::default().fg(color),
-                ));
-            }
-            Line::from(spans)
-        })
-        .collect();
+    let hash_width = super::transcript::peer_cap(cols);
+    let mut lines = Vec::new();
+    for (i, h) in found.iter().enumerate().skip(start).take(show) {
+        let on = i == ui.comp_i;
+        let color = if on {
+            ui.palette.accent
+        } else {
+            ui.palette.dim
+        };
+        if hash {
+            lines.extend(hash_hit_lines(h, label_w, indent, hash_width, color));
+            continue;
+        }
+        let mut spans = Vec::new();
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        if at {
+            let name = h.show.trim_start_matches('@');
+            let label = device_target_label(ui, name);
+            spans.extend(mention_spans(&label, &query, color, room));
+        } else {
+            spans.push(Span::styled(
+                fit(&aligned_hit(h, label_w), room),
+                Style::default().fg(color),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
     if command && found.len() > show {
         let page = format!(
             "命令 {}/{} · ↑↓ 浏览",
@@ -79,6 +74,39 @@ pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         ]));
     }
     lines
+}
+
+fn hash_hit_lines(
+    hit: &Hit,
+    label_w: usize,
+    indent: usize,
+    width: usize,
+    color: Color,
+) -> Vec<Line<'static>> {
+    let style = Style::default().fg(color);
+    let mut spans = Vec::new();
+    if indent > 0 {
+        spans.push(Span::raw(" ".repeat(indent)));
+    }
+    spans.push(Span::styled(hit.show.clone(), style));
+    if !hit.hint.is_empty() {
+        let gap = label_w.saturating_sub(UnicodeWidthStr::width(hit.show.as_str())) + 2;
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(hit.hint.clone(), style));
+    }
+    let width = width.max(1);
+    let hang = if hit.hint.is_empty() {
+        indent
+    } else {
+        indent
+            .saturating_add(label_w)
+            .saturating_add(2)
+            .min(width.saturating_sub(1))
+    };
+    wrap_spans_hanging(spans, width, hang)
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
 fn device_target_label(ui: &UiState, target: &str) -> String {

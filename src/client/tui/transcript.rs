@@ -1187,7 +1187,7 @@ fn bubble_cap(cols: usize) -> usize {
     (cols * 2 / 3).clamp(1, max)
 }
 
-fn peer_cap(cols: usize) -> usize {
+pub(super) fn peer_cap(cols: usize) -> usize {
     (cols.saturating_mul(8) / 10).clamp(1, cols.max(1))
 }
 

@@ -612,8 +612,8 @@ mod tests {
     }
 
     #[test]
-    fn hash_list_keeps_each_candidate_on_one_line() {
-        let data = temp_data("single-line");
+    fn hash_list_wraps_hint_at_peer_width() {
+        let data = temp_data("wrap-peer-width");
         let notes = data.join("notes");
         note(
             &notes,
@@ -627,11 +627,23 @@ mod tests {
         ui.cursor = 3;
 
         let narrow = super::suggest::lines(&ui, 24);
-        assert_eq!(narrow.len(), 2);
-        assert!(narrow.iter().all(|line| line.width() <= 24));
-        assert!(narrow[0].to_string().contains("#P-长摘要"));
-        assert!(narrow[0].to_string().ends_with('…'));
-        assert!(narrow[1].to_string().contains("#P-短摘要"));
+        let peer_cap = 24 * 8 / 10;
+        assert!(narrow.len() > 2, "窄窗口的 hint 应折成多行：{narrow:?}");
+        assert!(
+            narrow.iter().all(|line| line.width() <= peer_cap),
+            "每行宽度不超过对方气泡宽度 {peer_cap}：{:?}",
+            narrow.iter().map(|line| line.width()).collect::<Vec<_>>()
+        );
+        let joined: String = narrow
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("")
+            .replace(' ', "");
+        assert!(joined.contains("#P-长摘要"));
+        assert!(joined.contains("一段在窄窗口肯定放不下的中文摘要"));
+        assert!(joined.contains("#P-短摘要"));
+        assert!(!joined.contains('…'), "多行折行不应再单行截断：{narrow:?}");
 
         let wide = super::suggest::lines(&ui, 80);
         assert_eq!(wide.len(), 2);

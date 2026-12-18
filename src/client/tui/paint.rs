@@ -10,8 +10,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(super) const PROMPT: &str = "❯ ";
 /// 1 列内容间距 + 1 列滚动条（滚动条贴最右列，右边距归零）。
 pub(super) const SCROLLBAR_RESERVE: u16 = 2;
-/// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
-pub(super) const SUGGEST_MAX_WIDTH: usize = 72;
 
 pub(super) fn scrollbar_always(
     frame: &mut Frame,
