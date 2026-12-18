@@ -12,6 +12,7 @@ pub(super) enum Command {
     Executor,
     Reconnect,
     Stop,
+    Tools,
     Clear,
     Restart,
     Reload,
@@ -35,6 +36,12 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         &["stop"],
         "停止当前运行，或指定任务／会话 ID",
         true,
+    ),
+    (
+        Command::Tools,
+        &["tools", "debug"],
+        "切换对话里的工具详情与派单过程显示",
+        false,
     ),
     (Command::Clear, &["clear"], "清空当前会话", false),
     (
@@ -233,6 +240,14 @@ pub(super) fn handle_cmd(
                 ) {
                     ui.toast = "当前没有可中断的运行".into();
                 }
+            }
+            Command::Tools => {
+                ui.show_tool_details = !ui.show_tool_details;
+                ui.toast = if ui.show_tool_details {
+                    "已开启工具详情与派单过程显示（/tools 关闭）".into()
+                } else {
+                    "已隐藏工具详情与派单过程".into()
+                };
             }
             Command::Clear => match net_tx {
                 Some(tx) if !ui.name.is_empty() => {

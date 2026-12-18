@@ -1,4 +1,4 @@
-pub(crate) const REPLY_STYLE: &str = "短答写成一段。不寒暄，不复述问题，不重复总结。";
+pub(crate) const REPLY_STYLE: &str = "短答写成一段。不寒暄，不复述问题，不重复总结。用自然中文直接说明状态与结论，禁止原样吐出内部 JSON 或协议字段名（如 expr、human、on_overlap、ended_at、runner、delivery 等）以及成串内部裸卡号。";
 
 pub(crate) fn final_text(raw: String) -> String {
     trim_owned(remove_think_blocks(&raw, true, |_| {}).unwrap_or(raw))

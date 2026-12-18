@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
 use crate::ledger::phase_name;
-use crate::presentation::links::{task_id_at, DictLink, LinkKind};
+use crate::presentation::links::{DictLink, LinkKind};
 use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
 use super::paint::{
@@ -381,7 +381,6 @@ struct NameChip {
 }
 
 const ASK: &str = "⚠";
-const REPLY: &str = "↩";
 
 pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
     let cols = width as usize;
@@ -431,6 +430,10 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
                 continue;
             }
             let group: Vec<&Bubble> = slots.iter().map(|at| shown[*at]).collect();
+            if !ui.show_tool_details && !notice_is_terminal_or_anomaly(&index, &group) {
+                i += 1;
+                continue;
+            }
             if !builder.is_empty() && !prev_record {
                 builder.blank();
             }
@@ -479,7 +482,9 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         let has_body = group
             .iter()
             .any(|bubble| speech_settled(bubble.phase) && !bubble.text.trim().is_empty());
-        if !has_body && group.iter().all(|bubble| bubble.details.is_none()) {
+        let has_details =
+            ui.show_tool_details && group.iter().any(|bubble| bubble.details.is_some());
+        if !has_body && !has_details {
             i = j;
             continue;
         }
@@ -517,6 +522,9 @@ pub(super) fn turn_details_key(bubble: &Bubble) -> Option<u64> {
 }
 
 fn push_turn_details(ui: &UiState, builder: &mut Builder<'_>, group: &[&Bubble], cols: usize) {
+    if !ui.show_tool_details {
+        return;
+    }
     for bubble in group {
         let (Some(key), Some(details)) = (turn_details_key(bubble), bubble.details.as_ref()) else {
             continue;
@@ -836,6 +844,25 @@ fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
         return true;
     }
     index.task_of(b).is_some()
+}
+
+/// 默认只冒泡任务交付结果或异常/失联/失败，静默中间派单与建卡过程。
+fn notice_is_terminal_or_anomaly(index: &TaskIndex<'_>, group: &[&Bubble]) -> bool {
+    group.iter().any(|b| {
+        if b.phase == Phase::Error {
+            return true;
+        }
+        if b.tag == TAG_RESULT || task_result(index, b) {
+            return true;
+        }
+        let body = notice_body(b);
+        body.contains("执行端失联")
+            || body.contains("进程已不在")
+            || body.contains("客户端断线")
+            || body.contains("未自动排队")
+            || body.contains("失败")
+            || body.contains("异常")
+    })
 }
 
 fn notice_tag(b: &Bubble) -> &str {
@@ -1306,13 +1333,20 @@ pub(super) fn insert_at_before_live(
     Some(at)
 }
 
+/// 宽屏下对方回复的最大舒适阅读列宽（约 90–100 列），窄屏或分栏时自适应。
+const MAX_PEER_READ_COLS: usize = 96;
+/// 宽屏下用户气泡的最大列宽，右侧收紧与 rumi 回复拉开层次。
+const MAX_SELF_READ_COLS: usize = 72;
+
 fn bubble_cap(cols: usize) -> usize {
     let max = cols.max(1);
-    (cols * 2 / 3).clamp(1, max)
+    (cols * 2 / 3).min(MAX_SELF_READ_COLS).clamp(1, max)
 }
 
 pub(super) fn peer_cap(cols: usize) -> usize {
-    (cols.saturating_mul(8) / 10).clamp(1, cols.max(1))
+    (cols.saturating_mul(8) / 10)
+        .min(MAX_PEER_READ_COLS)
+        .clamp(1, cols.max(1))
 }
 
 fn render_bubble(
@@ -1331,14 +1365,13 @@ fn render_bubble(
     };
     let mut lines = Vec::new();
     let mut marks = Vec::new();
-    let mut replies = Vec::new();
     let mut names = Vec::new();
     let mut links = Vec::new();
     let Some(head) = group.first().copied() else {
         return Block {
             lines,
             ask: marks,
-            replies,
+            replies: Vec::new(),
             names,
             notices: Vec::new(),
             links: Vec::new(),
@@ -1466,7 +1499,6 @@ fn render_bubble(
         let ask = ask_for(b);
         parts.push((part, width, ask));
     }
-    let quote = reply_quote(group);
     let meta_w = span_width(&meta);
     const GAP: usize = 2;
     if mine {
@@ -1479,8 +1511,7 @@ fn render_bubble(
         }
         head_spans.extend(meta);
         push_side(&mut lines, head_spans, cols, true);
-        let last = parts.len().saturating_sub(1);
-        for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
+        for (rows, width, ask) in parts {
             let block = GAP + width;
             // 右对齐：正文整块停在右缘，短行左侧补空格，链接列从整块左缘起算。
             let body_origin = cols.saturating_sub(block) + GAP;
@@ -1492,27 +1523,15 @@ fn render_bubble(
                 push_side(&mut lines, spans, cols, true);
                 remember_links(&mut links, &lines, body_origin, cells);
             }
-            let mut tail = vec![Span::styled(
-                "╰",
-                Style::default().fg(ui.palette.self_corner),
-            )];
-            let reply = if i == last { quote.clone() } else { None };
-            let fitted = icons_that_fit(tail_icons(ui, reply, ask), block.saturating_sub(1));
-            let mut off = 1usize;
-            let mut placed = Vec::new();
-            for icon in &fitted {
-                let w = icon_width(icon);
-                tail.push(Span::raw(" "));
-                tail.push(icon_span(icon));
-                off += 1;
-                placed.push((off, icon.clone()));
-                off += w;
-            }
-            pad_spans(&mut tail, block);
-            push_side(&mut lines, tail, cols, true);
-            let origin = cols.saturating_sub(block);
-            for (glyph_off, icon) in placed {
-                note_icon(&mut marks, &mut replies, &lines, origin + glyph_off, &icon);
+            if let Some(text) = ask {
+                let ask_w = UnicodeWidthStr::width(ASK).max(1);
+                if ask_w <= block {
+                    let mut tail = vec![Span::raw(" ".repeat(GAP)), ask_button(ui)];
+                    pad_spans(&mut tail, block);
+                    push_side(&mut lines, tail, cols, true);
+                    let origin = cols.saturating_sub(block) + GAP;
+                    remember(&mut marks, &lines, origin, ask_w, text);
+                }
             }
         }
     } else {
@@ -1527,7 +1546,7 @@ fn render_bubble(
         let merged = parts.len() > 1 || linked.0 || linked.1;
         let last_i = parts.len().saturating_sub(1);
         let settled = group.last().is_some_and(|b| speech_settled(b.phase));
-        for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
+        for (i, (rows, _width, ask)) in parts.into_iter().enumerate() {
             let end = i == last_i;
             let n = rows.len();
             let mut rows = rows;
@@ -1554,32 +1573,37 @@ fn render_bubble(
                             Style::default().fg(ui.palette.dim),
                         ));
                     }
-                    push_side(&mut lines, spans, cols, false);
-                    remember_links(&mut links, &lines, origin, cells);
-                }
-                if parked || !settled {
-                    continue;
-                }
-                let at = indent + width + 1;
-                let mut tail = peer_lead(indent, linked.1.then_some("│"), color);
-                pad_spans(&mut tail, at);
-                tail.push(Span::styled("╯", Style::default().fg(color)));
-                let icons = tail_icons(ui, quote.clone(), ask);
-                let mut col = at + 2;
-                let mut placed = Vec::new();
-                for icon in &icons {
-                    let w = icon_width(icon);
-                    if col + w > cols {
-                        break;
+                    let ask_inline = if !parked && settled {
+                        ask.as_ref().and_then(|text| {
+                            let ask_w = UnicodeWidthStr::width(ASK).max(1);
+                            let at = span_width(&spans) + 1;
+                            (at + ask_w <= cols).then(|| (at, ask_w, text.clone()))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((at, ask_w, text)) = ask_inline {
+                        spans.push(Span::raw(" "));
+                        spans.push(ask_button(ui));
+                        push_side(&mut lines, spans, cols, false);
+                        remember(&mut marks, &lines, at, ask_w, text);
+                        remember_links(&mut links, &lines, origin, cells);
+                    } else {
+                        push_side(&mut lines, spans, cols, false);
+                        remember_links(&mut links, &lines, origin, cells);
+                        if !parked && settled {
+                            if let Some(text) = ask {
+                                let ask_w = UnicodeWidthStr::width(ASK).max(1);
+                                if indent + ask_w <= cols {
+                                    let mut tail =
+                                        peer_lead(indent, linked.1.then_some("│"), color);
+                                    tail.push(ask_button(ui));
+                                    push_side(&mut lines, tail, cols, false);
+                                    remember(&mut marks, &lines, indent, ask_w, text);
+                                }
+                            }
+                        }
                     }
-                    tail.push(Span::raw(" "));
-                    tail.push(icon_span(icon));
-                    placed.push((col, icon.clone()));
-                    col += 1 + w;
-                }
-                push_side(&mut lines, tail, cols, false);
-                for (col, icon) in placed {
-                    note_icon(&mut marks, &mut replies, &lines, col, &icon);
                 }
                 continue;
             }
@@ -1618,7 +1642,7 @@ fn render_bubble(
     Block {
         lines,
         ask: marks,
-        replies,
+        replies: Vec::new(),
         names,
         notices: Vec::new(),
         links,
@@ -1660,87 +1684,12 @@ pub(super) fn peer_lead(
 }
 
 fn ask_button(ui: &UiState) -> Span<'static> {
-    icon_span(&TailIcon {
-        glyph: ASK,
-        style: Style::default()
+    Span::styled(
+        ASK,
+        Style::default()
             .fg(ui.palette.err)
             .add_modifier(Modifier::BOLD),
-        ask: true,
-        text: String::new(),
-    })
-}
-
-#[derive(Clone)]
-struct TailIcon {
-    glyph: &'static str,
-    style: Style,
-    ask: bool,
-    text: String,
-}
-
-fn tail_icons(ui: &UiState, reply: Option<String>, ask: Option<String>) -> Vec<TailIcon> {
-    let mut icons = Vec::new();
-    if let Some(text) = reply {
-        icons.push(TailIcon {
-            glyph: REPLY,
-            style: Style::default().fg(ui.palette.reply),
-            ask: false,
-            text,
-        });
-    }
-    if let Some(text) = ask {
-        icons.push(TailIcon {
-            glyph: ASK,
-            style: Style::default()
-                .fg(ui.palette.err)
-                .add_modifier(Modifier::BOLD),
-            ask: true,
-            text,
-        });
-    }
-    icons
-}
-
-fn icons_that_fit(icons: Vec<TailIcon>, room: usize) -> Vec<TailIcon> {
-    let need: usize = icons.iter().map(|i| 1 + icon_width(i)).sum();
-    if need <= room {
-        return icons;
-    }
-    if let Some(ask) = icons.iter().find(|i| i.ask) {
-        if 1 + icon_width(ask) <= room {
-            return vec![ask.clone()];
-        }
-    }
-    icons
-        .into_iter()
-        .find(|i| 1 + icon_width(i) <= room)
-        .into_iter()
-        .collect()
-}
-
-fn icon_span(icon: &TailIcon) -> Span<'static> {
-    Span::styled(icon.glyph, icon.style)
-}
-
-fn icon_width(icon: &TailIcon) -> usize {
-    UnicodeWidthStr::width(icon.glyph).max(1)
-}
-
-fn note_icon(
-    marks: &mut Vec<AskMark>,
-    replies: &mut Vec<ReplyMark>,
-    lines: &[Line],
-    col: usize,
-    icon: &TailIcon,
-) {
-    let w = icon_width(icon);
-    // 图标前那格空格也算热区，目标和原来的「问」一样宽。
-    let (col, w) = if col > 0 { (col - 1, w + 1) } else { (col, w) };
-    if icon.ask {
-        remember(marks, lines, col, w, icon.text.clone());
-    } else {
-        remember_reply(replies, lines, col, w, icon.text.clone());
-    }
+    )
 }
 
 fn remember(marks: &mut Vec<AskMark>, lines: &[Line], col: usize, w: usize, text: String) {
@@ -1748,18 +1697,6 @@ fn remember(marks: &mut Vec<AskMark>, lines: &[Line], col: usize, w: usize, text
         return;
     };
     marks.push(AskMark {
-        line,
-        col: col as u16,
-        w: w as u16,
-        text,
-    });
-}
-
-fn remember_reply(marks: &mut Vec<ReplyMark>, lines: &[Line], col: usize, w: usize, text: String) {
-    let Some(line) = lines.len().checked_sub(1) else {
-        return;
-    };
-    marks.push(ReplyMark {
         line,
         col: col as u16,
         w: w as u16,
@@ -1851,55 +1788,6 @@ fn ask_for(b: &Bubble) -> Option<String> {
         return None;
     }
     Some(handoff_text(&b.from, &b.text))
-}
-
-fn reply_quote(group: &[&Bubble]) -> Option<String> {
-    let mut bits = Vec::new();
-    for b in group {
-        if !speech_settled(b.phase) {
-            continue;
-        }
-        let line = crate::one_line_ws(&b.text);
-        if line.is_empty() || line.starts_with(STOPPED) {
-            continue;
-        }
-        bits.push(line);
-    }
-    if bits.is_empty() {
-        return None;
-    }
-    let from = quote_name(group[0]);
-    let mut out = String::new();
-    for (i, bit) in bits.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str("> ");
-        if i == 0 {
-            out.push_str(REPLY);
-            out.push(' ');
-            if !from.is_empty() {
-                out.push_str(&from);
-                out.push('：');
-            }
-        }
-        out.push_str(bit);
-    }
-    Some(out)
-}
-
-fn quote_name(b: &Bubble) -> String {
-    if b.kind == Kind::Sys || rumi_core::protocol::is_rumi(&b.from) {
-        return RUMI.to_string();
-    }
-    if b.kind == Kind::Llm {
-        return if b.from.is_empty() {
-            "llm".into()
-        } else {
-            format!("{}{AGENT_SEP}llm", b.from)
-        };
-    }
-    b.from.clone()
 }
 
 fn technical_error(phase: Phase, text: &str) -> bool {
@@ -1998,7 +1886,6 @@ fn paint_body_with_check(
     check: &mut RefCheck<'_>,
 ) -> Vec<super::paint::LinkedRow<DictLink>> {
     let mut rows = Vec::new();
-    let mut seen = HashSet::new();
     let lines = super::markdown::paint_markdown_with_note_check(
         ui,
         text,
@@ -2020,7 +1907,7 @@ fn paint_body_with_check(
         }
         let mut wrapped =
             super::paint::wrap_spans_links_hanging(line.spans, line.links, width, line.hang);
-        annotate_missing_refs(ui, &mut wrapped, check, &mut seen);
+        downgrade_missing_task_refs(ui, &mut wrapped, check);
         rows.extend(wrapped);
     }
     if rows.is_empty() {
@@ -2030,11 +1917,6 @@ fn paint_body_with_check(
         });
     }
     rows
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum MissingKind {
-    Task,
 }
 
 struct RefCheck<'a> {
@@ -2085,20 +1967,6 @@ impl<'a> RefCheck<'a> {
         self.hub.fingerprint().hash(hasher);
     }
 
-    fn missing_marker(&mut self, link: &DictLink) -> Option<(MissingKind, String, &'static str)> {
-        match &link.kind {
-            LinkKind::Task => {
-                let id = link.target.trim();
-                if id.is_empty() || self.task_exists(id) {
-                    None
-                } else {
-                    Some((MissingKind::Task, id.to_string(), "（查无此卡）"))
-                }
-            }
-            _ => None,
-        }
-    }
-
     fn task_exists(&mut self, id: &str) -> bool {
         if self.known_tasks.contains(id) {
             return true;
@@ -2139,40 +2007,22 @@ impl<'a> RefCheck<'a> {
     }
 }
 
-fn annotate_missing_refs(
+/// 已归档或不在当前活跃账本里的旧卡号：不再拼刺眼红字「（查无此卡）」，
+/// 降噪为不可点的弱灰文字；仍在账本里的活跃卡继续保持可点击链接。
+fn downgrade_missing_task_refs(
     ui: &UiState,
     rows: &mut [super::paint::LinkedRow<DictLink>],
     check: &mut RefCheck<'_>,
-    seen: &mut HashSet<(MissingKind, String)>,
 ) {
     for row in rows.iter_mut() {
-        let mut markers = Vec::new();
-        for link in row.links.iter().flatten() {
-            let Some((kind, target, label)) = check.missing_marker(link) else {
-                continue;
-            };
-            if seen.insert((kind, target)) {
-                markers.push(label);
+        for (span, link) in row.spans.iter_mut().zip(row.links.iter_mut()) {
+            let missing = link.as_ref().is_some_and(|dict_link| {
+                dict_link.kind == LinkKind::Task && !check.task_exists(dict_link.target.trim())
+            });
+            if missing {
+                *link = None;
+                span.style = Style::default().fg(ui.palette.dim);
             }
-        }
-        let plain = super::markdown::line_plain(&row.spans);
-        let mut at = 0usize;
-        while at < plain.len() {
-            if let Some((end, id)) = task_id_at(&plain, at) {
-                if !check.task_exists(id) && seen.insert((MissingKind::Task, id.to_string())) {
-                    markers.push("（查无此卡）");
-                }
-                at = end;
-                continue;
-            }
-            at += plain[at..].chars().next().map(char::len_utf8).unwrap_or(1);
-        }
-        for label in markers {
-            row.spans.push(Span::styled(
-                format!(" {label}"),
-                Style::default().fg(ui.palette.err),
-            ));
-            row.links.push(None);
         }
     }
 }
@@ -2552,6 +2402,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        // 默认关闭工具详情：正文正常显示，不出现「工具详情」折叠行。
+        let hidden = layout(&ui, 100);
+        let hidden_body = rendered(&hidden);
+        assert!(hidden_body.contains("笔记已写入。") && hidden_body.contains("回读失败，未核实。"));
+        assert!(!hidden_body.contains("工具详情"));
+        assert!(hidden.window(0, hidden.total).notices.is_empty());
+
+        // 开启 /tools 后按需展开查看工具详情。
+        ui.show_tool_details = true;
         let folded = layout(&ui, 100);
         let body = rendered(&folded);
         assert!(body.contains("笔记已写入。") && body.contains("回读失败，未核实。"));
@@ -2934,18 +2793,8 @@ mod tests {
             .collect::<String>()
     }
 
-    fn has_marker_style(
-        rows: &[super::super::paint::LinkedRow<DictLink>],
-        marker: &str,
-        color: Color,
-    ) -> bool {
-        rows.iter()
-            .flat_map(|row| row.spans.iter())
-            .any(|span| span.content.contains(marker) && span.style.fg == Some(color))
-    }
-
     #[test]
-    fn missing_task_id_is_marked_in_red() {
+    fn missing_task_id_is_dimmed_without_red_suffix() {
         let ui = super::super::state::bare("mac");
         let rows = paint_body(
             &ui,
@@ -2954,11 +2803,97 @@ mod tests {
             200,
         );
         let text = body_text(&rows);
-        assert!(text.contains("（查无此卡）"), "缺失任务要标红提示：{text}");
+        assert!(!text.contains("（查无此卡）"), "缺失任务不再拼红字提示：{text}");
         assert!(
-            has_marker_style(&rows, "（查无此卡）", ui.palette.err),
-            "缺失任务提示要走错误色"
+            rows.iter().all(|row| row.links.iter().all(Option::is_none)),
+            "不在账本里的旧卡号不可点击"
         );
+    }
+
+    #[test]
+    fn dispatch_notices_are_silenced_by_default_while_results_surface() {
+        let mut ui = ui();
+        sys(&mut ui, rumi_core::protocol::TAG_DISPATCH, CARD);
+        let quiet = layout(&ui, 120);
+        let quiet_text = quiet
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.body))
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(!quiet_text.contains(TITLE), "默认静默派单过程：{quiet_text}");
+
+        // 任务交付结果回到主对话流。
+        ui.bubbles.push(Bubble {
+            job_id: Some("job-cron-1".into()),
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Llm,
+            from: RUMI.into(),
+            text: "已交付结果".into(),
+            details: None,
+            status: String::new(),
+            phase: Phase::Done,
+            ts: TS + 10,
+            tag: rumi_core::protocol::TAG_RESULT.into(),
+            task_id: CARD.into(),
+        });
+        let surfaced = layout(&ui, 120);
+        let surfaced_text = surfaced
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.body))
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(surfaced_text.contains(TITLE), "终态交付要冒泡：{surfaced_text}");
+    }
+
+    #[test]
+    fn normal_bubbles_omit_corner_glyphs_and_cap_wide_reading_width() {
+        let ui = ui();
+        let index = TaskIndex::new(&ui);
+        let user_b = Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Human,
+            from: "mac".into(),
+            text: "这个推进频率改成 10 分钟".into(),
+            details: None,
+            status: String::new(),
+            phase: Phase::Done,
+            ts: TS,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let rumi_b = Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Llm,
+            from: RUMI.into(),
+            text: "已改为每 10 分钟执行一次。".into(),
+            details: None,
+            status: String::new(),
+            phase: Phase::Done,
+            ts: TS + 1,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let mut check = RefCheck::new(&ui);
+        let mine_out = rows(&render_bubble(&ui, &index, &[&user_b], 180, true, (false, false), &mut check)).join("
+");
+        let peer_out = rows(&render_bubble(&ui, &index, &[&rumi_b], 180, false, (false, false), &mut check)).join("
+");
+        for glyph in ["╰", "╯", "↩"] {
+            assert!(!mine_out.contains(glyph), "用户消息不应有冗余角标 {glyph}：{mine_out}");
+            assert!(!peer_out.contains(glyph), "rumi 回复不应有冗余角标 {glyph}：{peer_out}");
+        }
+        assert!(peer_cap(180) <= 100 && peer_cap(180) >= 90);
+        assert!(bubble_cap(180) <= 80);
+        assert_eq!(peer_cap(24), 24 * 8 / 10);
     }
 
     #[test]

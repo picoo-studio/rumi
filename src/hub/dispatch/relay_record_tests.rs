@@ -612,7 +612,7 @@ async fn verify_room_mention_transport(rig: bool) {
             let expected = if i == 0 {
                 "Hey!"
             } else {
-                "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。"
+                "已派给执行器，任务已开始执行。"
             };
             assert!(matches!(hub.room.back(),
                 Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
@@ -4107,10 +4107,7 @@ fn direct_mention_reply_does_not_use_old_tool_events_as_evidence() {
     else {
         panic!("missing direct reply");
     };
-    assert_eq!(
-        text,
-        "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。"
-    );
+    assert_eq!(text, "已派给执行器，任务已开始执行。");
 }
 
 #[test]
@@ -4124,22 +4121,20 @@ fn chat_task_claim_publishes_only_current_receipts() {
     let confirmed = format!("已建卡 `{card_id}`。");
     let create_target = format!("create {card_id}");
     let show_target = format!("show {card_id}");
-    let check = "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。";
-    let checked = format!("任务回执：账本显示 {card_id}（在做）；本轮未确认新建或重新派发。");
     for (answer, event, expected) in [
-        ("卡已建已派。", None, Some(check)),
-        ("不用重复派——**实施已经在跑了**。", None, Some(check)),
+        ("卡已建已派。", None, None::<&str>),
+        ("不用重复派——**实施已经在跑了**。", None, None),
         (
             "状态：running，执行器已经接单。",
             Some((show_target.as_str(), "完成")),
-            Some(checked.as_str()),
+            None,
         ),
         (
             &confirmed,
             Some((create_target.as_str(), "失败")),
-            Some(check),
+            None,
         ),
-        (&confirmed, Some(("create", "完成")), Some(check)),
+        (&confirmed, Some(("create", "完成")), None),
         (
             &mismatch,
             Some((&create_target, "完成")),

@@ -19,12 +19,22 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .refresh_with_hub(crate::data_dir(), note_links, hub_catalog.as_deref());
     ui.progress.clear_frame_marks();
     sync_comp(ui);
-    let foot = footer(ui, area.width);
+    let (foot, status_hits) = footer(ui, area.width);
     let foot_h = (foot.len() as u16).clamp(1, area.height.max(1));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
+    let hint_y = chunks[1].bottom().saturating_sub(1);
+    ui.status_marks = status_hits
+        .into_iter()
+        .map(|(col, w, kind)| super::StatusHit {
+            x: chunks[1].x.saturating_add(col),
+            y: hint_y,
+            w,
+            kind,
+        })
+        .collect();
     draw_chat_body(frame, ui, chunks[0]);
     let (row, col) = composer::cursor_offset(ui, chunks[1].width as usize);
     let y = chunks[1].y.saturating_add((composer_lead(ui, chunks[1].width) + row) as u16);
@@ -348,11 +358,15 @@ pub(super) fn highlight_selection_in<'a>(
     line
 }
 
-fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
+fn footer(
+    ui: &UiState,
+    width: u16,
+) -> (Vec<Line<'static>>, Vec<(u16, u16, super::StatusBadgeKind)>) {
     let cols = width as usize;
     let mut lines = composer_bar(ui, width);
-    lines.push(status::hint(ui, cols));
-    lines
+    let (hint_line, hits) = status::hint_with_hits(ui, cols);
+    lines.push(hint_line);
+    (lines, hits)
 }
 
 /// 输入框各行之前，输入栏里还有几行（补全列表与其上的空行、分隔线）。

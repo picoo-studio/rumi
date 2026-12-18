@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::paint::{align_right, fit};
-use super::{hits, online_label, UiState};
+use super::{hits, online_label, StatusBadgeKind, UiState};
 
 #[allow(dead_code)] // 在线人数还没做，先不画。
 pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
@@ -19,6 +19,13 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 }
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
+    hint_with_hits(ui, cols).0
+}
+
+pub(super) fn hint_with_hits(
+    ui: &UiState,
+    cols: usize,
+) -> (Line<'static>, Vec<(u16, u16, StatusBadgeKind)>) {
     if !ui.toast.is_empty() {
         if !ui.name.is_empty() && !ui.busy {
             let mut line = shortcuts(ui, cols, &[], &[]);
@@ -29,12 +36,15 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
                     Style::default().fg(ui.palette.dim),
                 ));
             }
-            return line;
+            return (line, Vec::new());
         }
-        return Line::from(Span::styled(
-            format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
-            Style::default().fg(ui.palette.dim),
-        ));
+        return (
+            Line::from(Span::styled(
+                format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
+                Style::default().fg(ui.palette.dim),
+            )),
+            Vec::new(),
+        );
     }
     let completing = !hits(ui).is_empty();
     let holding = !ui.images.is_empty();
@@ -81,8 +91,44 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     }
     // 详情面板的复制走面板内快捷键与鼠标拖选，底栏不再挂「复制详情」提示。
     let mut line = shortcuts(ui, cols, &labels, &actions);
-    append_task_counts(ui, cols, &mut line);
-    line
+    let badges = append_task_counts(ui, cols, &mut line);
+    (line, badges)
+}
+
+/// 分类单个后台任务：供底栏计数与右侧「在途任务清单」共用同一口径。
+pub(super) fn classify_background_task(
+    task: &rumi_core::protocol::Task,
+) -> Option<StatusBadgeKind> {
+    if task.source == "chat" {
+        return None;
+    }
+    if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
+        return None;
+    }
+    let r = task.result.trim();
+    let stopped = r == rumi_core::protocol::STOPPED
+        || r.starts_with("已停止：")
+        || r.starts_with("已停止:");
+    if stopped && !task.await_owner {
+        return None;
+    }
+    let is_anomaly = task.await_owner
+        || task.status == "error"
+        || task.status == "failed"
+        || task.result.contains("执行端失联")
+        || task.result.contains("进程已不在")
+        || task.result.contains("客户端断线")
+        || task.result.contains("未自动排队");
+    if is_anomaly {
+        Some(StatusBadgeKind::Anomaly)
+    } else if matches!(
+        task.status.as_str(),
+        "doing" | "inflight" | "running" | "queued" | "todo"
+    ) {
+        Some(StatusBadgeKind::Doing)
+    } else {
+        None
+    }
 }
 
 /// 统计后台任务：返回 (在做 N, 异常/待拍板 M)。
@@ -91,46 +137,28 @@ pub(super) fn background_task_counts(ui: &UiState) -> (usize, usize) {
     let mut doing = 0usize;
     let mut anomaly = 0usize;
     for task in &ui.task_records {
-        if task.source == "chat" {
-            continue;
-        }
-        if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
-            continue;
-        }
-        let r = task.result.trim();
-        let stopped = r == rumi_core::protocol::STOPPED
-            || r.starts_with("已停止：")
-            || r.starts_with("已停止:");
-        if stopped && !task.await_owner {
-            continue;
-        }
-        let is_anomaly = task.await_owner
-            || task.status == "error"
-            || task.status == "failed"
-            || task.result.contains("执行端失联")
-            || task.result.contains("进程已不在")
-            || task.result.contains("客户端断线")
-            || task.result.contains("未自动排队");
-        if is_anomaly {
-            anomaly += 1;
-        } else if matches!(
-            task.status.as_str(),
-            "doing" | "inflight" | "running" | "queued" | "todo"
-        ) {
-            doing += 1;
+        match classify_background_task(task) {
+            Some(StatusBadgeKind::Doing) => doing += 1,
+            Some(StatusBadgeKind::Anomaly) => anomaly += 1,
+            None => {}
         }
     }
     (doing, anomaly)
 }
 
-fn append_task_counts(ui: &UiState, cols: usize, line: &mut Line<'static>) {
+fn append_task_counts(
+    ui: &UiState,
+    cols: usize,
+    line: &mut Line<'static>,
+) -> Vec<(u16, u16, StatusBadgeKind)> {
     let (doing, anomaly) = background_task_counts(ui);
     if doing == 0 && anomaly == 0 {
-        return;
+        return Vec::new();
     }
+    let mut badges = Vec::new();
     let mut used = line.width();
     let mut need_dot = used > 1;
-    let mut push_badge = |text: String, style: Style| {
+    let mut push_badge = |text: String, style: Style, kind: StatusBadgeKind| {
         let w = UnicodeWidthStr::width(text.as_str());
         let dot = if need_dot { 3 } else { 0 };
         if used + dot + w > cols {
@@ -140,12 +168,22 @@ fn append_task_counts(ui: &UiState, cols: usize, line: &mut Line<'static>) {
             line.spans
                 .push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         }
+        let col = used + dot;
         line.spans.push(Span::styled(text, style));
+        badges.push((
+            col.min(u16::MAX as usize) as u16,
+            w.min(u16::MAX as usize) as u16,
+            kind,
+        ));
         used += dot + w;
         need_dot = true;
     };
     if doing > 0 {
-        push_badge(format!("在做 {doing}"), Style::default().fg(ui.palette.summary));
+        push_badge(
+            format!("在做 {doing}"),
+            Style::default().fg(ui.palette.summary),
+            StatusBadgeKind::Doing,
+        );
     }
     if anomaly > 0 {
         push_badge(
@@ -153,8 +191,10 @@ fn append_task_counts(ui: &UiState, cols: usize, line: &mut Line<'static>) {
             Style::default()
                 .fg(ui.palette.err)
                 .add_modifier(Modifier::BOLD),
+            StatusBadgeKind::Anomaly,
         );
     }
+    badges
 }
 
 pub(super) fn shortcuts(
@@ -275,8 +315,13 @@ mod tests {
             make("t-err1", "slash", "todo", true, "执行端失联；未自动排队"),
         ];
         assert_eq!(background_task_counts(&ui), (2, 1));
-        let rendered = hint(&ui, 80).to_string();
+        let (line, hits) = hint_with_hits(&ui, 80);
+        let rendered = line.to_string();
         assert!(rendered.contains("在做 2"), "{rendered}");
         assert!(rendered.contains("异常 1"), "{rendered}");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].2, StatusBadgeKind::Doing);
+        assert_eq!(hits[1].2, StatusBadgeKind::Anomaly);
+        assert!(hits[0].1 >= 4 && hits[1].1 >= 4);
     }
 }

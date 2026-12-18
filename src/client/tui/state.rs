@@ -135,10 +135,14 @@ pub(super) struct UiState {
     /// 折叠通知行的可点区域（点一下展开/折回）。
     pub(super) notice_marks: Vec<NoticeHit>,
     pub(super) link_marks: Vec<LinkHit>,
+    /// 底栏「在做 N」「异常 M」的可点命中区。
+    pub(super) status_marks: Vec<StatusHit>,
     /// 已展开的通知（键见 `transcript::notice_key`）；空 = 全部保持折叠。
     pub(super) notice_open: std::collections::HashSet<u64>,
     /// 刚点过的通知：选中行后按 `t` 跳它的卡。
     pub(super) notice_focus: Option<u64>,
+    /// 调试开关（`/tools` 或 `/debug`）：默认关，隐藏对话里的工具详情与中间派单过程。
+    pub(super) show_tool_details: bool,
     pub(super) dictionary: super::dictionary::Dictionary,
     /// 开关 `notes.inline_links`：笔记阅读页把反引号里精确命中的笔记名挂成可点链接。
     /// 默认关；关着时渲染与旧版逐字节一致，要退就删这段或置 0。
@@ -214,8 +218,10 @@ pub(super) fn bare(name: &str) -> UiState {
         name_marks: Default::default(),
         notice_marks: Default::default(),
         link_marks: Default::default(),
+        status_marks: Default::default(),
         notice_open: Default::default(),
         notice_focus: Default::default(),
+        show_tool_details: false,
         dictionary: Default::default(),
         note_links: Default::default(),
         task_records: Default::default(),
@@ -262,6 +268,20 @@ pub(super) struct LinkHit {
     pub(super) y: u16,
     pub(super) w: u16,
     pub(super) link: crate::presentation::links::DictLink,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusBadgeKind {
+    Doing,
+    Anomaly,
+}
+
+/// 底栏「在做 N」「异常 M」在屏幕上的可点命中区。
+pub(super) struct StatusHit {
+    pub(super) x: u16,
+    pub(super) y: u16,
+    pub(super) w: u16,
+    pub(super) kind: StatusBadgeKind,
 }
 
 /// 开关 `notes.inline_links`：任务详情与笔记详情的行内链接，默认开。

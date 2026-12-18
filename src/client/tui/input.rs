@@ -385,6 +385,9 @@ pub(super) fn handle_key(
                     if !moved && super::progress::click(ui, mouse.column, mouse.row) {
                         return false;
                     }
+                    if !moved && click_status(ui, mouse.column, mouse.row) {
+                        return false;
+                    }
                     if !moved
                         && ui.detail.is_open()
                         && ui.detail.area.contains((mouse.column, mouse.row).into())
@@ -616,6 +619,20 @@ fn room_key_tracked(
     }
     ui.cursor = attachments::snap_cursor(&ui.input, ui.cursor);
     false
+}
+
+/// 点底栏「在做 N」「异常 M」：在右侧详情面板直接打开在途任务清单。
+pub(super) fn click_status(ui: &mut UiState, col: u16, row: u16) -> bool {
+    let Some(kind) = ui
+        .status_marks
+        .iter()
+        .find(|hit| row == hit.y && col >= hit.x && col < hit.x.saturating_add(hit.w))
+        .map(|hit| hit.kind)
+    else {
+        return false;
+    };
+    super::detail::open_active_tasks(ui, kind);
+    true
 }
 
 /// 点折叠通知行：一下展开原文，再一下折回；同时记下选中，`t` 就能跳它的卡。
@@ -1547,5 +1564,48 @@ mod tests {
         assert!(ui.toast.contains("会话命令已移除"));
         assert!(ui.pending_send.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clicking_status_badge_opens_active_tasks_and_esc_returns_from_task_detail() {
+        let mut ui = bare("tester");
+        ui.status_marks.push(super::super::state::StatusHit {
+            x: 10,
+            y: 23,
+            w: 6,
+            kind: super::super::state::StatusBadgeKind::Doing,
+        });
+        assert!(click_status(&mut ui, 12, 23));
+        assert_eq!(
+            ui.detail.open,
+            Some(super::super::detail::Target::ActiveTasks(
+                super::super::state::StatusBadgeKind::Doing
+            ))
+        );
+        // 从清单进入具体任务详情，Esc 先退回清单，再按 Esc 关闭面板。
+        super::super::detail::navigate_task(&mut ui, "card-run-1", None);
+        assert_eq!(
+            ui.detail.open,
+            Some(super::super::detail::Target::Task("card-run-1".into()))
+        );
+        assert!(super::super::detail::key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
+            |_, _, _| {},
+        ));
+        assert_eq!(
+            ui.detail.open,
+            Some(super::super::detail::Target::ActiveTasks(
+                super::super::state::StatusBadgeKind::Doing
+            ))
+        );
+        assert!(super::super::detail::key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
+            |_, _, _| {},
+        ));
+        assert!(!ui.detail.is_open());
     }
 }

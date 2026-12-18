@@ -463,15 +463,14 @@ pub(crate) fn session_handoff_reply() -> String {
     "已接手，完成后把结果交到这里。".into()
 }
 
-pub(crate) fn chat_task_report_without_events(text: &str) -> Option<String> {
-    claims_chat_task_action(text)
-        .then(|| "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。".into())
+/// 不再把内部校验硬覆盖成「任务回执：…」机械模板，直接保留会话自然回复。
+pub(crate) fn chat_task_report_without_events(_text: &str) -> Option<String> {
+    None
 }
 
 pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
     let events = read_tool_events(data, job_id);
     let mut created = std::collections::BTreeMap::new();
-    let mut checked = std::collections::BTreeMap::new();
     for event in events
         .iter()
         .filter(|event| event.succeeded() && event.action == "管理任务")
@@ -479,20 +478,10 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         let Some((action, id)) = event.target.split_once(' ') else {
             continue;
         };
-        match action {
-            "create" => {
-                if let Some(card) = load(data, id) {
-                    created.insert(card.id.clone(), card);
-                }
+        if action == "create" {
+            if let Some(card) = load(data, id) {
+                created.insert(card.id.clone(), card);
             }
-            "show" | "wait" => {
-                if let Some(card) =
-                    load(data, id).or_else(|| owner(data, id).and_then(|id| load(data, &id)))
-                {
-                    checked.insert(card.id, (card.status, card.owner_decision.is_some()));
-                }
-            }
-            _ => {}
         }
     }
     // 本轮已真实建卡：若已有同步交付则直出交付；
@@ -519,30 +508,7 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         return None;
     }
 
-    if checked.is_empty() {
-        return chat_task_report_without_events(text);
-    }
-    claims_chat_task_action(text).then(|| {
-        let states = checked
-            .into_iter()
-            .map(|(id, (status, await_owner))| {
-                format!("{id}（{}）", super::record::public_state_label(status, await_owner))
-            })
-            .collect::<Vec<_>>()
-            .join("、");
-        format!("任务回执：账本显示 {states}；本轮未确认新建或重新派发。")
-    })
-}
-
-fn claims_chat_task_action(text: &str) -> bool {
-    walk_completion_clauses(text, &['。', '；', '，', ';', ',', '—'], |clause| {
-        if chat_task_claim(clause) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-    .is_break()
+    None
 }
 
 fn normalize_claim_clause(clause: &str) -> Cow<'_, str> {
@@ -556,59 +522,6 @@ fn normalize_claim_clause(clause: &str) -> Cow<'_, str> {
     } else {
         clause
     }
-}
-
-fn chat_task_claim(clause: &str) -> bool {
-    let clause = normalize_claim_clause(clause);
-    if clause.contains(['?', '？']) {
-        return false;
-    }
-    let statement = clause.trim_start_matches([' ', '-', '•']);
-    let statement = ["本轮", "这轮", "本次", "刚刚"]
-        .into_iter()
-        .find_map(|prefix| statement.strip_prefix(prefix))
-        .unwrap_or(statement)
-        .trim_start();
-    let statement = ["我们", "我"]
-        .into_iter()
-        .find_map(|prefix| {
-            statement
-                .strip_prefix(prefix)
-                .map(str::trim_start)
-                .filter(|tail| tail.starts_with('已'))
-        })
-        .unwrap_or(statement);
-    let dispatched = ["已派", "任务已派", "卡已派", "派单成功"]
-        .iter()
-        .any(|prefix| statement.starts_with(prefix));
-    let created = [
-        "已建卡",
-        "已建好卡",
-        "已为你建卡",
-        "建卡成功",
-        "卡已建",
-        "任务卡已建",
-        "已创建任务卡",
-        "已创建卡片",
-        "已新建任务卡",
-    ]
-    .iter()
-    .any(|prefix| {
-        statement
-            .strip_prefix(prefix)
-            .is_some_and(|tail| !tail.trim_start().starts_with('的'))
-    });
-    let running = [
-        "实施已在跑",
-        "执行已在跑",
-        "任务已开始执行",
-        "执行器已接单",
-        "当前 running",
-        "状态：running",
-    ]
-    .iter()
-    .any(|phrase| statement.starts_with(phrase));
-    created || dispatched || running
 }
 
 pub(crate) fn unsupported_completion(

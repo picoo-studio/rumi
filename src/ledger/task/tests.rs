@@ -278,9 +278,8 @@ mod completion_claim_guard_tests {
                 &dir,
                 "job-chat-current",
                 &format!("{background}\n本轮我**已*经*建卡**。")
-            )
-            .as_deref(),
-            Some("任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。")
+            ),
+            None
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

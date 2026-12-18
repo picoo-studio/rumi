@@ -41,6 +41,7 @@ pub(super) enum Target {
     Note(String),
     Cron(String),
     Task(String),
+    ActiveTasks(super::StatusBadgeKind),
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +377,13 @@ pub(super) fn open_task(
     switch_target(ui, Target::Task(target.to_string()), net);
 }
 
+/// 从底栏「在做 N」「异常 M」直接打开右侧在途任务清单（清空旧跳转栈）。
+pub(super) fn open_active_tasks(ui: &mut UiState, focus: super::StatusBadgeKind) {
+    ui.detail.back_stack.clear();
+    ui.detail.forward_stack.clear();
+    switch_target(ui, Target::ActiveTasks(focus), None);
+}
+
 /// 面板内点击互链跳转：把当前视图压入后退栈，清空前进栈。
 pub(super) fn navigate_note(ui: &mut UiState, name: &str) {
     let name = name.trim();
@@ -521,7 +529,7 @@ fn request_target_data(ui: &UiState, target: &Target, net: Option<&mpsc::Sender<
         Target::Task(id) => {
             let _ = net.try_send(ClientMsg::TaskDetail { id: id.clone() });
         }
-        Target::Note(_) => {}
+        Target::Note(_) | Target::ActiveTasks(_) => {}
     }
 }
 
@@ -1235,6 +1243,7 @@ fn build_view(ui: &UiState, width: usize) -> DetailView {
         Some(Target::Note(name)) => build_note_view(ui, name, width),
         Some(Target::Cron(target)) => build_cron_view(ui, target, width),
         Some(Target::Task(target)) => build_task_view(ui, target, width),
+        Some(Target::ActiveTasks(focus)) => build_active_tasks_view(ui, *focus, width),
         None => DetailView {
             kind_tag: "",
             title: String::new(),
@@ -1702,6 +1711,163 @@ fn push_cron_run(rows: &mut Vec<BodyRow>, ui: &UiState, run: &CronRunItem, width
         };
         push_indented(rows, reason, style, 4, width);
     }
+}
+
+fn build_active_tasks_view(
+    ui: &UiState,
+    focus: super::StatusBadgeKind,
+    width: usize,
+) -> DetailView {
+    let mut anomalies: Vec<&Task> = Vec::new();
+    let mut doing: Vec<&Task> = Vec::new();
+    for task in &ui.task_records {
+        match super::status::classify_background_task(task) {
+            Some(super::StatusBadgeKind::Anomaly) => anomalies.push(task),
+            Some(super::StatusBadgeKind::Doing) => doing.push(task),
+            None => {}
+        }
+    }
+
+    let title = match focus {
+        super::StatusBadgeKind::Anomaly => "异常任务".to_string(),
+        super::StatusBadgeKind::Doing => "在途任务".to_string(),
+    };
+
+    let mut summary_spans = Vec::new();
+    if !doing.is_empty() {
+        summary_spans.push(Span::styled(
+            format!("在做 {}", doing.len()),
+            Style::default().fg(ui.palette.summary),
+        ));
+    }
+    if !anomalies.is_empty() {
+        if !summary_spans.is_empty() {
+            summary_spans.push(Span::styled(" · ", dim_style(ui)));
+        }
+        summary_spans.push(Span::styled(
+            format!("异常 {}", anomalies.len()),
+            Style::default()
+                .fg(ui.palette.err)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if summary_spans.is_empty() {
+        summary_spans.push(Span::styled("当前无在途任务", dim_style(ui)));
+    } else {
+        summary_spans.push(Span::styled(" · 点击条目查看详情", dim_style(ui)));
+    }
+    let summary = Some(Line::from(summary_spans));
+
+    let mut rows = Vec::new();
+    let push_list = |rows: &mut Vec<BodyRow>, items: &[&Task]| {
+        for (idx, task) in items.iter().enumerate() {
+            if idx > 0 {
+                rows.push(BodyRow::plain(RenderedLine::empty()));
+            }
+            let raw_title = if !task.title.trim().is_empty() {
+                task.title.trim()
+            } else if !task.goal.trim().is_empty() {
+                task.goal.trim()
+            } else {
+                task.id.as_str()
+            };
+            let item_title = clean_task_title(raw_title);
+            let link = Some(DictLink {
+                kind: LinkKind::Task,
+                target: task.id.clone(),
+            });
+            let title_link_style = Style::default()
+                .fg(ui.palette.accent)
+                .add_modifier(Modifier::UNDERLINED);
+            for wrapped in wrap_spans_links_hanging(
+                vec![
+                    Span::styled("• ".to_string(), dim_style(ui)),
+                    Span::styled(item_title.clone(), title_link_style),
+                ],
+                vec![None, link],
+                width.max(1),
+                2,
+            ) {
+                rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                    wrapped.spans,
+                    wrapped.links,
+                )));
+            }
+
+            let (state_label, state_color) = task_state(ui, task);
+            let elapsed = active_task_elapsed(task);
+            let mut meta_spans = vec![
+                Span::raw("  ".to_string()),
+                Span::styled(state_label, Style::default().fg(state_color)),
+            ];
+            if let Some(dur) = elapsed {
+                meta_spans.push(Span::styled(format!(" · {dur}"), dim_style(ui)));
+            }
+            if !task.execution_device.is_empty() {
+                meta_spans.push(Span::styled(
+                    format!(" · {}", short_device_label(&task.execution_device)),
+                    dim_style(ui),
+                ));
+            }
+            let meta_links = vec![None; meta_spans.len()];
+            for wrapped in wrap_spans_links_hanging(meta_spans, meta_links, width.max(1), 2) {
+                rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                    wrapped.spans,
+                    wrapped.links,
+                )));
+            }
+        }
+    };
+
+    match focus {
+        super::StatusBadgeKind::Anomaly => {
+            if anomalies.is_empty() {
+                push_text(&mut rows, "当前没有异常任务。", dim_style(ui), width);
+            } else {
+                push_section(&mut rows, "异常 / 待拍板", ui);
+                push_list(&mut rows, &anomalies);
+            }
+            if !doing.is_empty() {
+                push_section(&mut rows, "在做", ui);
+                push_list(&mut rows, &doing);
+            }
+        }
+        super::StatusBadgeKind::Doing => {
+            if anomalies.is_empty() && doing.is_empty() {
+                push_text(&mut rows, "当前没有在途任务。", dim_style(ui), width);
+            } else {
+                if !anomalies.is_empty() {
+                    push_section(&mut rows, "异常 / 待拍板", ui);
+                    push_list(&mut rows, &anomalies);
+                }
+                if !doing.is_empty() {
+                    push_section(&mut rows, "在做", ui);
+                    push_list(&mut rows, &doing);
+                }
+            }
+        }
+    }
+
+    DetailView {
+        kind_tag: "清单",
+        title,
+        summary,
+        body: rows,
+        toc: Vec::new(),
+    }
+}
+
+fn active_task_elapsed(task: &Task) -> Option<String> {
+    if let Some(dur) = task_duration_label(task) {
+        return Some(dur);
+    }
+    if task.created_ms > 0 {
+        let now = rumi_core::protocol::now_ms();
+        if now > task.created_ms {
+            return Some(format_duration_ms(now - task.created_ms));
+        }
+    }
+    None
 }
 
 fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
@@ -3477,6 +3643,100 @@ mod tests {
             &mut copy
         ));
         assert!(!ui.detail.is_open(), "第二次 Esc 关闭面板");
+    }
+
+    #[test]
+    fn active_tasks_list_renders_items_with_clickable_task_links() {
+        let mut ui = super::super::state::bare("tester");
+        ui.task_records = vec![
+            Task {
+                id: "card-run-1".into(),
+                job_id: "job-run-1".into(),
+                jobs: Vec::new(),
+                scope: rumi_core::protocol::Scope::Room,
+                peer: None,
+                from: "mac".into(),
+                runner: rumi_core::protocol::RUMI.into(),
+                execution_device: "briefguodeMac-Studio".into(),
+                context_bytes: None,
+                title: "推进 GPOS 结算会话收口".into(),
+                status: "doing".into(),
+                await_owner: false,
+                result: String::new(),
+                delivery_result: String::new(),
+                created_ms: 1_000,
+                updated_ms: 16_000,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                queue_order: 0,
+                todos: Vec::new(),
+                kind: "simple".into(),
+                source: "slash".into(),
+                cursor: 0,
+                steps: Vec::new(),
+                goal: String::new(),
+                scope_note: String::new(),
+                no_go: Vec::new(),
+                cron: String::new(),
+                external_links: Vec::new(),
+            },
+            Task {
+                id: "card-err-1".into(),
+                job_id: "job-err-1".into(),
+                jobs: Vec::new(),
+                scope: rumi_core::protocol::Scope::Room,
+                peer: None,
+                from: "mac".into(),
+                runner: rumi_core::protocol::RUMI.into(),
+                execution_device: String::new(),
+                context_bytes: None,
+                title: "核对异常卡".into(),
+                status: "todo".into(),
+                await_owner: true,
+                result: "执行端失联".into(),
+                delivery_result: String::new(),
+                created_ms: 2_000,
+                updated_ms: 5_000,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                queue_order: 0,
+                todos: Vec::new(),
+                kind: "simple".into(),
+                source: "slash".into(),
+                cursor: 0,
+                steps: Vec::new(),
+                goal: String::new(),
+                scope_note: String::new(),
+                no_go: Vec::new(),
+                cron: String::new(),
+                external_links: Vec::new(),
+            },
+        ];
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Doing);
+        let view = build_view(&ui, 72);
+        assert_eq!(view.kind_tag, "清单");
+        assert_eq!(view.title, "在途任务");
+        let text: String = view
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(text.contains("推进 GPOS 结算会话收口"), "{text}");
+        assert!(text.contains("核对异常卡"), "{text}");
+        assert!(text.contains("15s"), "{text}");
+        let targets: Vec<&str> = view
+            .body
+            .iter()
+            .flat_map(|r| r.rendered.links.iter().flatten())
+            .filter(|l| l.kind == LinkKind::Task)
+            .map(|l| l.target.as_str())
+            .collect();
+        assert!(targets.contains(&"card-run-1"));
+        assert!(targets.contains(&"card-err-1"));
     }
 
     fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
