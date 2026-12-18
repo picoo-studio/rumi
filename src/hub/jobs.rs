@@ -1884,7 +1884,7 @@ impl Inner {
         MergeOutcome::Merged(record.id)
     }
 
-    pub(super) fn cancel_job(&mut self, who: &str, id: &str) -> Result<(), String> {
+    pub(super) fn cancel_job(&mut self, who: &str, id: &str) -> Result<bool, String> {
         let row = crate::ledger::query(
             &self.data,
             &crate::ledger::JobQuery {
@@ -1899,12 +1899,15 @@ impl Inner {
             return Err("只能由 job 发起人取消".into());
         }
         if row.result == STOPPED {
-            return Ok(());
+            return Ok(false);
         }
         if !self.jobs.contains_key(id)
             && !matches!(row.phase.as_str(), "queued" | "blocked" | "paused")
         {
             return Err("job 已结束，不能取消".into());
+        }
+        if self.jobs.get(id).is_some_and(|job| job.isolated_stop) {
+            return Ok(false);
         }
         let owner = crate::ledger::task::owner(&self.data, id);
         let only_job = owner.as_ref().is_some_and(|owner| {
@@ -1966,7 +1969,7 @@ impl Inner {
         }
         self.schedule();
         self.publish_tasks();
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn control_task(

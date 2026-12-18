@@ -3700,6 +3700,35 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
 }
 
 #[tokio::test]
+async fn duplicate_job_cancel_replies_only_once() {
+    let mut inner = scratch_inner("dup-job-cancel");
+    let created = create(&mut inner, "停止样本", None);
+    let jid = created["task_id"].as_str().unwrap().to_string();
+    let outbox = Outbox::new();
+    inner.clients.insert("smc".into(), outbox.clone());
+    for _ in 0..2 {
+        inner.on_client(
+            "smc",
+            ClientMsg::JobCancel {
+                id: jid.clone(),
+                from: None,
+            },
+        );
+    }
+    let frames = std::mem::take(&mut outbox.inner.lock().unwrap().q);
+    let expected = format!("job {jid} 已停止");
+    let replies = frames
+        .iter()
+        .filter(|item| {
+            serde_json::from_slice::<ServerMsg>(&item.frame[4..])
+                .is_ok_and(|msg| matches!(msg, ServerMsg::Sys { text, .. } if text == expected))
+        })
+        .count();
+    assert_eq!(replies, 1, "重复停止请求只回一条已停止");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[tokio::test]
 async fn silent_join_receipt_omits_room_history() {
     let mut inner = scratch_inner("silent-join-no-room");
     inner

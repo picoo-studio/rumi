@@ -1295,7 +1295,7 @@ fn render_record(ui: &UiState, b: &Bubble, cols: usize, pending: bool) -> Block 
     }
 }
 
-fn stop_record(text: &str) -> bool {
+pub(super) fn stop_record(text: &str) -> bool {
     let text = text.trim();
     text.starts_with("job ") && text.ends_with(" 已停止")
 }

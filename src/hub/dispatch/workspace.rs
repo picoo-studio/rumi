@@ -234,7 +234,8 @@ impl Inner {
                 }),
             ClientMsg::JobCancel { id, from } => request_actor(connected, from.as_deref())
                 .and_then(|who| self.cancel_job(who, &id))
-                .map(|()| Some(sys_reply(format!("job {id} 已停止")))),
+                // 重复点停止不重复回执；静默调用方仍需一条确认。
+                .map(|stopped| (silent || stopped).then(|| sys_reply(format!("job {id} 已停止")))),
             ClientMsg::TaskControl {
                 id,
                 action,

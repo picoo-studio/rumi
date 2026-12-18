@@ -947,6 +947,29 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_stop_notice_is_collapsed() {
+        let mut ui = bare("tester");
+        for ts in [100, 101] {
+            super::super::net_apply::apply_server(
+                &mut ui,
+                ServerMsg::Sys {
+                    text: "job j1 已停止".into(),
+                    ts,
+                    tag: String::new(),
+                    task_id: String::new(),
+                },
+            );
+        }
+        assert_eq!(
+            ui.bubbles
+                .iter()
+                .filter(|b| b.kind == Kind::Sys && b.text == "job j1 已停止")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn task_refresh_uses_compression_only_after_hub_negotiates_it() {
         let mut ui = bare("tester");
         assert!(matches!(

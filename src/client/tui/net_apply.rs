@@ -231,6 +231,15 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             task_id,
         } => {
             let (tag, task_id) = soft_tag(&tag, &task_id, &text);
+            // 同一个 job 的停止回执只留一条：重发/旧 hub 重复回执不再叠行。
+            if transcript::stop_record(&text)
+                && ui
+                    .bubbles
+                    .iter()
+                    .any(|b| b.kind == Kind::Sys && b.text == text)
+            {
+                return;
+            }
             park_above_live(
                 ui,
                 Bubble {
