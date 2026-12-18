@@ -341,7 +341,8 @@ impl Inner {
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.dispatch_agents(),
-                room: self.room.iter().cloned().collect(),
+                // 工具连接只用静默通道发请求，不需要房间历史；带上它每次登录多搬几十 KB。
+                room: Vec::new(),
                 dm: vec![],
                 devices: self.device_list(),
                 backends: self.backend_rows(),

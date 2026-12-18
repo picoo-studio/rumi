@@ -49,6 +49,8 @@ pub(super) struct Inflight {
 
 pub(super) enum Note {
     Key(Event),
+    /// 键盘增强探测结果（None＝终端不支持，不启用）。
+    Keyboard(Option<KeyboardEnhancementFlags>),
     TermOpen(crate::client::term_uri::Request),
     Clipboard(Result<clipboard::Content, String>),
     Boot(Result<(super::reconnect::Conn, usize), String>),

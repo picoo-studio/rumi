@@ -40,6 +40,21 @@ pub(super) struct RawTerm {
     _modes: TerminalModes,
 }
 
+/// 后台探测终端是否支持 kitty 键盘增强协议；Apple Terminal 已知不支持，直接返回免等超时。
+pub(super) fn spawn_keyboard_probe(tx: mpsc::UnboundedSender<Note>) {
+    let term_program = std::env::var_os("TERM_PROGRAM");
+    if term_program.as_deref() == Some(std::ffi::OsStr::new("Apple_Terminal")) {
+        let _ = tx.send(Note::Keyboard(None));
+        return;
+    }
+    std::thread::spawn(move || {
+        let flags = supports_keyboard_enhancement()
+            .unwrap_or(false)
+            .then(|| keyboard_flags(term_program.as_deref()));
+        let _ = tx.send(Note::Keyboard(flags));
+    });
+}
+
 fn keyboard_flags(term_program: Option<&std::ffi::OsStr>) -> KeyboardEnhancementFlags {
     let mut flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
@@ -132,19 +147,25 @@ impl RawTerm {
             ..Default::default()
         };
         let mut stdout = io::stdout();
-        let term_program = std::env::var_os("TERM_PROGRAM");
-        let keyboard_enhancement = supports_keyboard_enhancement()
-            .unwrap_or(false)
-            .then(|| keyboard_flags(term_program.as_deref()));
         // Native link handlers run in the emulator, not in our mouse event handler.
         // RUMI_NO_MOUSE=1 keeps all clicks/selection there; keyboard navigation is unchanged.
-        modes.enter(&mut stdout, keyboard_enhancement, mouse_enabled())?;
+        modes.enter(&mut stdout, None, mouse_enabled())?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,
             links: Vec::new(),
             _modes: modes,
         })
+    }
+
+    /// 键盘增强探测完成后启用；与首帧解耦，不支持协议的终端不再让启动白等两秒。
+    pub(super) fn enable_keyboard_enhancement(
+        &mut self,
+        flags: KeyboardEnhancementFlags,
+    ) -> io::Result<()> {
+        execute!(io::stdout(), PushKeyboardEnhancementFlags(flags))?;
+        self._modes.keyboard_enhancement = true;
+        Ok(())
     }
 
     pub(super) fn draw(&mut self, ui: &mut UiState) -> io::Result<()> {

@@ -3700,6 +3700,35 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
 }
 
 #[tokio::test]
+async fn silent_join_receipt_omits_room_history() {
+    let mut inner = scratch_inner("silent-join-no-room");
+    inner
+        .room
+        .push_back(rumi_core::protocol::Hist::Msg {
+            id: "m1".into(),
+            scope: rumi_core::protocol::Scope::Room,
+            from: "smc".into(),
+            to: None,
+            text: "房间历史".into(),
+            ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
+        });
+    let outbox = super::super::outbox::Outbox::new();
+    let (key, gen) = inner.join_silent(&outbox).unwrap();
+    assert_eq!(gen, 0);
+    let frame = outbox.inner.lock().unwrap().q.pop_front().unwrap().frame;
+    let reply: rumi_core::protocol::ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
+    let rumi_core::protocol::ServerMsg::Ok { name, room, dm, .. } = reply else {
+        panic!("静默登录应回 ok");
+    };
+    assert_eq!(name, key);
+    assert!(room.is_empty(), "静默连接不搬运房间历史");
+    assert!(dm.is_empty());
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[tokio::test]
 async fn silent_create_validates_dispatch_and_persists_the_card() {
     let mut inner = scratch_inner("silent-create-dispatch");
     let outbox = super::super::outbox::Outbox::new();

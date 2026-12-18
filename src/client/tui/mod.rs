@@ -101,7 +101,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     crate::agent::tools::note::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
-    let _keys = spawn_keys(tx.clone());
+    spawn_keyboard_probe(tx.clone());
+    let mut keys: Option<std::thread::JoinHandle<()>> = None;
     let host_name = machine_name();
     let login = if let Some(name) = opts.name.clone() {
         name
@@ -359,6 +360,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     let _ = request
                         .reply
                         .send(Err(format!("待决链接已退役（任务 {}）", request.link.task)));
+                }
+            }
+            Note::Keyboard(flags) => {
+                if let Some(flags) = flags {
+                    if let Err(error) = term.enable_keyboard_enhancement(flags) {
+                        crate::log_err(&opts.data, &format!("键盘增强开启失败: {error}"));
+                    }
+                }
+                if keys.is_none() {
+                    keys = Some(spawn_keys(tx.clone()));
                 }
             }
             Note::Key(ev) => {
