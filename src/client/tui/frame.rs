@@ -60,9 +60,9 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
 }
 
 fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let (left_w, detail_area) = if ui.detail.is_open()
-        && area.width >= super::detail::MIN_TOTAL_WIDTH
-    {
+    let (left_w, detail_area) = if ui.detail.is_open() && ui.detail.fullscreen {
+        (0, Some(area))
+    } else if ui.detail.is_open() && area.width >= super::detail::MIN_TOTAL_WIDTH {
         let panel_w = super::detail::panel_width(area.width);
         let left_w = area.width.saturating_sub(panel_w);
         (
@@ -193,12 +193,43 @@ pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
     x >= ox && x < ox.saturating_add(width) && y >= oy && y < oy.saturating_add(height)
 }
 
+pub(super) fn in_detail(ui: &UiState, x: u16, y: u16) -> bool {
+    ui.detail.is_open()
+        && !ui.detail.body_area.is_empty()
+        && ui.detail.body_area.contains((x, y).into())
+}
+
 pub(super) fn selected_text(ui: &UiState, start: (u16, u16), end: (u16, u16)) -> Option<String> {
-    if !in_transcript(ui, start.0, start.1) || !in_transcript(ui, end.0, end.1) {
-        return None;
+    if in_transcript(ui, start.0, start.1) && in_transcript(ui, end.0, end.1) {
+        return slice_region_text(
+            &ui.selectable_lines,
+            ui.transcript_origin,
+            ui.transcript_size.0,
+            start,
+            end,
+        );
     }
-    let (ox, oy) = ui.transcript_origin;
-    let (width, _) = ui.transcript_size;
+    if in_detail(ui, start.0, start.1) && in_detail(ui, end.0, end.1) {
+        let area = ui.detail.body_area;
+        return slice_region_text(
+            &ui.detail.selectable_lines,
+            (area.x, area.y),
+            area.width,
+            start,
+            end,
+        );
+    }
+    None
+}
+
+fn slice_region_text(
+    lines: &[String],
+    origin: (u16, u16),
+    width: u16,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> Option<String> {
+    let (ox, oy) = origin;
     let (mut first, mut last) = (start, end);
     if (last.1, last.0) < (first.1, first.0) {
         std::mem::swap(&mut first, &mut last);
@@ -207,7 +238,7 @@ pub(super) fn selected_text(ui: &UiState, start: (u16, u16), end: (u16, u16)) ->
     let end_line = last.1.saturating_sub(oy) as usize;
     let mut result = String::new();
     for line_index in start_line..=end_line {
-        let line = ui.selectable_lines.get(line_index)?;
+        let line = lines.get(line_index)?;
         let from = if line_index == start_line {
             first.0.saturating_sub(ox) as usize
         } else {
@@ -246,12 +277,39 @@ fn slice_by_columns(text: &str, from: usize, to: usize) -> String {
 pub(super) fn highlight_selection<'a>(
     ui: &UiState,
     line_index: usize,
+    line: Line<'a>,
+) -> Line<'a> {
+    let region = Rect::new(
+        ui.transcript_origin.0,
+        ui.transcript_origin.1,
+        ui.transcript_size.0,
+        ui.transcript_size.1,
+    );
+    highlight_region_selection(
+        ui,
+        ui.transcript_origin,
+        ui.transcript_size.0,
+        region,
+        line_index,
+        line,
+    )
+}
+
+pub(super) fn highlight_region_selection<'a>(
+    ui: &UiState,
+    origin: (u16, u16),
+    width: u16,
+    region: Rect,
+    line_index: usize,
     mut line: Line<'a>,
 ) -> Line<'a> {
     let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
         return line;
     };
-    let (ox, oy) = ui.transcript_origin;
+    if !region.contains(start.into()) || !region.contains(end.into()) {
+        return line;
+    }
+    let (ox, oy) = origin;
     let (mut first, mut last) = (start, end);
     if (last.1, last.0) < (first.1, first.0) {
         std::mem::swap(&mut first, &mut last);
@@ -268,9 +326,9 @@ pub(super) fn highlight_selection<'a>(
     let to = if row == last.1 {
         last.0.saturating_sub(ox) as usize
     } else {
-        ui.transcript_size.0 as usize
+        width as usize
     }
-    .min(ui.transcript_size.0 as usize);
+    .min(width as usize);
     let selection_style = if ui.palette.accent == Color::Reset {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
@@ -394,5 +452,26 @@ mod tests {
         assert_eq!(ui.transcript_size.0, 48);
         assert_eq!(ui.input, "打字");
         assert!(!buffer_text(&narrow).contains("笔记·P-决策板"));
+    }
+
+    #[test]
+    fn detail_fullscreen_fills_panel_and_supports_region_selection() {
+        let mut ui = super::super::state::bare("tester");
+        super::super::detail::open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "第一行abc\n\n第二行def");
+        ui.detail.fullscreen = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                draw_panel(frame, &mut ui, Rect::new(0, 0, 50, 12));
+            })
+            .expect("draw");
+        assert_eq!(ui.detail.area, Rect::new(0, 0, 50, 12));
+        assert_eq!(ui.transcript_size.0, 0);
+        let body = ui.detail.body_area;
+        assert!(!body.is_empty());
+        let picked = selected_text(&ui, (body.x, body.y), (body.x + 10, body.y));
+        assert!(picked.as_deref().is_some_and(|s| s.contains("第一行")), "{picked:?}");
     }
 }

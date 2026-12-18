@@ -303,7 +303,8 @@ pub(super) fn handle_key(
         Event::Mouse(mouse) => {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let inside = frame::in_transcript(ui, mouse.column, mouse.row);
+                    let inside = frame::in_transcript(ui, mouse.column, mouse.row)
+                        || frame::in_detail(ui, mouse.column, mouse.row);
                     ui.selection_anchor = inside.then_some((mouse.column, mouse.row));
                     ui.selection_end = ui.selection_anchor;
                 }
@@ -315,19 +316,31 @@ pub(super) fn handle_key(
                     if !moved {
                         ui.selection_anchor = None;
                         ui.selection_end = None;
-                    } else if frame::in_transcript(ui, mouse.column, mouse.row)
-                        && frame::in_transcript(
-                            ui,
-                            ui.selection_anchor.unwrap().0,
-                            ui.selection_anchor.unwrap().1,
-                        )
-                    {
-                        copy_selection(ui);
+                    } else if let Some(anchor) = ui.selection_anchor {
+                        let same_transcript = frame::in_transcript(ui, mouse.column, mouse.row)
+                            && frame::in_transcript(ui, anchor.0, anchor.1);
+                        let same_detail = frame::in_detail(ui, mouse.column, mouse.row)
+                            && frame::in_detail(ui, anchor.0, anchor.1);
+                        if same_transcript || same_detail {
+                            copy_selection(ui);
+                        } else {
+                            ui.selection_anchor = None;
+                            ui.selection_end = None;
+                        }
                     } else {
                         ui.selection_anchor = None;
                         ui.selection_end = None;
                     }
                     if !moved && super::progress::click(ui, mouse.column, mouse.row) {
+                        return false;
+                    }
+                    if !moved
+                        && ui.detail.is_open()
+                        && ui.detail.area.contains((mouse.column, mouse.row).into())
+                    {
+                        if !super::detail::click_action(ui, net_tx, mouse.column, mouse.row) {
+                            click_detail_link(ui, net_tx, mouse.column, mouse.row);
+                        }
                         return false;
                     }
                     if !moved
@@ -412,7 +425,7 @@ fn room_key_tracked(
     if super::progress::key(ui, key) {
         return false;
     }
-    if super::detail::key(ui, &key) {
+    if super::detail::key(ui, &key, net_tx) {
         return false;
     }
 
@@ -577,6 +590,34 @@ pub(super) fn click_link(
     };
     follow_link(ui, net_tx, &link);
     true
+}
+
+/// 点详情面板正文里的可点链接：内部对象在面板内跳转并压入历史栈，外部网址交浏览器。
+pub(super) fn click_detail_link(
+    ui: &mut UiState,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    col: u16,
+    row: u16,
+) -> bool {
+    let Some(link) = super::detail::click_link(ui, col, row) else {
+        return false;
+    };
+    follow_detail_link(ui, net_tx, &link);
+    true
+}
+
+fn follow_detail_link(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    link: &crate::presentation::links::DictLink,
+) {
+    use crate::presentation::links::LinkKind;
+    match &link.kind {
+        LinkKind::Note => super::detail::navigate_note(ui, link.target.trim()),
+        LinkKind::Cron => super::detail::navigate_cron(ui, link.target.trim(), net),
+        LinkKind::Task => super::detail::navigate_task(ui, link.target.trim(), net),
+        _ => follow_link(ui, net, link),
+    }
 }
 
 fn follow_link(
@@ -1163,6 +1204,25 @@ mod tests {
             ui.detail.open,
             Some(super::super::detail::Target::Cron(ref name)) if name == "每日巡检"
         ));
+    }
+
+    #[test]
+    fn clicking_link_inside_detail_panel_navigates_with_history() {
+        let mut ui = bare("tester");
+        super::super::detail::open_note(&mut ui, "P-入口");
+        ui.detail.link_marks.push(super::super::state::LinkHit {
+            x: 40,
+            y: 3,
+            w: 6,
+            link: crate::presentation::links::DictLink {
+                kind: crate::presentation::links::LinkKind::Note,
+                target: "P-目标".into(),
+            },
+        });
+        assert!(click_detail_link(&mut ui, None, 42, 3));
+        assert_eq!(ui.detail.note_name(), Some("P-目标"));
+        assert!(super::super::detail::go_back(&mut ui, None));
+        assert_eq!(ui.detail.note_name(), Some("P-入口"));
     }
 
     #[test]

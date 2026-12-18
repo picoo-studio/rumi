@@ -42,6 +42,7 @@ mod attachments;
 mod clipboard;
 mod composer;
 mod detail;
+mod detail_doc;
 mod dictionary;
 mod frame;
 mod markdown;
