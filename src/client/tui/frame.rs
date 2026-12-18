@@ -64,14 +64,13 @@ fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         && area.width >= super::detail::MIN_TOTAL_WIDTH
     {
         let panel_w = super::detail::panel_width(area.width);
-        let left_w = area.width.saturating_sub(panel_w).saturating_sub(1);
-        // 详情区含左侧分隔列，面板内部再让出一列画正文。
+        let left_w = area.width.saturating_sub(panel_w);
         (
             left_w,
             Some(Rect {
                 x: area.x.saturating_add(left_w),
                 y: area.y,
-                width: area.width.saturating_sub(left_w),
+                width: panel_w,
                 height: area.height,
             }),
         )
@@ -376,8 +375,8 @@ mod tests {
             })
             .expect("draw");
         assert!(ui.detail.area.width > 0);
-        assert_eq!(ui.detail.area.x, 35, "面板在右侧：{:?}", ui.detail.area);
-        assert_eq!(ui.transcript_size.0, 33);
+        assert_eq!(ui.detail.area.x, 36, "面板在右侧：{:?}", ui.detail.area);
+        assert_eq!(ui.transcript_size.0, 34);
         assert!(ui.detail.area.width > ui.transcript_size.0);
         let wide = buffer_text(&terminal);
         assert!(wide.contains("笔记·P-决策板"), "{wide}");

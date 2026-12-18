@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use rumi_core::protocol::{
@@ -22,6 +22,8 @@ pub(super) const MIN_TOTAL_WIDTH: u16 = 64;
 const CHAT_PERCENT: u16 = 36;
 const PANEL_MIN: u16 = 30;
 const MIN_TRANSCRIPT: u16 = 30;
+const PAD_X: u16 = 4;
+const PAD_TOP: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -232,17 +234,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     if let Some(Target::Note(name)) = ui.detail.open.clone() {
         ui.detail.ensure_note(&name);
     }
-    let border = Style::default().fg(ui.palette.rule);
     frame.render_widget(Clear, area);
-    frame.render_widget(
-        Block::default().borders(Borders::LEFT).border_style(border),
-        area,
-    );
     let inner = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y,
-        width: area.width.saturating_sub(1),
-        height: area.height,
+        x: area.x.saturating_add(PAD_X),
+        y: area.y.saturating_add(PAD_TOP),
+        width: area.width.saturating_sub(PAD_X.saturating_mul(2)),
+        height: area.height.saturating_sub(PAD_TOP),
     };
     if inner.is_empty() {
         ui.detail.view_h = 0;
@@ -848,7 +845,7 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, Some(area)))
             .expect("draw");
         assert_eq!(ui.detail.area, area);
-        assert_eq!(ui.detail.view_h, 10);
+        assert_eq!(ui.detail.view_h, 9);
         assert!(ui.detail.max_scroll > 0);
         let before = buffer_text(&terminal);
         assert!(before.contains("笔记·P-决策板"), "{before}");
@@ -864,6 +861,36 @@ mod tests {
         let after = buffer_text(&terminal);
         assert!(!after.contains("笔记·P-决策板"), "{after}");
         assert_eq!(ui.input, "正在输入");
+    }
+
+    #[test]
+    fn draw_pads_top_and_sides_without_divider() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut terminal = Terminal::new(TestBackend::new(47, 10)).expect("terminal");
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "正文内容");
+        let area = Rect::new(0, 0, 47, 10);
+        terminal
+            .draw(|frame| draw(frame, &mut ui, Some(area)))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        for x in 0..47 {
+            assert_eq!(buffer[(x, 0)].symbol(), " ", "顶部应留 1 个空行");
+        }
+        for x in 0..4 {
+            for y in 0..10 {
+                assert_eq!(buffer[(x, y)].symbol(), " ", "左侧应留 4 列");
+            }
+        }
+        for x in 43..47 {
+            for y in 0..10 {
+                assert_eq!(buffer[(x, y)].symbol(), " ", "右侧应留 4 列");
+            }
+        }
+        assert_eq!(buffer[(4, 1)].symbol(), "笔");
     }
 
     #[test]
