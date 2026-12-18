@@ -170,27 +170,6 @@ fn link_from_rule_url(value: &str) -> Option<DictLink> {
     }
 }
 
-/// 笔记 frontmatter `links:` 里的一种登记，转成可点的词条链接。
-///
-/// 只认能落地的三类：note 跳篇、task 跳卡、url 开浏览器；
-/// 其余 kind（pr、branch、llm 一类只是标记）忽略，不报错也不画死链。
-pub(crate) fn dict_link_from_frontmatter(kind: &str, target: &str) -> Option<DictLink> {
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let kind = match kind.trim().to_ascii_lowercase().as_str() {
-        "note" => LinkKind::Note,
-        "task" => LinkKind::Task,
-        "url" => LinkKind::Url,
-        _ => return None,
-    };
-    Some(DictLink {
-        kind,
-        target: target.to_string(),
-    })
-}
-
 pub(super) fn parse_link(raw: &str) -> Option<DictLink> {
     let mut value = raw.trim();
     if value.is_empty() {

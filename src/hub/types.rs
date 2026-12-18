@@ -73,11 +73,6 @@ pub(super) enum LocalJobEvent {
         mention: super::dispatch::mention::RoomMention,
         route: Result<crate::agent::llm::RoomMentionRoute, String>,
     },
-    Mull {
-        seat: String,
-        run: String,
-        reply: ServerMsg,
-    },
     SessionUpdate {
         job_id: String,
         text: String,
@@ -105,11 +100,6 @@ pub(super) enum LocalJobEvent {
         action: String,
         target: String,
         result: String,
-    },
-    /// 一次独立收尾推理的输出（Ok=模型原文，Err=调用失败原因）。
-    Finalize {
-        task_id: String,
-        output: Result<String, String>,
     },
     /// 本进程执行任务时回传的客户端消息，按 HUB_CHAT_HOST 入站处理。
     Client(ClientMsg),

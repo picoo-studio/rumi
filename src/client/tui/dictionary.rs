@@ -31,10 +31,6 @@ pub(super) const DICTIONARY_FILE: &str = "R-dictionary.md";
 /// 绘制每帧都会调 refresh；词条目录按秒级节流，同一秒内的重绘不重复 stat。
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-fn is_name_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
-}
-
 /// `#` 补全的一条候选：插入用的篇名（或词条名）、hint、来源时间。
 /// 不带顺序——排序只在 `completion::hash_hits` 里按 mtime 做一次。
 #[derive(Debug, Clone)]
@@ -155,32 +151,6 @@ impl Dictionary {
             .map(|note| note.name.as_str())
     }
 
-    /// 正文里任意位置的笔记全名：从 `at` 起最长优先，两侧要求非词字符。
-    /// 与 `note_named` 同为整名匹配，不做前缀与模糊；任务详情、笔记正文用它挂行内链接。
-    pub(super) fn note_at(&self, text: &str, at: usize) -> Option<(usize, &str)> {
-        if at >= text.len() || !text.is_char_boundary(at) {
-            return None;
-        }
-        if text[..at].chars().next_back().is_some_and(is_name_char) {
-            return None;
-        }
-        let (_, names) = self.note_names.as_ref()?;
-        let mut best: Option<(usize, &str)> = None;
-        for note in names {
-            let name = note.name.as_str();
-            if name.is_empty() || !text[at..].starts_with(name) {
-                continue;
-            }
-            let end = at + name.len();
-            if text[end..].chars().next().is_some_and(is_name_char) {
-                continue;
-            }
-            if best.is_none_or(|(best_end, _)| end > best_end) {
-                best = Some((end, name));
-            }
-        }
-        best
-    }
 
     /// 从 `at` 起最长匹配。纯 ASCII 词条要求前后是词边界。
     pub(super) fn match_at(&self, text: &str, at: usize) -> Option<(usize, &DictEntry)> {
@@ -515,26 +485,6 @@ mod tests {
             "A- 篇不进 match_at"
         );
         assert!(dict.lookup("A-一次记录").is_none());
-    }
-
-    /// 篇名索引换结构后，`note_at` 仍是「最长优先」。
-    #[test]
-    fn note_at_still_takes_the_longest_name() {
-        let dir = temp_dir("longest");
-        note(&dir, "P-决策板", "---\nsummary: 决策板\n---\n\n正文\n", 0);
-        note(
-            &dir,
-            "P-决策板-已代决",
-            "---\nsummary: 已代决\n---\n\n正文\n",
-            0,
-        );
-        let dict = refreshed(&dir);
-        let text = "见 P-决策板-已代决 与 P-决策板。";
-        let at = text.find("P-决策板").expect("命中位置");
-        assert_eq!(
-            dict.note_at(text, at),
-            Some((at + "P-决策板-已代决".len(), "P-决策板-已代决"))
-        );
     }
 
     /// 词条时间从笔记签名回查；表行没有对应篇，一律 `None`。

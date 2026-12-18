@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use rumi_core::protocol::{
-    dispatch_notice, nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
+    nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
     Device, Hist, Image, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
 };
 use rumi_core::wire::{frame_of, read_msg, skippable_frame, write_frame};
@@ -89,10 +89,6 @@ pub(super) struct Inner {
     turn_chunk_seq: HashMap<String, u64>,
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
-    mulling: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
-    /// 正在跑收尾推理的卡：同一张卡同时只判一次。
-    finalizing: HashSet<String>,
-    loop_subscribers: HashSet<String>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
     /// 已让位的对话 job → 接管写入权的任务卡。同一轮只让位一次。
@@ -268,9 +264,6 @@ pub async fn start_hub(
         turn_chunk_seq: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
-        mulling: HashMap::new(),
-        finalizing: HashSet::new(),
-        loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data,
         seq,
@@ -522,7 +515,6 @@ mod execution_report;
 mod editors;
 mod history;
 mod jobs;
-mod loop_intents;
 mod join;
 mod lane_yield;
 mod link_mcp;

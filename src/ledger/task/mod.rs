@@ -34,7 +34,7 @@ pub use record::*;
 mod rules;
 pub use rules::*;
 mod spill;
-pub use spill::*;
+pub(crate) use spill::*;
 mod store;
 pub use store::*;
 

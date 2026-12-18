@@ -202,7 +202,6 @@ impl Inner {
                     && self.execution_node(&job.host) == node
             })
             .count()
-            + self.node_mull_count(&node)
     }
 
     /// 用户任务占的槽：后台且不是定时任务派发的卡。
@@ -217,15 +216,6 @@ impl Inner {
                     && self.execution_node(&job.host) == node
             })
             .count()
-            + self.node_mull_count(&node)
-    }
-
-    fn node_mull_count(&self, node: &str) -> usize {
-        if self.execution_node(HUB_CHAT_HOST) == node {
-            self.mulling.len()
-        } else {
-            0
-        }
     }
 
     /// 定时任务占的专用槽。
@@ -820,15 +810,15 @@ impl Inner {
         let host = self.runner_host_for_job(job);
         if host.is_none() {
             if self.has_local_turn_manifest(runner) {
-                return Some("等待执行席位（执行器已登记）".into());
+                return Some("等待执行，将自动开始".into());
             }
             if self.runner_host(runner).is_some() && self.execution_job_host(job).is_none() {
-                return Some("等待同设备带工具执行席位（已排除无工具连接）".into());
+                return Some("等待执行，将自动开始".into());
             }
             if self.assignee_missing(runner) {
                 return Some(crate::ledger::task::MISSING_ASSIGNEE.to_string());
             }
-            return Some("等待执行席位，将自动派发".into());
+            return Some("等待执行，将自动开始".into());
         }
         // 交互 lane 只看有没有卡：有卡就排卡，没卡才算一场对话。
         let foreground = interactive(&self.data, job);
@@ -845,7 +835,7 @@ impl Inner {
                 .iter()
                 .find(|other| !other.chat && shown_runner(other) == *runner)
             {
-                return Some(format!("执行器正在处理任务 {}", other.id));
+                return Some(format!("rumi 正在处理任务 {}", other.id));
             }
         }
         if foreground {
@@ -872,13 +862,7 @@ impl Inner {
                 Err(error) => return Some(error),
             };
             if running.len() >= limit {
-                return Some(format!(
-                    "等待对话任务 {}（{}；对话槽位 {}/{}）",
-                    running[0].id,
-                    shown_runner(running[0]),
-                    running.len(),
-                    limit
-                ));
+                return Some(format!("等待对话任务 {} 收口", running[0].id));
             }
             return None;
         }
@@ -903,11 +887,7 @@ impl Inner {
             return None;
         }
         if let Some(other) = background.iter().find(|other| self.conflicts(job, other)) {
-            return Some(format!(
-                "等待任务 {}（{}；任务链或资源冲突）",
-                other.id,
-                shown_runner(other)
-            ));
+            return Some(format!("等待任务 {}（任务链或资源冲突）", other.id));
         }
         let host = host.unwrap();
         let limit = match self.node_background_limit(&host) {
@@ -919,7 +899,7 @@ impl Inner {
                 "等待后台槽位：{}",
                 background
                     .iter()
-                    .map(|other| format!("{}（{}）", other.id, shown_runner(other)))
+                    .map(|other| format!("{}（{}）", other.id, public_runner(other)))
                     .collect::<Vec<_>>()
                     .join("、")
             ));
@@ -1028,10 +1008,9 @@ impl Inner {
                         dependency.map(crate::ledger::task::DependencyWait::reason)
                     })
                     .unwrap_or_else(|| "等待调度派发".into());
-                (
-                    job.id.clone(),
-                    format!("{} 正在处理（排队中：{reason}）", shown_runner(job)),
-                )
+                // 排队细节沉入后台：状态行只说在做。
+                let _ = reason;
+                (job.id.clone(), format!("{} 正在处理", public_runner(job)))
             })
             .filter(|(id, status)| self.jobs[id].status != *status)
             .collect();

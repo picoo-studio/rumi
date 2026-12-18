@@ -107,7 +107,8 @@ fn room_context(room: &VecDeque<Hist>, asker: &str, runner: &str) -> MentionCont
                 task_id,
                 ..
             } if owner == asker
-                && source == runner
+                // 对外投影统一成 rumi；旧历史里仍可能留着执行器名，两种都认。
+                && (source == runner || rumi_core::protocol::is_rumi(source))
                 && tag.is_empty()
                 && task_id.is_empty()
                 && !text.trim().is_empty() =>
@@ -403,8 +404,14 @@ impl Inner {
         let text = format!(
             "待确认，尚未执行：\n```json\n{preview}\n```\n确认后回复 `@{runner} confirm-{code}`（5 分钟内，仅一次）。"
         );
-        let mut outcome =
-            room_mention_outcome(id, asker.clone(), runner, Phase::Done, text, now_ms());
+        let mut outcome = room_mention_outcome(
+            id,
+            asker.clone(),
+            rumi_core::protocol::RUMI.to_string(),
+            Phase::Done,
+            text,
+            now_ms(),
+        );
         if let ServerMsg::Prog { tag, .. } = &mut outcome {
             *tag = format!("{}{code}", rumi_core::protocol::TAG_EXECUTOR_ACTION_CONFIRM);
         }
@@ -703,7 +710,8 @@ impl Inner {
             job_id: id.clone(),
             scope: Scope::Room,
             asker: asker.clone(),
-            runner: runner.clone(),
+            // 对外只露 rumi；执行器身份留在内部路由。
+            runner: rumi_core::protocol::RUMI.to_string(),
             to: None,
             phase: Phase::Done,
             text: display.clone(),
@@ -721,18 +729,25 @@ impl Inner {
             return;
         }
         self.fanout(
-            &room_mention_outcome(id.clone(), asker.clone(), runner, Phase::Done, display, ts),
+            &room_mention_outcome(
+                id.clone(),
+                asker.clone(),
+                rumi_core::protocol::RUMI.to_string(),
+                Phase::Done,
+                display,
+                ts,
+            ),
             None,
         );
     }
 
-    fn room_mention_failed(&mut self, asker: &str, runner: &str, id: String, text: String) {
+    fn room_mention_failed(&mut self, asker: &str, _runner: &str, id: String, text: String) {
         self.send_person(
             asker,
             &room_mention_outcome(
                 id,
                 asker.into(),
-                runner.into(),
+                rumi_core::protocol::RUMI.to_string(),
                 Phase::Error,
                 text,
                 now_ms(),

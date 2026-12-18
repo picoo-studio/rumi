@@ -59,11 +59,19 @@ impl TaskPublication {
             task.todos = crate::ledger::load_plan(&self.data, &task.job_id);
             crate::ledger::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
             apply_missing_assignee(&self.data, task, &mut archived);
+            // 对外只看到一个 rumi：执行器与设备名沉入后台，不进快照。
+            task.runner = rumi_core::protocol::RUMI.to_string();
+            task.execution_device = String::new();
         }
         if self.packed {
             slim_ended_detail(&mut tasks);
         }
-        let pool = Some(self.pool.clone());
+        let mut pool = self.pool.clone();
+        for device in &mut pool.devices {
+            device.name = rumi_core::protocol::RUMI.to_string();
+            device.node = String::new();
+        }
+        let pool = Some(pool);
         if self.packed {
             if let Some(payload) = rumi_core::protocol::pack_tasks(&tasks, &pool)? {
                 return Ok(ServerMsg::TasksPacked { payload });
@@ -89,12 +97,6 @@ fn slim_ended_detail(tasks: &mut [rumi_core::protocol::Task]) {
         task.scope_note.clear();
         task.no_go.clear();
     }
-}
-
-pub(super) fn queued_waiting_from_status(status: &str) -> Option<String> {
-    let marker = "（排队中：";
-    let (_, rest) = status.split_once(marker)?;
-    Some(rest.trim_end_matches('）').to_string())
 }
 
 fn apply_missing_assignee(
@@ -252,20 +254,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_waiting_marker_is_extracted_from_status() {
-        assert_eq!(
-            queued_waiting_from_status("queued（排队中：等待依赖完成）").as_deref(),
-            Some("等待依赖完成")
-        );
-        assert_eq!(
-            queued_waiting_from_status("queued（排队中：）").as_deref(),
-            Some("")
-        );
-        assert!(queued_waiting_from_status("inflight").is_none());
-        assert!(queued_waiting_from_status("queued").is_none());
-    }
-
-    #[test]
     fn missing_assignee_marker_applies_only_to_archived_runners() {
         let data = std::env::temp_dir().join(format!("rumi-publication-assignee-{}", nid()));
         let dir = data.join("executors").join("gone");
@@ -355,8 +343,9 @@ mod tests {
         let live = tasks.iter().find(|task| task.id == "live-card").unwrap();
         assert_eq!(live.status, "inflight");
         assert_eq!(live.job_id, "live-job");
-        assert_eq!(live.runner, "mac/copilot");
-        assert_eq!(live.execution_device, "studio");
+        // 对外投影只露 rumi，执行器与设备名沉入后台。
+        assert_eq!(live.runner, rumi_core::protocol::RUMI);
+        assert_eq!(live.execution_device, "");
         assert_eq!(live.priority, 7);
         assert_eq!(live.resources, vec!["git".to_string()]);
 

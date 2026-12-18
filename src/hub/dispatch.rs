@@ -409,13 +409,12 @@ impl Inner {
     }
 
     /// 对话线：把新话插进同一 session 正在跑的那一轮，不另开 job。
-    /// 气泡旁补一句房间提示，看得出这句是插进进行中的那一轮。
+    /// 不再补排队提示：插话静默接续，结论回到对话里。
     pub(super) fn attach_chat_followup(
         &mut self,
         job_id: &str,
         who: &str,
         text: &str,
-        submission_id: Option<&str>,
     ) {
         let Some(job) = self.jobs.get(job_id) else {
             return;
@@ -450,43 +449,6 @@ impl Inner {
                     text: text.to_string(),
                 },
             );
-        }
-        let shown = if runner.trim().is_empty() {
-            job_id
-        } else {
-            &runner
-        };
-        let note = format!("这条消息已排入 {shown} 的当前会话：等下一次推理；若本轮结束则接续");
-        // The reused job still belongs to the original submission.
-        if let Some(id) = submission_id.filter(|id| !id.is_empty()) {
-            self.send_person(
-                who,
-                &ServerMsg::Prog {
-                    job_id: id.into(),
-                    scope,
-                    asker: who.into(),
-                    runner,
-                    to,
-                    phase: Phase::Accepted,
-                    text: note.clone(),
-                    ts: now_ms(),
-                    gateway_diag: None,
-                    details: None,
-                    tag: String::new(),
-                    task_id: String::new(),
-                },
-            );
-        }
-        if scope == Scope::Room {
-            self.note(&note);
-        } else {
-            let msg = ServerMsg::Sys {
-                text: note,
-                ts: now_ms(),
-                tag: String::new(),
-                task_id: String::new(),
-            };
-            self.send_person(who, &msg);
         }
     }
 
@@ -875,19 +837,32 @@ impl Inner {
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
             }
-            ClientMsg::Mull {
-                id,
-                prompt_template,
-                pair,
-            } => {
-                self.mull(name, id, prompt_template, *pair);
+            // 琢磨已退役：保留线上变体兼容旧客户端，一律拒绝，不重放历史。
+            ClientMsg::Mull { id, .. } => {
+                self.send_to(
+                    name,
+                    &ServerMsg::MullResult {
+                        id,
+                        result: Err("琢磨已退役".into()),
+                    },
+                );
             }
             ClientMsg::LoopIntents => {
-                self.loop_subscribers.insert(name.into());
-                self.send_loop_intents(name, &who);
+                self.send_to(
+                    name,
+                    &ServerMsg::LoopIntents {
+                        result: Err("琢磨已退役".into()),
+                    },
+                );
             }
-            ClientMsg::ReviewLoopIntent { id, approve } => {
-                self.review_loop_intent(name, &who, &id, approve);
+            ClientMsg::ReviewLoopIntent { id, .. } => {
+                self.send_to(
+                    name,
+                    &ServerMsg::LoopIntentReviewed {
+                        id,
+                        result: Err("琢磨已退役".into()),
+                    },
+                );
             }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
@@ -1016,7 +991,7 @@ impl Inner {
                     match validation {
                         Ok(()) if meta_only => {
                             if let Some(job) = self.jobs.get(&job_id) {
-                                let agent = super::util::shown_runner(job);
+                                let agent = super::util::public_runner(job);
                                 if crate::ledger::task::on_plan_update(
                                     &self.data,
                                     &job_id,
@@ -1051,7 +1026,7 @@ impl Inner {
                                 self.send_to(name, &ServerMsg::Err { message });
                             } else {
                                 if let Some(job) = self.jobs.get(&job_id) {
-                                    let agent = super::util::shown_runner(job);
+                                    let agent = super::util::public_runner(job);
                                     if crate::ledger::task::on_plan_update(
                                         &self.data,
                                         &job_id,
@@ -1625,66 +1600,6 @@ impl Inner {
         who.to_string()
     }
 
-    fn mull(
-        &mut self,
-        name: &str,
-        id: String,
-        prompt_template: String,
-        pair: [rumi_core::protocol::MullTerm; 2],
-    ) {
-        if id.is_empty() || id.len() > 128 {
-            self.send_to(
-                name,
-                &ServerMsg::Err {
-                    message: "无效的琢磨请求 ID".into(),
-                },
-            );
-            return;
-        }
-        let accepted = crate::mulling::prompt(&prompt_template, pair).and_then(|payload| {
-            if self.mulling.contains_key(name) {
-                return Err("琢磨中…请等待当前结果".into());
-            }
-            let host = super::types::HUB_CHAT_HOST;
-            if self.node_task_count(host) >= self.node_background_limit(host)? {
-                return Err("Hub 后台槽位已满，请稍后再琢磨".into());
-            }
-            Ok(payload)
-        });
-        let payload = match accepted {
-            Ok(payload) => payload,
-            Err(error) => {
-                self.send_to(
-                    name,
-                    &ServerMsg::MullResult {
-                        id,
-                        result: Err(error),
-                    },
-                );
-                return;
-            }
-        };
-        let seat = name.to_string();
-        let run = rumi_core::protocol::nid();
-        let event_run = run.clone();
-        let events = self.local_job_tx.clone();
-        let data = self.data.clone();
-        let job = tokio::spawn(async move {
-            let result = crate::mulling::mull(&data, &payload).await;
-            if events
-                .send(super::types::LocalJobEvent::Mull {
-                    seat,
-                    run: event_run,
-                    reply: ServerMsg::MullResult { id, result },
-                })
-                .is_err()
-            {
-                crate::log_err(&data, "琢磨结果未送达：Hub 已退出");
-            }
-        });
-        self.mulling.insert(name.to_string(), (run, job));
-    }
-
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
             ClientMsg::TaskEvent {
@@ -1807,28 +1722,7 @@ impl Inner {
                 );
                 return session.to_string();
             }
-            let note = dispatch_notice(&from, &text);
-            let ts = now_ms();
-            let tag = rumi_core::protocol::TAG_DISPATCH;
-            self.push_dm(
-                &from,
-                &peer,
-                Hist::Sys {
-                    text: note.clone(),
-                    ts,
-                    tag: tag.into(),
-                    // 卡号要 assign 之后才有；这里不拿会话键顶替。
-                    task_id: String::new(),
-                },
-            );
-            let msg = ServerMsg::Sys {
-                text: note,
-                ts,
-                tag: tag.into(),
-                task_id: String::new(),
-            };
-            self.send_to(session, &msg);
-            self.send_person(&peer, &msg);
+            // 派单短回执不再进对话流：执行位置与建卡沉入后台，结论才回报。
             let mut flags = AskFlags::task(Some(session.to_string()));
             flags.task = true;
             flags.managed = true;
@@ -1864,7 +1758,6 @@ impl Inner {
             (runner, None)
         };
         let preflight_issue = self.preflight_issue_for_dispatch(&runner, &text);
-        let note = dispatch_notice(&from, &text);
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.task = true;
         flags.managed = true;
@@ -1874,12 +1767,6 @@ impl Inner {
         flags.resources = resources;
         flags.depends_on = depends_on;
         let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
-        // 派发提示要带卡号：卡号就是 assign 落出来的 job id。
-        self.note_tagged(
-            &note,
-            rumi_core::protocol::TAG_DISPATCH,
-            assigned.as_deref().unwrap_or(""),
-        );
         if let (Some(job_id), Some(reason)) = (assigned.clone(), fallback_reason.as_deref()) {
             self.note_fallback_reason(&job_id, reason);
         }
@@ -2151,7 +2038,7 @@ impl Inner {
             })
             .min()
             .map(|(_, name)| name)
-            .ok_or_else(|| "没有可用执行席位：无可用宿主、槽位已满或资源冲突".into())
+            .ok_or_else(|| "当前没有可用的执行能力，请稍后再试".into())
     }
 
     pub(super) fn resolve_qualified_runner(&self, target: &str) -> Result<String, String> {

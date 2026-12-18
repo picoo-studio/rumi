@@ -458,8 +458,9 @@ fn walk_completion_clauses(
     ControlFlow::Continue(())
 }
 
-pub(crate) fn session_handoff_reply(ids: &str) -> String {
-    format!("已建卡：{ids}。后续看任务通知。")
+/// 会话转后台的统一口径：不露卡号与建卡仪式，结论回到对话里。
+pub(crate) fn session_handoff_reply() -> String {
+    "已接手，完成后把结果交到这里。".into()
 }
 
 pub(crate) fn chat_task_report_without_events(text: &str) -> Option<String> {
@@ -488,52 +489,46 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
                 if let Some(card) =
                     load(data, id).or_else(|| owner(data, id).and_then(|id| load(data, &id)))
                 {
-                    checked.insert(card.id, card.status);
+                    checked.insert(card.id, (card.status, card.owner_decision.is_some()));
                 }
             }
             _ => {}
         }
     }
-    let states = |cards: std::collections::BTreeMap<String, TaskStatus>| {
-        cards
-            .into_iter()
-            .map(|(id, status)| format!("{id}（{}）", status.as_str()))
-            .collect::<Vec<_>>()
-            .join("、")
-    };
+    // 建卡短回执退役：不露卡号、账本状态与接单仪式。已有交付直接交结果，
+    // 否则只给一句当前进展；结论由任务终态回灌。
     if !created.is_empty() {
-        let current = created
-            .iter()
-            .map(|(id, card)| (id.clone(), card.status))
-            .collect();
-        let mut report = format!(
-            "任务回执：本轮建卡 {}。括号内为账本状态；建卡不代表执行器已接单。",
-            states(current)
-        );
-        for (id, card) in created {
+        let mut deliveries = Vec::new();
+        for card in created.values() {
             let result = card.current_delivery_result();
             if !result.is_empty() {
                 let preview = crate::clip_head(result, 1_000);
-                report.push_str(&format!(
-                    "\n\n{id} 的执行器回执（不等于验收）：\n{}",
-                    preview
-                ));
+                let mut block = preview.clone();
                 if preview != result {
-                    report.push_str("\n（预览；全文可在任务卡的 delivery_result 续读。）");
+                    block.push_str("\n（预览；全文可续读。）");
                 }
+                deliveries.push(block);
             }
         }
-        return Some(report);
+        return Some(if deliveries.is_empty() {
+            session_handoff_reply()
+        } else {
+            deliveries.join("\n\n")
+        });
     }
 
     if checked.is_empty() {
         return chat_task_report_without_events(text);
     }
     claims_chat_task_action(text).then(|| {
-        format!(
-            "任务回执：账本显示 {}；本轮未确认新建或重新派发。",
-            states(checked)
-        )
+        let states = checked
+            .into_iter()
+            .map(|(id, (status, await_owner))| {
+                format!("{id}（{}）", super::record::public_state_label(status, await_owner))
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        format!("任务回执：账本显示 {states}；本轮未确认新建或重新派发。")
     })
 }
 

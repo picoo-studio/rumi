@@ -97,9 +97,10 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        ServerMsg::MullResult { id, result } => ui.mull.finished(&id, result),
-        ServerMsg::LoopIntents { result } => ui.mull.sync(result),
-        ServerMsg::LoopIntentReviewed { id, result } => ui.mull.reviewed(&id, result),
+        // 琢磨已退役：旧 Hub 若仍推这些帧，直接忽略。
+        ServerMsg::MullResult { .. }
+        | ServerMsg::LoopIntents { .. }
+        | ServerMsg::LoopIntentReviewed { .. } => {}
         ServerMsg::TaskMerged {
             scope,
             asker,
@@ -138,18 +139,15 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             pool,
         } => {
             ui.task_pool = pool;
-            ui.tasks.sync(records);
+            ui.task_records = records;
             super::activity::sync_submission(ui);
         }
         ServerMsg::TasksPacked { payload } => match rumi_core::protocol::unpack_tasks(&payload) {
             Ok(message) => apply_server(ui, message),
             Err(error) => ui.toast = format!("任务快照解压失败：{error}"),
         },
-        ServerMsg::DeletedTasks { tasks } => ui.tasks.set_deleted(tasks),
-        ServerMsg::TaskDetail { task } => ui.tasks.apply_detail(task),
-        ServerMsg::Crons { crons } => {
-            ui.tasks.sync_crons(crons);
-        }
+        // 面板已退役：删除清单、按需详情与 cron 列表不再进 TUI。
+        ServerMsg::DeletedTasks { .. } | ServerMsg::TaskDetail { .. } | ServerMsg::Crons { .. } => {}
         ServerMsg::Plan { .. } => {}
         ServerMsg::Cancel { .. } => {}
         ServerMsg::Followup { .. } => {}

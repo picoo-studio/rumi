@@ -9,7 +9,7 @@ rumi channel <cron|reach> [--data DIR]  # 人工通道维护，从标准输入�
   cron: {\"action\":\"list\"}；也支持 show/create/update/run/dry/pause/resume/delete/builtin
         归档维护：clean_plan/clean_archive/clean_verify/clean_remove
   reach: {}（列可达目标）或 {\"target\":\"目标名\"}
-  日常操作优先使用 Mulling；模型和任务执行进程不能调用此入口。";
+  日常操作优先使用对话界面；模型和任务执行进程不能调用此入口。";
 
 pub(super) async fn entry(args: &[String]) -> Result<(), String> {
     let (channel, data) = match args {

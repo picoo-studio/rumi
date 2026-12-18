@@ -33,7 +33,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rumi_core::protocol::ClientKind;
 use serde::{Deserialize, Serialize};
 
 mod hub_config;
@@ -44,23 +43,7 @@ pub(crate) use hub_config::{
 
 const MAX_CHARS: usize = 32;
 
-pub fn kind_label(kind: ClientKind) -> &'static str {
-    match kind {
-        ClientKind::Desktop => "桌面",
-        ClientKind::Phone => "手机",
-        ClientKind::Unknown => "未知",
-    }
-}
 
-/// `桌面 · MacBook`, or just `手机` when the label is empty.
-pub fn presence_label(kind: ClientKind, device: &str) -> String {
-    let kind = kind_label(kind);
-    if device.is_empty() {
-        kind.to_string()
-    } else {
-        format!("{kind} · {device}")
-    }
-}
 /// Same limits as a device label. Session ids are generated, not displayed.
 pub fn normalize_session(raw: &str) -> String {
     normalize_device(raw)
@@ -377,10 +360,6 @@ enum LinkedDevicesCompat {
 
 pub(crate) fn linked_devices_path(data: &Path) -> PathBuf {
     data.join("linked-devices.json")
-}
-
-pub(crate) fn linked_device_count(data: &Path) -> usize {
-    load_linked_devices(data).devices.len()
 }
 
 pub(crate) fn load_linked_devices(data: &Path) -> LinkedDevices {

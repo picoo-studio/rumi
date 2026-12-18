@@ -4,23 +4,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use rumi_core::protocol::TaskAction;
-
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
-
-fn selected_toggle_label(ui: &UiState) -> &'static str {
-    let Some(task) = ui.tasks.selected_task() else {
-        return "不可用";
-    };
-    match super::task_view::toggle_action(task) {
-        Ok(TaskAction::Pause) => "暂停",
-        Ok(TaskAction::Resume) => "继续",
-        Ok(TaskAction::Start) => "启动",
-        Err((label, _)) => label,
-        _ => "不可用",
-    }
-}
 
 #[allow(dead_code)] // 在线人数还没做，先不画。
 pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
@@ -34,14 +19,8 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 }
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
-    let tasks = ui.tasks.page == super::tasks::Page::Tasks;
-    let delete_confirm = tasks
-        && ui
-            .tasks
-            .selected_id()
-            .is_some_and(|id| ui.tasks.delete_confirm_for(id));
-    if !ui.toast.is_empty() && !delete_confirm {
-        if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && !ui.busy {
+    if !ui.toast.is_empty() {
+        if !ui.name.is_empty() && !ui.busy {
             let mut line = shortcuts(ui, cols, &[], &[]);
             let remaining = cols.saturating_sub(line.width() + 3);
             if remaining > 0 {
@@ -57,9 +36,8 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             Style::default().fg(ui.palette.dim),
         ));
     }
-    let detail_chat = super::tasks::notes_chat_mode(ui);
-    let completing = (!tasks || detail_chat) && !hits(ui).is_empty();
-    let holding = (!tasks || detail_chat) && !ui.images.is_empty();
+    let completing = !hits(ui).is_empty();
+    let holding = !ui.images.is_empty();
     // 交互 lane 排队：逐条列出条目；拿不到原文时才退回计数。
     let queued: Vec<String> = if ui.queued_items.is_empty() {
         (ui.queued > 0)
@@ -81,7 +59,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     });
     // 放弃重连后底栏要一直挂着原因；只靠 toast 过几秒就没人知道为什么空了。
     let offline = (link.is_none() && ui.conn_error.is_some()).then_some("未连上 hub");
-    let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
     for q in &queued {
         labels.push(q.as_str());
@@ -93,53 +70,15 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         labels.push(l);
     }
     let mut actions = Vec::new();
-    if detail_chat {
-        actions.push(("esc", "回详情"));
-        if completing {
-            actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
-        } else if holding {
-            actions.extend([("enter", "发送图片"), ("backspace", "移除")]);
-        } else {
-            actions.extend([
-                ("enter", "发送"),
-                ("shift+enter", "换行"),
-                ("⌘c/^⇧c", "复制"),
-                ("tab", "切页"),
-            ]);
-        }
-    } else if tasks && super::tasks::note_focused(ui) {
-        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
-        labels.insert(0, "笔记只读");
-    } else if tasks && super::tasks::cron_focused(ui) {
-        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", "停用/继续")]);
-    } else if tasks {
-        // 提示行只留导航与切页：低频键（esc／v／dd／r／t）键位照旧，只是不再占提示位。
-        // 事件面板开着时留一条退出提示，否则进得去出不来。
-        // 追问入口仍是 i、按住 alt（或 alt+h）仍摊开详情页其余键位，只是不再占提示位。
-        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", toggle)]);
-        if super::tasks::events_open(ui) {
-            actions.push(("v", "回详情"));
-        }
-        if super::tasks::detail_alt_full(ui) {
-            actions.extend([
-                ("e", "展开目标"),
-                ("t", "展开推理"),
-                ("n", "新建"),
-                ("r", "改派"),
-                ("d", "删除"),
-                ("esc", "退出输入"),
-            ]);
-        }
-    } else if completing {
+    if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
     } else if holding {
         actions.extend([("enter", "发送图片"), ("backspace", "移除")]);
     } else if ui.name.is_empty() && !ui.busy {
         actions.extend([("/name", "起名"), ("tab", "本机名")]);
     } else if link.is_none() {
-        actions.extend([("tab", "切页"), ("/", "命令")]);
+        actions.extend([("/", "命令"), ("^o", "展开通知")]);
     }
-    actions.push(("Ctrl+R", "词云"));
     shortcuts(ui, cols, &labels, &actions)
 }
 
@@ -177,27 +116,10 @@ pub(super) fn shortcuts(
         if need_dot {
             spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         }
-        if *key == "dd"
-            && ui.tasks.page == super::tasks::Page::Tasks
-            && ui
-                .tasks
-                .selected_id()
-                .is_some_and(|id| ui.tasks.delete_confirm_for(id))
-        {
-            spans.push(Span::styled(
-                "d".to_string(),
-                Style::default().fg(ui.palette.dim),
-            ));
-            spans.push(Span::styled(
-                "d".to_string(),
-                Style::default().fg(ui.palette.accent),
-            ));
-        } else {
-            spans.push(Span::styled(
-                (*key).to_string(),
-                Style::default().fg(ui.palette.accent),
-            ));
-        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(ui.palette.accent),
+        ));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             (*desc).to_string(),
@@ -219,9 +141,6 @@ mod tests {
         ui.notice_open.insert(1);
         ui.notice_focus = Some(1);
 
-        assert_eq!(
-            hint(&ui, 80).to_string(),
-            " tab 切页 · / 命令 · Ctrl+R 词云"
-        );
+        assert_eq!(hint(&ui, 80).to_string(), " / 命令 · ^o 展开通知");
     }
 }

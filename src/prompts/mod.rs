@@ -5,8 +5,8 @@
 //!
 //! 边界分类（详见 docs/MAINTENANCE.md）：
 //! - 协议：决策 JSON 结构与机器标记（room mention 的 read/write/reply/task、
-//!   验收 JSON 数组、not_executed、task_statuses、RUMI_COMMIT、cron REPORT、
-//!   MULL_LINK），冻结；改动须跑全工作区测试并保持解析兼容。
+//!   验收 JSON 数组、not_executed、task_statuses、RUMI_COMMIT、cron REPORT），
+//!   冻结；改动须跑全工作区测试并保持解析兼容。
 //! - 内核策略与口径：路由判据、进程证据、会话追问、会话进展、工具反馈、
 //!   修复指令等，由内核固定持有，不随执行器调优。
 //! - 数据：执行器 duty/usage/actions、链接规则、session_options、模型钉死、

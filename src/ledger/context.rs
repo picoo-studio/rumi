@@ -4,8 +4,6 @@ use super::task::TaskRecord;
 use rumi_core::protocol::{StepStatus, TaskStep};
 
 pub const BYTES_PER_KB: u64 = 1024;
-pub const BYTES_PER_MB: u64 = BYTES_PER_KB * BYTES_PER_KB;
-const DECIMAL_PLACES: usize = 1;
 pub const STATE_FROM: &str = "__rumi_execution_context__";
 const DEFAULT_EVENT_LIMIT: usize = 5;
 const EVENT_LIMIT_ENV: &str = "RUMI_TASK_CONTEXT_EVENT_LIMIT";
@@ -117,23 +115,6 @@ fn context_requirement_updates(rec: &TaskRecord) -> Vec<serde_json::Value> {
             })
         })
         .collect()
-}
-
-pub fn badge(bytes: u64) -> String {
-    let (unit, divisor) = if bytes >= BYTES_PER_MB {
-        ("MB", BYTES_PER_MB)
-    } else {
-        ("KB", BYTES_PER_KB)
-    };
-    format!(
-        "[{:.*}{unit}]",
-        DECIMAL_PLACES,
-        bytes as f64 / divisor as f64
-    )
-}
-
-pub fn label(bytes: Option<u64>) -> String {
-    bytes.map(badge).unwrap_or_default()
 }
 
 pub fn measured_bytes(rec: &TaskRecord) -> u64 {

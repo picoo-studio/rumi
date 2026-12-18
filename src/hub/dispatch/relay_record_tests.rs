@@ -41,9 +41,6 @@ fn scratch_inner(tag: &str) -> Inner {
         turn_chunk_seq: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
-        mulling: HashMap::new(),
-        finalizing: HashSet::new(),
-        loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data: dir,
         seq: 1,
@@ -620,7 +617,7 @@ async fn verify_room_mention_transport(rig: bool) {
             };
             assert!(matches!(hub.room.back(),
                 Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
-                if job_id == &id && runner == "reviewer" && text == expected && task_id.is_empty()));
+                if job_id == &id && runner == RUMI && text == expected && task_id.is_empty()));
             assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
                 matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
                     Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
@@ -1132,8 +1129,8 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     assert_eq!(phase, Phase::Done);
     assert_eq!(message, "hello; not a shell");
     let card = crate::ledger::task::load(&hub.data, id).unwrap();
-    // 执行 done 停 doing：无模型配置时收尾推理不会自动结案。
-    assert_eq!(card.status, crate::ledger::task::TaskStatus::Doing);
+    // 无独立收尾裁判：执行 done 即直接结案，不依赖模型配置。
+    assert_eq!(card.status, crate::ledger::task::TaskStatus::Done);
     assert!(
         card.result.contains("hello; not a shell"),
         "{}",
@@ -1227,10 +1224,6 @@ async def execute(task, report):
     tokio::time::timeout(Duration::from_secs(30), async {
         while terminal.len() < 25 {
             let event = rx.recv().await.unwrap();
-            // 收尾推理回灌不在本压测范围：跳过，避免无模型补差续派干扰隔离断言。
-            if matches!(event, LocalJobEvent::Finalize { .. }) {
-                continue;
-            }
             if let LocalJobEvent::Prog {
                 job_id,
                 phase: Phase::Done | Phase::Error,
@@ -1250,9 +1243,10 @@ async def execute(task, report):
     for (parent, child) in pairs {
         assert!(terminal.contains(&parent) && terminal.contains(&child));
         for id in [parent, child] {
+            // 无独立收尾裁判：执行 done 且无未了结 TODO 即直接结案。
             assert_eq!(
                 task::load(&hub.data, &id).unwrap().status,
-                task::TaskStatus::Doing
+                task::TaskStatus::Done
             );
         }
     }
@@ -1344,7 +1338,7 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
     assert_eq!(job.runner, runner);
     assert_eq!(
         inner.waiting_reason(job).as_deref(),
-        Some("等待执行席位，将自动派发")
+        Some("等待执行，将自动开始")
     );
     let card = task::load(&inner.data, &id).unwrap();
     assert_eq!(card.status, TaskStatus::Todo);
@@ -1382,72 +1376,58 @@ fn active_chat(inner: &mut Inner) -> String {
 }
 
 #[test]
-fn loop_intents_are_private_to_their_owner_and_review_requires_the_owner() {
-    let mut hub = scratch_inner("loop-cloud");
+fn retired_mulling_requests_are_rejected_without_replay() {
+    let mut hub = scratch_inner("retired-mull");
     let owner = Outbox::new();
-    let other = Outbox::new();
     hub.clients.insert("smc".into(), owner.clone());
-    hub.clients.insert("guest".into(), other.clone());
-    let dir = hub.data.join("ruminations/loop-intents");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.json", crate::sha256_hex(b"smc")));
-    std::fs::write(
-        &path,
-        json!({
-            "pending":[{
-                "id":"proposal","title":"检查追问回执","trigger":"用户报告追问状态卡住",
-                "goal":"生成回执链的最小回归测试","source_id":"chat-start",
-                "evidence":"追问后状态卡在已收件"
-            }],
-            "active":[], "rejected":[]
-        })
-        .to_string(),
-    )
-    .unwrap();
     let latest = |outbox: &Outbox| {
         let queue = outbox.inner.lock().unwrap();
         serde_json::from_slice::<ServerMsg>(&queue.q.back().unwrap().frame[4..]).unwrap()
     };
-
+    hub.on_client(
+        "smc",
+        ClientMsg::Mull {
+            id: "request".into(),
+            prompt_template: String::new(),
+            pair: Box::new([
+                rumi_core::protocol::MullTerm {
+                    label: "甲".into(),
+                    source: String::new(),
+                    excerpt: String::new(),
+                    kind: rumi_core::protocol::MullKind::Keyword,
+                },
+                rumi_core::protocol::MullTerm {
+                    label: "乙".into(),
+                    source: String::new(),
+                    excerpt: String::new(),
+                    kind: rumi_core::protocol::MullKind::Keyword,
+                },
+            ]),
+        },
+    );
+    assert!(matches!(
+        latest(&owner),
+        ServerMsg::MullResult { id, result: Err(error) } if id == "request" && error.contains("退役")
+    ));
     hub.on_client("smc", ClientMsg::LoopIntents);
     assert!(matches!(
         latest(&owner),
-        ServerMsg::LoopIntents { result: Ok(items) }
-            if items.len() == 1 && items[0].id == "proposal"
-    ));
-    hub.on_client("guest", ClientMsg::LoopIntents);
-    assert!(
-        matches!(latest(&other), ServerMsg::LoopIntents { result: Ok(items) } if items.is_empty())
-    );
-    hub.on_client(
-        "guest",
-        ClientMsg::ReviewLoopIntent {
-            id: "proposal".into(),
-            approve: true,
-        },
-    );
-    assert!(matches!(
-        latest(&other),
-        ServerMsg::LoopIntentReviewed { result: Err(_), .. }
+        ServerMsg::LoopIntents { result: Err(error) } if error.contains("退役")
     ));
     hub.on_client(
         "smc",
-        ClientMsg::ReviewLoopIntent {
-            id: "proposal".into(),
-            approve: true,
-        },
+        ClientMsg::ReviewLoopIntent { id: "proposal".into(), approve: true },
     );
-    assert!(
-        matches!(latest(&owner), ServerMsg::LoopIntentReviewed { result: Ok(items), .. } if items.is_empty())
-    );
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["active"][0]["item"]["id"], "proposal");
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    assert!(matches!(
+        latest(&owner),
+        ServerMsg::LoopIntentReviewed { id, result: Err(error) } if id == "proposal" && error.contains("退役")
+    ));
+    assert!(hub.jobs.is_empty());
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[test]
-fn stacked_chat_acknowledges_the_new_submission_without_reassigning_the_job() {
+fn stacked_chat_stacks_silently_without_reassigning_the_job() {
     let mut inner = scratch_inner("stacked-chat-receipt");
     let job = active_chat(&mut inner);
     let sender = Outbox::new();
@@ -1470,13 +1450,14 @@ fn stacked_chat_acknowledges_the_new_submission_without_reassigning_the_job() {
                 scope: Scope::Room,
                 ..
             } if job_id == id => {
-                assert!(saved, "routing receipt must follow the saved message");
                 receipts += 1;
             }
             _ => {}
         }
     }
-    assert_eq!(receipts, 1);
+    assert!(saved);
+    // 插话静默接续：不再发排队短回执。
+    assert_eq!(receipts, 0);
     assert_eq!(inner.jobs.len(), 1);
     assert_eq!(inner.jobs[&job].submission_id, "chat-start");
     assert_eq!(inner.followups[&job].len(), 1);
@@ -3122,11 +3103,10 @@ fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-/// 断链端到端：执行器声明无新改动＋TODO 未全勾 → 收尾判断能发起（无模型时落「不可用」
-/// 备注，证明过了触发门，不再静默停 doing）；连续 gap 判定后收敛到待提出人拍板（todo），
-/// 停止自动续派。复现 1a283804d77-e7 的静默断链并核对修复。
+/// 断链端到端：执行器声明无新改动＋TODO 未全勾 → 直接结案（无模型也能收口），
+/// 不再有独立收尾裁判与补差续派回环，不静默停 doing。
 #[test]
-fn no_change_declaration_advances_finalize_and_converges_to_owner() {
+fn no_change_declaration_closes_directly_without_judge() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("no-change-chain");
     let created = create(&mut inner, "补完缺口", None);
@@ -3152,43 +3132,22 @@ fn no_change_declaration_advances_finalize_and_converges_to_owner() {
     job.life = Life::Inflight;
     let receipt = "核对完成，本轮无新改动。\nRUMI_SELFCHECK {\"tests_passed\":684,\"baseline_passed\":683,\"diff_note\":\"+1\",\"artifacts\":[\"src/hub/jobs.rs\"],\"commit\":\"abc1234\",\"command\":\"cargo test\",\"no_change\":{\"reason\":\"测试已存在\",\"evidence\":\"relay_record_tests.rs:2440\"}}";
     inner.finish_inflight("rumi", &id, Phase::Done, receipt.into(), None);
-    // 执行结束≠结案；触发门已过（无模型时落「不可用」备注，证明收尾判断被发起，非静默断链）。
+    // 结构化声明无事可做即直接结案：不依赖模型配置，不续派。
     let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Doing);
-    assert!(!task::todos_all_checked(&rec));
-    assert!(task::delivery_declares_no_change(&rec));
-    assert!(
-        rec.result.contains("停在 doing，可重派或人工处理"),
-        "应已发起收尾判断（过触发门）：{}",
-        rec.result
-    );
-    assert!(inner.jobs.is_empty(), "终态 job 已收口");
-
-    // 连续 gap 判定＋执行器一直声明无事可做 → 第 4 次收敛到待提出人拍板，停止续派。
-    let mut rec = task::load(&inner.data, &id).unwrap();
-    rec.finalize_failures = 3;
-    task::save(&inner.data, &rec).unwrap();
-    inner.on_local_job_event(LocalJobEvent::Finalize {
-        task_id: id.clone(),
-        output: Ok(r#"{"done":false,"gaps":["仍差 18:05 skipped 样例"]}"#.into()),
-    });
-    let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Todo, "收敛到待提出人拍板，不静默停 doing");
-    assert!(rec.result.contains("待提出人拍板"));
-    assert!(rec.result.contains("仍差 18:05 skipped 样例"));
-    assert!(inner.jobs.is_empty(), "停止自动续派，没有新 job");
+    assert_eq!(rec.status, TaskStatus::Done);
+    assert!(rec.result.contains("收尾：已完成。"));
+    assert!(inner.jobs.is_empty(), "终态 job 已收口，无补差续派");
     let log =
         std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
-    assert!(log.contains("finalize:await_owner"), "{log}");
+    assert!(log.contains("finalize:done"), "{log}");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-/// B 收件人分流端到端：裁判首轮给出提出人决策类 gap（owner_gaps）→ 卡直接落
-/// todo＋owner_decision（finalize:await_owner），不续派执行器，不空转 4 轮。
+/// TODO 全勾完 → 执行 done 即直接结案，不再发起独立收尾推理（无模型配置也收口）。
 #[test]
-fn owner_gap_verdict_routes_to_owner_without_redispatch() {
+fn all_todos_checked_closes_without_judge_round() {
     use crate::ledger::task::{self, TaskStatus};
-    let mut inner = scratch_inner("owner-gap-route");
+    let mut inner = scratch_inner("direct-close");
     let created = create(&mut inner, "补完缺口", None);
     let id = created["task_id"].as_str().unwrap().to_string();
     let mut rec = task::load(&inner.data, &id).unwrap();
@@ -3203,24 +3162,13 @@ fn owner_gap_verdict_routes_to_owner_without_redispatch() {
     job.host = "rumi".into();
     job.life = Life::Inflight;
     inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into(), None);
-    // 执行结束≠结案：TODO 全勾，卡停 doing 等收尾判断。
     let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Doing);
-    assert!(inner.jobs.is_empty(), "终态 job 已收口");
-    inner.on_local_job_event(LocalJobEvent::Finalize {
-        task_id: id.clone(),
-        output: Ok(r#"{"done":false,"gaps":[],"owner_gaps":["拍板是否恢复旧门禁"]}"#.into()),
-    });
-    let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Todo, "决策类 gap 直接待拍板");
-    assert_eq!(rec.finalize_failures, 1, "首轮即收敛，不空转到第 4 次");
-    let decision = rec.owner_decision.as_ref().expect("待拍板标记应落卡");
-    assert_eq!(decision.gaps, vec!["拍板是否恢复旧门禁".to_string()]);
-    assert!(rec.steps.is_empty(), "决策类 gap 不转执行器 TODO（已完成步骤已折进 result）");
+    assert_eq!(rec.status, TaskStatus::Done, "TODO 全勾即直接结案");
+    assert!(rec.owner_decision.is_none());
     assert!(inner.jobs.is_empty(), "不续派执行器");
     let log =
         std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
-    assert!(log.contains("finalize:await_owner"), "{log}");
+    assert!(log.contains("finalize:done"), "{log}");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -3278,8 +3226,8 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     delivered.dispatch_spec.as_mut().unwrap().executor = Some("retired-v1".into());
     task::save(&inner.data, &delivered).unwrap();
     let receipt = delivered.receipt_ref().unwrap();
-    // 执行 done 停 doing；回执已落盘可回读。
-    assert_eq!(delivered.status, TaskStatus::Doing);
+    // 执行 done 即直接结案；回执已落盘可回读。
+    assert_eq!(delivered.status, TaskStatus::Done);
     assert_eq!(delivered.current_delivery_result(), "样本第一行原文");
 
     std::fs::write(&queue_path, stale_queue).unwrap();
@@ -3717,19 +3665,13 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         .iter()
         .any(|t| t.id == blocked && t.status == "todo" && t.result.contains("等待依赖")));
 
-    // 收尾判断判完成才把卡置 done，依赖据此放行；这里直接回灌一次 done 判定。
-    let close = |inner: &mut Inner, id: &str| {
-        inner.on_local_job_event(LocalJobEvent::Finalize {
-            task_id: id.to_string(),
-            output: Ok(r#"{"done":true,"gaps":[]}"#.into()),
-        });
-    };
+    // 无独立收尾裁判：执行 done 即直接结案，依赖据此放行。
     inner.finish_inflight("workerone", &left, Phase::Done, "left-marker".into(), None);
-    // 执行 done 停 doing；资源席位释放后 exclusive 立即派发。
     assert_eq!(
         task::load(&inner.data, &left).unwrap().status,
-        task::TaskStatus::Doing
+        task::TaskStatus::Done
     );
+    // 资源席位释放后 exclusive 立即派发。
     assert_eq!(dispatched(&two), [exclusive]);
     assert!(dispatched(&three).is_empty());
     inner.finish_inflight(
@@ -3739,8 +3681,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "right-marker".into(),
         None,
     );
-    close(&mut inner, &left);
-    close(&mut inner, &right);
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&three), [join.clone()]);
@@ -3751,7 +3691,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "join-marker".into(),
         None,
     );
-    close(&mut inner, &join);
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&one), [tail]);
@@ -3787,7 +3726,7 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
     let before = crate::ledger::task::load(&inner.data, id).unwrap();
     assert_eq!(before.delivery_result, output);
-    assert_eq!(before.status.as_str(), "doing");
+    assert_eq!(before.status.as_str(), "done");
 
     let history_path = inner.data.join("hist.json");
     let mut snapshot: Value =
@@ -4037,8 +3976,8 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
         // 执行回执不再另挂复核/验证 job：收口后 hub 里没有别的执行项。
         assert!(inner.jobs.is_empty());
         if phase == Phase::Done {
-            // 执行 done 停 doing，等收尾判断；回执原样落盘。
-            assert_eq!(card.status.as_str(), "doing");
+            // 执行 done 即直接结案；回执原样落盘。
+            assert_eq!(card.status.as_str(), "done");
             assert_eq!(card.delivery_job, id);
             assert_eq!(card.delivery_result, output);
         } else {
@@ -4047,7 +3986,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
         assert!(
             inner.room.iter().any(|entry| matches!(entry,
                 Hist::Prog { job_id, runner, phase: reported, text, .. }
-                    if job_id == id && runner == "workerone" && text.contains(output)
+                    if job_id == id && runner == RUMI && text.contains(output)
                         && *reported == phase
             )),
             "missing report for {id}: {output}"
@@ -4218,10 +4157,9 @@ fn chat_task_claim_publishes_only_current_receipts() {
     let create_target = format!("create {card_id}");
     let show_target = format!("show {card_id}");
     let check = "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。";
-    let queued = format!(
-        "任务回执：本轮建卡 {card_id}（todo）。括号内为账本状态；建卡不代表执行器已接单。"
-    );
-    let checked = format!("任务回执：账本显示 {card_id}（todo）；本轮未确认新建或重新派发。");
+    // 建卡短回执退役：只给一句当前进展，不露卡号与账本状态。
+    let queued = "已接手，完成后把结果交到这里。";
+    let checked = format!("任务回执：账本显示 {card_id}（在做）；本轮未确认新建或重新派发。");
     for (answer, event, expected) in [
         ("卡已建已派。", None, Some(check)),
         ("不用重复派——**实施已经在跑了**。", None, Some(check)),
@@ -4239,17 +4177,17 @@ fn chat_task_claim_publishes_only_current_receipts() {
         (
             &mismatch,
             Some((&create_target, "完成")),
-            Some(queued.as_str()),
+            Some(queued),
         ),
         (
             &dispatch,
             Some((&create_target, "完成")),
-            Some(queued.as_str()),
+            Some(queued),
         ),
         (
             &confirmed,
             Some((&create_target, "完成")),
-            Some(queued.as_str()),
+            Some(queued),
         ),
         ("不是「已建卡」，而是还没建卡。", None, None),
         ("`已建卡` 是关键词。", None, None),
@@ -4301,15 +4239,12 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
     let last = create(&mut inner, "生成库存报表", None);
     let first = first["task_id"].as_str().unwrap();
     let last = last["task_id"].as_str().unwrap();
-    let mut cards = [first, last];
-    cards.sort_unstable();
-    let [a, b] = cards;
-    let states = format!("{a}（todo）、{b}（todo）");
-    let handoff = session_handoff_reply(last);
+    let cards = [first, last];
+    let handoff = session_handoff_reply();
     let extra_prose = format!("已派单：{last}。先看库存报表。后续看任务通知。");
-    let unverified = session_handoff_reply(&format!("{last}、{}", rumi_core::protocol::nid()));
-    let expected =
-        format!("任务回执：本轮建卡 {states}。括号内为账本状态；建卡不代表执行器已接单。");
+    let unverified = session_handoff_reply();
+    // 转后台统一口径：不露卡号与建卡仪式。
+    let expected = "已接手，完成后把结果交到这里。";
     for answer in [handoff, extra_prose, unverified] {
         let id = inner
             .assign(
@@ -4364,169 +4299,6 @@ async fn task_completion_rejects_claim_without_current_receipt() {
         inner.room
     );
     let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-#[tokio::test]
-async fn mull_uses_a_background_slot_and_replies_only_to_the_requesting_socket() {
-    verify_mull_transport(false).await;
-}
-
-#[tokio::test]
-async fn mull_uses_the_configured_rig_transport_without_tools_or_history() {
-    verify_mull_transport(true).await;
-}
-
-async fn verify_mull_transport(rig: bool) {
-    use rumi_core::protocol::{MullKind, MullTerm};
-
-    let mut inner = scratch_inner(if rig { "rig-mull" } else { "direct-mull" });
-    let requester = super::super::outbox::Outbox::new();
-    let outsider = super::super::outbox::Outbox::new();
-    inner.clients.insert("smc".into(), requester.clone());
-    inner.clients.insert("other".into(), outsider.clone());
-    let (events, mut replies) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = events;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    let key = inner.data.join("test.key");
-    std::fs::write(&key, "mock-key").unwrap();
-    std::fs::write(
-        inner.data.join("llm.json"),
-        json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"background":"background-model"}}).to_string(),
-    )
-    .unwrap();
-    let app = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
-            let messages = body["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 2);
-            assert!(body.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
-            assert_eq!(body["model"], "background-model");
-            assert_eq!(body["max_tokens"].as_u64(), rig.then_some(4096));
-            let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-            assert!(input["evidence"].as_array().is_some_and(|items| !items.is_empty()));
-            if rig {
-                assert_eq!(input["instruction"], "用一句话概括只传所选笔记摘要");
-                assert_eq!(input["terms"][1]["excerpt"], "只传所选笔记摘要");
-                assert!(!input.to_string().contains("未选中的笔记正文"));
-            } else {
-                assert_eq!(input["instruction"], "比较甲和乙");
-                assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
-            }
-            let evidence_ref = if rig { "选中" } else { "甲" };
-            let content = format!(
-                "{{\"label\":\"联结\",\"insight\":\"新想法\",\"evidence\":[\"{evidence_ref}\"]}}"
-            );
-            axum::Json(json!({
-                "id":"mock-completion", "object":"chat.completion", "model":"background-model",
-                "choices":[{
-                    "index":0, "finish_reason":"stop",
-                    "message":{"role":"assistant","content":content}
-                }]
-            }))
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let notes = inner.data.join("notes");
-    let (prompt_template, pair) = if rig {
-        for (name, body) in [("选中", "所选笔记当前正文"), ("未选中", "未选中的笔记正文")]
-        {
-            crate::agent::tools::note::create_note_once(&notes, name, body).unwrap();
-        }
-        (
-            "用一句话概括{{描述B}}".into(),
-            [
-                MullTerm {
-                    label: "反思".into(),
-                    source: "常驻词".into(),
-                    excerpt: String::new(),
-                    kind: MullKind::Reflection,
-                },
-                MullTerm {
-                    label: "笔记 · 选中".into(),
-                    source: "选中".into(),
-                    excerpt: "只传所选笔记摘要".into(),
-                    kind: MullKind::Note,
-                },
-            ],
-        )
-    } else {
-        crate::agent::tools::note::create_note_once(&notes, "甲", "甲的依据正文").unwrap();
-        (
-            "比较{{词A}}和{{词B}}".into(),
-            ["甲", "乙"].map(|label| MullTerm {
-                label: label.into(),
-                source: "测试词典".into(),
-                excerpt: "只传所选词材料".into(),
-                kind: MullKind::Keyword,
-            }),
-        )
-    };
-    inner.on_client(
-        "smc",
-        ClientMsg::Mull {
-            id: "empty".into(),
-            prompt_template: String::new(),
-            pair: Box::new(pair.clone()),
-        },
-    );
-    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
-    {
-        let queue = requester.inner.lock().unwrap();
-        let message: ServerMsg =
-            serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap();
-        assert!(
-            matches!(message, ServerMsg::MullResult { id, result: Err(error) }
-            if id == "empty" && error.contains("提示词为空"))
-        );
-    }
-    inner.on_client(
-        "smc",
-        ClientMsg::Mull {
-            id: "request".into(),
-            prompt_template,
-            pair: Box::new(pair),
-        },
-    );
-    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 1);
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), replies.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    inner.on_local_job_event(event);
-    let message: ServerMsg = {
-        let queue = requester.inner.lock().unwrap();
-        serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
-    };
-    assert!(
-        matches!(&message, ServerMsg::MullResult { id, result: Ok(link) } if id == "request" && link.label == "联结"),
-        "{message:?}"
-    );
-    if let ServerMsg::MullResult {
-        result: Ok(link), ..
-    } = &message
-    {
-        assert_eq!(link.evidence.len(), 1, "{message:?}");
-        assert_eq!(
-            link.evidence[0].kind,
-            rumi_core::protocol::MullEvidenceKind::Note
-        );
-        assert_eq!(link.evidence[0].reference, if rig { "选中" } else { "甲" });
-    }
-    assert!(outsider.inner.lock().unwrap().q.is_empty());
-    assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
-    assert_eq!(
-        crate::agent::tools::note::list_notes_with_total(&notes)
-            .unwrap()
-            .1,
-        if rig { 2 } else { 1 }
-    );
-    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
-    server.abort();
-    std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
 #[tokio::test]
@@ -4792,12 +4564,12 @@ async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
     inner.scheduling = false;
     inner.schedule();
     assert!(inner.jobs[child].life == Life::Queued);
+    // 排队细节沉入后台：状态行只说在做；依赖阻塞仍留在账本结论里。
     assert!(
-        inner.jobs[child].status.contains("等待依赖"),
+        inner.jobs[child].status.contains("正在处理"),
         "{}",
         inner.jobs[child].status
     );
-    assert!(inner.jobs[child].status.contains(parent));
     let shown = task::projected(&inner.data, child).unwrap();
     assert_eq!(shown.status, TaskStatus::Todo);
     assert!(shown.result.contains("等待依赖"), "{}", shown.result);

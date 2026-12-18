@@ -353,6 +353,7 @@ pub(crate) fn task_list(
                 context_bytes: None,
                 title: crate::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
+                await_owner: false,
                 result: crate::clip_ends(&row.result, 2000),
                 created_ms: origin.created_ms,
                 updated_ms: row.updated_ms,
@@ -973,10 +974,6 @@ fn local_time(secs: i64) -> Option<Tm> {
     // localtime_r writes `tm` and does not keep the pointer.
     let ptr = unsafe { localtime_r(&secs, &mut tm) };
     (!ptr.is_null()).then_some(tm)
-}
-
-pub(crate) fn local_day(secs: i64) -> Option<(i32, i32)> {
-    local_time(secs).map(|tm| (tm.tm_year, tm.tm_yday))
 }
 
 fn format_at(ts: u64, full: bool) -> String {

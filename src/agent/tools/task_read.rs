@@ -258,7 +258,7 @@ fn read_board(
         if delivery.is_some_and(|expected| expected != delivery_label) {
             continue;
         }
-        // 完成定论即收尾判断结论：done 为完成，其余仍在 todo/doing。
+        // 完成定论：done 为完成，其余仍在 todo/doing。
         let complete = record.status == TaskStatus::Done;
         if completion.is_some_and(|expected| expected != complete) {
             continue;

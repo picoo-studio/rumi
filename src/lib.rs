@@ -13,7 +13,6 @@ mod integrations;
 mod ledger;
 mod limits;
 mod links;
-mod mulling;
 mod note_name;
 mod notify;
 mod presentation;
@@ -115,6 +114,7 @@ pub(crate) fn one_line_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(test)]
 pub(crate) fn heading_line(s: &str) -> String {
     first_line(s).trim_start_matches('#').trim().to_string()
 }

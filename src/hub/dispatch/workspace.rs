@@ -145,10 +145,8 @@ impl Inner {
         resources: &[String],
     ) -> Result<String, String> {
         let runner = runner.trim();
-        if runner.is_empty() {
-            return Err("create 缺 assignee：请显式指定执行器；本次未建卡".into());
-        }
-        self.resolve_runner_for_resources(Some(runner), resources)
+        // 缺省自动路由：按能力与在线状态挑执行位置，用户不需要知道执行器。
+        self.resolve_runner_for_resources((!runner.is_empty()).then_some(runner), resources)
     }
 
     /// 静默连接（任务执行中的 rumi_task 工具）建任务；回执统一走 CREATE_RECEIPT_PREFIX。

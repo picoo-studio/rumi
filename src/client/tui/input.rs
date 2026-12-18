@@ -11,13 +11,6 @@ const EXIT_CONFIRM_WAIT: Duration = Duration::from_secs(3);
 pub(super) struct InputHist {
     pub(super) items: Vec<String>,
     pub(super) pos: Option<usize>,
-    pub(super) one_shot: OneShotKeys,
-}
-
-#[derive(Default)]
-pub(super) struct OneShotKeys {
-    pub(super) track_releases: bool,
-    held: HashSet<KeyCode>,
 }
 
 fn input_history_path(data: &Path) -> PathBuf {
@@ -64,16 +57,6 @@ pub(super) fn save_persisted_history(data: &Path, items: &[String]) {
     };
     if let Err(error) = std::fs::write(&path, encoded) {
         crate::log_err(data, &format!("输入历史写入失败: {error}"));
-    }
-}
-
-impl OneShotKeys {
-    fn press(&mut self, key: KeyEvent) -> bool {
-        key.kind == KeyEventKind::Press && (!self.track_releases || self.held.insert(key.code))
-    }
-
-    fn release(&mut self, key: KeyEvent) {
-        self.held.remove(&key.code);
     }
 }
 
@@ -138,25 +121,12 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     ui.comp_key.clear();
 }
 
-fn chat_input_active(ui: &UiState) -> bool {
-    ui.tasks.page == tasks::Page::Current || tasks::detail_chat_input_active(ui)
-}
-
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
-    if ui.mull.open {
-        return;
-    }
     if super::progress::open(ui) {
         ui.toast = match content {
             Err(error) => error,
             Ok(_) => "进展抽屉只读；Esc 返回输入".into(),
         };
-        return;
-    }
-    if !chat_input_active(ui) {
-        if super::task_followup::focused(ui) {
-            super::task_followup::paste(ui, content);
-        }
         return;
     }
     match content {
@@ -274,22 +244,8 @@ pub(super) fn handle_key(
         ui.exit_confirm = None;
     }
     match ev {
-        Event::Key(key) if key.kind == KeyEventKind::Release => {
-            hist.one_shot.release(key);
-            false
-        }
+        Event::Key(key) if key.kind == KeyEventKind::Release => false,
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('r')
-                && key.modifiers == KeyModifiers::CONTROL
-            {
-                super::mull::toggle(ui, net_tx);
-                return false;
-            }
-            if ui.mull.open {
-                super::mull::key(&mut ui.mull, key, net_tx);
-                return false;
-            }
             if is_ctrl_c(&key) {
                 match super::commands::request_stop(
                     ui,
@@ -327,12 +283,7 @@ pub(super) fn handle_key(
                 &mut hist.pos,
                 net_tx,
                 inflight,
-                &mut hist.one_shot,
             )
-        }
-        Event::Mouse(mouse) if ui.mull.open => {
-            super::mull::mouse(&mut ui.mull, mouse, net_tx);
-            false
         }
         Event::Mouse(mouse) if super::progress::open(ui) => {
             if matches!(
@@ -375,10 +326,7 @@ pub(super) fn handle_key(
                         ui.selection_anchor = None;
                         ui.selection_end = None;
                     }
-                    if !moved
-                        && (super::progress::click(ui, mouse.column, mouse.row)
-                            || tasks::click(ui, net_tx, mouse.column, mouse.row))
-                    {
+                    if !moved && super::progress::click(ui, mouse.column, mouse.row) {
                         return false;
                     }
                     if !moved
@@ -391,25 +339,13 @@ pub(super) fn handle_key(
                         click_name(ui, mouse.column, mouse.row);
                     }
                 }
-                _ => {
-                    if !tasks::wheel(ui, net_tx, mouse.column, mouse.row, mouse.kind) {
-                        wheel(ui, mouse.kind);
-                    }
-                }
+                _ => wheel(ui, mouse.kind),
             }
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text)
-            if ui.mull.open || super::progress::open(ui) =>
-        {
+        Event::Paste(text) if super::progress::open(ui) => {
             apply_paste(ui, Ok(clipboard::Content::Text(text)));
-            false
-        }
-        Event::Paste(text) if !chat_input_active(ui) => {
-            if super::task_followup::focused(ui) {
-                super::task_followup::paste(ui, Ok(clipboard::Content::Text(text)));
-            }
             false
         }
         Event::Paste(text) => {
@@ -451,22 +387,6 @@ fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) ->
         copy(ui, text, "已复制选中文案");
         return true;
     }
-    if !chat_input_active(ui) {
-        // 详情页的追问草稿也要能复制。
-        if super::task_followup::focused(ui) {
-            let text = ui
-                .tasks
-                .followup
-                .as_ref()
-                .map(|draft| draft.text.clone())
-                .unwrap_or_default();
-            if !text.is_empty() {
-                copy(ui, text, "已复制追问内容");
-            }
-            return true;
-        }
-        return false;
-    }
     if !ui.input.is_empty() {
         copy(ui, ui.input.clone(), "已复制输入内容");
     }
@@ -487,198 +407,16 @@ fn room_key_tracked(
     hist_pos: &mut Option<usize>,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
-    one_shot: &mut OneShotKeys,
 ) -> bool {
-    let refresh_task_pages = |ui: &mut UiState| {
-        if ui.tasks.page != tasks::Page::Tasks {
-            return;
-        }
-        if let Some(net) = net_tx {
-            if net.try_send(super::net_apply::tasks_request(ui)).is_err() {
-                ui.toast = "任务页数据请求没发出去".into();
-            }
-            let _ = net.try_send(ClientMsg::Crons);
-            let _ = net.try_send(ClientMsg::DeletedTasks);
-        } else {
-            ui.toast = "还没连上 hub，任务与定时取不到（笔记读本地盘）".into();
-        }
-    };
-    if ui.tasks.page == tasks::Page::Tasks && tasks::reassign_key(ui, key, net_tx) {
-        return false;
-    }
     if super::progress::key(ui, key) {
         return false;
     }
 
     reset_hint(ui);
-    if ui.tasks.page != tasks::Page::Tasks && notice_key_event(ui, &key) {
+    if notice_key_event(ui, &key) {
         return false;
     }
-    if ui.tasks.page == tasks::Page::Tasks {
-        let note_chat = tasks::notes_chat_mode(ui);
-        // 底栏「更多操作」要先吃 Alt：否则 Alt+字会被追问行当文本收下。
-        if tasks::task_focused(ui) && tasks::alt_hints_key(ui, key) {
-            return false;
-        }
-        if tasks::task_focused(ui)
-            && (!note_chat || super::task_followup::focused(ui))
-            && super::task_followup::key(ui, key, net_tx)
-        {
-            return false;
-        }
-        if tasks::note_focused(ui) && !note_chat && tasks::notes_search_key(ui, key) {
-            return false;
-        }
-        match key.code {
-            KeyCode::BackTab if !note_chat || hits(ui).is_empty() => {
-                tasks::toggle_back(ui);
-                refresh_task_pages(ui);
-                return false;
-            }
-            KeyCode::Tab
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && (!note_chat || hits(ui).is_empty()) =>
-            {
-                tasks::toggle(ui);
-                refresh_task_pages(ui);
-                return false;
-            }
-            KeyCode::Up => {
-                if !note_chat {
-                    tasks::move_selection(ui, -1);
-                    return false;
-                }
-            }
-            KeyCode::Down => {
-                if !note_chat {
-                    tasks::move_selection(ui, 1);
-                    return false;
-                }
-            }
-            KeyCode::Left if key.modifiers.is_empty() => {
-                if ui.input.trim().is_empty() {
-                    tasks::horizontal_pane_key(ui, false);
-                    return false;
-                }
-            }
-            KeyCode::Right if key.modifiers.is_empty() => {
-                if ui.input.trim().is_empty() {
-                    tasks::horizontal_pane_key(ui, true);
-                    return false;
-                }
-            }
-            KeyCode::Esc if note_chat => {
-                tasks::leave_notes_chat(ui);
-                return false;
-            }
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
-                if !note_chat && tasks::cron_focused(ui) =>
-            {
-                cron::key(ui, key.code);
-                return false;
-            }
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
-            _ if !tasks::task_focused(ui) && !note_chat => {
-                if tasks::cron_focused(ui) {
-                    match key.code {
-                        KeyCode::Char(' ')
-                            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                        {
-                            if one_shot.press(key) {
-                                cron::toggle_key(ui, net_tx);
-                            }
-                        }
-                        KeyCode::Enter => {
-                            cron::key(ui, KeyCode::Enter);
-                        }
-                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R') => {
-                            ui.toast = "请先选中任务".into();
-                        }
-                        _ => {}
-                    }
-                } else if tasks::note_focused(ui) {
-                    match key.code {
-                        KeyCode::Char('f' | 'F') => {
-                            if one_shot.press(key) {
-                                tasks::notes_filter_key(ui, key.code == KeyCode::Char('F'));
-                            }
-                        }
-                        KeyCode::Char('g' | 'G') => {
-                            if one_shot.press(key) {
-                                tasks::notes_group_key(ui, key.code == KeyCode::Char('G'));
-                            }
-                        }
-                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
-                        | KeyCode::Char(' ')
-                            if !note_chat =>
-                        {
-                            ui.toast = "笔记只读".into();
-                        }
-                        _ => {}
-                    }
-                }
-                return false;
-            }
-            KeyCode::Char('n' | 'N') if !note_chat => {
-                tasks::begin_compose(ui, String::new());
-                return false;
-            }
-            KeyCode::Char('o' | 'O') if !note_chat && key.modifiers.is_empty() => {
-                tasks::open_external_in_terminal_key(ui);
-                return false;
-            }
-            KeyCode::Char(' ') if !note_chat && !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                tasks::toggle_key(ui, net_tx);
-                return false;
-            }
-            KeyCode::Char('d' | 'D') if !note_chat => {
-                tasks::delete_key(ui, net_tx);
-                return false;
-            }
-            KeyCode::Char('r' | 'R') if !note_chat && key.modifiers.is_empty() => {
-                tasks::begin_reassign(ui);
-                return false;
-            }
-            KeyCode::Char('e') if !note_chat && key.modifiers.is_empty() => {
-                if one_shot.press(key) {
-                    tasks::toggle_goal(ui);
-                }
-                return false;
-            }
-            KeyCode::Char('t' | 'T') if !note_chat && key.modifiers.is_empty() => {
-                if one_shot.press(key) {
-                    tasks::toggle_thinking(ui);
-                }
-                return false;
-            }
-            KeyCode::Char('v' | 'V') if !note_chat && key.modifiers.is_empty() => {
-                if one_shot.press(key) {
-                    tasks::toggle_events(ui);
-                }
-                return false;
-            }
-            KeyCode::Enter if !note_chat && ui.input.trim().is_empty() && tasks::enter_key(ui) => {
-                return false;
-            }
-            KeyCode::Char('g') if !note_chat && key.modifiers.is_empty() => {
-                if !tasks::enter_key(ui) {
-                    ui.toast = "这条不是定时任务".into();
-                }
-                return false;
-            }
-            _ if !note_chat => return false,
-            _ => {}
-        }
-    }
     match key.code {
-        KeyCode::Tab | KeyCode::BackTab
-            if !ui.name.is_empty()
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && hits(ui).is_empty() =>
-        {
-            tasks::toggle(ui);
-            refresh_task_pages(ui);
-        }
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
             paste_text(ui, "\n");
             *hist_pos = None;
@@ -760,9 +498,6 @@ fn room_key_tracked(
                 recall(ui, history, hist_pos, false);
             }
         }
-        KeyCode::PageUp | KeyCode::PageDown if ui.tasks.page == tasks::Page::Tasks => {
-            tasks::scroll_page(ui, key.code == KeyCode::PageUp);
-        }
         KeyCode::PageUp => scroll_by(ui, ui.view_h.max(1) as usize, true),
         KeyCode::PageDown => scroll_by(ui, ui.view_h.max(1) as usize, false),
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -821,7 +556,7 @@ pub(super) fn click_notice(ui: &mut UiState, col: u16, row: u16) -> bool {
     true
 }
 
-/// 点聊天正文里的可点词条：任务号跳卡、笔记全名跳篇。
+/// 点聊天正文里的可点词条：网址外部打开；任务/笔记词条就地展开对应通知。
 pub(super) fn click_link(
     ui: &mut UiState,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
@@ -836,19 +571,66 @@ pub(super) fn click_link(
     else {
         return false;
     };
-    // 任务与笔记都住在 Mulling 页：先切页再跳，点完直接看到落点。
-    // 网址只交给外部打开，不打断当前对话。
-    if matches!(
-        link.kind,
-        crate::presentation::links::LinkKind::Note | crate::presentation::links::LinkKind::Task
-    ) {
-        tasks::set_page(ui, tasks::Page::Tasks);
-    }
-    tasks::follow_dict_link(ui, net_tx, &link);
+    follow_link(ui, net_tx, &link);
     true
 }
 
-/// 折叠通知的键位：^o 一键展开/折回全部，`t` 跳选中通知的卡。
+fn follow_link(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    link: &crate::presentation::links::DictLink,
+) {
+    use crate::presentation::links::LinkKind;
+    match &link.kind {
+        LinkKind::Url => {
+            ui.toast = match super::term_links::open_in_browser(&link.target) {
+                Ok(()) => format!("已打开 {}", link.target),
+                Err(error) => error,
+            };
+        }
+        LinkKind::External => {
+            ui.toast = match super::term_links::open_registered_link(&link.target) {
+                Ok(()) => format!("已打开 {}", link.target),
+                Err(error) => error,
+            };
+        }
+        LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
+        LinkKind::ExecutorActionConfirm => {
+            let sent = net.is_some_and(|net| {
+                net.try_send(ClientMsg::ExecutorActionConfirm {
+                    confirmation_id: link.target.clone(),
+                })
+                .is_ok()
+            });
+            ui.toast = if sent {
+                "已提交确认，等待执行回执".into()
+            } else {
+                "确认未提交（未连接或队列已满）".into()
+            };
+        }
+        // 面板已退役：任务/笔记词条不再切页，就地展开对话流里的对应通知。
+        LinkKind::Note | LinkKind::Task => {
+            let target = link.target.trim();
+            let index = super::progress::TaskIndex::new(ui);
+            let key = ui
+                .bubbles
+                .iter()
+                .filter(|bubble| super::transcript::is_notice(ui, &index, bubble))
+                .find(|bubble| super::transcript::notice_card(&index, bubble) == target)
+                .map(|bubble| super::transcript::notice_key(&index, bubble));
+            match key {
+                Some(key) => {
+                    ui.notice_open.insert(key);
+                    ui.notice_focus = Some(key);
+                }
+                None => ui.toast = "详情已并入对话流，直接问 rumi 即可".into(),
+            }
+        }
+        LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
+    }
+}
+
+/// 折叠通知的键位：^o 一键展开/折回全部。
 fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
     if key.kind == KeyEventKind::Release {
         return false;
@@ -873,37 +655,6 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
             ui.notice_open = keys;
         } else {
             ui.notice_open.clear();
-        }
-        return true;
-    }
-    if key.code == KeyCode::Char('t')
-        && key.modifiers.is_empty()
-        && ui.input.is_empty()
-        && ui.notice_focus.is_some()
-    {
-        let Some(focus) = ui.notice_focus else {
-            return false;
-        };
-        if ui
-            .bubbles
-            .iter()
-            .any(|bubble| super::transcript::turn_details_key(bubble) == Some(focus))
-        {
-            return false;
-        }
-        let card = {
-            let index = super::progress::TaskIndex::new(ui);
-            ui.bubbles
-                .iter()
-                .find(|bubble| super::transcript::notice_key(&index, bubble) == focus)
-                .map(|bubble| super::transcript::notice_card(&index, bubble))
-                .unwrap_or_default()
-        };
-        ui.notice_focus = None;
-        if card.is_empty() {
-            ui.toast = "这条通知没有卡".into();
-        } else {
-            tasks::open_task(ui, &card);
         }
         return true;
     }
@@ -1134,7 +885,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mull_shortcuts_toggle_without_taking_over_composer_letters() {
+    fn plain_letters_reach_composer_and_ctrl_r_is_inert() {
         let mut ui = bare("tester");
         let mut history = InputHist::default();
         let mut inflight = None;
@@ -1146,42 +897,17 @@ mod tests {
                 None,
                 &mut inflight,
             );
-            (ui.mull.open, ui.input.clone())
+            ui.input.clone()
         };
-        assert_eq!(
-            press(KeyCode::Char('m'), KeyModifiers::NONE),
-            (false, "m".into())
-        );
-        assert_eq!(
-            press(KeyCode::Char('r'), KeyModifiers::NONE),
-            (false, "mr".into())
-        );
-        assert_eq!(
-            press(KeyCode::F(6), KeyModifiers::NONE),
-            (false, "mr".into())
-        );
-        assert_eq!(
-            press(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            (true, "mr".into())
-        );
-        assert_eq!(
-            press(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            (false, "mr".into())
-        );
-    }
-
-    fn note_chat_ui() -> UiState {
-        let mut ui = bare("tester");
-        tasks::set_page(&mut ui, tasks::Page::Tasks);
-        ui.tasks.focus = tasks::ListFocus::Notes;
-        ui.tasks.notes.selected = Some("demo-note".into());
-        tasks::horizontal_pane_key(&mut ui, false);
-        assert!(tasks::notes_chat_mode(&ui));
-        ui
+        assert_eq!(press(KeyCode::Char('m'), KeyModifiers::NONE), "m");
+        assert_eq!(press(KeyCode::Char('r'), KeyModifiers::NONE), "mr");
+        assert_eq!(press(KeyCode::F(6), KeyModifiers::NONE), "mr");
+        // 琢磨已退役：Ctrl-R 不再打开任何面板，也不吞输入。
+        assert_eq!(press(KeyCode::Char('r'), KeyModifiers::CONTROL), "mr");
     }
 
     #[test]
-    fn send_tab_refreshes_tasks_only_when_entering_the_task_page() {
+    fn enter_sends_chat_and_tab_does_not_refresh_panels() {
         let mut ui = bare("tester");
         ui.name = "tester".into();
         ui.input = "hello".into();
@@ -1189,7 +915,6 @@ mod tests {
         let mut history = Vec::new();
         let mut hist_pos = None;
         let mut inflight = None;
-        let mut one_shot = OneShotKeys::default();
         let (tx, mut rx) = mpsc::channel(8);
 
         for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::BackTab] {
@@ -1200,14 +925,10 @@ mod tests {
                 &mut hist_pos,
                 Some(&tx),
                 &mut inflight,
-                &mut one_shot,
             ));
         }
-        assert!(ui.tasks.page == tasks::Page::Current);
         assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { .. })));
-        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Tasks)));
-        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Crons)));
-        assert!(matches!(rx.try_recv(), Ok(ClientMsg::DeletedTasks)));
+        // 面板已退役：Tab/BackTab 只做补全导航，不再拉任务/定时/删除清单。
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -1229,12 +950,11 @@ mod tests {
     }
 
     #[test]
-    fn notes_chat_allows_char_input() {
-        let mut ui = note_chat_ui();
+    fn chat_allows_char_input() {
+        let mut ui = bare("tester");
         let mut history = Vec::new();
         let mut hist_pos = None;
         let mut inflight = None;
-        let mut one_shot = OneShotKeys::default();
 
         let quit = room_key_tracked(
             &mut ui,
@@ -1243,7 +963,6 @@ mod tests {
             &mut hist_pos,
             None,
             &mut inflight,
-            &mut one_shot,
         );
 
         assert!(!quit);
@@ -1252,42 +971,34 @@ mod tests {
     }
 
     #[test]
-    fn detail_chat_uses_current_editing_and_paste_in_all_sections() {
-        for focus in [
-            tasks::ListFocus::Tasks,
-            tasks::ListFocus::Cron,
-            tasks::ListFocus::Notes,
+    fn chat_editing_and_paste_stay_in_the_composer() {
+        let mut ui = bare("tester");
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("first".into())));
+        ui.cursor = 0;
+        for event in [
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Event::Paste("last\r\nend".into()),
         ] {
-            let mut ui = note_chat_ui();
-            ui.tasks.focus = focus;
-            let mut history = InputHist::default();
-            let mut inflight = None;
-            apply_paste(&mut ui, Ok(clipboard::Content::Text("first".into())));
-            ui.cursor = 0;
-            for event in [
-                Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
-                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
-                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
-                Event::Paste("last\r\nend".into()),
-            ] {
-                assert!(!handle_key(
-                    &mut ui,
-                    event,
-                    &mut history,
-                    None,
-                    &mut inflight
-                ));
-            }
-            assert_eq!(ui.input, "first\n\nlast\nend");
-            assert_eq!(composer::lines(&ui, 80).len(), 4);
-            assert!(ui.pending_send.is_empty());
-            assert!(tasks::notes_chat_mode(&ui));
+            assert!(!handle_key(
+                &mut ui,
+                event,
+                &mut history,
+                None,
+                &mut inflight
+            ));
         }
+        assert_eq!(ui.input, "first\n\nlast\nend");
+        assert_eq!(composer::lines(&ui, 80).len(), 4);
+        assert!(ui.pending_send.is_empty());
     }
 
     #[test]
-    fn detail_chat_tab_completes_before_switching_page() {
-        let mut ui = note_chat_ui();
+    fn tab_completes_command() {
+        let mut ui = bare("tester");
         ui.input = "/na".into();
         ui.cursor = 3;
         let mut history = InputHist::default();
@@ -1299,42 +1010,11 @@ mod tests {
             &mut None,
         ));
         assert_eq!(ui.input, "/name ");
-        assert!(tasks::notes_chat_mode(&ui));
     }
 
     #[test]
-    fn followup_focus_routes_paste_and_copy_to_the_draft() {
+    fn copy_prefers_selection_then_copies_multiline_input() {
         let mut ui = bare("tester");
-        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t1", "job_id": "t1", "scope": "room", "from": "alice", "runner": "mac/rumi",
-            "title": "标题", "status": "running", "result": "", "updated_ms": 1, "steps": []
-        }))
-        .unwrap();
-        ui.tasks.sync(vec![task]);
-        tasks::open_task(&mut ui, "t1");
-        assert!(super::super::task_followup::focus(&mut ui));
-        ui.input = "主输入不动".into();
-        assert!(!handle_key(
-            &mut ui,
-            Event::Paste("x\r\ny".into()),
-            &mut InputHist::default(),
-            None,
-            &mut None,
-        ));
-        let draft = ui.tasks.followup.as_ref().unwrap();
-        assert_eq!(draft.text, "x\ny");
-        assert_eq!(draft.cursor, 3);
-        assert_eq!(ui.input, "主输入不动");
-        apply_paste(&mut ui, Ok(clipboard::Content::Text("z".into())));
-        assert_eq!(ui.tasks.followup.as_ref().unwrap().text, "x\nyz");
-        let mut copied = String::new();
-        assert!(copy_chat(&mut ui, |_, text, _| copied = text));
-        assert_eq!(copied, "x\nyz");
-    }
-
-    #[test]
-    fn detail_chat_copy_prefers_selection_then_copies_multiline_draft() {
-        let mut ui = note_chat_ui();
         ui.input = "first\nsecond".into();
         ui.transcript_origin = (127, 2);
         ui.transcript_size = (8, 1);
@@ -1352,14 +1032,14 @@ mod tests {
     }
 
     #[test]
-    fn notes_chat_enter_submits_like_current() {
-        let mut ui = note_chat_ui();
+    fn enter_submits_chat() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
         ui.input = "hello".into();
         ui.cursor = 5;
         let mut history = Vec::new();
         let mut hist_pos = None;
         let mut inflight = None;
-        let mut one_shot = OneShotKeys::default();
         let (tx, mut rx) = mpsc::channel(8);
 
         let quit = room_key_tracked(
@@ -1369,7 +1049,6 @@ mod tests {
             &mut hist_pos,
             Some(&tx),
             &mut inflight,
-            &mut one_shot,
         );
 
         assert!(!quit);
@@ -1381,8 +1060,9 @@ mod tests {
     }
 
     #[test]
-    fn notes_chat_does_not_wrap_or_send_retired_commands() {
-        let mut ui = note_chat_ui();
+    fn retired_commands_are_not_wrapped_or_sent() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
         ui.input = "!rumi executor list".into();
         ui.cursor = ui.input.chars().count();
         let (tx, mut rx) = mpsc::channel(4);
@@ -1393,32 +1073,9 @@ mod tests {
             &mut None,
             Some(&tx),
             &mut None,
-            &mut OneShotKeys::default(),
         );
         assert!(ui.toast.contains("会话命令已移除"));
         assert!(ui.pending_send.is_empty());
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn notes_chat_esc_leaves_fullscreen_chat() {
-        let mut ui = note_chat_ui();
-        let mut history = Vec::new();
-        let mut hist_pos = None;
-        let mut inflight = None;
-        let mut one_shot = OneShotKeys::default();
-
-        let quit = room_key_tracked(
-            &mut ui,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut history,
-            &mut hist_pos,
-            None,
-            &mut inflight,
-            &mut one_shot,
-        );
-
-        assert!(!quit);
-        assert!(!tasks::notes_chat_mode(&ui));
     }
 }

@@ -1,6 +1,6 @@
 //! Requirements, plan mapping and dispatch validation.
 //!
-//! 卡 = 目标 + TODO + 一次收尾判断（见 P-Rumi-任务机制极简化设计）。
+//! 卡 = 目标 + TODO（见 P-Rumi-任务机制极简化设计）。
 //! 逐项验收、完成门禁、待决确认与尺寸软警告已删除；这里只保留
 //! 需求追加、计划映射与派单坐标校验。
 
@@ -343,7 +343,7 @@ pub fn steps_from_plan(
                 }
             }
             // 「不需改动」是一等了结态，但必须带具体理由＋依据；缺依据降级回 pending，
-            // 交给收尾判断判 gap，而不是当作已完成。依据可沿用上一轮已登记的。
+            // 不当作已完成，留待重跑。依据可沿用上一轮已登记的。
             let no_change = item
                 .no_change
                 .clone()
@@ -445,7 +445,7 @@ pub fn steps_from_plan(
 /// 收工回执的 TODO 写回（RUMI_SELFCHECK 的 todos 字段）：没有计划上报工具的
 /// 命令式执行器经回执写回账本。只按序号/标题更新已有步骤，不新建、不删除。
 /// completed/skipped 必须带摘要（理由），no_change 必须依据充分（可沿用已登记的），
-/// 依据不足的条目保持原状，交收尾判断判 gap，而不是当作已完成。
+/// 依据不足的条目保持原状，不当作已完成，留待重跑。
 pub fn apply_receipt_todos(
     steps: &mut [TaskStep],
     items: &[Todo],

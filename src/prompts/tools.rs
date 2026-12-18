@@ -1,5 +1,5 @@
 pub(crate) mod note {
-    pub(crate) const DESCRIPTION: &str = "管理持久笔记和长期规则；一篇到 5KB 就按概念拆篇（禁开「名-续」），写入过 5KB 回执里告警，32KB 硬拒。名字只从 `R-`/`P-`/`A-`/`Archive-` 起头；`P-`/`A-`/`Archive-` 正文写「管什么／现在到哪／下一步」三行。";
+    pub(crate) const DESCRIPTION: &str = "管理持久笔记与硬规矩。硬规矩以 `R-` 起头（注入开场提示，严格可机械判定）；其余笔记自由命名、自由正文，系统自动沉淀与召回，不需要手工分类、拆篇或归档仪式。单篇 32KB 硬拒。";
     pub(crate) const ACTION: &str = "操作类型";
     pub(crate) const NAME: &str = "笔记名";
     pub(crate) const NEW_NAME: &str = "重命名后的笔记名";
@@ -12,7 +12,7 @@ pub(crate) mod note {
 }
 
 pub(crate) mod cron {
-    pub(crate) const DESCRIPTION: &str = "定时任务：list/show 查，create/update 建改，run/dry 运行试跑，pause/resume/delete 启停删。仅发起人或主人可改删。machine 缺省本机；dry 只出清单分析不改数据。";
+    pub(crate) const DESCRIPTION: &str = "定时任务，对话建/停：list/show/create/update/run/dry/pause/resume/delete；到点后台跑完，有结果才汇报。仅发起人或主人可改删；machine 缺省本机；dry 只分析。";
     pub(crate) const ACTION: &str = "操作类型";
     pub(crate) const ID: &str = "定时任务 ID；除 list/create 外必填";
     pub(crate) const FROM: &str = "代操作人姓名；通常省略，默认本机身份";
@@ -34,7 +34,7 @@ pub(crate) mod reach {
     pub(crate) const TEXT: &str = "assign 必填：要这个目标做什么";
     pub(crate) const COMMAND: &str = "ssh 必填：在目标上执行的命令";
     pub(crate) const TIMEOUT_SECS: &str = "ssh 超时秒数，默认 60，上限 600";
-    pub(crate) const ACCEPTANCE: &str = "可选：核对参考，并入目标正文供收尾判断对照（不再是建卡门禁）";
+    pub(crate) const ACCEPTANCE: &str = "可选：核对参考，并入目标正文供交付对照（不再是建卡门禁）";
     pub(crate) const DISPATCH: &str =
         "assign 可选：input{reference,version} 与 output{reference,subject}，同 rumi_task create";
 }

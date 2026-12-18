@@ -9,7 +9,7 @@ use ratatui::Frame;
 
 use rumi_core::protocol::{now_ms, Phase, Scope, Task};
 
-use super::{paint, tasks, Bubble, Kind, UiState};
+use super::{paint, Bubble, Kind, UiState};
 
 const PROGRESS_PANEL_ENABLED: bool = false;
 
@@ -44,7 +44,7 @@ pub(super) struct TaskIndex<'a> {
 
 impl<'a> TaskIndex<'a> {
     pub(super) fn new(ui: &'a UiState) -> Self {
-        let records = ui.tasks.records();
+        let records = ui.task_records.as_slice();
         let mut by_job = std::collections::HashMap::with_capacity(records.len() * 3);
         let mut by_id = std::collections::HashMap::with_capacity(records.len());
         let mut jobs = std::collections::HashSet::with_capacity(records.len());
@@ -138,9 +138,12 @@ fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
 }
 
 fn label(ui: &UiState, task: &Task) -> String {
+    if task.await_owner {
+        return "等你拍板".into();
+    }
     match task.status.as_str() {
-        "done" | "accepted" => "完成".into(),
-        "todo" => "待开始".into(),
+        "done" | "accepted" => "做完了".into(),
+        "todo" => "在做".into(),
         _ => {
             let bubble = current(ui, task);
             let status = bubble
@@ -154,18 +157,12 @@ fn label(ui: &UiState, task: &Task) -> String {
 }
 
 pub(super) fn enabled(ui: &UiState) -> bool {
-    ui.tasks.page == tasks::Page::Current
-        && ui
-            .tasks
-            .records()
-            .iter()
-            .any(|task| task.scope == Scope::Room)
+    ui.task_records.iter().any(|task| task.scope == Scope::Room)
 }
 
 fn status_task(ui: &UiState) -> Option<&Task> {
     let active = super::activity::pool_bubble(ui);
-    ui.tasks
-        .records()
+    ui.task_records
         .iter()
         .enumerate()
         .filter(|(_, task)| task.scope == Scope::Room)
@@ -232,8 +229,7 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
     let Some((_, id)) = ui.progress.hits.iter().find(|(rect, id)| {
         rect.contains((x, y).into())
             && ui
-                .tasks
-                .records()
+                .task_records
                 .iter()
                 .any(|task| task.id == *id && task.scope == Scope::Room)
     }) else {
@@ -257,8 +253,7 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
             }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                 let ids: Vec<_> = ui
-                    .tasks
-                    .records()
+                    .task_records
                     .iter()
                     .filter(|task| task.scope == Scope::Room)
                     .map(|task| task.id.clone())
@@ -294,8 +289,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
         return;
     };
     let task = ui
-        .tasks
-        .records()
+        .task_records
         .iter()
         .find(|task| task.id == id && task.scope == Scope::Room);
     let mut rows = Vec::new();

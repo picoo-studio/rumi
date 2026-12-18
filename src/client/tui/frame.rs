@@ -3,20 +3,16 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
 use super::paint::scrollbar_always;
-use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
+use super::{composer, status, suggest, sync_comp, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     ui.input_cursor = None;
-    ui.followup_cursor = None;
     let area = frame.area();
-    if tasks::notes_chat_mode(ui) {
-        frame.render_widget(Clear, area);
-    }
     let note_links = ui.note_links;
     ui.dictionary
         .refresh_from_data_dir(crate::data_dir(), note_links);
@@ -28,18 +24,11 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
-    let foot = if let Some(work) = tasks::layout(frame, ui, chunks[0]) {
-        draw_chat_body(frame, ui, work);
-        foot
-    } else {
-        footer(ui, area.width)
-    };
-    if ui.tasks.page == tasks::Page::Current || tasks::notes_detail_chat(ui) {
-        let (row, col) = composer::cursor_offset(ui, chunks[1].width as usize);
-        let y = chunks[1].y.saturating_add((composer_lead(ui, chunks[1].width) + row) as u16);
-        if y < chunks[1].bottom() {
-            ui.input_cursor = Some((chunks[1].x.saturating_add(col as u16), y));
-        }
+    draw_chat_body(frame, ui, chunks[0]);
+    let (row, col) = composer::cursor_offset(ui, chunks[1].width as usize);
+    let y = chunks[1].y.saturating_add((composer_lead(ui, chunks[1].width) + row) as u16);
+    if y < chunks[1].bottom() {
+        ui.input_cursor = Some((chunks[1].x.saturating_add(col as u16), y));
     }
     frame.render_widget(Paragraph::new(foot), chunks[1]);
     super::progress::draw_hint(
@@ -52,14 +41,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
             chunks[1].height.min(1),
         ),
     );
-    if ui.tasks.page == tasks::Page::Current || tasks::notes_chat_mode(ui) {
-        super::progress::draw_drawer(frame, ui);
-    }
-    super::mull::draw(frame, &mut ui.mull, ui.palette);
-    // 追问行聚焦时键盘进追问行，终端光标也跟过去。
-    if super::task_followup::focused(ui) {
-        ui.input_cursor = ui.followup_cursor;
-    }
+    super::progress::draw_drawer(frame, ui);
 }
 
 fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
@@ -77,66 +59,10 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
     draw_panel(frame, ui, work);
 }
 
-pub(super) fn draw_detail_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    if tasks::notes_detail_chat(ui) {
-        // 输入框已在通栏底栏（同 current 页）。对话正文两侧各留 3 列：左邻笔记
-        // 滚动条，右邻对话滚动条；滚动条仍贴最右列，右缘正好对齐底栏分割线的
-        // 右端。窄列先压左留白，保底 1 列正文。
-        let pad = super::paint::NOTES_CHAT_PAD_LEFT
-            .min(area.width.saturating_sub(super::paint::NOTES_CHAT_SCROLLBAR_RESERVE + 1));
-        draw_chat_body(
-            frame,
-            ui,
-            Rect {
-                x: area.x.saturating_add(pad),
-                width: area.width.saturating_sub(pad),
-                ..area
-            },
-        );
-        return;
-    }
-    let lines = composer_bar(ui, area.width);
-    let visible = lines.len().min(area.height as usize);
-    let hidden = lines.len() - visible;
-    let chat_height = area.height - visible as u16;
-    draw_chat_body(
-        frame,
-        ui,
-        Rect {
-            height: chat_height,
-            ..area
-        },
-    );
-    if !super::task_followup::focused(ui) {
-        let (row, col) = composer::cursor_offset(ui, area.width as usize);
-        let line = composer_lead(ui, area.width) + row;
-        if line >= hidden {
-            ui.input_cursor = Some((
-                area.x.saturating_add(col as u16),
-                area.y + chat_height + (line - hidden) as u16,
-            ));
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(lines.into_iter().skip(hidden).collect::<Vec<_>>()),
-        Rect {
-            y: area.y + chat_height,
-            height: visible as u16,
-            ..area
-        },
-    );
-}
-
 fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let scrollbar_area = area;
-    // 笔记详情＋对话把对话正文的右留白放宽到 3 列；其余视图仍是 1 列内容间距。
-    let reserve = if tasks::notes_detail_chat(ui) {
-        super::paint::NOTES_CHAT_SCROLLBAR_RESERVE
-    } else {
-        super::paint::SCROLLBAR_RESERVE
-    };
     let transcript_area = Rect {
-        width: area.width.saturating_sub(reserve),
+        width: area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
         ..area
     };
     ui.view_h = transcript_area.height;
@@ -358,12 +284,6 @@ pub(super) fn highlight_selection<'a>(
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
-    // 笔记详情＋对话与 current 页共用通栏输入框；其余任务页底栏仍是一行提示。
-    if ui.tasks.page != tasks::Page::Current && !tasks::notes_detail_chat(ui) {
-        // 非 current 页的底栏就是一行提示：详情列自己的底栏在正文里画，
-        // 两页的底部高度、离窗口的距离都对齐 current 页。
-        return vec![status::hint(ui, cols)];
-    }
     let mut lines = composer_bar(ui, width);
     lines.push(status::hint(ui, cols));
     lines

@@ -681,6 +681,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         execution_device: record.execution_device.clone(),
         context_bytes: None,
         status: record.status.as_str().into(),
+        await_owner: record.owner_decision.is_some(),
         result: crate::clip_ends(&record.result, 2000),
         delivery_result: delivery_preview(&record),
         created_ms: record.created_ms,
@@ -872,6 +873,7 @@ fn view_in_repo_recs(
             task.delivery_result = delivery_preview(rec);
             task.external_links = rec.external_links.clone();
             task.execution_device = rec.execution_device.clone();
+            task.await_owner = rec.owner_decision.is_some();
             if projected_records.is_none() {
                 task.context_bytes =
                     Some(if cleared_legacy && !recs[&task.id].pending.is_empty() {
@@ -954,6 +956,7 @@ fn view_in_repo_recs(
             })),
             title,
             status: row.phase.clone(),
+            await_owner: false,
             result: crate::clip_ends(&row.result, 2000),
             created_ms: row.created_ms,
             updated_ms: row.updated_ms,

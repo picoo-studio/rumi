@@ -9,7 +9,7 @@ use rumi_core::protocol::{valid_name, RUMI};
 
 use crate::presentation::glossary::{hash_term_start, marked_term_at};
 use crate::presentation::links::{
-    bare_link_at, builtin_bare_at, dict_link_from_dest, note_name_at, rule_code_link, rule_link_at,
+    bare_link_at, dict_link_from_dest, note_name_at, rule_code_link,
     task_id_at, DictLink, LinkKind,
 };
 use crate::presentation::markdown::DisplayMarkdown;
@@ -115,20 +115,9 @@ impl MdLine {
     }
 }
 
+#[cfg(test)]
 pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<MdLine> {
-    paint_markdown_with(ui, text, base, width, false)
-}
-
-/// 笔记阅读页专用入口：`note_links` 打开时，反引号里精确命中笔记全名的片段挂 Note 链接。
-/// 关着（默认）走的就是 `paint_markdown` 同一条路径，渲染与今天逐字节一致。
-pub(super) fn paint_markdown_with(
-    ui: &UiState,
-    text: &str,
-    base: Style,
-    width: usize,
-    note_links: bool,
-) -> Vec<MdLine> {
-    paint_markdown_with_note_check(ui, text, base, width, note_links, None)
+    paint_markdown_with_note_check(ui, text, base, width, false, None)
 }
 
 pub(super) fn paint_markdown_with_note_check(
@@ -741,60 +730,6 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         .into_iter()
         .map(|(span, _)| span)
         .collect()
-}
-
-/// 任务详情正文用：链接已知笔记、任务号和网址，不高亮普通词条。
-pub(super) fn linked_plain_spans(
-    ui: &UiState,
-    text: &str,
-    base: Style,
-) -> (Vec<Span<'static>>, Vec<Option<DictLink>>) {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut links: Vec<Option<DictLink>> = Vec::new();
-    if text.is_empty() || !ui.note_links {
-        spans.push(Span::styled(text.to_string(), base));
-        links.push(None);
-        return (spans, links);
-    }
-    let link_style = base.add_modifier(Modifier::UNDERLINED);
-    let mut plain = 0;
-    let mut i = 0;
-    while i < text.len() {
-        let hit = rule_link_at(text, i)
-            .or_else(|| {
-                ui.dictionary.note_at(text, i).map(|(end, name)| {
-                    (
-                        end,
-                        DictLink {
-                            kind: LinkKind::Note,
-                            target: name.to_string(),
-                        },
-                    )
-                })
-            })
-            .or_else(|| builtin_bare_at(text, i));
-        let Some((end, link)) = hit else {
-            i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-            continue;
-        };
-        if plain < i {
-            spans.push(Span::styled(text[plain..i].to_string(), base));
-            links.push(None);
-        }
-        spans.push(Span::styled(text[i..end].to_string(), link_style));
-        links.push(Some(link));
-        i = end;
-        plain = end;
-    }
-    if plain < text.len() {
-        spans.push(Span::styled(text[plain..].to_string(), base));
-        links.push(None);
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
-        links.push(None);
-    }
-    (spans, links)
 }
 
 fn paint_inline(
