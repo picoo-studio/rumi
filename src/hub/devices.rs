@@ -173,7 +173,7 @@ impl Inner {
     fn matching_device_endpoint(&self, target: &str) -> Result<Option<Endpoint>, String> {
         let selected =
             rumi_core::protocol::device_agent_parts(target).filter(|(owner, _, _)| owner == "*");
-        let mut endpoints = self.device_endpoints().into_iter().filter(|e| {
+        let endpoints = self.device_endpoints().into_iter().filter(|e| {
             e.target == target
                 || selected.as_ref().is_some_and(|(_, device, agent)| {
                     rumi_core::protocol::device_agent_parts(&e.target).is_some_and(

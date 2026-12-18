@@ -513,26 +513,3 @@ pub fn pause_orphan(task: &mut rumi_core::protocol::Task, alive: bool) -> bool {
     task.result = ORPHAN_NOTE.into();
     true
 }
-
-/// 把运行中的记录停在 doing（崩溃失联，有记录才写），并记录给定原因。
-/// 原因追加一行，不折掉已有结果正文（交付摘要要留着能翻）。
-pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
-    if let Some(mut rec) = load(data, id) {
-        if rec.status == TaskStatus::Doing {
-            if rec.result.contains(reason) {
-                return false;
-            }
-            if rec.result.trim().is_empty() {
-                rec.result = reason.to_string();
-            } else {
-                rec.result.push('\n');
-                rec.result.push_str(reason);
-            }
-            if save(data, &rec).is_ok() {
-                append_log(data, id, "lost", None, "", reason);
-                return true;
-            }
-        }
-    }
-    false
-}
