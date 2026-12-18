@@ -13,7 +13,7 @@ use rumi_core::protocol::{
 };
 use crate::ledger::task::{public_state_label, TaskStatus};
 
-use super::paint::{self, scrollbar_always, SCROLLBAR_RESERVE};
+use super::paint::{self, scrollbar_always};
 use super::{markdown, UiState};
 
 /// 低于这个总宽度就隐藏右侧面板，把整行留给对话流与输入框。
@@ -24,6 +24,8 @@ const PANEL_MIN: u16 = 30;
 const MIN_TRANSCRIPT: u16 = 30;
 const PAD_X: u16 = 4;
 const PAD_TOP: u16 = 1;
+/// 正文与最右列滚动条之间的空白，外加 1 列滚动条。
+const TEXT_RESERVE: u16 = PAD_X + 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -238,7 +240,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     let inner = Rect {
         x: area.x.saturating_add(PAD_X),
         y: area.y.saturating_add(PAD_TOP),
-        width: area.width.saturating_sub(PAD_X.saturating_mul(2)),
+        width: area.width.saturating_sub(PAD_X),
         height: area.height.saturating_sub(PAD_TOP),
     };
     if inner.is_empty() {
@@ -246,10 +248,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         ui.detail.max_scroll = 0;
         return;
     }
-    let text_width = inner
-        .width
-        .saturating_sub(SCROLLBAR_RESERVE)
-        .max(1) as usize;
+    let text_width = inner.width.saturating_sub(TEXT_RESERVE).max(1) as usize;
     let lines = build_lines(ui, text_width);
     let total = lines.len();
     let height = inner.height as usize;
@@ -260,7 +259,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     let start = ui.detail.scroll;
     let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
     let text_area = Rect {
-        width: inner.width.saturating_sub(SCROLLBAR_RESERVE),
+        width: inner.width.saturating_sub(TEXT_RESERVE),
         ..inner
     };
     frame.render_widget(Paragraph::new(visible), text_area);
@@ -885,10 +884,13 @@ mod tests {
                 assert_eq!(buffer[(x, y)].symbol(), " ", "左侧应留 4 列");
             }
         }
-        for x in 43..47 {
-            for y in 0..10 {
-                assert_eq!(buffer[(x, y)].symbol(), " ", "右侧应留 4 列");
+        for x in 42..46 {
+            for y in 1..10 {
+                assert_eq!(buffer[(x, y)].symbol(), " ", "正文与滚动条之间应留 4 列空白");
             }
+        }
+        for y in 1..10 {
+            assert_eq!(buffer[(46, y)].symbol(), "│", "最右列应是滚动条");
         }
         assert_eq!(buffer[(4, 1)].symbol(), "笔");
     }
