@@ -519,9 +519,12 @@ pub fn pause_orphan(task: &mut rumi_core::protocol::Task, alive: bool) -> bool {
 pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
     if let Some(mut rec) = load(data, id) {
         if rec.status == TaskStatus::Doing {
+            if rec.result.contains(reason) {
+                return false;
+            }
             if rec.result.trim().is_empty() {
                 rec.result = reason.to_string();
-            } else if !rec.result.contains(reason) {
+            } else {
                 rec.result.push('\n');
                 rec.result.push_str(reason);
             }

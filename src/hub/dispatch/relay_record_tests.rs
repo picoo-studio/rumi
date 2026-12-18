@@ -3097,10 +3097,12 @@ fn restart_keeps_interrupted_dispatch_doing_without_replaying_it() {
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
     assert!(inner.reconcile_running_task_liveness(None, now_ms()));
     let lost = task::load(&inner.data, id).unwrap();
-    // 崩溃失联不引入新状态：停在 doing，等重派或人工处理。
-    assert_eq!(lost.status, TaskStatus::Doing);
-    assert!(lost.result.contains(task::EXECUTION_LOST_NOTE));
-    assert!(inner.jobs.is_empty());
+    // Hub 重启后无活进程的 doing 卡接上自动重排，回到 todo 排队续跑。
+    assert_eq!(lost.status, TaskStatus::Todo);
+    assert!(lost.result.contains("已自动回到排队"), "{}", lost.result);
+    assert_eq!(inner.jobs.len(), 1);
+    // 再次对账不重复记失联也不重复重排。
+    assert!(!inner.reconcile_running_task_liveness(None, now_ms()));
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -4123,8 +4125,6 @@ fn chat_task_claim_publishes_only_current_receipts() {
     let create_target = format!("create {card_id}");
     let show_target = format!("show {card_id}");
     let check = "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。";
-    // 建卡短回执退役：只给一句当前进展，不露卡号与账本状态。
-    let queued = "已接手，完成后把结果交到这里。";
     let checked = format!("任务回执：账本显示 {card_id}（在做）；本轮未确认新建或重新派发。");
     for (answer, event, expected) in [
         ("卡已建已派。", None, Some(check)),
@@ -4143,17 +4143,17 @@ fn chat_task_claim_publishes_only_current_receipts() {
         (
             &mismatch,
             Some((&create_target, "完成")),
-            Some(queued),
+            None,
         ),
         (
             &dispatch,
             Some((&create_target, "完成")),
-            Some(queued),
+            None,
         ),
         (
             &confirmed,
             Some((&create_target, "完成")),
-            Some(queued),
+            None,
         ),
         ("不是「已建卡」，而是还没建卡。", None, None),
         ("`已建卡` 是关键词。", None, None),
@@ -4207,11 +4207,13 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
     let last = last["task_id"].as_str().unwrap();
     let cards = [first, last];
     let handoff = session_handoff_reply();
-    let extra_prose = format!("已派单：{last}。先看库存报表。后续看任务通知。");
-    let unverified = session_handoff_reply();
-    // 转后台统一口径：不露卡号与建卡仪式。
-    let expected = "已接手，完成后把结果交到这里。";
-    for answer in [handoff, extra_prose, unverified] {
+    let extra_prose = format!("笔记已改完，另外把 {last} 转后台继续跑。");
+    let fallback = session_handoff_reply();
+    for (answer, expected) in [
+        (handoff.clone(), handoff),
+        (extra_prose.clone(), extra_prose),
+        (String::new(), fallback),
+    ] {
         let id = inner
             .assign(
                 RUMI,
@@ -4411,9 +4413,21 @@ fn lost_card_stays_doing_after_two_requeues() {
 
     assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
     let stayed = task::load(&inner.data, id).unwrap();
-    assert_eq!(stayed.status, TaskStatus::Doing);
+    assert_eq!(stayed.status, TaskStatus::Todo);
+    assert!(stayed.owner_decision.is_some(), "自愈失败应转入待拍板异常态");
     assert!(stayed.result.contains("未自动排队"), "{}", stayed.result);
     assert!(inner.jobs.is_empty(), "到上限后不该再派新 job");
+    assert!(
+        inner.room.iter().any(|entry| matches!(
+            entry,
+            Hist::Prog { phase: Phase::Error, tag, task_id, text, .. }
+                if tag == rumi_core::protocol::TAG_RESULT
+                    && task_id == id
+                    && text.contains("后台任务异常")
+        )),
+        "自愈失败应主动发一行结果通知冒泡：{:?}",
+        inner.room
+    );
     assert_eq!(
         task::read_log(&inner.data, id)
             .iter()
@@ -5209,7 +5223,7 @@ fn device_declared_executors_route_and_supply_duty() {
     assert!(value.get("rules_scope").is_none());
     assert!(value.get("mcp_config").is_none());
 
-    // 第二台设备也上报同名执行器：非限定名报歧义，限定名仍可路由。
+    // 第二台设备也上报同名执行器：系统自动定死首选设备，不再拒掉逼模型猜身份写法。
     hub.clients.insert("/mac/other".into(), Outbox::new());
     hub.seats
         .insert("/mac/other".into(), make_seat("mac", "other", true));
@@ -5221,9 +5235,8 @@ fn device_declared_executors_route_and_supply_duty() {
         }],
         Vec::new(),
     );
-    let why = hub.assignee_rejection("aide").unwrap();
-    assert!(why.contains("多台设备"), "{why}");
-    assert!(hub.runner_host("aide").is_none());
+    assert!(hub.assignee_rejection("aide").is_none());
+    assert!(hub.runner_host("aide").is_some());
     assert_eq!(hub.runner_host("mac/laptop/aide").as_deref(), Some("mac"));
 
     // 设备断线即从名单消失；归档按已归档拒绝。

@@ -585,7 +585,7 @@ fn stale_lock_with_grace(path: &Path, grace: Duration) -> bool {
 
 /// 进程探活：查不到就按活处理，绝不冒删活锁。PID 复用只会把死锁误判为活
 /// （等到超时，不劣于旧行为），不会把活锁误判为死。
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return true;
     }

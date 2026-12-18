@@ -373,7 +373,8 @@ impl Inner {
                 Some(task_id) => {
                     queue_changed |= self.hold_task_queue(&task_id);
                     settled_tasks.push(task_id.clone());
-                    let (queued, note) = self.settle_lost_task(&task_id, &mut settled_tasks);
+                    let (_task_changed, queued, note) =
+                        self.settle_lost_task(&task_id, &mut settled_tasks);
                     queue_changed |= queued;
                     self.archive_card(&job, "paused", &note, false);
                     changed = true;
@@ -404,14 +405,18 @@ impl Inner {
             {
                 continue;
             }
-            if crate::ledger::task::mark_paused_with_reason(
-                &self.data,
-                &record.id,
-                crate::ledger::task::EXECUTION_LOST_NOTE,
-            ) {
-                queue_changed |= self.hold_task_queue(&record.id);
-                changed = true;
+            // 本机旧执行进程仍在跑时不盲目标死或重排，避免双写冲突。
+            let is_local_record = record.execution_device.trim().is_empty()
+                || self.local_execution_device() == Some(record.execution_device.trim());
+            if is_local_record && local_task_process_alive(&self.data, &record.id) {
+                continue;
             }
+            queue_changed |= self.hold_task_queue(&record.id);
+            settled_tasks.push(record.id.clone());
+            let (task_changed, queued, _note) =
+                self.settle_lost_task(&record.id, &mut settled_tasks);
+            queue_changed |= queued;
+            changed |= task_changed;
         }
         if queue_changed {
             if let Err(error) = self.save_queue() {
@@ -424,31 +429,35 @@ impl Inner {
         changed
     }
 
-    /// 判死一条 job 之后卡片去哪，按「谁是决策者」排三种去向，返回（是否动了队列, 归档用说明）：
-    /// 用户手动暂停的不动；卡上已有结论的不重跑、只写清下一步；其余回排队接着走。
+    /// 判死一条 job（或重启后发现无活进程的 doing 卡）之后卡片去哪，
+    /// 返回（卡片是否变更, 是否动了队列, 归档用说明）：
+    /// 手动暂停不动；已有结论不重跑；其余自动回排队（上限 2 次）；
+    /// 自愈失败时转入待拍板异常态并主动发一行结果通知冒泡到对话。
     fn settle_lost_task(
         &mut self,
         task_id: &str,
         settled_tasks: &mut Vec<String>,
-    ) -> (bool, String) {
-        use crate::ledger::task::{self, TaskStatus, EXECUTION_LOST_NOTE};
+    ) -> (bool, bool, String) {
+        use crate::ledger::task::{self, OwnerDecision, TaskStatus, EXECUTION_LOST_NOTE};
         use crate::ledger::task_fold;
         let Some(mut rec) = task::load(&self.data, task_id) else {
-            return (false, EXECUTION_LOST_NOTE.to_string());
+            return (false, false, EXECUTION_LOST_NOTE.to_string());
         };
         if rec.pause_req {
             // 手动暂停：卡片文案是用户暂停时留的那句，不要盖成「执行端失联」。
-            return (false, rec.result.clone());
+            return (false, false, rec.result.clone());
         }
         if !matches!(rec.status, TaskStatus::Todo | TaskStatus::Doing) {
-            return (false, EXECUTION_LOST_NOTE.to_string());
+            return (false, false, EXECUTION_LOST_NOTE.to_string());
         }
         if card_concluded(&rec) {
-            // 崩溃失联不引入新状态：已有结论的卡停在 doing，不重跑，等重派或人工处理。
+            if rec.result.contains(CONCLUDED_LOST_NOTE) {
+                return (false, false, CONCLUDED_LOST_NOTE.to_string());
+            }
             rec.result = task_fold::with_note(&rec.result, CONCLUDED_LOST_NOTE);
             rec.updated_ms = now_ms();
             let _ = task::save(&self.data, &rec);
-            return (false, CONCLUDED_LOST_NOTE.to_string());
+            return (true, false, CONCLUDED_LOST_NOTE.to_string());
         }
         let attempts = task::read_log(&self.data, task_id)
             .iter()
@@ -466,6 +475,7 @@ impl Inner {
             // 「卡片还在跑、却没有活着的 job」，又把它按回失联停留。
             rec.status = TaskStatus::Todo;
             rec.pause_req = false;
+            rec.owner_decision = None;
             rec.result = task_fold::with_note(&rec.result, REQUEUE_LOST_NOTE);
             rec.updated_ms = now_ms();
             if task::save(&self.data, &rec).is_err() {
@@ -496,10 +506,24 @@ impl Inner {
             }
         };
         let Some(job_id) = requeued else {
+            // 自愈失败：去重，避免 30s 对账重复记失联与重复冒泡。
+            if rec.owner_decision.is_some() && rec.result.contains(LOST_STAYED_NOTE) {
+                return (false, false, LOST_STAYED_NOTE.to_string());
+            }
+            rec.status = TaskStatus::Todo;
+            rec.owner_decision = Some(OwnerDecision {
+                reason: LOST_STAYED_NOTE.to_string(),
+                gaps: vec![format!("执行端失联且自动重试未恢复（已重试 {attempts} 次）")],
+                default: "close".to_string(),
+                raised_ms: now_ms(),
+            });
             rec.result = task_fold::with_note(&rec.result, LOST_STAYED_NOTE);
             rec.updated_ms = now_ms();
             let _ = task::save(&self.data, &rec);
-            return (false, LOST_STAYED_NOTE.to_string());
+            task::append_log(&self.data, task_id, "lost", None, "", LOST_STAYED_NOTE);
+            self.emit_lost_task_notice(&rec, attempts);
+            self.publish_tasks();
+            return (true, false, LOST_STAYED_NOTE.to_string());
         };
         settled_tasks.push(task_id.to_string());
         task::append_log(
@@ -510,11 +534,104 @@ impl Inner {
             &job_id,
             REQUEUE_LOST_NOTE,
         );
-        (true, REQUEUE_LOST_NOTE.to_string())
+        (true, true, REQUEUE_LOST_NOTE.to_string())
+    }
+
+    /// 失联且自愈失败时，复用现有结果通知行主动冒泡到对话，不再静默留在账本里。
+    fn emit_lost_task_notice(&mut self, rec: &crate::ledger::task::TaskRecord, attempts: usize) {
+        let is_cron = rec
+            .source
+            .submission_id
+            .starts_with(crate::ledger::task::CRON_SUBMISSION);
+        let title_raw = rec
+            .title
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&rec.id);
+        let title = crate::clip_head(title_raw, 60);
+        let reason = if attempts >= EXECUTION_LOST_REQUEUE_MAX {
+            format!("执行端失联，自动重跑 {attempts} 次仍未恢复")
+        } else {
+            "执行端失联且当前不可达，未能自动重跑".to_string()
+        };
+        let notice = format!("后台任务异常：{title}（{reason}）。需要继续就让我重跑，不需要就说放弃。");
+        let scope = if rec.scope == "dm" {
+            Scope::Dm
+        } else {
+            Scope::Room
+        };
+        let to = (scope == Scope::Dm).then(|| rec.runner.clone());
+        let job_id = rec.jobs.last().cloned().unwrap_or_else(|| rec.id.clone());
+        self.publish(
+            ServerMsg::Prog {
+                job_id,
+                scope,
+                asker: rec.source.from.clone(),
+                runner: RUMI.to_string(),
+                to,
+                phase: Phase::Error,
+                text: notice,
+                ts: now_ms(),
+                gateway_diag: None,
+                details: None,
+                tag: rumi_core::protocol::TAG_RESULT.to_string(),
+                task_id: rec.id.clone(),
+            },
+            None,
+            Some(is_cron),
+            None,
+            Some(rec.status.as_str()),
+        );
     }
 }
 
-/// 卡上是否已有可核对的结论：步骤全完成，或结果正文不是失联/断线说明。
+/// 检查本机是否仍有属于该任务的旧执行进程在跑（PID 文件优先，其次命令行匹配），
+/// 防止 Hub 重启后与仍在跑的旧执行进程双写同一任务。
+fn local_task_process_alive(data: &std::path::Path, task_id: &str) -> bool {
+    if task_id.trim().is_empty() {
+        return false;
+    }
+    let pid_path = data
+        .join("runtime")
+        .join("task-pids")
+        .join(format!("{task_id}.pid"));
+    if let Ok(raw) = std::fs::read_to_string(&pid_path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid != std::process::id() && crate::repo_policy::process_alive(pid) {
+                return true;
+            }
+        }
+        let _ = std::fs::remove_file(&pid_path);
+    }
+    #[cfg(unix)]
+    {
+        let self_pid = std::process::id();
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-axo", "pid=,args="])
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    if let Ok(pid) = pid_str.parse::<u32>() {
+                        if pid != self_pid && args.contains(task_id) && !args.contains("ps -axo") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 卡上是否已有可核对的结论：步骤全完成，或结果正文里存在非失联/重排类的实质内容。
 fn card_concluded(rec: &crate::ledger::task::TaskRecord) -> bool {
     use crate::ledger::task::{StepStatus, DISCONNECT_NOTE, EXECUTION_LOST_NOTE, ORPHAN_NOTE};
     if !rec.steps.is_empty()
@@ -530,11 +647,19 @@ fn card_concluded(rec: &crate::ledger::task::TaskRecord) -> bool {
     {
         return true;
     }
-    let result = rec.result.trim();
-    !result.is_empty()
-        && ![EXECUTION_LOST_NOTE, DISCONNECT_NOTE, ORPHAN_NOTE]
-            .iter()
-            .any(|note| result == *note)
+    let system_notes = [
+        EXECUTION_LOST_NOTE,
+        DISCONNECT_NOTE,
+        ORPHAN_NOTE,
+        REQUEUE_LOST_NOTE,
+        LOST_STAYED_NOTE,
+        CONCLUDED_LOST_NOTE,
+    ];
+    rec.result
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| !system_notes.iter().any(|note| line == *note))
 }
 
 /// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
@@ -1033,7 +1158,7 @@ impl Inner {
             .values()
             .filter(|job| {
                 job.life == Life::Inflight
-                    && shown_runner(job) == runner
+                    && self.same_executor_target(&shown_runner(job), runner)
                     && job.scope == scope
                     && (job.asker == asker || scope == Scope::Room && job.chat)
                     && job.to.as_deref() == to
@@ -1542,6 +1667,12 @@ impl Inner {
             );
             return Err(message);
         }
+        let runner_owned = if !chat && to.is_none() {
+            self.canonical_runner(runner)
+        } else {
+            runner.to_string()
+        };
+        let runner = runner_owned.as_str();
         let depends_on = match self.validate_dependencies(who, "", depends_on) {
             Ok(dependencies) => dependencies,
             Err(message) => {
@@ -1736,8 +1867,12 @@ impl Inner {
 
         let scope_name = if scope == Scope::Room { "room" } else { "dm" };
         let structured = flags.create_spec.is_some();
+        let first_line = text.lines().next().unwrap_or(text).trim();
         let similar = |record: &crate::ledger::task::TaskRecord| {
             task::similar_request(&record.original_request, text)
+                || (!first_line.is_empty()
+                    && !record.title.trim().is_empty()
+                    && task::similar_request(&record.title, first_line))
                 || record
                     .requirement_updates
                     .iter()
@@ -1747,7 +1882,7 @@ impl Inner {
             !record.deleted
                 && record.source.from == asker
                 && record.scope == scope_name
-                && record.runner == runner
+                && self.same_executor_target(&record.runner, runner)
                 && same_submission_contract(record, Some(flags))
                 && (!structured || record.original_request.trim() == text)
         });

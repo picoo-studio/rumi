@@ -90,7 +90,8 @@ pub(super) async fn run(
         let mut child = command
             .spawn()
             .map_err(|error| format!("启动 Python 执行器失败：{error}"))?;
-        let _group = ProcessGroup(child.id());
+        let pid_file = record_task_pid(&job_id, child.id());
+        let _group = ProcessGroup(child.id(), pid_file);
         let mut stdin = child.stdin.take().expect("piped adapter stdin");
         stdin
             .write_all(&input)
@@ -140,10 +141,23 @@ pub(super) async fn run(
     let _ = publish(phase, text);
 }
 
-struct ProcessGroup(Option<u32>);
+fn record_task_pid(job_id: &str, pid: Option<u32>) -> Option<std::path::PathBuf> {
+    let pid = pid?;
+    let data = crate::data_dir()?;
+    let dir = data.join("runtime").join("task-pids");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{job_id}.pid"));
+    let _ = std::fs::write(&path, pid.to_string());
+    Some(path)
+}
+
+struct ProcessGroup(Option<u32>, Option<std::path::PathBuf>);
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         crate::agent::llm::kill_pid(self.0);
+        if let Some(path) = self.1.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

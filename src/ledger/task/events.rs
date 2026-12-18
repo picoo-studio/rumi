@@ -495,8 +495,8 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
             _ => {}
         }
     }
-    // 建卡短回执退役：不露卡号、账本状态与接单仪式。已有交付直接交结果，
-    // 否则只给一句当前进展；结论由任务终态回灌。
+    // 本轮已真实建卡：若已有同步交付则直出交付；
+    // 否则保留模型本轮原本回复（不强覆盖「已接手」，避免盖掉同轮已完成的工作）。
     if !created.is_empty() {
         let mut deliveries = Vec::new();
         for card in created.values() {
@@ -510,11 +510,13 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
                 deliveries.push(block);
             }
         }
-        return Some(if deliveries.is_empty() {
-            session_handoff_reply()
-        } else {
-            deliveries.join("\n\n")
-        });
+        if !deliveries.is_empty() {
+            return Some(deliveries.join("\n\n"));
+        }
+        if text.trim().is_empty() {
+            return Some(session_handoff_reply());
+        }
+        return None;
     }
 
     if checked.is_empty() {
