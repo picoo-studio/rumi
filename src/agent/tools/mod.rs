@@ -132,28 +132,6 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
 
 const CODING_TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "search", "shell"];
 
-/// 会话 lane 的硬边界：只留看、记、派、管这几件内置工具。
-/// `rumi.config.json` 的 session.allow 只能在这组里再收窄，不能把文件读写、搜索、
-/// 命令执行或别的工具放回会话；任务 lane 不受这组限制。
-const SESSION_LANE_TOOLS: [&str; 6] = [
-    "rumi_task",
-    "rumi_note",
-    "rumi_cron",
-    "rumi_skill",
-    "rumi_executor",
-    "rumi_reach",
-];
-
-pub(crate) fn session_lane_tool_allowed(name: &str) -> bool {
-    SESSION_LANE_TOOLS.contains(&name)
-}
-
-fn session_lane_denial(name: &str) -> String {
-    format!(
-        "会话不提供工具 {name}：读本地文件或日志、查代码、跑命令、调用外部工具，请用 rumi_task create 建卡交给后台执行器"
-    )
-}
-
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
     if CODING_TOOL_NAMES.contains(&name) || name == executor::NAME {
         return true;
@@ -221,29 +199,14 @@ fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
         opts.kind = kind;
         assert!(!advertised(&opts, &Policy::AllowAll));
     }
-    assert!(!advertised_for(&Policy::AllowAll, Lane::Task)
+    assert!(!advertised_for(&Policy::AllowAll)
         .iter()
         .any(|tool| tool["name"] == executor::NAME));
 }
 
-/// 用给定策略生成 `session.create` 的 `tools` 数组。会话 lane 同样只留硬边界内的工具，
-/// `rumi_reach` 换成不带 ssh 的会话版。
-pub fn advertised_for(policy: &dyn PermissionPolicy, lane: Lane) -> Vec<Value> {
-    let mut tools = core_builtin().definitions(policy);
-    if lane == Lane::Session {
-        tools.retain(|tool| {
-            tool["name"]
-                .as_str()
-                .is_some_and(session_lane_tool_allowed)
-        });
-        for tool in &mut tools {
-            if tool["name"] == reach::NAME {
-                tool["description"] = Value::String(reach::session_description());
-                tool["parameters"] = reach::session_parameters();
-            }
-        }
-    }
-    tools
+/// 用给定策略生成 `session.create` 的 `tools` 数组。
+pub fn advertised_for(policy: &dyn PermissionPolicy) -> Vec<Value> {
+    core_builtin().definitions(policy)
 }
 
 fn advertised_rig_for_at(
@@ -255,10 +218,7 @@ fn advertised_rig_for_at(
     lane: Lane,
 ) -> Vec<DynamicTool> {
     let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id, lane);
-    // 会话 lane 不给 read/write/edit/search/shell，配置放开也不给。
-    if lane != Lane::Session {
-        tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id, lane));
-    }
+    tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id, lane));
     tools
 }
 
@@ -305,11 +265,10 @@ fn rig_conversation_uses_configured_permissions() {
         patterns: ["rumi_note", "edit"].map(str::to_owned).into(),
         shell: Vec::new(),
     };
-    // 会话 lane 硬边界：配置放开 edit 也不给写文件。
     for kind in ["chat", "foreground"] {
         assert_eq!(
             names(kind, &configured),
-            ["rumi_note"].map(str::to_owned).into()
+            ["edit", "rumi_note", "write"].map(str::to_owned).into()
         );
     }
     let all = crate::security::perm::Policy::AllowAll;
@@ -361,8 +320,8 @@ fn session_lane_needs_explicit_permission_to_browse_source() {
         assert!(session.contains("rumi_task"));
         let allowed = names(kind, &crate::security::perm::Policy::AllowAll);
         assert!(
-            !allowed.contains("read") && !allowed.contains("search"),
-            "{kind} 即使全放行也不给会话源码工具：{allowed:?}"
+            allowed.contains("read") && allowed.contains("search"),
+            "{kind} 显式放行时应可读源码：{allowed:?}"
         );
     }
     let task = names("workspace", &task_default);
@@ -397,9 +356,7 @@ fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
     .map(|tool| tool.name().as_str().to_string())
     .collect();
     std::fs::remove_dir_all(dir).unwrap();
-    // 会话 lane 硬边界：shell 命令规则也不把 shell 放回会话。
-    assert!(!names.iter().any(|name| name == "shell"), "{names:?}");
-    assert!(names.iter().any(|name| name == "read") == false, "{names:?}");
+    assert!(names.iter().any(|name| name == "shell"), "{names:?}");
     assert!(names.iter().any(|name| name == "rumi_skill"), "{names:?}");
     assert!(!names.iter().any(|name| name == "write"), "{names:?}");
 }
@@ -408,7 +365,7 @@ fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
 #[test]
 fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     let policy = crate::security::perm::Policy::AllowAll;
-    let workerone = advertised_for(&policy, Lane::Task);
+    let workerone = advertised_for(&policy);
     let rig = advertised_rig_for_session_with_policy(
         &policy,
         "workspace",
@@ -456,7 +413,7 @@ fn task_action_catalog_is_the_only_definition_on_both_bridges() {
         patterns: vec!["rumi_task".to_owned()],
         shell: Vec::new(),
     };
-    let workerone = advertised_for(&policy, Lane::Task);
+    let workerone = advertised_for(&policy);
     let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);
     assert_eq!(workerone.len(), 1);
     assert_eq!(rig.len(), 1);
@@ -523,8 +480,11 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     };
     let results = (names("chat"), names("foreground"), names("continue"));
     std::fs::remove_dir_all(dir).unwrap();
-    // 会话 lane 硬边界：read/search/write 写进 session.allow 也不生效。
-    assert_eq!(results.0, ["rumi_note", "rumi_task"]);
+    // 会话 lane 默认不给 read/search；写进 session.allow 就生效（配置决定）。
+    assert_eq!(
+        results.0,
+        ["edit", "read", "rumi_note", "rumi_task", "search", "write"]
+    );
     assert_eq!(results.1, results.0);
     assert_eq!(results.2, ["search", "shell"]);
 }
@@ -538,20 +498,10 @@ fn rig_tools_for(
     tools
         .iter()
         .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
-        .filter(|tool| lane != Lane::Session || session_lane_tool_allowed(tool.name()))
         .filter_map(|tool| {
             let name = ToolName::new(tool.name()).ok()?;
-            let session_reach = lane == Lane::Session && tool.name() == reach::NAME;
-            let description = if session_reach {
-                reach::session_description()
-            } else {
-                tool.description()
-            };
-            let parameters = if session_reach {
-                reach::session_parameters()
-            } else {
-                tool.parameters()
-            };
+            let description = tool.description();
+            let parameters = tool.parameters();
             let tool_name = tool.name().to_string();
             let task_id = task_id.map(str::to_string);
             Some(DynamicTool::new_with_context(
@@ -562,14 +512,6 @@ fn rig_tools_for(
                     let name = tool_name.clone();
                     let task_id = task_id.clone();
                     Box::pin(async move {
-                        if lane == Lane::Session {
-                            if !session_lane_tool_allowed(&name) {
-                                return Err(ToolExecutionError::other(session_lane_denial(&name)));
-                            }
-                            if name == reach::NAME && reach::is_ssh_call(&arguments) {
-                                return Err(ToolExecutionError::other(reach::SESSION_SSH_DENIAL));
-                            }
-                        }
                         let reply =
                             invoke_builtin_async(&name, &arguments, task_id.as_deref(), lane).await;
                         if reply.result_type == "failure" {
@@ -1364,16 +1306,7 @@ pub async fn handle_event(
         (Some(access), task_read::NAME) => task_read::call_if_read(access, &args).await,
         _ => None,
     };
-    let session_blocked = lane == Some(Lane::Session)
-        && (!session_lane_tool_allowed(name)
-            || (name == reach::NAME && reach::is_ssh_call(&args)));
-    let reply = if session_blocked {
-        if name == reach::NAME && session_lane_tool_allowed(name) {
-            ToolReply::failure(reach::SESSION_SSH_DENIAL)
-        } else {
-            ToolReply::failure(session_lane_denial(name))
-        }
-    } else if let Some(result) = session_result {
+    let reply = if let Some(result) = session_result {
         match result {
             Ok(value) => ToolReply::success(text_of(value)),
             Err(error) => ToolReply::failure(error),

@@ -570,8 +570,17 @@ async fn verify_room_mention_transport(rig: bool) {
         assert_eq!(input["executor"], "reviewer");
         assert!(input["duty"].is_null());
         assert!(input["usage"].is_null());
-        // 会话不再装载外部 MCP 工具。
-        assert_eq!(input["read_tools"], json!([]));
+        assert_eq!(
+            input["read_tools"],
+            json!([
+                {"name":"list_sessions","description":"按页查询评审会话",
+                 "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}},
+                {"name":"write_session","description":"写评审会话",
+                 "input_schema":{"type":"object"}},
+                {"name":"other_read","description":"另一个只读工具",
+                 "input_schema":{"type":"object"}}
+            ])
+        );
         assert_eq!(input["message"], text);
         if i == 1 {
             assert_eq!(input["previous_exchange"]["answer"], "Hey!");
@@ -654,33 +663,302 @@ async fn verify_room_mention_transport(rig: bool) {
     )
     .await;
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-    // 会话 lane 不再装载外部 MCP 工具，配置放开也不装载。
-    assert!(loaded.tools.is_empty(), "{:?}", loaded.tools.len());
-    // 点名会话 MCP 名时也不给 MCP 工具；模型若仍选 read，调用被拒，MCP 服务器收不到调用。
-    let id = "chat-v1-test-epoch-read-1";
-    hub.on_client("smc", room_ask(id, "@reviewer list1"));
-    let (request, reply) = tokio::time::timeout(std::time::Duration::from_secs(8), calls.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let prompt = request["messages"][1]["content"].as_str().unwrap();
-    let input: Value = serde_json::from_str(prompt).unwrap();
-    assert_eq!(input["executor"], "reviewer");
-    assert_eq!(input["read_tools"], json!([]));
-    reply
-        .send(json!({"kind":"read","tool":"list_sessions","arguments":{"page":1}}).to_string())
-        .unwrap();
-    let event = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        &event,
-        LocalJobEvent::RoomMention { route: Err(error), .. }
-            if error.contains("不在目标执行器已授权的会话清单中")
-    ));
-    hub.on_local_job_event(event);
-    assert!(observed_tools.try_recv().is_err());
+    assert_eq!(
+        loaded
+            .tools
+            .iter()
+            .map(|tool| tool.name().as_str())
+            .collect::<Vec<_>>(),
+        ["mcp_other_list_sessions", "mcp_reviewer_list_sessions", "mcp_reviewer_write_session", "mcp_reviewer_other_read"]
+    );
+    for (tool, expected) in loaded.tools.iter().zip(["other", "reviewer", "reviewer", "reviewer"]) {
+        let output = tool.run(json!({"page": 1})).await.unwrap();
+        assert!(output
+            .as_text()
+            .is_some_and(|text| text.contains("第 1 页：评审会话甲")));
+        let (server, call) = observed_tools.try_recv().unwrap();
+        assert_eq!(server, expected);
+        assert_eq!(
+            call["name"],
+            tool.name().as_str().strip_prefix(&format!("mcp_{expected}_")).unwrap()
+        );
+        assert_eq!(call["arguments"], json!({"page": 1}));
+    }
+    let count = crate::ledger::task::list(&hub.data).len();
+    for (id, text, tool, page, expected_error) in [
+        (
+            "chat-v1-test-epoch-read-1",
+            "list1",
+            "list_sessions",
+            1,
+            None,
+        ),
+        (
+            "chat-v1-test-epoch-read-2",
+            "下一页",
+            "list_sessions",
+            2,
+            Some("错误尾"),
+        ),
+        (
+            "chat-v1-test-epoch-read-3",
+            "list1",
+            "write_session",
+            1,
+            None,
+        ),
+        (
+            "chat-v1-test-epoch-read-4",
+            "第三页",
+            "list_sessions",
+            3,
+            None,
+        ),
+        (
+            "chat-v1-test-epoch-read-5",
+            "第四页用表格",
+            "list_sessions",
+            4,
+            None,
+        ),
+        (
+            "chat-v1-test-epoch-mcp-only",
+            "list1",
+            "list_sessions",
+            1,
+            None,
+        ),
+    ] {
+        if page == 2 {
+            let first = "chat-v1-test-epoch-read-1";
+            let first_question = hub.find_line(first).unwrap();
+            let first_answer = hub.room.back().unwrap().clone();
+            for (sender, target, key) in [
+                ("other", "reviewer", "other-speaker"),
+                ("smc", "other", "other-executor"),
+            ] {
+                let mut question = first_question.clone();
+                let Hist::Msg { id, from, text, .. } = &mut question else {
+                    panic!("expected query");
+                };
+                *id = key.into();
+                *from = sender.into();
+                *text = format!("@{target} list99");
+                hub.room.push_back(question);
+
+                let mut answer = first_answer.clone();
+                let Hist::Prog {
+                    job_id,
+                    asker,
+                    runner,
+                    text,
+                    ..
+                } = &mut answer
+                else {
+                    panic!("expected query receipt");
+                };
+                *job_id = key.into();
+                *asker = sender.into();
+                *runner = target.into();
+                *text = "第 99 页".into();
+                hub.room.push_back(answer);
+            }
+            for index in 0..8 {
+                let mut chatter = first_question.clone();
+                let Hist::Msg { id, from, text, .. } = &mut chatter else {
+                    panic!("expected room message");
+                };
+                *id = format!("chatter-{index}");
+                *from = "other".into();
+                *text = if index == 6 {
+                    "界".repeat(1_501)
+                } else {
+                    format!("无关房间消息 {index}")
+                };
+                hub.room.push_back(chatter);
+            }
+        }
+        let target = if id == "chat-v1-test-epoch-mcp-only" {
+            "other"
+        } else {
+            "reviewer"
+        };
+        hub.on_client("smc", room_ask(id, &format!("@{target} {text}")));
+        let (request, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        let input: Value = serde_json::from_str(prompt).unwrap();
+        assert_eq!(prompt, input.to_string());
+        assert_eq!(input["executor"], target);
+        assert!(input["duty"].is_null());
+        assert_eq!(input["message"], text);
+        if page == 2 {
+            assert_eq!(input["previous_exchange"]["question"], "@reviewer list1");
+            assert!(input["previous_exchange"]["answer"]
+                .as_str()
+                .unwrap()
+                .contains("第 1 页：评审会话甲"));
+            let recent = input["recent_room"].as_array().unwrap();
+            assert_eq!(recent.len(), 6);
+            assert_eq!(recent[0]["text"], "无关房间消息 2");
+            assert_eq!(recent[4]["text"], format!("{}…", "界".repeat(1_499)));
+            assert_eq!(recent[5]["text"], "无关房间消息 7");
+            assert!(matches!(
+                hub.find_line("chatter-6"),
+                Some(Hist::Msg { text, .. }) if text == "界".repeat(1_501).as_str()
+            ));
+        }
+        assert_eq!(
+            input["read_tools"],
+            if target == "reviewer" {
+                json!([
+                    {"name":"list_sessions","description":"按页查询评审会话",
+                     "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}},
+                    {"name":"write_session","description":"写评审会话",
+                     "input_schema":{"type":"object"}},
+                    {"name":"other_read","description":"另一个只读工具",
+                     "input_schema":{"type":"object"}}
+                ])
+            } else {
+                json!([{
+                    "name":"list_sessions","description":"按页查询评审会话",
+                    "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}
+                }])
+            }
+        );
+        let mut decision = json!({"kind":"read","tool":tool,"arguments":{"page":page}});
+        if page == 4 {
+            let previous = &input["previous_exchange"];
+            assert_eq!(previous["question"], "@reviewer 第三页");
+            assert!(previous["answer"]
+                .as_str()
+                .unwrap()
+                .starts_with("完整回复已保存"));
+            let recent = input["recent_room"].as_array().unwrap();
+            assert_eq!(recent.len(), 6);
+            assert!(recent.iter().all(|line| {
+                line["text"] != previous["question"] && line["text"] != previous["answer"]
+            }));
+            decision["table"] = json!({"rows":"records","title":"会话清单","columns":[
+                {"key":"title","label":"标题"},{"key":"status","label":"状态"},{"key":"id","label":"会话 ID"}
+            ]});
+        }
+        let archive_dir = hub.data.join("log/room-results");
+        let archived_before = (page == 4).then(|| std::fs::read_dir(&archive_dir).unwrap().count());
+        reply.send(decision.to_string()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(archived_before) = archived_before {
+            assert!(matches!(
+                &event,
+                LocalJobEvent::RoomMention {
+                    route: Ok(crate::agent::llm::RoomMentionRoute::ReadResult {
+                        markdown: Some(markdown),
+                        ..
+                    }),
+                    ..
+                } if markdown.contains("| 标题 | 状态 | 会话 ID |")
+            ));
+            assert_eq!(
+                std::fs::read_dir(&archive_dir).unwrap().count(),
+                archived_before
+            );
+        }
+        hub.on_local_job_event(event);
+        let (server, call) = observed_tools.try_recv().unwrap();
+        assert_eq!(server, target);
+        assert_eq!(call["name"], tool);
+        assert_eq!(call["arguments"], json!({"page":page}));
+        if let Some(expected_error) = expected_error {
+            assert!(sender.inner.lock().unwrap().q.iter().any(|item| matches!(
+                serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+                Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
+                if job_id == id && text.contains(expected_error)
+            )));
+        } else if page == 1 {
+            assert!(
+                matches!(hub.room.back(), Some(Hist::Prog { job_id, phase: Phase::Done, text, .. })
+                if job_id == id && text.contains("第 1 页：评审会话甲") && text.ends_with("页尾"))
+            );
+        } else {
+            let Some(Hist::Prog {
+                job_id,
+                phase: Phase::Done,
+                text,
+                ..
+            }) = hub.room.back()
+            else {
+                panic!("missing completed room result");
+            };
+            assert_eq!(job_id, id);
+            let result_id = if page == 4 {
+                assert!(text.starts_with("**会话清单 · 第 4 页 · 本页 2 条 · 共 32 条**"));
+                assert!(text.contains("| 标题 | 状态 | 会话 ID |"));
+                assert!(text.contains("| 订单\\|桌台 下一行 | IDLE | REF\\_123 |"));
+                assert!(text.ends_with("| — | RUNNING | REF\\_456 |"));
+                assert!(!text.contains("\"records\""));
+                let expected = table_result().to_string();
+                std::fs::read_dir(hub.data.join("log/room-results"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| std::fs::read_to_string(entry.path()).unwrap() == expected)
+                    .expect("table JSON is still archived")
+                    .file_name()
+                    .into_string()
+                    .unwrap()
+            } else {
+                text.split('`')
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("rumi result ")
+                    .unwrap()
+                    .to_owned()
+            };
+            let reader = Outbox::new();
+            hub.clients.insert("~result-reader".into(), reader.clone());
+            let mut assembled = String::new();
+            let mut offset = 0;
+            loop {
+                hub.on_dispatch(
+                    "~result-reader",
+                    ClientMsg::RoomResult {
+                        id: result_id.clone(),
+                        offset,
+                    },
+                );
+                let frame = reader.next_frame().await.unwrap();
+                let ServerMsg::RoomResult { id, result } =
+                    serde_json::from_slice(&frame[4..]).unwrap()
+                else {
+                    panic!("missing room result page");
+                };
+                assert_eq!(id, result_id);
+                let page = result.unwrap();
+                assembled.push_str(&page.content);
+                let Some(next) = page.next_offset else { break };
+                assert!(next > offset);
+                offset = next;
+            }
+            assert_eq!(
+                assembled,
+                if page == 4 {
+                    table_result().to_string()
+                } else {
+                    format!(
+                        "工具调用 `list_sessions` {{\"page\":3}}：\n{}尾",
+                        "界".repeat(12_000)
+                    )
+                }
+            );
+        }
+        assert!(observed_tools.try_recv().is_err());
+        assert_eq!(crate::ledger::task::list(&hub.data).len(), count);
+    }
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), calls.recv())
             .await

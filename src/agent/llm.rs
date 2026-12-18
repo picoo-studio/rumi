@@ -2927,10 +2927,7 @@ fn turn_tool_params(
     policy: &dyn crate::security::perm::PermissionPolicy,
 ) -> Value {
     let mut tools = if opts.allow_tools {
-        crate::agent::tools::advertised_for(
-            policy,
-            crate::security::perm::Lane::for_turn(opts.kind),
-        )
+        crate::agent::tools::advertised_for(policy)
     } else {
         Vec::new()
     };
