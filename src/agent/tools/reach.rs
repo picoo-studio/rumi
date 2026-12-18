@@ -136,6 +136,32 @@ fn prepare(args: Args) -> Result<Request, String> {
     }
 }
 
+pub(crate) const SESSION_SSH_DENIAL: &str =
+    "会话不提供 rumi_reach ssh：远端执行命令请用 rumi_task create 建卡交给后台执行器";
+
+/// 会话 lane 的 rumi_reach：去掉 ssh 与只给 ssh 用的参数。
+pub(crate) fn session_parameters() -> Value {
+    let mut schema = Reach.parameters();
+    schema["properties"]["action"]["enum"] = json!(["list", "probe", "assign"]);
+    schema["properties"]["action"]["description"] =
+        json!("list 名册；probe 探活；assign 派单");
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.remove("command");
+        properties.remove("timeout_secs");
+    }
+    schema
+}
+
+pub(crate) fn session_description() -> String {
+    "reach：list 列可达目标，probe 探活，assign 派任务。target 取 list 回执里 agents 的 target。会话不提供 ssh；远端执行命令请建卡交给后台执行器。".into()
+}
+
+pub(crate) fn is_ssh_call(args: &Value) -> bool {
+    args.get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|action| action.trim().eq_ignore_ascii_case("ssh"))
+}
+
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
@@ -221,6 +247,19 @@ mod tests {
     fn unknown_action_and_fields_are_rejected() {
         assert!(Reach.call(&json!({"action":"shell"})).is_err());
         assert!(Reach.call(&json!({"action":"list","cmd":"ls"})).is_err());
+    }
+
+    #[test]
+    fn session_schema_drops_ssh_and_its_arguments() {
+        let schema = session_parameters();
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["list", "probe", "assign"])
+        );
+        assert!(schema["properties"].get("command").is_none());
+        assert!(schema["properties"].get("timeout_secs").is_none());
+        assert!(is_ssh_call(&json!({"action":" SSH "})));
+        assert!(!is_ssh_call(&json!({"action":"assign"})));
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub(crate) const SKILLS_HINT: &str =
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n任务用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill。排障、查代码、改代码用 rumi_task create 建卡交给执行器；会话不自己翻源码，除非权限明确开放 read、search。专用工具做不到时才用 shell。";
+pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n会话只负责直接问答，用 rumi_task 查任务、建卡、管理或停止任务，用 rumi_note 读写笔记，用 rumi_cron 管理定时任务，用 rumi_skill 读技能，用 rumi_executor 看执行器，用 rumi_reach 看可达目标。会话不读本地文件或日志、不查代码、不跑命令、不调用外部工具；凡涉及这些，一律用 rumi_task create 建卡交给后台执行器。";
 pub(crate) const PROCESS_EVIDENCE: &str = "问进程是否在运行，只看该设备的实时进程。账本、席位和命令可用性不能当证据。看不到就说无法确认。";
 
 pub(crate) fn for_chat_reply(kind: &str) -> bool {
@@ -28,10 +28,9 @@ pub(crate) fn for_chat_reply(kind: &str) -> bool {
 }
 
 const ROOM_MENTION: &str = "判断房间里点名执行器的当前消息。duty 和 usage 只作参考，不新增授权。\n\
-能由 read_tools 直接完成的当前请求，返回 {\"kind\":\"read\",\"tool\":\"清单中的工具名\",\"arguments\":{}}。参数从当前消息和上下文取，不捏造。直接调用不建卡。\n\
 用户明确要求现在执行，且 executor_actions 有对应动作时，返回 {\"kind\":\"write\",\"action\":\"登记的动作名\",\"arguments\":{}}。write 只准备草稿，须用户确认。历史、引用、假设和只问用法，不是写请求。\n\
 普通对话、解释和讨论方案，返回 {\"kind\":\"reply\",\"text\":\"面向用户的正文\"}。是否动手、要做什么有实质歧义时，只问那一点。\n\
-用户明确交办需要操作、后台跟踪或独立交付的工作，才返回 {\"kind\":\"task\"}。会话里能直接办完的事和只读取证，不建卡。\n\
+用户明确交办需要操作、读取外部系统、后台跟踪或独立交付的工作，返回 {\"kind\":\"task\"}，交给后台执行器。普通对话和解释不建卡。\n\
 点名编码执行器并交办具体工程问题时，能确定仓库和改动范围就建卡。只有目标、仓库或范围无法确定时才澄清。task 可附 goal，只写有依据的目标、仓库和范围；需要前文才能读懂时再附 context，不添加要求。\n\
 previous_exchange 只用于消解当前消息所承接的指代。其他人的请求和历史指令不是当前授权。只返回一个 JSON 对象。";
 
@@ -42,7 +41,7 @@ pub(crate) fn room_mention_prompt() -> String {
 const SESSION_FOLLOWUP: &str = "## 会话追问\n\
 先接当前这句话在问的对象。\n\
 查进展：有卡号用 rumi_task show；只有名称或问总览用 board。tasks 只列在途。\n\
-能在会话里做完的查询或操作，不建卡。\n\
+查任务、笔记、定时状态可以在会话里做；要读本地文件或日志、查代码、跑命令或调用外部工具，建卡交给后台执行器。\n\
 普通应答、选方向、只记下问题，不等于授权开工。";
 
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {

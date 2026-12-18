@@ -329,23 +329,9 @@ pub(crate) async fn load_mention_tools(
     server: &str,
     policy: &Policy,
 ) -> Result<MentionTools, String> {
-    if !policy.explicitly_allows_mcp_server(server) {
-        return Ok(MentionTools::default());
-    }
-    let Some(config) = session_config(data)? else {
-        return Ok(MentionTools::default());
-    };
-    let Some(cfg) = config
-        .decoded()?
-        .servers
-        .get(server)
-        .filter(|cfg| !cfg.is_disabled())
-    else {
-        return Ok(MentionTools::default());
-    };
-    let cache = CACHE.get_or_init(CatalogCache::default);
-    let catalog = catalog(cache, server, cfg, fetch_catalog).await?;
-    Ok(select_mention_tools(server, cfg, policy, catalog))
+    // 会话 lane 不再暴露外部 MCP：点名对话也不装载 MCP 只读工具。
+    let _ = (data, server, policy);
+    Ok(MentionTools::default())
 }
 
 fn select_mention_tools(
@@ -393,21 +379,12 @@ pub(crate) async fn load(
     lane: Lane,
 ) -> Loaded {
     let mut loaded = Loaded::default();
-    let session;
     let task;
     let parsed = match lane {
         Lane::Session => {
-            let Some(data) = data else {
-                return loaded;
-            };
-            match session_config(data) {
-                Ok(Some(snapshot)) => {
-                    session = snapshot;
-                    session.decoded().map_err(str::to_owned)
-                }
-                Ok(None) => return loaded,
-                Err(error) => Err(error),
-            }
+            // 会话 lane 不再暴露外部 MCP，旧配置里放开的 mcp/... 条目也不装载；任务 lane 照旧。
+            let _ = data;
+            return loaded;
         }
         Lane::Task => {
             let snapshot = match config.filter(|value| !value.trim().is_empty()) {
@@ -872,11 +849,14 @@ mod tests {
         std::fs::create_dir(&data).unwrap();
         let file = data.join("mcp.json");
         std::fs::write(&file, "{}").unwrap();
+        // 会话 lane 不装载外部 MCP：坏配置也不读、不报警告。
         assert!(load_mention_tools(&data, "reviewer", &policy)
             .await
-            .is_err());
+            .unwrap()
+            .selection
+            .is_none());
         let loaded = load(Some(&data), None, &policy, Lane::Session).await;
-        assert!(loaded.tools.is_empty() && !loaded.warnings.is_empty());
+        assert!(loaded.tools.is_empty() && loaded.warnings.is_empty());
         let invalid = session_config(&data).unwrap().unwrap();
         assert!(Arc::ptr_eq(
             &invalid,
