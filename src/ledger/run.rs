@@ -135,6 +135,35 @@ pub fn persist_meta(
     }
 }
 
+/// 执行中的轻量进度行：只记 ts/id/phase，不重复任务原文与大段元数据。
+/// 任务原文与身份仍由 queued/终态行保留，折叠时沿用；这里只为更新时间戳与存活判定。
+pub fn persist_progress(data: &Path, id: &str, ts: u64) {
+    if let Err(error) = super::cache::persisted(
+        data,
+        Ev {
+            submission_id: String::new(),
+            ts,
+            rank: 1,
+            id: id.into(),
+            from: String::new(),
+            runner: String::new(),
+            phase: "inflight".into(),
+            task: String::new(),
+            result: String::new(),
+            parent: String::new(),
+            kind: String::new(),
+            scope: String::new(),
+        },
+        |event| {
+            archive::append_job_submission(
+                data, event.ts, &event.id, "", "", &event.phase, "", "", "", "", "", "",
+            )
+        },
+    ) {
+        crate::log_err(data, &format!("写入任务进度归档失败：{error}"));
+    }
+}
+
 /// 最近的在前。目录不存在就返回空，不创建。
 pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     if let Some(id) = q.id.as_deref() {
@@ -817,6 +846,55 @@ mod tests {
         assert_eq!(disk.task, "原\t文\r\n");
         assert_eq!(disk.result, body);
         assert_eq!((live.task, live.result), (disk.task, disk.result));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn persist_progress_writes_lean_rows_without_losing_folded_fields() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-progress-row-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&data).unwrap();
+        crate::ledger::enable_cache(&data);
+        persist_meta(
+            &data,
+            "job",
+            "owner",
+            "runner",
+            "queued",
+            "任务原文",
+            "",
+            10,
+            "",
+            "task",
+            "room",
+            "sub-1",
+        );
+        persist_progress(&data, "job", 20);
+        persist_progress(&data, "job", 30);
+        let lines = archive::read_job_lines(&data, None);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].phase, "inflight");
+        assert!(lines[2].task.is_empty());
+        assert!(lines[2].from.is_empty());
+        let row = query(
+            &data,
+            &JobQuery {
+                id: Some("job".into()),
+                limit: 1,
+            },
+        )
+        .pop()
+        .unwrap();
+        assert_eq!(row.phase, "inflight");
+        assert_eq!(row.task, "任务原文");
+        assert_eq!(row.from, "owner");
+        assert_eq!(row.runner, "runner");
+        assert_eq!(row.scope, "room");
+        assert_eq!(row.kind, "task");
+        assert_eq!(row.submission_id, "sub-1");
+        assert_eq!(row.updated_ms, 30);
         std::fs::remove_dir_all(&data).unwrap();
     }
 

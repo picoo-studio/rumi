@@ -377,21 +377,36 @@ fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, Strin
         return Ok(0);
     };
     let mut removed = 0usize;
-    let mut kept = Vec::new();
-    for line in text.lines() {
-        if let Some(id) = crate::agent::archive::job_log_id(line) {
-            if keep_ids.contains(id) {
-                kept.push(line);
-            } else {
-                removed += 1;
-            }
-        } else {
+    let mut kept: Vec<&str> = Vec::new();
+    // 倒序扫：同一 job 的连续 inflight 进度行只留最后一行（中间时段的心跳/状态不进语义，
+    // 折回只看最后时间戳与字段）。几万条 3KB 快照能压到几千字节。
+    let mut next_is_inflight: HashSet<&str> = HashSet::new();
+    for line in text.lines().rev() {
+        let Some(id) = crate::agent::archive::job_log_id(line) else {
             kept.push(line);
+            continue;
+        };
+        if !keep_ids.contains(id) {
+            removed += 1;
+            continue;
         }
+        let inflight = crate::agent::archive::job_log_id_and_phase(line)
+            .is_some_and(|(_, phase)| phase == "inflight");
+        if inflight {
+            if next_is_inflight.contains(id) {
+                removed += 1;
+                continue;
+            }
+            next_is_inflight.insert(id);
+        } else {
+            next_is_inflight.remove(id);
+        }
+        kept.push(line);
     }
     if removed == 0 {
         return Ok(0);
     }
+    kept.reverse();
     let write_error = |error| format!("写回 log/jobs 失败：{error}");
     let file = std::fs::File::create(path).map_err(write_error)?;
     let mut out = BufWriter::with_capacity(64 * 1024, file);
@@ -863,6 +878,42 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         }
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn job_pruning_collapses_inflight_runs_keeping_last_and_other_phases() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        let path = data.join("log/jobs");
+        let log = [
+            "1\tjob\towner\trunner\tqueued\tGoal\t",
+            "2\tjob\towner\trunner\tinflight\tGoal\t",
+            "3\tother\towner\trunner\tinflight\tOther\t",
+            "4\tjob\towner\trunner\tinflight\tGoal\t",
+            "5\tjob\towner\trunner\tdone\tGoal\tOK",
+            "6\tjob\towner\trunner\tinflight\tGoal\t",
+            "7\tjob\towner\trunner\tinflight\tGoal\t",
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&path, log).unwrap();
+        let keep = HashSet::from(["job".to_string(), "other".to_string()]);
+        assert_eq!(prune_jobs(&data, keep).unwrap(), 2);
+        let expected = [
+            "1\tjob\towner\trunner\tqueued\tGoal\t",
+            "3\tother\towner\trunner\tinflight\tOther\t",
+            "4\tjob\towner\trunner\tinflight\tGoal\t",
+            "5\tjob\towner\trunner\tdone\tGoal\tOK",
+            "7\tjob\towner\trunner\tinflight\tGoal\t",
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(
+            prune_jobs(&data, HashSet::from(["job".to_string(), "other".to_string()])).unwrap(),
+            0
+        );
         fs::remove_dir_all(&data).unwrap();
     }
 

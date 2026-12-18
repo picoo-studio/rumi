@@ -27,4 +27,4 @@ pub(crate) use run::{
     find, format_ts, is_unfinished_task_phase, job_results, job_root_sender,
     pending_tasks, phase_name, root, task_list, Found,
 };
-pub use run::{persist_meta, query, JobQuery, JobRecord};
+pub use run::{persist_meta, persist_progress, query, JobQuery, JobRecord};

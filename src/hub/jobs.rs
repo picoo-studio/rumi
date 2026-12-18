@@ -119,6 +119,10 @@ fn interactive_turn(job: &Job) -> Option<rumi_core::protocol::TurnStats> {
     job.turn
 }
 
+/// 进度行落盘节流：执行侧 Pulse/Thinking 可能几毫秒一次，每条都写会把 Hub 锁拖住。
+/// 心跳租约 180s，5s 一条足够重启后判活；终态永远另写全量行。
+const PROGRESS_ARCHIVE_GAP_MS: u64 = 5_000;
+
 pub(super) enum LaunchResult {
     Handled,
     Blocked,
@@ -942,9 +946,7 @@ impl Inner {
         match phase {
             Phase::Pulse => {
                 self.update_execution(&job_id, &text);
-                if let Some(job) = self.jobs.get(&job_id) {
-                    self.touch_job_progress(job, now_ms());
-                }
+                self.touch_job_progress(&job_id, now_ms());
             }
             Phase::Streaming | Phase::Replace => {
                 if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -984,11 +986,9 @@ impl Inner {
                 let Some(job) = self.jobs.get(&job_id) else {
                     return;
                 };
-                self.touch_job_progress(job, ts);
-                self.publish_tasks();
                 let watch = job.watch.clone();
                 let msg = ServerMsg::Prog {
-                    job_id,
+                    job_id: job_id.clone(),
                     scope: job.scope,
                     asker: job.asker.clone(),
                     runner: public_runner(job),
@@ -1001,6 +1001,8 @@ impl Inner {
                     tag: String::new(),
                     task_id: String::new(),
                 };
+                self.touch_job_progress(&job_id, ts);
+                self.publish_tasks();
                 self.relay_prog(&msg, watch.as_deref());
             }
             Phase::Other | Phase::Accepted | Phase::Blocked | Phase::Handoff | Phase::Continue => {
@@ -1214,30 +1216,16 @@ impl Inner {
         self.archive(job, phase, waiting.as_deref().unwrap_or(result));
     }
 
-    pub(super) fn touch_job_progress(&self, job: &Job, ts: u64) {
-        if job.cron_only() {
+    pub(super) fn touch_job_progress(&mut self, job_id: &str, ts: u64) {
+        let Some(job) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        if job.cron_only() || ts.saturating_sub(job.progress_archived_ms) < PROGRESS_ARCHIVE_GAP_MS
+        {
             return;
         }
-        let kind = job_kind(job);
-        let scope = if job.scope == Scope::Room {
-            "room"
-        } else {
-            "dm"
-        };
-        crate::ledger::persist_meta(
-            &self.data,
-            &job.id,
-            &job.asker,
-            &shown_runner(job),
-            "inflight",
-            &job.text,
-            "",
-            ts,
-            &job.parent,
-            kind,
-            scope,
-            &job.submission_id,
-        );
+        job.progress_archived_ms = ts;
+        crate::ledger::persist_progress(&self.data, job_id, ts);
     }
 
     pub(super) fn archive(&self, job: &Job, phase: &str, result: &str) {
@@ -2855,6 +2843,7 @@ impl Inner {
                 depends_on: flags.depends_on,
                 held: false,
                 turn: None,
+                progress_archived_ms: 0,
             },
         );
         let create_card = flags.create_card || flags.require_new_card;

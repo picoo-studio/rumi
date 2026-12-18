@@ -12,7 +12,7 @@
 | `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | 一个超长输出一个 `.txt`；总量超上限时按最旧回收（总量回收的第一优先类） | 可删（日志里仍留头尾摘要） |
 | `log/chat` | `src/agent/archive.rs` 的 `append_chat`、`read_room_chat_tail`（一行一条） | 追加；**有自动轮转**：超 10 MiB 截断只留尾部（`src/hub/prune.rs` 的 `truncate_chat`） | 需保留（房间回放数据源） |
 | `log/room-results/` | 房间长回复全文，聊天预览引用 ID | 独立于 `log/chat`，不随该日志轮转；按 ID 分页读取 | 备份聊天时一并保留 |
-| `log/jobs` | `archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收（`prune.rs` 的 `prune_jobs`、`ledger::task::retention_ids`） | 需保留（派发留档与执行历史） |
+| `log/jobs` | `archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收（`prune.rs` 的 `prune_jobs`、`ledger::task::retention_ids`）；同一 job 连续 inflight 进度行只留最后一行，执行中进度行轻量且 5s 节流（`persist_progress`） | 需保留（派发留档与执行历史） |
 | `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；`event/tool/<job>.jsonl` 只放**归属任务卡**的 job 工具事件（无卡轮次的事件在 `log/t/event/`）；每日清**已归档搬走**卡的 `.log`／`.event` 等，快照仍在原处（含软删除、自动收口）的卡产物保留，`<id>.json` 快照保留（`prune.rs` 的 `cleanup_task_artifacts`） | 需保留（任务卡本体） |
 | `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
 | `log/plan/` | `src/ledger/plan.rs` | 一 job 一文件；总量超上限时按最旧回收 | 可删，但丢步骤进度 |
