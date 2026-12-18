@@ -116,6 +116,9 @@ pub(super) struct State {
     pub(super) fullscreen: bool,
     pub(super) link_marks: Vec<LinkHit>,
     pub(super) selectable_lines: Vec<String>,
+    /// 详情正文自己的选区：与对话区（`UiState::selection_*`）各自独立，互不跨越。
+    pub(super) selection_anchor: Option<(u16, u16)>,
+    pub(super) selection_end: Option<(u16, u16)>,
     action_marks: Vec<ActionHit>,
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
@@ -235,6 +238,8 @@ impl State {
         self.fullscreen = false;
         self.link_marks.clear();
         self.selectable_lines.clear();
+        self.selection_anchor = None;
+        self.selection_end = None;
         self.action_marks.clear();
         self.back_stack.clear();
         self.forward_stack.clear();
@@ -424,7 +429,7 @@ fn push_back_history(detail: &mut State) {
 }
 
 fn switch_target(ui: &mut UiState, target: Target, net: Option<&mpsc::Sender<ClientMsg>>) {
-    drop_detail_selection(ui);
+    drop_selection(ui);
     request_target_data(ui, &target, net);
     if matches!(target, Target::Note(_)) {
         if ui.detail.open.as_ref() != Some(&target) {
@@ -441,7 +446,7 @@ fn switch_target(ui: &mut UiState, target: Target, net: Option<&mpsc::Sender<Cli
 }
 
 fn restore_entry(ui: &mut UiState, entry: HistoryEntry, net: Option<&mpsc::Sender<ClientMsg>>) {
-    drop_detail_selection(ui);
+    drop_selection(ui);
     request_target_data(ui, &entry.target, net);
     if let Target::Note(ref name) = entry.target {
         if !ui.detail.has_note(name) {
@@ -517,7 +522,7 @@ pub(super) fn key(
             return match copy_payload(ui) {
                 Some(text) => {
                     copy(ui, text, "已复制详情正文");
-                    drop_detail_selection(ui);
+                    drop_selection(ui);
                     true
                 }
                 None => false,
@@ -590,13 +595,12 @@ pub(super) fn key(
         KeyCode::Esc => {
             if selecting {
                 // 有选区时 Esc 先只取消选择，不动搜索高亮与跳转栈。
-                ui.selection_anchor = None;
-                ui.selection_end = None;
+                drop_selection(ui);
                 ui.toast = "已取消选择".into();
             } else if !ui.detail.search_query.is_empty() {
                 ui.detail.clear_search();
             } else if !go_back(ui, net) {
-                drop_detail_selection(ui);
+                drop_selection(ui);
                 ui.detail.close();
             }
             true
@@ -685,23 +689,34 @@ pub(super) fn in_text(ui: &UiState, x: u16, y: u16) -> bool {
         && y < area.y.saturating_add(area.height)
 }
 
+/// 把一个屏幕坐标收敛进详情正文区：拖选越出面板时选区不跨到对话区。
+pub(super) fn clamp_to_text(ui: &UiState, x: u16, y: u16) -> (u16, u16) {
+    let area = ui.detail.body_area;
+    if area.is_empty() {
+        return (x, y);
+    }
+    (
+        x.clamp(area.x, area.x.saturating_add(area.width)),
+        y.clamp(area.y, area.y.saturating_add(area.height).saturating_sub(1)),
+    )
+}
+
 fn has_select(ui: &UiState) -> bool {
-    ui.selection_anchor
-        .zip(ui.selection_end)
+    ui.detail
+        .selection_anchor
+        .zip(ui.detail.selection_end)
         .is_some_and(|(a, b)| a != b && in_text(ui, a.0, a.1) && in_text(ui, b.0, b.1))
 }
 
 /// 换对象、跳转或关面板时丢掉落在旧正文上的选区；对话区的选区不受影响。
-fn drop_detail_selection(ui: &mut UiState) {
-    if has_select(ui) {
-        ui.selection_anchor = None;
-        ui.selection_end = None;
-    }
+pub(super) fn drop_selection(ui: &mut UiState) {
+    ui.detail.selection_anchor = None;
+    ui.detail.selection_end = None;
 }
 
 /// 详情选区的纯文本：按屏幕坐标从可见行切片，去掉样式，保留换行与缩进。
 pub(super) fn selected_text(ui: &UiState) -> Option<String> {
-    let (start, end) = ui.selection_anchor.zip(ui.selection_end)?;
+    let (start, end) = ui.detail.selection_anchor.zip(ui.detail.selection_end)?;
     selected_text_between(ui, start, end)
 }
 
@@ -750,8 +765,8 @@ fn select_visible(ui: &mut UiState) -> bool {
     if area.is_empty() {
         return false;
     }
-    ui.selection_anchor = Some((area.x, area.y));
-    ui.selection_end = Some((
+    ui.detail.selection_anchor = Some((area.x, area.y));
+    ui.detail.selection_end = Some((
         area.x.saturating_add(area.width),
         area.y.saturating_add(area.height - 1),
     ));
@@ -767,9 +782,9 @@ fn adjust_select(ui: &mut UiState, up: bool, move_anchor: bool) {
     let oy = area.y;
     let height = area.height;
     let point = if move_anchor {
-        &mut ui.selection_anchor
+        &mut ui.detail.selection_anchor
     } else {
-        &mut ui.selection_end
+        &mut ui.detail.selection_end
     };
     if let Some((x, y)) = *point {
         let y = if up {
@@ -808,7 +823,7 @@ pub(super) fn click_action(
             ui.detail.fullscreen = !ui.detail.fullscreen;
         }
         ActionKind::Close => {
-            drop_detail_selection(ui);
+            drop_selection(ui);
             ui.detail.close();
         }
         ActionKind::ToggleToc => {
@@ -996,6 +1011,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         }
         line = super::frame::highlight_selection_in(
             ui,
+            ui.detail.selection_anchor.zip(ui.detail.selection_end),
             (body_area.x, body_area.y),
             body_area.width,
             vis_idx - start,
@@ -2333,11 +2349,118 @@ mod tests {
 
     fn select_visible_all(ui: &mut UiState) {
         let area = ui.detail.body_area;
-        ui.selection_anchor = Some((area.x, area.y));
-        ui.selection_end = Some((
+        ui.detail.selection_anchor = Some((area.x, area.y));
+        ui.detail.selection_end = Some((
             area.x.saturating_add(area.width),
             area.y.saturating_add(area.height - 1),
         ));
+    }
+
+    #[test]
+    fn note_detail_marks_body_and_table_cell_links() {
+        let mut ui = state::bare("tester");
+        ui.note_links = true;
+        open_note(&mut ui, "P-入口");
+        ui.detail.seed_note(
+            "P-入口",
+            "正文 [入口](rumi-note:P-目标) 结束\n\n| 列 | 链接 |\n| --- | --- |\n| a | [表内](rumi-note:P-表内) |\n",
+        );
+        draw_panel(&mut ui, 80, 24);
+        for target in ["P-目标", "P-表内"] {
+            let hit = ui
+                .detail
+                .link_marks
+                .iter()
+                .find(|m| m.link.target == target)
+                .unwrap_or_else(|| panic!("{target} 应有命中区"));
+            // 命中区内的每一列都能点中同一个链接。
+            for col in hit.x..hit.x.saturating_add(hit.w) {
+                assert_eq!(
+                    click_link(&ui, col, hit.y).map(|link| link.target),
+                    Some(target.to_string()),
+                    "列 {col} 应命中 {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cron_and_task_details_mark_links_in_body() {
+        let mut ui = state::bare("tester");
+        ui.note_links = true;
+        ui.cron_items.push(CronItem {
+            id: "cron-1".into(),
+            name: "每日巡检".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            enabled: true,
+            goal: "巡检 [入口](rumi-note:P-目标)".into(),
+            steps: vec!["检查磁盘".into()],
+            ..Default::default()
+        });
+        open_cron(&mut ui, "每日巡检", None);
+        draw_panel(&mut ui, 80, 24);
+        let cron_hit = ui
+            .detail
+            .link_marks
+            .iter()
+            .find(|m| m.link.target == "P-目标")
+            .unwrap_or_else(|| panic!("定时详情正文链接应有命中区"));
+        assert_eq!(
+            click_link(&ui, cron_hit.x, cron_hit.y).map(|link| link.target),
+            Some("P-目标".to_string())
+        );
+
+        let mut ui = state::bare("tester");
+        ui.note_links = true;
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-1",
+            "job_id": "job-1",
+            "scope": "room",
+            "peer": null,
+            "from": "mac",
+            "runner": "rumi",
+            "title": "修复面板",
+            "status": "done",
+            "result": "已修复",
+            "created_ms": 1,
+            "updated_ms": 2,
+            "goal": "恢复 [入口](rumi-note:P-目标)",
+            "steps": [{"n": 1, "title": "加面板", "status": "done", "summary": "已加"}]
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-1", None);
+        draw_panel(&mut ui, 80, 24);
+        let task_hit = ui
+            .detail
+            .link_marks
+            .iter()
+            .find(|m| m.link.target == "P-目标")
+            .unwrap_or_else(|| panic!("任务详情正文链接应有命中区"));
+        assert_eq!(
+            click_link(&ui, task_hit.x, task_hit.y).map(|link| link.target),
+            Some("P-目标".to_string())
+        );
+    }
+
+    #[test]
+    fn detail_selection_does_not_read_transcript_selection() {
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "详情正文内容");
+        draw_panel(&mut ui, 60, 12);
+        let body = ui.detail.body_area;
+        // 对话区选区不产生详情文本。
+        ui.selection_anchor = Some((body.x, body.y));
+        ui.selection_end = Some((body.x.saturating_add(body.width), body.y + 1));
+        assert!(selected_text(&ui).is_none(), "对话区选区不应被详情读取");
+        // 详情自己的选区只取详情正文。
+        ui.detail.selection_anchor = Some((body.x, body.y));
+        ui.detail.selection_end = Some((body.x.saturating_add(body.width), body.y));
+        let text = selected_text(&ui).expect("详情应有选区文本");
+        assert!(text.contains("详情正文内容"), "{text}");
     }
 
     #[test]
@@ -2368,8 +2491,8 @@ mod tests {
             .first()
             .cloned()
             .expect("应有可见正文");
-        ui.selection_anchor = Some((ox, oy));
-        ui.selection_end = Some((ox + 2, oy));
+        ui.detail.selection_anchor = Some((ox, oy));
+        ui.detail.selection_end = Some((ox + 2, oy));
         let text = selected_text(&ui).expect("应有选区文本");
         assert_plain(&text);
         assert!(!text.is_empty() && first.starts_with(&text), "{text}");

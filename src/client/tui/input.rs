@@ -314,41 +314,73 @@ pub(super) fn handle_key(
             }
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let inside = frame::in_transcript(ui, mouse.column, mouse.row)
-                        || super::detail::in_text(ui, mouse.column, mouse.row);
-                    ui.selection_anchor = inside.then_some((mouse.column, mouse.row));
-                    ui.selection_end = ui.selection_anchor;
-                }
-                MouseEventKind::Drag(MouseButton::Left) if ui.selection_anchor.is_some() => {
-                    ui.selection_end = Some((mouse.column, mouse.row));
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    let moved = ui.selection_anchor != ui.selection_end;
-                    if !moved {
+                    // 按下时定归属：落进详情正文走详情选区，落进对话区走对话选区，
+                    // 两区互不干扰；落在空白处则清掉两边的选区。
+                    if super::detail::in_text(ui, mouse.column, mouse.row) {
                         ui.selection_anchor = None;
                         ui.selection_end = None;
-                    } else if frame::in_transcript(ui, mouse.column, mouse.row)
-                        && frame::in_transcript(
-                            ui,
-                            ui.selection_anchor.unwrap().0,
-                            ui.selection_anchor.unwrap().1,
-                        )
-                    {
-                        copy_selection(ui);
-                    } else if ui
-                        .selection_anchor
-                        .filter(|anchor| {
-                            super::detail::in_text(ui, mouse.column, mouse.row)
-                                && super::detail::in_text(ui, anchor.0, anchor.1)
-                        })
-                        .is_some()
-                    {
-                        if let Some(text) = super::detail::selected_text(ui) {
-                            copy_text(ui, text, "已复制选中文案");
-                        }
+                        ui.detail.selection_anchor = Some((mouse.column, mouse.row));
+                        ui.detail.selection_end = ui.detail.selection_anchor;
+                    } else if frame::in_transcript(ui, mouse.column, mouse.row) {
+                        super::detail::drop_selection(ui);
+                        ui.selection_anchor = Some((mouse.column, mouse.row));
+                        ui.selection_end = ui.selection_anchor;
                     } else {
                         ui.selection_anchor = None;
                         ui.selection_end = None;
+                        super::detail::drop_selection(ui);
+                    }
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    // 拖选终点收敛在按下时归属的那一区内，选区不跨区。
+                    if ui.detail.selection_anchor.is_some() {
+                        ui.detail.selection_end =
+                            Some(super::detail::clamp_to_text(ui, mouse.column, mouse.row));
+                    } else if ui.selection_anchor.is_some() {
+                        ui.selection_end = Some(clamp_to_transcript(ui, mouse.column, mouse.row));
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let in_detail = ui.detail.selection_anchor.is_some();
+                    let (anchor, end) = if in_detail {
+                        (
+                            ui.detail.selection_anchor,
+                            ui.detail.selection_end.or(ui.detail.selection_anchor),
+                        )
+                    } else {
+                        (ui.selection_anchor, ui.selection_end.or(ui.selection_anchor))
+                    };
+                    let moved = anchor.is_some() && anchor != end;
+                    // 按下与抬起落在详情里同一个链接上时算点击，即使指针有一两列抖动；
+                    // 表格单元格里的链接同样按命中区判定。
+                    let link_click = match anchor {
+                        Some(a) if in_detail => {
+                            super::detail::click_link(ui, a.0, a.1).filter(|pressed| {
+                                super::detail::click_link(ui, mouse.column, mouse.row)
+                                    .is_some_and(|released| &released == pressed)
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(link) = link_click {
+                        super::detail::drop_selection(ui);
+                        follow_detail_link(ui, net_tx, &link);
+                        return false;
+                    }
+                    if !moved {
+                        ui.selection_anchor = None;
+                        ui.selection_end = None;
+                        super::detail::drop_selection(ui);
+                    } else if in_detail {
+                        if let Some(text) = super::detail::selected_text(ui) {
+                            copy_text(ui, text, "已复制选中文案");
+                        }
+                    } else if let Some((start, stop)) = anchor.zip(end) {
+                        if let Some(text) = frame::selected_text(ui, start, stop)
+                            .filter(|text| !text.is_empty())
+                        {
+                            copy_text(ui, text, "已复制选中文案");
+                        }
                     }
                     if !moved && super::progress::click(ui, mouse.column, mouse.row) {
                         return false;
@@ -398,20 +430,29 @@ pub(super) fn is_copy_key(key: &KeyEvent) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
 }
 
-fn selected_chat_text(ui: &UiState) -> Option<String> {
-    let (start, end) = ui.selection_anchor.zip(ui.selection_end)?;
-    if start == end {
-        return None;
+/// 把拖选终点收敛进对话区：越出对话区的坐标不并入选区。
+fn clamp_to_transcript(ui: &UiState, x: u16, y: u16) -> (u16, u16) {
+    let (ox, oy) = ui.transcript_origin;
+    let (width, height) = ui.transcript_size;
+    if width == 0 || height == 0 {
+        return (x, y);
     }
-    frame::selected_text(ui, start, end)
-        .or_else(|| super::detail::selected_text(ui))
-        .filter(|text| !text.is_empty())
+    (
+        x.clamp(ox, ox.saturating_add(width)),
+        y.clamp(oy, oy.saturating_add(height - 1)),
+    )
 }
 
-fn copy_selection(ui: &mut UiState) {
-    if let Some(text) = selected_chat_text(ui) {
-        copy_text(ui, text, "已复制选中文案");
+/// Ctrl+C 的复制内容：先取对话区选区，没有再取详情面板选区；两区选区各自独立。
+fn selected_chat_text(ui: &UiState) -> Option<String> {
+    if let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) {
+        if start != end {
+            if let Some(text) = frame::selected_text(ui, start, end).filter(|t| !t.is_empty()) {
+                return Some(text);
+            }
+        }
     }
+    super::detail::selected_text(ui).filter(|text| !text.is_empty())
 }
 
 fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) -> bool {
@@ -1106,6 +1147,228 @@ mod tests {
             &mut None,
         ));
         assert_eq!(ui.input, "/name ");
+    }
+
+    fn detail_link_marks(ui: &UiState) -> Vec<(u16, u16, u16, String)> {
+        ui.detail
+            .link_marks
+            .iter()
+            .map(|m| (m.x, m.y, m.w, m.link.target.clone()))
+            .collect()
+    }
+
+    fn draw_full(ui: &mut UiState, width: u16, height: u16) {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, ui))
+            .expect("draw");
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        use ratatui::crossterm::event::MouseEvent;
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn note_detail_with_links(ui: &mut UiState) {
+        ui.note_links = true;
+        super::super::detail::open_note(ui, "P-入口");
+        ui.detail.seed_note(
+            "P-入口",
+            "正文 [入口](rumi-note:P-目标) 结束\n\n| 列 | 链接 |\n| --- | --- |\n| a | [表内](rumi-note:P-表内) |\n",
+        );
+        draw_full(ui, 100, 30);
+    }
+
+    #[test]
+    fn detail_body_and_table_cell_links_are_clickable() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        for target in ["P-目标", "P-表内"] {
+            let mut ui = bare("tester");
+            note_detail_with_links(&mut ui);
+            let (x, y, _, _) = detail_link_marks(&ui)
+                .into_iter()
+                .find(|(_, _, _, mark)| mark == target)
+                .unwrap_or_else(|| panic!("{target} 应有命中区"));
+            let mut hist = InputHist::default();
+            let mut inflight = None;
+            handle_key(
+                &mut ui,
+                mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+                &mut hist,
+                None,
+                &mut inflight,
+            );
+            handle_key(
+                &mut ui,
+                mouse(MouseEventKind::Up(MouseButton::Left), x, y),
+                &mut hist,
+                None,
+                &mut inflight,
+            );
+            assert_eq!(
+                ui.detail.note_name(),
+                Some(target),
+                "点击 {target} 应跳转"
+            );
+            assert_ne!(ui.toast, "已复制选中文案", "点击链接不应走复制");
+        }
+    }
+
+    #[test]
+    fn detail_link_click_survives_pointer_jitter() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let mut ui = bare("tester");
+        note_detail_with_links(&mut ui);
+        let (x, y, w, target) = detail_link_marks(&ui)
+            .into_iter()
+            .find(|(_, _, _, target)| target == "P-表内")
+            .expect("表格单元格链接应有命中区");
+        assert!(w >= 2, "命中区应足够宽：{w}");
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        // 指针在同一个链接命中区内抖了一列：仍按点击处理，不退化成复制选区。
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Drag(MouseButton::Left), x + 1, y),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Up(MouseButton::Left), x + 1, y),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        assert_eq!(ui.detail.note_name(), Some(target.as_str()));
+        assert_ne!(ui.toast, "已复制选中文案");
+    }
+
+    #[test]
+    fn detail_drag_across_a_link_still_copies_instead_of_navigating() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let mut ui = bare("tester");
+        note_detail_with_links(&mut ui);
+        let (x, y, _, _) = detail_link_marks(&ui)
+            .into_iter()
+            .find(|(_, _, _, mark)| mark == "P-目标")
+            .expect("正文链接应有命中区");
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        // 拖出链接命中区：这是选区复制，不是点击。
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Drag(MouseButton::Left), x, y + 1),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Up(MouseButton::Left), x, y + 1),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        assert_eq!(ui.detail.note_name(), Some("P-入口"), "拖选不应跳转");
+    }
+
+    #[test]
+    fn transcript_and_detail_selections_stay_in_their_own_region() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let mut ui = bare("tester");
+        note_detail_with_links(&mut ui);
+        let (ox, oy) = ui.transcript_origin;
+        let (tw, th) = ui.transcript_size;
+        let body = ui.detail.body_area;
+        assert!(tw > 0 && th > 0 && !body.is_empty());
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+
+        // 在对话区按下、拖进详情面板：选区留在对话区，详情面板不起选区。
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Down(MouseButton::Left), ox, oy),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        handle_key(
+            &mut ui,
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                body.x + 2,
+                body.y + 1,
+            ),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        assert!(ui.detail.selection_anchor.is_none(), "详情不应起选区");
+        let end = ui.selection_end.expect("对话区应有选区终点");
+        assert!(frame::in_transcript(&ui, end.0, end.1) || end.0 <= ox + tw);
+        assert!(end.1 < oy + th, "终点不得越出对话区：{end:?}");
+        handle_key(
+            &mut ui,
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                body.x + 2,
+                body.y + 1,
+            ),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+
+        // 在详情按下、拖回对话区：终点收敛在详情正文内，对话区选区不被改写。
+        ui.selection_anchor = None;
+        ui.selection_end = None;
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Down(MouseButton::Left), body.x, body.y),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Drag(MouseButton::Left), ox, oy),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
+        assert!(ui.selection_anchor.is_none(), "对话区不应起选区");
+        let end = ui.detail.selection_end.expect("详情应有选区终点");
+        assert!(end.0 >= body.x && end.1 >= body.y, "终点应在详情正文内：{end:?}");
+        handle_key(
+            &mut ui,
+            mouse(MouseEventKind::Up(MouseButton::Left), ox, oy),
+            &mut hist,
+            None,
+            &mut inflight,
+        );
     }
 
     #[test]

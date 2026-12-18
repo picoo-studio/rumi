@@ -145,7 +145,7 @@
   - 事件入口：`is_paste_key`（L80，Ctrl/Cmd+V）、`input_note`（L88，粘贴键转 `Note::Clipboard`）、`spawn_keys`（L1090，独立线程 200ms poll crossterm，注入 SUPER 修饰、过滤非滚动/左键鼠标事件后送 Note 通道）。
   - 粘贴与图片：`paste_text`（L108，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L145，按抽屉/追问/主输入分流，图片入 `ui.images` 并 `validate_images`）、`submit_images`（L177，图片随 Ask 发送：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。
   - 退出确认：`is_ctrl_c`（L238）、`exit_confirm_wait`（L247）/`expire_exit_confirm`（L253）供主循环取 deadline；`handle_key`（L264–422）是总分发：Ctrl-R 切 Mull、Ctrl-C 先 request_stop 再二次确认退出、复制键、鼠标选择/点击/滚轮、Paste 分流；任何非 Ctrl-C 输入都清掉待确认退出。
-  - 复制：`is_copy_key`（L424）、`copy_chat`（L446，优先级：选中文案 > 追问草稿 > 主输入）、`copy_selection`（L440）、`copy_text`（L476，arboard 写系统剪贴板）。
+  - 复制：`is_copy_key`（L424）、`copy_chat`（L446，优先级：选中文案 > 追问草稿 > 主输入）、`selected_chat_text`（先对话区选区、后详情面板选区）、`copy_text`（arboard 写系统剪贴板）。鼠标左键按下时按落点定归属（对话区 / 详情正文），拖选终点收敛在归属区内，松开只复制归属区的选区；详情里按下与抬起命中同一个链接标记时按点击处理（跟随链接、不复制），指针在链接命中区内抖动也算点击。
   - 房间/任务页键位：`room_key_tracked`（L483–805）：任务页 Tab/BackTab 切页并刷新（Tasks/Crons/DeletedTasks 请求）、列表导航与 n/o/空格/d/r/e/t/v/g 等控制键、笔记聊天模式；主输入 Enter 提交（补全命中先应用、断线留稿）、Tab/Ctrl-Space 补全、Shift-Enter 换行、Backspace 移除图片/按附件整体删除、Ctrl-U/W/K/A/E 编辑、Up/Down 走补全或历史 `recall`（L1042）、Esc 请求停止。
   - 点击动作：`click_notice`（L808，折叠通知展开/折回）、`click_link`（L825，词条链接跳卡/跳笔记，Note/Task 先切 Tasks 页）、`notice_key_event`（L852，Ctrl-O 全部展开/折回、t 跳选中通知的卡）、`click_reply`（L913，引用回复）与 `strip_reply`（L935）、`click_name`（L952）→`insert_mention`（L966）。
   - 编辑原语：`insert_at`（L1003）、`delete_word`（L1009，附件 tag 整体删）、`byte_at`（L1035，字符光标→字节偏移）、`wheel`（L1064）/`scroll_by`（L1078，上滚离底、下滚到底恢复 follow）。
@@ -384,7 +384,7 @@
 - 职责：Cron/Notes/Tasks 三页共用的详情页外壳：Clear＋不滚动头部＋滚动正文＋底部留白＋可选 1 行 footer；统一折行、滚动条长度口径（正文总行数含留白）、点击命中行换算与翻页键。
 - 关键类型/函数/常量：`Shell{area,body,footer}`（L20）与 `open`（L45，`[Min(0),Length(1)]` 切 footer，套 `paint::detail_inner`）、`paint`（L65，折行→`row_of` 行号映射→补 `DETAIL_BOTTOM_PAD`=5 行留白（mod.rs L64）→reveal 行保证露出→写 selectable_lines/transcript_origin→选择高亮→滚动条，返回 `Painted`）；`Painted{body,start,row_of,content_length,max_scroll}`（L30）；`empty`（L152，空态清选择）、`section_header`（L163，加粗 mist）、`footer_controls`（L173，`  [名字]` 控件依次排、放不下整条丢、命中区进 `tasks.hits`）、`rule`（L209，分隔线宽度由调用方定）、`scroll_key`（L223，PgUp/PgDn 步长=视口-2 至少 1，Home/End 直达）。
 - 绘制：`draw`（L228，顶部留 1 空行、左侧留 4 列；正文宽 = inner.width - 5（4 列间隔 + 1 列滚动条），滚动条贴面板最右列，高度同 inner）。
-- 选择与复制（当前实现）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
+- 选择与复制（当前实现，选区存在 `State::selection_anchor/selection_end`，与对话区 `UiState::selection_*` 各自独立、互不跨越）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
 ### `src/client/tui/terminal.rs`（234 行）

@@ -493,6 +493,8 @@ pub(super) fn clear_cache(ui: &mut UiState) {
     ui.notice_focus = None;
     ui.selection_anchor = None;
     ui.selection_end = None;
+    ui.detail.selection_anchor = None;
+    ui.detail.selection_end = None;
     ui.progress = Default::default();
     ui.transcript_cache = Default::default();
     // 任务快照是旧 hub 的，切完不留。

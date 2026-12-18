@@ -79,9 +79,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if link.is_none() {
         actions.extend([("/", "命令")]);
     }
-    if ui.detail.is_open() {
-        actions.push(("^y", "复制详情"));
-    }
+    // 详情面板的复制走面板内快捷键与鼠标拖选，底栏不再挂「复制详情」提示。
     let mut line = shortcuts(ui, cols, &labels, &actions);
     append_task_counts(ui, cols, &mut line);
     line
@@ -219,6 +217,16 @@ mod tests {
         ui.notice_focus = Some(1);
 
         assert_eq!(hint(&ui, 80).to_string(), " / 命令");
+    }
+
+    #[test]
+    fn room_hint_has_no_copy_detail_action_with_panel_open() {
+        let mut ui = super::super::state::bare("mac");
+        super::super::detail::open_note(&mut ui, "P-决策板");
+        assert!(ui.detail.is_open());
+        let rendered = hint(&ui, 120).to_string();
+        assert!(!rendered.contains("复制详情"), "{rendered}");
+        assert!(!rendered.contains("^y"), "{rendered}");
     }
 
     #[test]

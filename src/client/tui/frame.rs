@@ -274,18 +274,26 @@ pub(super) fn highlight_selection<'a>(
     line_index: usize,
     line: Line<'a>,
 ) -> Line<'a> {
-    highlight_selection_in(ui, ui.transcript_origin, ui.transcript_size.0, line_index, line)
+    highlight_selection_in(
+        ui,
+        ui.selection_anchor.zip(ui.selection_end),
+        ui.transcript_origin,
+        ui.transcript_size.0,
+        line_index,
+        line,
+    )
 }
 
-/// 给一块文本行上选区高亮；对话区与详情面板共用同一套屏幕坐标选区。
+/// 给一块文本行上选区高亮；对话区与详情面板各用各的选区，互不跨越。
 pub(super) fn highlight_selection_in<'a>(
     ui: &UiState,
+    selection: Option<((u16, u16), (u16, u16))>,
     origin: (u16, u16),
     width: u16,
     line_index: usize,
     mut line: Line<'a>,
 ) -> Line<'a> {
-    let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
+    let Some((start, end)) = selection else {
         return line;
     };
     let (ox, oy) = origin;
