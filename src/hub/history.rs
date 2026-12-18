@@ -506,6 +506,82 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
+    /// 旧版派发通知存在私聊日志里（Hist::Sys），回放时升进房间列；
+    /// 房间 /clear 必须把它们摘掉，否则重连又冒回来。私聊人话保留。
+    #[tokio::test]
+    async fn room_clear_drops_legacy_dispatch_notices_from_dm_replay() {
+        let data = std::env::temp_dir().join(format!("rumi-clear-notice-{}", nid()));
+        std::fs::create_dir(&data).unwrap();
+        let notice = Hist::Sys {
+            text: "从 External 收到：旧版派发通知".into(),
+            ts: 1,
+            tag: rumi_core::protocol::TAG_DISPATCH.into(),
+            task_id: String::new(),
+        };
+        let chat = Hist::Msg {
+            id: "dm-chat".into(),
+            scope: Scope::Dm,
+            from: "External".into(),
+            to: Some("owner".into()),
+            text: "human dialogue".into(),
+            ts: 2,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let disk = Disk {
+            room: VecDeque::new(),
+            dms: vec![DmLog {
+                a: "External".into(),
+                b: "owner".into(),
+                log: VecDeque::from([notice, chat]),
+            }],
+            contexts: HashMap::new(),
+            legacy_review_receipts: HashMap::new(),
+        };
+        std::fs::write(data.join("hist.json"), serde_json::to_vec(&disk).unwrap()).unwrap();
+        let hub = start_hub("127.0.0.1", 0, "test-token".into(), data.clone())
+            .await
+            .unwrap();
+        let (mut owner, _) = test_desktop(hub.addr, "owner").await;
+        rumi_core::wire::write_msg(&mut owner, &ClientMsg::Clear { to: None })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    read_msg::<ServerMsg>(&mut owner).await.unwrap(),
+                    ServerMsg::Cleared {
+                        scope: Scope::Room,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (_, dms, _, _) = load_disk(&data).unwrap();
+        let log = &dms[&pair("External", "owner")];
+        assert!(
+            log.iter().all(|h| !matches!(h, Hist::Sys { .. })),
+            "派发通知应已摘掉"
+        );
+        assert_eq!(log.len(), 1, "私聊人话保留");
+        let (_, welcome) = test_desktop(hub.addr, "owner").await;
+        let ServerMsg::Ok { room, dm, .. } = welcome else {
+            unreachable!();
+        };
+        assert!(room.is_empty());
+        assert!(
+            dm.iter().all(|h| !matches!(h, Hist::Sys { .. })),
+            "重连回放不再带派发通知"
+        );
+        drop(owner);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[tokio::test]
     async fn task_status_reaches_only_requesters_online_desktop_without_webhook() {
         use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};

@@ -86,6 +86,18 @@ impl Inner {
         self.pending_room_mentions.clear();
         self.pending_executor_actions.clear();
         self.clear_dm_history(&who, RUMI);
+        // 旧版派发通知以 Hist::Sys 写进私聊日志，显示端回放时升进房间列；
+        // 清房间连同这些系统行一起摘掉，否则下次重连又冒回来。私聊里的人话不动。
+        self.dms.retain(|key, log| {
+            let mut parts = key.split('\0');
+            let a = parts.next().unwrap_or("");
+            let b = parts.next().unwrap_or("");
+            if a != who && b != who {
+                return true;
+            }
+            log.retain(|item| !matches!(item, Hist::Sys { .. }));
+            !log.is_empty()
+        });
         for (_, receipt) in self.chat_receipts.values_mut() {
             if matches!(
                 receipt,

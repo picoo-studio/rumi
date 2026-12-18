@@ -77,7 +77,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if ui.name.is_empty() && !ui.busy {
         actions.extend([("/name", "起名"), ("tab", "本机名")]);
     } else if link.is_none() {
-        actions.extend([("/", "命令"), ("^o", "展开通知")]);
+        actions.extend([("/", "命令")]);
     }
     shortcuts(ui, cols, &labels, &actions)
 }
@@ -141,6 +141,6 @@ mod tests {
         ui.notice_open.insert(1);
         ui.notice_focus = Some(1);
 
-        assert_eq!(hint(&ui, 80).to_string(), " / 命令 · ^o 展开通知");
+        assert_eq!(hint(&ui, 80).to_string(), " / 命令");
     }
 }
