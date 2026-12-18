@@ -11,3 +11,4 @@ tmp/
 .chain**/
 design/
 .env
+out/
