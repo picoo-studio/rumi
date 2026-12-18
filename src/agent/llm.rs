@@ -2632,7 +2632,18 @@ impl Engine {
             let _ = tx.send(Ev::Execution(clock.execution())).await;
             let mut pulse = tokio::time::interval(Duration::from_secs(1));
             pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
+            // 执行途中追问：hub 把追问投进按 job 归属的收件箱（与 rig 循环同一入口）。
+            // headless 引擎用 session.send 的 immediate 模式在下一个工具→模型边界插进本轮，
+            // 见到 user.message 回显才向 hub 确认；没确认的由 hub 轮末按原样续跑，不丢。
+            let followup_job = if opts.kind == "compact" {
+                String::new()
+            } else {
+                opts.source_job_id.clone().unwrap_or_default()
+            };
+            let mut followup_tick = tokio::time::interval(Duration::from_millis(500));
+            followup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut pending_followups: Vec<(crate::agent::followup::Followup, String)> = Vec::new();
+            let outcome = loop {
                 let (deadline, stage, limit) = clock.deadline(budget);
                 tokio::select! {
                     biased;
@@ -2652,6 +2663,23 @@ impl Engine {
                     }
                     _ = pulse.tick(), if !clock.active.is_empty() => {
                         let _ = tx.send(Ev::Status(clock.status())).await;
+                    }
+                    _ = followup_tick.tick(), if !followup_job.is_empty() => {
+                        for item in crate::agent::followup::drain(&followup_job) {
+                            let text = crate::agent::followup::message_text(&item.text);
+                            let params = json!({"sessionId": sid, "prompt": text, "mode": "immediate"});
+                            let sent = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                self.rpc.call("session.send", params),
+                            ).await;
+                            match sent {
+                                Ok(Ok(_)) => pending_followups.push((item, text)),
+                                _ => {
+                                    let _ = tx.send(Ev::Trace("追问投递失败，留待轮末续跑".into())).await;
+                                    crate::agent::followup::push(&followup_job, &item.id, &item.text);
+                                }
+                            }
+                        }
                     }
                     ev = events.recv() => {
                         let Some(ev) = ev else {
@@ -2675,12 +2703,32 @@ impl Engine {
                             abort = true;
                             break Err(msg);
                         }
+                        if kind == "user.message" {
+                            if let Some(content) = ev.get("data").and_then(|d| d.get("content")).and_then(|c| c.as_str()) {
+                                if let Some(pos) = pending_followups.iter().position(|(_, text)| text == content) {
+                                    let (item, _) = pending_followups.remove(pos);
+                                    let _ = tx.send(Ev::ToolEvent {
+                                        action: crate::agent::followup::INJECTED_ACTION.into(),
+                                        target: item.id,
+                                        result: String::new(),
+                                    }).await;
+                                    let _ = tx.send(Ev::Milestone(format!(
+                                        "已插入追问：{}",
+                                        crate::clip_head(item.text.trim(), 60)
+                                    ))).await;
+                                }
+                            }
+                        }
                         if matches!(kind, "session.error" | "session.idle" | "assistant.idle") {
                             break finish(&mut acc);
                         }
                     }
                 }
+            };
+            if !followup_job.is_empty() {
+                let _ = crate::agent::followup::drain(&followup_job);
             }
+            outcome
         }
         .await;
         abort |= result.is_err();
@@ -3643,6 +3691,92 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_injects_followup_mid_turn_and_confirms() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rumi-fu-inject-{}", rumi_core::protocol::nid()));
+        let data = root.join("data");
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        crate::set_data(data.clone());
+        // 假 headless 执行器：收到 immediate 追问就回显 user.message（与 copilot 行为一致），
+        // 随后收尾。没有追问注入时它永远等不到 immediate，也就不会 idle。
+        let script = root.join("fake_headless.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json
+def read():
+    h = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        line = line.decode().strip()
+        if not line: break
+        k, v = line.split(":", 1); h[k.strip().lower()] = v.strip()
+    return json.loads(sys.stdin.buffer.read(int(h["content-length"])))
+def send(m):
+    b = json.dumps(m).encode()
+    sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(b)).encode() + b)
+    sys.stdout.buffer.flush()
+def ev(sid, t, d=None):
+    send({"jsonrpc": "2.0", "method": "session.event",
+          "params": {"sessionId": sid, "event": {"type": t, "data": d or {}}}})
+sid = None
+while True:
+    m = read()
+    if m is None: break
+    meth, mid, p = m.get("method"), m.get("id"), m.get("params", {})
+    if meth == "ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"message": "pong"}})
+    elif meth == "session.create":
+        sid = p["sessionId"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif meth == "session.send":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"messageId": "m"}})
+        if p.get("mode") == "immediate":
+            ev(sid, "user.message", {"content": p["prompt"]})
+            ev(sid, "assistant.message", {"content": "OK"})
+            ev(sid, "session.idle")
+        else:
+            ev(sid, "user.message", {"content": p["prompt"]})
+            ev(sid, "assistant.turn_start")
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let job_id = format!("job-{}", rumi_core::protocol::nid());
+        crate::agent::followup::push(&job_id, "fu-inject", "补充一条要求");
+        let mut opts = Opts::for_test();
+        opts.bin = script.clone();
+        opts.kind = "plain";
+        opts.allow_tools = true;
+        opts.cwd = cwd.clone();
+        opts.omit_rumi_mcp = true;
+        opts.source_job_id = Some(job_id.clone());
+        opts.prompt = "做一件事".into();
+        let (tx, mut rx) = mpsc::channel(256);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let work = tokio::spawn(async move { run(opts, tx, cancel_rx).await });
+        let mut injected = false;
+        while let Some(ev) = rx.recv().await {
+            if let Ev::ToolEvent { action, target, .. } = ev {
+                if action == crate::agent::followup::INJECTED_ACTION {
+                    assert_eq!(target, "fu-inject");
+                    injected = true;
+                }
+            }
+        }
+        work.await.unwrap().expect("turn should finish");
+        assert!(injected, "headless 引擎须注入追问并向 hub 确认 followup_injected");
+        assert!(crate::agent::followup::drain(&job_id).is_empty(), "轮末收件箱不残留");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[tokio::test]
     async fn room_mention_retries_plain_text_then_uses_the_structured_decision() {

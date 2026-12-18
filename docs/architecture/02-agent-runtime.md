@@ -18,7 +18,7 @@
   - `resolve_room_mention`（L645）+ `request_room_mention_decision`（L689）：房间 @ 提及的 JSON 决定（write/reply/read/task），解析失败带 retry system 重试一次，两次失败即报错不执行。
   - `Engine`/`Rpc`（L2258/L2267）：headless 子进程与 Content-Length 帧 JSON-RPC。`Engine::spawn`（L2363）设 `TASK_ENV=1`、`process_group(0)`、`kill_on_drop`，启动 `ping` 预算 20s（L2450）；监视循环 200ms 检活（L2439）。`Rpc::call/write/pump/dispatch`；`answer`（L3098）响应 `permission.request`（按 `perm::Policy` 决定）、`hooks.invoke`（返回 `{}`）、`systemMessage.transform`；`tool.call` v2 协议显式拒绝（-32601）。
   - `Rpc::on_event`（L3125）：`permission.requested` → `session.permissions.handlePendingPermissionRequest`（20s 预算，L3160）；`external_tool.requested` → `tools::handle_event` 执行本地工具 → `session.tools.handlePendingToolCall`（20s，L3214）；任务建卡成功注入 `rumi.task_created` 事件。
-  - `Engine::turn_session`（L2546）：preflight 权限校验 → `session.create`/`session.resume`（校验返回 sessionId 匹配，不匹配不另建）→ `session.send` → 事件循环（cancel/deadline/1s pulse）；中止时 `session.abort`（2s，L2726）；chat/steer/compact 结束后 `session.delete`（2s，L2757）；超大终稿 `rec.spill_text` 落盘只回头尾+路径。
+  - `Engine::turn_session`（L2546）：preflight 权限校验 → `session.create`/`session.resume`（校验返回 sessionId 匹配，不匹配不另建）→ `session.send` → 事件循环（cancel/deadline/1s pulse/0.5s 追问轮询）；追问轮询按 `opts.source_job_id` 取 `followup::drain`，逐条 `session.send`（`mode:"immediate"`）插进本轮，见 `user.message` 回显匹配才发 `followup_injected` 确认，未确认的由 hub 轮末续跑；中止时 `session.abort`（2s，L2726）；chat/steer/compact 结束后 `session.delete`（2s，L2757）；超大终稿 `rec.spill_text` 落盘只回头尾+路径。
   - `pinned_worker_params`（L2914）：kind 为 `plain|workspace` 且 allow_tools 时读 `<cwd>/agent-models.json`（L2928，`HashMap<String,String>`），按 voice→`default`→`rumi` 顺序取模型 id 钉进 `params["model"]`；id 只允许 `[A-Za-z0-9-_./]`；`worker_params`（L2898）最后并入 `session_options` 覆盖。
   - `with_local_tools`（L2958）：会话参数 `requestPermission:true`、`streaming:true`、`hooks:true`、`infiniteSessions.enabled:false`；非 native 工具时 `availableTools` 只广告 `custom:<name>` 放行名单。
   - 常量：`STARTUP_FAILED = "llm 未就绪，任务未发送："`（L29）；`EXECUTION_TOOLS_REQUIRED = "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力"`（L1693–1694）；`ACT_W = 32`（L1561，公开动作显示宽度）；帧缓冲上限 `8 * 1024 * 1024`（L3326）；stderr tail 800/600 字节（L3369）。
@@ -122,9 +122,9 @@
 
 ### `src/agent/followup.rs`（94 行）
 - 读取深度：全文读取（1–94 行）
-- 职责：追问收件箱——任务执行中 hub 按 job 投递追问，rig 循环在下一次模型调用前取走插入同一轮；只按 job id 归属，不跨任务、不进聊天。兼收旧 Hub 的「让位」信号：写入权转给交接卡，本轮在工具边界收口。
+- 职责：追问收件箱——任务执行中 hub 按 job 投递追问，执行端取走插入同一轮：rig 循环在下一次模型调用前注入，headless 引擎（llm.rs `turn_session`）用 `session.send` 的 immediate 模式在工具→模型边界插话、见 `user.message` 回显才确认；只按 job id 归属，不跨任务、不进聊天。兼收旧 Hub 的「让位」信号：写入权转给交接卡，本轮在工具边界收口。
 - 关键类型/函数/常量：`INJECTED_ACTION = "followup_injected"`（L13，执行端回报「已插入」的动作名）；`YIELD_STOP_PREFIX = "__rumi_yield__:"`（L17，rig 循环见此前缀按「已让位」收尾不重试）；`TEXT_MAX_CHARS: usize = 6_000`（L89，只限注入模型上下文的追问长度，收件箱与续跑保留原文）。`Followup{id,text}`（L20）；静态 `INBOX: Inbox<Followup>`（L25）与 `YIELDS: HashMap<job,card>`（L28，收到让位即写直到进程退出）。`push`（L34）：空 job/空文本忽略；id 带 `YIELD_ID_PREFIX`（rumi_core）转 `request_yield`；按 id 去重。`drain`/`request_yield`/`write_lock`（工具层据此拒写）/`take_yield`（只生效一次）/`clear`（本轮结束丢弃残留，hub 另行续跑）。`write_denial`/`message_text` 委托 `prompts::runtime`。
-- 上下游：use `super::inbox::Inbox`、`rumi_core::protocol::YIELD_ID_PREFIX`。调用方：`rig_inbox.rs`（drain/take_yield）、`agent/tools/mod.rs`（write_lock/write_denial）、`hub/dispatch.rs` 与 TUI（push/request_yield）、`client/runner.rs`、`inbox.rs` 的 Guard（clear）。
+- 上下游：use `super::inbox::Inbox`、`rumi_core::protocol::YIELD_ID_PREFIX`。调用方：`rig_inbox.rs`（drain/take_yield）、`llm.rs`（headless drain/push/message_text）、`agent/tools/mod.rs`（write_lock/write_denial）、`hub/dispatch.rs` 与 TUI（push/request_yield）、`client/runner.rs`、`inbox.rs` 的 Guard（clear）。
 
 ### `src/agent/inbox.rs`（73 行）
 - 读取深度：全文读取（1–73 行）
