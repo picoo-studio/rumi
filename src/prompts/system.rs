@@ -10,6 +10,10 @@ pub(crate) const PREAMBLE_LINE: &str = "你是 rumi。";
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
 pub(crate) const RULE_NOTES_HINT: &str =
     "细节用 rumi_note 读全文。\n";
+/// 常驻口径（`A-`）只注入目录：标题与提示都只在这里定义。
+pub(crate) const RULE_INDEX_HEADER: &str = "## 常驻口径目录\n";
+pub(crate) const RULE_INDEX_HINT: &str =
+    "这是目录，动手前读全文（rumi_note get）；summary 只用于定位，不是可执行口径。\n";
 pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
 pub(crate) const SKILLS_HINT: &str =
     "命中某条技能时，先用 rumi_skill 读正文再做。\n";

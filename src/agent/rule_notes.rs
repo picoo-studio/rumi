@@ -1,13 +1,41 @@
-//! 开场提示从磁盘现读有效 `R-` 规则笔记，默认按执行器范围注入完整正文。
+//! 开场提示从磁盘现读规则笔记：注入哪些前缀、全文还是目录，由 `rumi.config.json`
+//! 的 `rules.inject` 决定；节缺失或非法时整表回退内建缺省（覆盖升级前的 `R-` 全文行为）。
 
 use std::collections::BTreeMap;
 use std::path::Path;
+
+use serde::Deserialize;
 
 use crate::note_name;
 
 const HEADER: &str = crate::prompts::system::RULE_NOTES_HEADER;
 const HINT: &str = crate::prompts::system::RULE_NOTES_HINT;
+const INDEX_HEADER: &str = crate::prompts::system::RULE_INDEX_HEADER;
+const INDEX_HINT: &str = crate::prompts::system::RULE_INDEX_HINT;
 const SUMMARY_MAX_CHARS: usize = 80;
+
+/// 一条前缀的注入形态：全文进规则块，摘要进目录块。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inject {
+    Full,
+    Summary,
+}
+
+/// 内建缺省：`Rule-` 全文；`R-` 全文是升级前的旧前缀，保留回退，避免升级瞬间规则全空；
+/// `A-` 只进目录。`P-`、`Archive-` 不在表内，永不注入。
+const DEFAULT_INJECT: &[(&str, Inject)] = &[
+    ("Rule-", Inject::Full),
+    ("R-", Inject::Full),
+    ("A-", Inject::Summary),
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectEntry {
+    prefix: String,
+    mode: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Full,
@@ -32,9 +60,99 @@ pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderO
         Some(rules) if !rules.is_empty() => rules,
         _ => return String::new(),
     };
+    let (full, index): (Vec<RuleNote>, Vec<RuleNote>) = rules
+        .into_iter()
+        .partition(|note| note.kind == Inject::Full);
     // 顺序固定：frontmatter 的 `priority:` 越大越靠前，同值按名，保证同输入同输出。
-    let rules = sorted(rules);
-    render_notes(&rules, max_chars, opts)
+    let rules_block = render_notes(&sorted(full), max_chars, opts);
+    let index_block = render_index(&sorted(index), max_chars);
+    match (rules_block.is_empty(), index_block.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => rules_block,
+        (true, false) => index_block,
+        (false, false) => format!("{rules_block}\n{index_block}"),
+    }
+}
+
+/// 注入表：读 `{data}/rumi.config.json` 的 `rules.inject`（`notes` 的上一级就是数据目录）。
+/// 节缺失用内建缺省；写了但非法则提示一次并整表回退缺省——宁可多注入，不把规则清空。
+/// 显式写 `[]` 是用户主动关掉注入，照办。
+fn inject_table(notes: &Path) -> Vec<(String, Inject)> {
+    let Some(dir) = notes.parent() else {
+        return default_inject_table();
+    };
+    let Some(section) = crate::config::section(dir, crate::config::RULES) else {
+        return default_inject_table();
+    };
+    let Some(raw) = section.get("inject") else {
+        return default_inject_table();
+    };
+    let entries = match serde_json::from_value::<Vec<InjectEntry>>(raw.clone()) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::config::warn_section_error(
+                "rules",
+                &format!("inject {error}；整表回退内建缺省"),
+            );
+            return default_inject_table();
+        }
+    };
+    match parsed_inject_table(&entries) {
+        Some(table) => table,
+        None => {
+            crate::config::warn_section_error(
+                "rules",
+                "inject 的 prefix 须形如 `Rule-`、mode 须是 full|summary 且前缀不重复；整表回退内建缺省",
+            );
+            default_inject_table()
+        }
+    }
+}
+
+fn default_inject_table() -> Vec<(String, Inject)> {
+    DEFAULT_INJECT
+        .iter()
+        .map(|(prefix, kind)| ((*prefix).to_string(), *kind))
+        .collect()
+}
+
+/// 逐条校验：前缀必须是「ASCII 字母＋`-`」（与 `note_name::prefix_badge` 同形），
+/// mode 只认 full|summary，前缀不许重复。任一条不合格整表作废，不做半截生效。
+fn parsed_inject_table(entries: &[InjectEntry]) -> Option<Vec<(String, Inject)>> {
+    let mut out: Vec<(String, Inject)> = Vec::new();
+    for entry in entries {
+        let prefix = entry.prefix.trim();
+        let head = prefix.strip_suffix('-')?;
+        if head.is_empty() || !head.bytes().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let kind = match entry.mode.trim().to_ascii_lowercase().as_str() {
+            "full" => Inject::Full,
+            "summary" => Inject::Summary,
+            _ => return None,
+        };
+        if out
+            .iter()
+            .any(|(known, _)| known.eq_ignore_ascii_case(prefix))
+        {
+            return None;
+        }
+        out.push((prefix.to_string(), kind));
+    }
+    Some(out)
+}
+
+/// 命中的前缀决定注入形态；表里没有的前缀（`P-`、`Archive-` 等）一律不注入。
+fn inject_kind(table: &[(String, Inject)], stem: &str) -> Option<Inject> {
+    let badge = note_name::prefix_badge(stem)?;
+    table
+        .iter()
+        .find(|(prefix, _)| {
+            prefix
+                .strip_suffix('-')
+                .is_some_and(|head| head.eq_ignore_ascii_case(badge))
+        })
+        .map(|(_, kind)| *kind)
 }
 
 #[derive(Debug)]
@@ -50,10 +168,12 @@ struct RuleNote {
     priority: i64,
     sections: Vec<Section>,
     body: String,
+    kind: Inject,
 }
 
 fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
     let entries = std::fs::read_dir(notes).ok()?;
+    let table = inject_table(notes);
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else {
@@ -64,9 +184,9 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let stem = note_name::stem(&name);
-        if !note_name::is_rule(stem) {
+        let Some(kind) = inject_kind(&table, stem) else {
             continue;
-        }
+        };
         let Ok(content) = std::fs::read_to_string(entry.path()) else {
             continue;
         };
@@ -78,7 +198,11 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
             continue;
         }
         out.push(RuleNote {
-            summary: rule_summary(&fields),
+            summary: if kind == Inject::Summary {
+                index_summary(&fields)
+            } else {
+                rule_summary(&fields)
+            },
             priority: priority_of(&fields),
             sections: if opts.mode == Mode::Outline {
                 sections_of(body, opts.lead_max_chars)
@@ -91,6 +215,7 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
                 String::new()
             },
             name: stem.to_string(),
+            kind,
         });
     }
     Some(out)
@@ -106,7 +231,7 @@ fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> 
 }
 
 /// `R-TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,workerone` 取多值。
-/// 都不是则返回空集（不自动注入）。
+/// 都不是则返回空集（不自动注入）。前缀按注入表命中的那一段剥掉，`Rule-`／`A-` 同理。
 fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
     if let Some(scope) = fields.get("scope") {
         let scope = scope_set(scope);
@@ -114,7 +239,10 @@ fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
             return scope;
         }
     }
-    let rest = stem.strip_prefix("R-").unwrap_or(stem);
+    let rest = match note_name::prefix_badge(stem) {
+        Some(badge) => &stem[badge.len() + note_name::PREFIX_SEP.len_utf8()..],
+        None => stem,
+    };
     match rest.split_once('-') {
         Some((tag, tail))
             if !tail.is_empty()
@@ -334,6 +462,15 @@ fn rule_summary(fields: &BTreeMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
+/// 目录条目的摘要：只取 frontmatter 手写的 `summary:`，整句照抄。
+/// 不截断、不从正文取首句——自动截断会截出半句话，目录里半句话比没有更坏。
+fn index_summary(fields: &BTreeMap<String, String>) -> String {
+    fields
+        .get("summary")
+        .map(|s| crate::one_line_ws(s.trim()))
+        .unwrap_or_default()
+}
+
 fn clip(text: &str, max_chars: usize) -> String {
     let trimmed = crate::one_line_ws(text);
     if max_chars == 0 || trimmed.is_empty() {
@@ -435,7 +572,25 @@ fn render_notes(rules: &[RuleNote], max_chars: usize, opts: &RenderOpts) -> Stri
         }
         return out;
     }
-    fit_blocks(&blocks, max_chars)
+    fit_blocks(&blocks, max_chars, HEADER, HINT)
+}
+
+/// 常驻口径目录：一篇一行 `篇名：手写 summary`，没有 summary 的不出条目，
+/// 也不拿正文顶替。预算与规则块同一套逐条试放逻辑，放不下的篇名逐个点名。
+fn render_index(notes: &[RuleNote], max_chars: usize) -> String {
+    let blocks: Vec<Block> = notes
+        .iter()
+        .filter(|note| !note.summary.is_empty())
+        .map(|note| Block {
+            name: note.name.clone(),
+            head: None,
+            lines: vec![format!("- {}：{}\n", note.name, note.summary)],
+        })
+        .collect();
+    if blocks.is_empty() {
+        return String::new();
+    }
+    fit_blocks(&blocks, max_chars, INDEX_HEADER, INDEX_HINT)
 }
 
 fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
@@ -447,8 +602,8 @@ fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
     rules
 }
 
-fn render_blocks(blocks: &[Block], taken: &[usize]) -> String {
-    let mut out = String::from(HEADER);
+fn render_blocks(blocks: &[Block], taken: &[usize], header: &str, hint: &str) -> String {
+    let mut out = String::from(header);
     for (i, block) in blocks.iter().enumerate() {
         let n = taken[i].min(block.lines.len());
         if n == 0 {
@@ -461,7 +616,7 @@ fn render_blocks(blocks: &[Block], taken: &[usize]) -> String {
             out.push_str(line);
         }
     }
-    out.push_str(HINT);
+    out.push_str(hint);
     // 只写条数，模型不知道该去读哪篇——丢掉的篇名必须逐个点名，否则那几条等于不存在。
     let omitted: Vec<&str> = blocks
         .iter()
@@ -480,16 +635,16 @@ fn render_blocks(blocks: &[Block], taken: &[usize]) -> String {
 }
 
 /// 逐条试放：一篇要么整篇进，要么整篇不进；进到一半即停，后面的优先级更低。
-fn fit_blocks(blocks: &[Block], max_chars: usize) -> String {
+fn fit_blocks(blocks: &[Block], max_chars: usize, header: &str, hint: &str) -> String {
     let mut taken = vec![0usize; blocks.len()];
-    if char_len(&render_blocks(blocks, &taken)) > max_chars {
+    if char_len(&render_blocks(blocks, &taken, header, hint)) > max_chars {
         return String::new();
     }
     for (i, block) in blocks.iter().enumerate() {
         let mut got = 0;
         for k in 1..=block.lines.len() {
             taken[i] = k;
-            if char_len(&render_blocks(blocks, &taken)) > max_chars {
+            if char_len(&render_blocks(blocks, &taken, header, hint)) > max_chars {
                 taken[i] = got;
                 break;
             }
@@ -500,7 +655,7 @@ fn fit_blocks(blocks: &[Block], max_chars: usize) -> String {
             break;
         }
     }
-    render_blocks(blocks, &taken)
+    render_blocks(blocks, &taken, header, hint)
 }
 
 fn char_len(text: &str) -> usize {
@@ -684,5 +839,146 @@ mod tests {
             assert!(preamble_block_with(&dir, 1, &opts).is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 数据目录夹具：`base/rumi.config.json` + `base/notes/`，与生产布局一致。
+    fn temp_data(config: Option<&str>) -> PathBuf {
+        let base = temp_notes();
+        let notes = base.join("notes");
+        std::fs::create_dir_all(&notes).expect("建笔记目录");
+        if let Some(text) = config {
+            std::fs::write(base.join(crate::config::CONFIG_FILE), text).expect("写配置");
+        }
+        for (name, content) in [
+            (
+                "Rule-硬规矩.md",
+                "---\nscope: global\n---\n硬规矩全文判据。\n",
+            ),
+            ("R-旧规矩.md", "---\nscope: global\n---\n旧前缀全文判据。\n"),
+            (
+                "A-常驻口径.md",
+                "---\nscope: global\nsummary: 常驻口径的一句话定位\n---\n口径正文不该进开场。\n",
+            ),
+            ("P-项目.md", "---\nscope: global\n---\n项目正文。\n"),
+            ("Archive-旧账.md", "---\nscope: global\n---\n归档正文。\n"),
+        ] {
+            std::fs::write(notes.join(name), content).expect("写笔记");
+        }
+        base
+    }
+
+    fn render_data(base: &Path) -> String {
+        preamble_block_with(
+            &base.join("notes"),
+            100_000,
+            &RenderOpts {
+                scope: "rumi".into(),
+                ..ChatConfig::default().rule_notes_opts()
+            },
+        )
+    }
+
+    /// 配置驱动：`rules.inject` 说注入谁、什么形态，就只注入谁；R- 移出表即不再当规则。
+    #[test]
+    fn config_inject_table_drives_prefixes_and_modes() {
+        let base = temp_data(Some(
+            r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"full"},{"prefix":"A-","mode":"summary"}]}}"#,
+        ));
+        let text = render_data(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
+        assert!(
+            text.contains("- A-常驻口径：常驻口径的一句话定位"),
+            "{text}"
+        );
+        assert!(text.contains("这是目录，动手前读全文"), "{text}");
+        for absent in [
+            "旧前缀全文判据",
+            "R-旧规矩",
+            "口径正文不该进开场",
+            "项目正文",
+            "归档正文",
+        ] {
+            assert!(!text.contains(absent), "{absent}：{text}");
+        }
+    }
+
+    /// 缺省保守：没有 rules 节时旧 `R-` 全文行为保留，`Rule-` 全文、`A-` 目录同时生效。
+    #[test]
+    fn missing_rules_section_keeps_legacy_full_injection() {
+        let base = temp_data(None);
+        let text = render_data(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(text.contains("### R-旧规矩\n旧前缀全文判据。"), "{text}");
+        assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
+        assert!(
+            text.contains("- A-常驻口径：常驻口径的一句话定位"),
+            "{text}"
+        );
+        assert!(!text.contains("项目正文"), "{text}");
+        assert!(!text.contains("归档正文"), "{text}");
+    }
+
+    /// 非法配置整表回退缺省，绝不出现「规则一条都不注入」。
+    #[test]
+    fn invalid_inject_falls_back_to_the_builtin_default() {
+        for config in [
+            r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"bogus"}]}}"#,
+            r#"{"rules":{"inject":[{"prefix":"Rule","mode":"full"}]}}"#,
+            r#"{"rules":{"inject":[{"prefix":"R-","mode":"full"},{"prefix":"r-","mode":"summary"}]}}"#,
+            r#"{"rules":{"inject":"Rule-"}}"#,
+            r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"full","extra":1}]}}"#,
+        ] {
+            let base = temp_data(Some(config));
+            let text = render_data(&base);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(text.contains("旧前缀全文判据"), "{config} → {text}");
+            assert!(text.contains("硬规矩全文判据"), "{config} → {text}");
+            assert!(text.contains("- A-常驻口径："), "{config} → {text}");
+        }
+    }
+
+    /// 显式空表是用户主动关注入，与「配置缺失」不同，照办。
+    #[test]
+    fn explicit_empty_inject_disables_injection() {
+        let base = temp_data(Some(r#"{"rules":{"inject":[]}}"#));
+        let text = render_data(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(text.is_empty(), "{text}");
+    }
+
+    /// 目录摘要整句照抄手写字段：超过旧的 80 字上限也不截断，且不拿正文顶替。
+    #[test]
+    fn index_summary_is_the_whole_handwritten_frontmatter_sentence() {
+        let base = temp_data(Some(
+            r#"{"rules":{"inject":[{"prefix":"A-","mode":"summary"}]}}"#,
+        ));
+        let long = "一".repeat(SUMMARY_MAX_CHARS + 40);
+        std::fs::write(
+            base.join("notes").join("A-长摘要.md"),
+            format!("---\nscope: global\nsummary: {long}\n---\n正文首句不该被截来当摘要。\n"),
+        )
+        .expect("写笔记");
+        std::fs::write(
+            base.join("notes").join("A-无摘要.md"),
+            "---\nscope: global\n---\n没有手写摘要就不出条目。\n",
+        )
+        .expect("写笔记");
+        let text = render_data(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(text.contains(&format!("- A-长摘要：{long}")), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        assert!(!text.contains("A-无摘要"), "{text}");
+        assert!(!text.contains("正文首句"), "{text}");
+    }
+
+    /// 前缀剥离对 `Rule-`／`A-` 同样成立：文件名域段仍能推导执行器范围。
+    #[test]
+    fn filename_scope_tag_works_for_every_injected_prefix() {
+        let none = BTreeMap::new();
+        assert_eq!(note_scope("Rule-Rumi-口味", &none), vec!["rumi"]);
+        assert_eq!(note_scope("A-Rumi-笔记命名", &none), vec!["rumi"]);
+        assert_eq!(note_scope("R-Workerone-纪律", &none), vec!["workerone"]);
+        assert!(note_scope("Rule-先执行再声明", &none).is_empty());
     }
 }

@@ -303,6 +303,7 @@ pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 0;
 
 impl ChatConfig {
     /// 规则笔记开场注入的形态与范围；未知形态用全文。
+    /// 本开关只作用于注入表里 `full` 的前缀；`summary` 前缀恒进目录块。
     pub(crate) fn rule_notes_opts(&self) -> crate::agent::rule_notes::RenderOpts {
         use crate::agent::rule_notes::{Mode, RenderOpts};
         let mode = match self

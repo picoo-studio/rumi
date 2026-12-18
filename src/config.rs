@@ -38,6 +38,9 @@ pub(crate) const PREFER_HUB: (&str, Option<&str>) = ("prefer_hub", Some("prefer-
 pub(crate) const NOTIFY: (&str, Option<&str>) = ("notify", Some("notify.json"));
 pub(crate) const RUNTIME: (&str, Option<&str>) = ("runtime", Some("llm.json"));
 pub(crate) const TOOL_ROOTS: (&str, Option<&str>) = ("tool_roots", None);
+/// 笔记前缀的注入口径（`rules.inject`）。没有旧文件映射；节缺失或非法时由
+/// `agent::rule_notes` 整表回退内建缺省，不让升级或笔误把开场规则清空。
+pub(crate) const RULES: (&str, Option<&str>) = ("rules", None);
 
 /// `rumi config show` 和 `migrate` 管理的顶层节；tool_roots 不作为独立节迁移。
 pub(crate) const SECTIONS: [(&str, Option<&str>); 4] = [PERMISSIONS, PREFER_HUB, NOTIFY, RUNTIME];
