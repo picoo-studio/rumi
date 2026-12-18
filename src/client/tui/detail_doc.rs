@@ -196,12 +196,12 @@ fn heading_matches_note_name(heading: &str, note_name: &str) -> bool {
     if h == n {
         return true;
     }
-    let strip_prefix = |s: &str| {
+    fn strip_prefix(s: &str) -> &str {
         s.strip_prefix("P-")
             .or_else(|| s.strip_prefix("R-"))
             .or_else(|| s.strip_prefix("A-"))
             .unwrap_or(s)
-    };
+    }
     let hs = strip_prefix(h);
     let ns = strip_prefix(n);
     hs == ns || n.ends_with(&format!("-{hs}"))
