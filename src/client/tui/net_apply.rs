@@ -482,7 +482,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         }
         ServerMsg::Job { .. }
         | ServerMsg::Compact { .. }
-        | ServerMsg::RoomResult { .. } => {}
+        | ServerMsg::RoomResult { .. }
+        | ServerMsg::TaskReadResult { .. }
+        | ServerMsg::TaskToolReadResult { .. }
+        | ServerMsg::CronReadResult { .. }
+        | ServerMsg::CronPatchResult { .. } => {}
         ServerMsg::Compacted { .. } => {}
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }

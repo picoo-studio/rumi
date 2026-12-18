@@ -23,6 +23,8 @@ impl LinkKind {
             "task" => Self::Task,
             "cron" => Self::Cron,
             "cmd" => Self::Cmd,
+            "external" => Self::External,
+            "executor_action_confirm" => Self::ExecutorActionConfirm,
             other => Self::Other(other.to_string()),
         }
     }

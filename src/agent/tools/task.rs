@@ -1,7 +1,7 @@
 //! 任务工具层：复用 `task_ops` 的读取投影与请求编码，不反向依赖 CLI 分发流程。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumi_core::client::Client;
@@ -22,11 +22,6 @@ pub(crate) fn is_task_tool(name: &str) -> bool {
 const WAIT: Duration = Duration::from_secs(10);
 pub(crate) const CREATE_RECEIPT_PREFIX: &str = "RUMI_TASK_CREATED ";
 
-struct Connection {
-    hub: HubCandidate,
-    owner: Mutex<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskRoute {
     InProcess,
@@ -36,7 +31,7 @@ enum TaskRoute {
 
 pub(crate) type HubDispatch = Arc<dyn Fn(TaskToolRequest) -> Result<Value, String> + Send + Sync>;
 static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
-static CONNECTION: OnceLock<Connection> = OnceLock::new();
+static OWNER: Mutex<String> = Mutex::new(String::new());
 
 #[derive(Debug, Clone)]
 pub(crate) enum TaskToolRequest {
@@ -69,6 +64,17 @@ pub(crate) enum TaskToolRequest {
         action: TaskAction,
         /// 只给 stop 用：结案理由，写进任务结果；不传就保持原结果。
         text: Option<String>,
+        from: String,
+    },
+    /// 只读动作转发：由 Hub 侧账本执行，供远端会话读 list/board/show。
+    Read { args: Value },
+    /// 挂外部链接；经 Hub 账本写入，不在客户端本地写。
+    Link {
+        task_id: String,
+        kind: String,
+        reference: String,
+        open: Option<String>,
+        label: Option<String>,
         from: String,
     },
 }
@@ -350,20 +356,25 @@ pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Res
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
-    CONNECTION.get_or_init(|| Connection {
-        hub: HubCandidate {
-            host: host.into(),
-            port,
-            token: token.into(),
-        },
-        owner: Mutex::new(String::new()),
-    });
+    super::hub_link::configure(host, port, token);
 }
 
 pub(crate) fn set_owner(name: &str) {
-    if let Some(connection) = CONNECTION.get() {
-        *connection.owner.lock().unwrap() = name.into();
+    if let Ok(mut owner) = OWNER.lock() {
+        *owner = name.into();
     }
+}
+
+fn owner_name() -> Option<String> {
+    OWNER
+        .lock()
+        .ok()
+        .map(|owner| owner.trim().to_string())
+        .filter(|owner| !owner.is_empty())
+}
+
+pub(crate) fn configured_hub() -> Option<HubCandidate> {
+    super::hub_link::current()
 }
 
 pub(crate) fn install_hub_dispatch(dispatch: HubDispatch) {
@@ -442,6 +453,7 @@ impl TaskReply {
 }
 
 fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<PreparedTask, String> {
+    let raw_args = args.clone();
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
@@ -451,6 +463,12 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             "action {} 未在 permissions.task.allow 开放；当前允许：{}",
             action.spec().name,
             surface.names().join("/")
+        ));
+    }
+    if matches!(action, Action::List | Action::Board | Action::Show) && remote_hub_only() {
+        return Ok(PreparedTask::Mutate(
+            TaskToolRequest::Read { args: raw_args },
+            TaskReply::Forward,
         ));
     }
     if args.await_result && (!matches!(action, Action::Create | Action::Promote) || args.handoff) {
@@ -499,7 +517,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
         }
         Action::Reassign => {
             let runner = require_reassign_target(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
             if is_current_task(data, &task_id, task_ctx) {
                 return Err("不能在本卡执行轮改派本卡；请从卡片发送 /reassign <执行器> 或由独立会话处理，不要在本轮自停".into());
             }
@@ -516,7 +534,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
         }
         Action::Update => {
             require_non_empty_update(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Update {
@@ -529,14 +547,34 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                 TaskReply::Forward,
             ))
         }
-        Action::Link => link_task(data, &args).map(PreparedTask::Ready),
+        Action::Link => {
+            if !remote_hub_only() {
+                return link_task(data, &args).map(PreparedTask::Ready);
+            }
+            let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
+            Ok(PreparedTask::Mutate(
+                TaskToolRequest::Link {
+                    task_id,
+                    kind: args.kind.clone().unwrap_or_default(),
+                    reference: args.reference.clone().unwrap_or_default(),
+                    open: args.open.clone(),
+                    label: args.label.clone(),
+                    from: args
+                        .from
+                        .clone()
+                        .or_else(owner_name)
+                        .unwrap_or_else(|| rumi_core::protocol::DEFAULT_SOURCE.to_string()),
+                },
+                TaskReply::Forward,
+            ))
+        }
         Action::Stop
         | Action::Pause
         | Action::Cancel
         | Action::Delete
         | Action::Resume
         | Action::Start => {
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
             if matches!(action, Action::Stop | Action::Cancel)
                 && is_current_task(data, &task_id, task_ctx)
             {
@@ -634,8 +672,36 @@ fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
     Ok(executor)
 }
 
+pub(crate) fn execute_read_in(data: &Path, args: &Value) -> Result<Value, String> {
+    let args: TaskArgs = serde_json::from_value(args.clone())
+        .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
+    match Action::parse(&args.action)? {
+        Action::List => list_tasks(
+            data,
+            args.limit,
+            args.status.as_deref(),
+            args.include_deleted.unwrap_or(false),
+        ),
+        Action::Board => board_tasks(data, args.done_limit),
+        Action::Show => show_task(data, &args),
+        _ => Err("Hub 侧只接受 list/board/show 读动作".into()),
+    }
+}
+
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {
     crate::task_ops::resolve_task_id(data, id).ok_or_else(|| format!("找不到任务: {id}"))
+}
+
+fn resolve_task_for_action(data: &Path, id: &str) -> Result<String, String> {
+    if !remote_hub_only() {
+        resolve_task(data, id)
+    } else {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err("task_id 不能为空".into());
+        }
+        Ok(id.to_string())
+    }
 }
 
 fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<String, String> {
@@ -644,20 +710,13 @@ fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<Stri
         .filter(|from| !from.is_empty())
         // 记录里的 source.from 可能是空串（旧卡与软删卡）：空串不算取到，不能拿去撞校验。
         .or_else(|| {
-            crate::ledger::task::load(data, task_id)
-                .map(|record| record.source.from.trim().to_string())
-                .filter(|source| !source.is_empty())
+            (!remote_hub_only()).then(|| {
+                crate::ledger::task::load(data, task_id)
+                    .map(|record| record.source.from.trim().to_string())
+                    .filter(|source| !source.is_empty())
+            })?
         })
-        .or_else(|| {
-            CONNECTION.get().and_then(|connection| {
-                connection
-                    .owner
-                    .lock()
-                    .ok()
-                    .map(|owner| owner.trim().to_string())
-                    .filter(|owner| !owner.is_empty())
-            })
-        })
+        .or_else(owner_name)
         .ok_or("控制/续跑缺少 from，且任务记录里没有 source.from")?;
     if !rumi_core::protocol::valid_source(&from) {
         return Err("from 非法（长度需 1-24，且不能含 /）".into());
@@ -685,7 +744,7 @@ fn resolve_control_from(
     if let Some(runner) = task_ctx
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .and_then(|id| crate::ledger::task::load(data, id))
+        .and_then(|id| (!remote_hub_only()).then(|| crate::ledger::task::load(data, id))?)
         .map(|record| record.runner)
         .map(|runner| {
             if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner.trim()) {
@@ -712,7 +771,9 @@ fn resolve_reassign_from(
     if !rumi_core::protocol::is_rumi(&from) {
         return Ok(from);
     }
-    if let Some(source) = crate::ledger::task::load(data, task_id)
+    if let Some(source) = (!remote_hub_only())
+        .then(|| crate::ledger::task::load(data, task_id))
+        .flatten()
         .map(|record| record.source.from)
         .filter(|source| {
             !source.trim().is_empty()
@@ -722,17 +783,8 @@ fn resolve_reassign_from(
     {
         return Ok(source);
     }
-    if let Some(owner) = CONNECTION.get().and_then(|connection| {
-        connection
-            .owner
-            .lock()
-            .ok()
-            .map(|owner| owner.trim().to_string())
-            .filter(|owner| {
-                !owner.is_empty()
-                    && !rumi_core::protocol::is_rumi(owner)
-                    && rumi_core::protocol::valid_source(owner)
-            })
+    if let Some(owner) = owner_name().filter(|owner| {
+        !rumi_core::protocol::is_rumi(owner) && rumi_core::protocol::valid_source(owner)
     }) {
         return Ok(owner);
     }
@@ -998,14 +1050,15 @@ fn show_detail(
 
 fn is_current_task(data: &Path, task_id: &str, task_ctx: Option<&str>) -> bool {
     task_ctx == Some(task_id)
-        || task_ctx
-            .and_then(|id| crate::ledger::task::owner(data, id))
-            .as_deref()
-            == Some(task_id)
+        || (!remote_hub_only()
+            && task_ctx
+                .and_then(|id| crate::ledger::task::owner(data, id))
+                .as_deref()
+                == Some(task_id))
 }
 
 fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<String, String> {
-    let task_id = resolve_task(data, require_task_id(args)?)?;
+    let task_id = resolve_task_for_action(data, require_task_id(args)?)?;
     if is_current_task(data, &task_id, task_ctx) {
         return Err("不能等待自己正在执行的任务".into());
     }
@@ -1029,7 +1082,61 @@ fn attach_observation(value: &mut Value, id: &str, observation: Result<Value, St
 }
 
 async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value, String> {
+    if remote_hub_only() {
+        return wait_task_remote(task_id, budget).await;
+    }
     wait_task_with_poll(data, task_id, budget, Duration::from_millis(250)).await
+}
+
+/// 远端 Hub 的任务不落本机账本：按 show 轮询 Hub 状态，结案/已交付即返回。
+async fn wait_task_remote(task_id: &str, budget: Duration) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let placeholder = PathBuf::new();
+    loop {
+        let shown = request_mutating_async(
+            &placeholder,
+            TaskToolRequest::Read {
+                args: json!({"action":"show","task_id":task_id}),
+            },
+        )
+        .await?;
+        let status = shown
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let task = shown.get("task").cloned().unwrap_or(Value::Null);
+        let delivery = task
+            .pointer("/delivery_state/delivery")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        // 收尾通过即结束；回到 todo 且已有交付回执也把现状交给等待方。
+        if status == "done" || (status == "todo" && delivery == "delivered") {
+            let mut reply = json!({
+                "phase": "observed",
+                "task_id": task_id,
+                "status": status,
+                "delivery_state": task.get("delivery_state").cloned().unwrap_or(Value::Null),
+            });
+            for field in ["result", "delivery_result"] {
+                if let Some(value) = task.get(field).and_then(Value::as_str) {
+                    if !value.is_empty() {
+                        reply[field] = json!(value);
+                    }
+                }
+            }
+            return Ok(reply);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(json!({
+                "phase": "wait_timeout",
+                "task_id": task_id,
+                "status": "unknown",
+                "last_observed_status": status,
+                "note": "等待超时，执行状态未知；不会判失败或重派，请按原任务 ID 核对"
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn wait_task_with_poll(
@@ -1152,10 +1259,8 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
 fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     match resolve_mutating_route(data) {
         TaskRoute::InProcess => {
-            let connection = CONNECTION
-                .get()
-                .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
-            request(connection.hub.clone(), req)
+            let hub = configured_hub().ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
+            request(hub, req)
         }
         TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
         TaskRoute::PreferredHub { data, owner } => {
@@ -1168,10 +1273,8 @@ fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> 
 async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     match resolve_mutating_route(data) {
         TaskRoute::InProcess => {
-            let connection = CONNECTION
-                .get()
-                .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
-            request_inner(connection.hub.clone(), req).await
+            let hub = configured_hub().ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
+            request_inner(hub, req).await
         }
         TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
         TaskRoute::PreferredHub { data, owner } => {
@@ -1183,7 +1286,7 @@ async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Val
 
 fn resolve_mutating_route(data: &Path) -> TaskRoute {
     resolve_task_route(
-        CONNECTION.get().is_some(),
+        configured_hub().is_some(),
         hub_dispatch_available(),
         Some(data),
         crate::client::saved_name(),
@@ -1205,6 +1308,12 @@ impl TaskToolRequest {
                     *from = owner;
                 }
             }
+            TaskToolRequest::Link { from, .. } => {
+                if from.trim().is_empty() {
+                    *from = owner;
+                }
+            }
+            TaskToolRequest::Read { .. } => {}
         }
         self
     }
@@ -1250,6 +1359,11 @@ async fn request_from_data_async(data: &Path, req: TaskToolRequest) -> Result<Va
 
 fn hub_dispatch_available() -> bool {
     HUB_DISPATCH.lock().unwrap().is_some()
+}
+
+/// 已连上外部 Hub：本机账本不是权威，任务解析与读侧都要交给 Hub。
+fn remote_hub_only() -> bool {
+    configured_hub().is_some() && !hub_dispatch_available()
 }
 
 fn request(hub: HubCandidate, req: TaskToolRequest) -> Result<Value, String> {
@@ -1370,6 +1484,55 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 .await
                 .map_err(|error| format!("控制写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "control").await
+        }
+        TaskToolRequest::Link {
+            task_id,
+            kind,
+            reference,
+            open,
+            label,
+            from,
+        } => {
+            client
+                .send(ClientMsg::TaskLink {
+                    id: task_id.clone(),
+                    kind,
+                    reference,
+                    open,
+                    label,
+                    from: Some(from),
+                })
+                .await
+                .map_err(|error| format!("挂链接写出失败：{error}"))?;
+            wait_simple_sys(client, &task_id, "linked").await
+        }
+        TaskToolRequest::Read { args } => {
+            let id = rumi_core::protocol::nid();
+            client
+                .send(ClientMsg::TaskToolRead {
+                    id: id.clone(),
+                    args,
+                })
+                .await
+                .map_err(|error| format!("任务读请求写出失败：{error}"))?;
+            loop {
+                match client.recv().await {
+                    Some(Ok(ServerMsg::TaskToolReadResult {
+                        id: rid,
+                        result,
+                        error,
+                    })) if rid == id => {
+                        if let Some(message) = error {
+                            return Err(message);
+                        }
+                        return Ok(result.unwrap_or_else(|| json!({})));
+                    }
+                    Some(Ok(ServerMsg::Err { message })) => return Err(message),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(format!("任务读回执读取失败：{error}")),
+                    None => return Err("Hub 已断开，未取得任务读回执".into()),
+                }
+            }
         }
     }
 }
@@ -2280,4 +2443,30 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn read_in_serves_list_and_board_from_hub_data() {
+        let data = temp_data("read-in");
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord {
+                id: "card-list".into(),
+                title: "列表卡".into(),
+                status: crate::ledger::task::TaskStatus::Todo,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let listed = execute_read_in(&data, &json!({"action":"list"})).unwrap();
+        assert_eq!(listed["phase"], "listed");
+        assert!(listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == "card-list"));
+        let board = execute_read_in(&data, &json!({"action":"board"})).unwrap();
+        assert_eq!(board["phase"], "board");
+        assert!(execute_read_in(&data, &json!({"action":"create","text":"x"})).is_err());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
 }

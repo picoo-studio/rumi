@@ -24,7 +24,7 @@
 
 ### `src/agent/tools/cron.rs`（246 行）
 - 读取深度：全文读取（1–246 行）
-- 职责：`rumi_cron` 工具：对话里查/建改/启停删/运行试跑定时任务。读侧（list/show）直接读本地 `log/cron`；写侧经 Hub 鉴权（`may_manage_cron`：发起人或工作区主人），Hub 在本进程走锁内 dispatch，否则 TCP 回落；不自建调度状态。
+- 职责：`rumi_cron` 工具：对话里查/建改/启停删/运行试跑定时任务。连上 Hub 后读侧（list/show）与增量更新都走 Hub RPC（`CronRead`/`CronPatch`），无连接时才回落本地 `log/cron`；写侧经 Hub 鉴权（`may_manage_cron`：发起人或工作区主人），Hub 在本进程走锁内 dispatch，否则按当前连接 Hub TCP RPC；不自建调度状态。
 - 关键类型/函数/常量：
   - `Cron` 实现 `Tool`，name `"rumi_cron"`；描述取 `prompts::tools::cron::DESCRIPTION`。
   - `WAIT: Duration = Duration::from_secs(10)`（L25）；超时回执明示「执行状态未知；请先 list/show 核对，不要重发」。
@@ -32,7 +32,7 @@
   - `CronToolRequest`（L31）：`Put{def,from}`（create 及 TCP 回落时本地合并好的 update）、`Patch{id,patch,from}`（Hub 本地锁内合并防读改写竞争）、`Control{id,action,from}`。
   - `install_hub_dispatch`/`clear_hub_dispatch`（L47/L51）：静态 `HUB_DISPATCH` 注入。
   - `resolve_from`（L172）：显式 from 须 `valid_source`（长度 1–24、不含 `/`），否则取 `client::saved_name()`；不自动冒充创建人。
-  - `mutate`（L186）：本地 dispatch 优先；回落时 Patch 先 `edit::update_def` 本地合并再发 `CronSave`，Control 缺 from 直接报错。`request`（L217）经 `rpc_target` + `Client::connect_silent` 发 `ClientMsg::CronSave/CronControl`，等 `ServerMsg::Sys` 回执。
+  - `mutate`（L186）：本地 dispatch 优先；有当前 Hub 连接时 Patch 发 `CronPatch` 由 Hub 合并，Control 缺 from 直接报错；仅无连接回落时才本地 `edit::update_def` + `CronSave`。`request`（L217）按当前连接（缺失才 `rpc_target`）发 `ClientMsg::CronSave/CronControl`，等 `ServerMsg::Sys` 回执。
 - 上下游：use `integrations::cron::edit`（与人工通道 `rumi channel cron` 同一套合并/校验）、`client::device::rpc_target`、`rumi_core::client::Client`、`prompts::tools::cron`；被 mod.rs 注册、Hub 注入 dispatch。
 
 ### `src/agent/tools/executor.rs`（504 行）
@@ -49,7 +49,7 @@
 
 ### `src/agent/tools/note.rs`（2115 行）
 - 读取深度：全文读取（1–2115 行）
-- 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list 七个 action。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → TCP 远端（`ClientMsg::Note`）→ 本地直写。
+- 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list 七个 action。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → 当前连接 Hub（`ClientMsg::Note`；登录/candidate 回落/切链时重配，远端失败不回落本地）→ 仅无连接时本地直写。`list` 回执附带 `hint`/`entry`/`dictionary_entries` 供 TUI 词典与补全投影。
 - 关键类型/函数/常量（实测值+行号）：
   - `WAIT = Duration::from_secs(10)`（L26）
   - `MAX_NAME_BYTES: usize = 120`（L44）
@@ -117,14 +117,14 @@
 
 ### `src/agent/tools/task_read.rs`（729 行）
 - 读取深度：全文读取（1–729 行）
-- 职责：会话（chat/foreground）里 `rumi_task` 的读侧实现：board/show/tasks 三个只读 action，按发言人可见性过滤账本（房间只见 room 卡；私信只见自己提出的 dm 卡），非读 action 回落完整任务工具。也提供 headless `definition()`。
+- 职责：会话（chat/foreground）里 `rumi_task` 的读侧实现：board/show/tasks 三个只读 action，按发言人可见性过滤账本（房间只见 room 卡；私信只见自己提出的 dm 卡），非读 action 回落完整任务工具。连上 Hub 后 board/show 经 `ClientMsg::TaskRead` 交 Hub 过滤后回执，避免读本机空账本；也提供 headless `definition()`。
 - 关键类型/函数/常量：
   - `NAME = "rumi_task"`（L15）；`DENIED = "任务不存在，或当前会话无权读取"`（L16，存在性与权限合并报同一文案）。
   - `Access`（L19）：`for_turn`（L26）要求 `allow_tools && kind∈{chat,foreground} && asker 非空 && history_key 为 room 或 dm-*`；`can_read`（L50）：`!deleted && (room ? scope=="room" : scope=="dm" && source.from==asker)`。
   - `Action`（L62，serde tag=action）：Board{query,statuses,delivery,completion,page,size}、Show{task_id,detail,offset}、Tasks{channel,task_id,page,size}；`first_page()=1`（L89）、`default_list_size()=20`（L93）。旧 needs_confirmation／acceptance_state（alias acceptance）已随验收链路删除。
   - `parameters()`（L97）：在 `task::Task.parameters()` 基础上把 board/tasks 加进 action enum，追加读侧筛选字段；statuses enum 为 `TaskStatus::all()` 三态（todo/doing/done），旧状态名由 `from_name` 兼容映射（planned/queued/paused/blocked/failed/not_executed/cancelled→todo，running/inflight→doing，accepted→done）；size 上限 100。schema 不再广告 `acceptance_state`（专项回归断言无该键，L512）。
   - `read_board`（L205）：query 1–120 字、按 id/title/goal 小写字面匹配；page≥1、size 1–100、statuses 非空数组且须是账本认得的状态名（三态规范名与旧状态名都映射到三态再筛），delivery ∈ delivered/awaiting/none；未指定 statuses 时只收「有 query 或未结案」的卡；行内给 status/delivery/complete（完成定论即收尾判断结论）；返回 tasks/total/counts_by_status/page/size。
-  - `call_if_read`（L132）：action 大小写不敏感命中 board/show/tasks 才接管；`resolve_task_record`：`task::projected_if` + `task_ops::resolve_task_alias`，精确新卡优先于缓存的 dispatch 别名（有测试）。
+  - `call_if_read`（L132）：action 大小写不敏感命中 board/show/tasks 才接管；有当前 Hub 连接时先校验本地权限再发 `ClientMsg::TaskRead`，把 asker/room 交给 Hub `execute_rpc`；本地路径 `resolve_task_record`：`task::projected_if` + `task_ops::resolve_task_alias`，精确新卡优先于缓存的 dispatch 别名（有测试）。
   - `rig(access, task_id)`（L342）：读 action 走本文件，其余回落 `invoke_builtin_async(NAME,…,Lane::Session)`。
 - 上下游：use `ledger::task`（投影/状态）、`prompts::task::task_read`、`security::perm`；子模块 `tasks`；被 mod.rs `advertised_rig_for_session` 与 `handle_event` 调用。
 

@@ -5,7 +5,6 @@
 //! 清单走 action=list，回执按请求 id 对齐、异步回填，绘制不阻塞。
 //! 没连上 hub、回执超时或旧 hub 不认这些请求时，才回落本地盘，行为与从前一致。
 
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
@@ -50,8 +49,8 @@ impl Req {
 pub(super) struct Snapshot {
     /// 没有 hub 清单可依：按本地盘判定（旧行为）。
     local: bool,
-    /// hub 侧完整篇名清单（不含 `.md`）。
-    names: Option<Arc<HashSet<String>>>,
+    /// hub 侧完整笔记清单。
+    catalog: Option<Arc<super::dictionary::HubCatalog>>,
     fingerprint: u64,
 }
 
@@ -64,8 +63,10 @@ impl Snapshot {
         if self.local {
             return None;
         }
-        Some(match &self.names {
-            Some(names) => !names.contains(name) && !crate::note_name::is_archived(name),
+        Some(match &self.catalog {
+            Some(catalog) => {
+                !catalog.names.contains(name) && !crate::note_name::is_archived(name)
+            }
             None => false,
         })
     }
@@ -78,9 +79,12 @@ impl Snapshot {
 
 /// TUI 侧的 hub 笔记状态：清单一页页收，正文按面板当前篇名取。
 pub(super) struct HubNotes {
-    names: Option<Arc<HashSet<String>>>,
-    /// 分页累积中的篇名；收齐后整体换成 `names`。
-    partial: HashSet<String>,
+    catalog: Option<Arc<super::dictionary::HubCatalog>>,
+    /// 分页累积中的笔记与词条；收齐后整体换成 `catalog`。
+    partial_notes: Vec<super::dictionary::NoteName>,
+    partial_entries: Vec<crate::presentation::glossary::DictEntry>,
+    partial_table: Vec<crate::presentation::glossary::DictEntry>,
+    generation: u64,
     /// 在途 list 请求。
     list: Option<Req>,
     /// 上一页回执给的下一页 offset。
@@ -98,8 +102,11 @@ impl Default for HubNotes {
     fn default() -> Self {
         // 登录回执到之前按本地盘判定；`on_login` 之后才改走 hub。
         Self {
-            names: None,
-            partial: HashSet::new(),
+            catalog: None,
+            partial_notes: Vec::new(),
+            partial_entries: Vec::new(),
+            partial_table: Vec::new(),
+            generation: 0,
             list: None,
             next: None,
             local: true,
@@ -113,8 +120,10 @@ impl Default for HubNotes {
 impl HubNotes {
     /// 登录成功（含重连、切链）：旧 hub 的清单与在途请求全部作废，重新向 hub 要。
     pub(super) fn on_login(&mut self) {
-        self.names = None;
-        self.partial.clear();
+        self.catalog = None;
+        self.partial_notes.clear();
+        self.partial_entries.clear();
+        self.partial_table.clear();
         self.list = None;
         self.next = None;
         self.read = None;
@@ -128,8 +137,10 @@ impl HubNotes {
         self.list = None;
         self.read = None;
         self.next = None;
-        self.partial.clear();
-        if self.names.is_none() {
+        self.partial_notes.clear();
+        self.partial_entries.clear();
+        self.partial_table.clear();
+        if self.catalog.is_none() {
             self.local = true;
         }
         self.reseal();
@@ -138,12 +149,8 @@ impl HubNotes {
     fn reseal(&mut self) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.local.hash(&mut hasher);
-        match &self.names {
-            Some(names) => {
-                let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
-                sorted.sort_unstable();
-                sorted.hash(&mut hasher);
-            }
+        match &self.catalog {
+            Some(catalog) => catalog.generation.hash(&mut hasher),
             None => 0u8.hash(&mut hasher),
         }
         self.fingerprint = hasher.finish();
@@ -152,16 +159,20 @@ impl HubNotes {
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot {
             local: self.local,
-            names: self.names.clone(),
+            catalog: self.catalog.clone(),
             fingerprint: self.fingerprint,
         }
     }
 
+    pub(super) fn catalog(&self) -> Option<Arc<super::dictionary::HubCatalog>> {
+        self.catalog.clone()
+    }
+
     /// hub 清单里有没有这一篇（给正文里的笔记链接认名字用）。
     pub(super) fn has(&self, name: &str) -> bool {
-        self.names
+        self.catalog
             .as_ref()
-            .is_some_and(|names| names.contains(name))
+            .is_some_and(|catalog| catalog.names.contains(name))
     }
 }
 
@@ -210,7 +221,7 @@ fn sync_names(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
         return;
     }
     // 已有清单且没过期：不动。
-    if hub.names.is_some() && hub.fetched_at.is_some_and(|at| at.elapsed() < REFRESH) {
+    if hub.catalog.is_some() && hub.fetched_at.is_some_and(|at| at.elapsed() < REFRESH) {
         return;
     }
     if let Some(req) = &hub.list {
@@ -220,8 +231,10 @@ fn sync_names(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
         // 旧 hub 不认这个请求、或者回执丢了：别每帧重发。
         hub.list = None;
         hub.next = None;
-        hub.partial.clear();
-        if hub.names.is_some() {
+        hub.partial_notes.clear();
+        hub.partial_entries.clear();
+        hub.partial_table.clear();
+        if hub.catalog.is_some() {
             // 手里有旧清单：留着当权威，等保鲜期过了再试。
             hub.fetched_at = Some(Instant::now());
         } else {
@@ -358,9 +371,11 @@ pub(super) fn apply_result_with(
             return false;
         };
         if error.is_some() {
-            ui.hub_notes.partial.clear();
+            ui.hub_notes.partial_notes.clear();
+            ui.hub_notes.partial_entries.clear();
+            ui.hub_notes.partial_table.clear();
             ui.hub_notes.next = None;
-            if ui.hub_notes.names.is_some() {
+            if ui.hub_notes.catalog.is_some() {
                 // 刷新失败：旧清单继续作数，等保鲜期过了再试。
                 ui.hub_notes.fetched_at = Some(Instant::now());
             } else {
@@ -372,20 +387,34 @@ pub(super) fn apply_result_with(
         let value = result.unwrap_or_else(|| json!({}));
         if let Some(items) = value.get("notes").and_then(Value::as_array) {
             for item in items {
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    ui.hub_notes
-                        .partial
-                        .insert(crate::note_name::stem(name).to_string());
+                if let Some((note, entry)) = super::dictionary::parse_hub_item(item) {
+                    ui.hub_notes.partial_notes.push(note);
+                    if let Some(entry) = entry {
+                        ui.hub_notes.partial_entries.push(entry);
+                    }
                 }
             }
         }
+        ui.hub_notes
+            .partial_table
+            .extend(super::dictionary::parse_hub_table(
+                value.get("dictionary_entries"),
+            ));
         // offset 不前进就当收齐，避免坏回执把分页拖成死循环。
         match value.get("next_offset").and_then(Value::as_u64) {
             Some(next) if next as usize > req.offset => ui.hub_notes.next = Some(next as usize),
             _ => {
                 ui.hub_notes.next = None;
-                let names = std::mem::take(&mut ui.hub_notes.partial);
-                ui.hub_notes.names = Some(Arc::new(names));
+                ui.hub_notes.generation = ui.hub_notes.generation.wrapping_add(1);
+                let notes = std::mem::take(&mut ui.hub_notes.partial_notes);
+                let names = notes.iter().map(|note| note.name.clone()).collect();
+                ui.hub_notes.catalog = Some(Arc::new(super::dictionary::HubCatalog {
+                    generation: ui.hub_notes.generation,
+                    names,
+                    notes,
+                    entries: std::mem::take(&mut ui.hub_notes.partial_entries),
+                    table: std::mem::take(&mut ui.hub_notes.partial_table),
+                }));
                 ui.hub_notes.fetched_at = Some(Instant::now());
             }
         }
@@ -537,7 +566,7 @@ mod tests {
             unreachable!()
         };
         apply_result(&mut ui, &rid, result, error);
-        assert!(ui.hub_notes.names.is_none(), "还有下一页，清单不算数");
+        assert!(ui.hub_notes.catalog.is_none(), "还有下一页，清单不算数");
         sync(&mut ui, Some(&tx));
         let (id, args) = take_request(&mut rx, "list");
         assert_eq!(args["offset"], 1);
@@ -716,4 +745,53 @@ mod tests {
         ui.hub_notes.on_login();
         assert!(!apply_result(&mut ui, "别人的 id", Some(json!({})), None));
     }
+    /// 清单回执里的 hint / entry / 旧表格都进入 TUI 词典投影，不再只看本机盘。
+    #[tokio::test]
+    async fn hub_list_metadata_builds_dictionary_catalog() {
+        let mut ui = state::bare("tester");
+        ui.hub_notes.on_login();
+        let (tx, mut rx) = channel();
+        sync(&mut ui, Some(&tx));
+        let (id, _) = take_request(&mut rx, "list");
+        let reply = ServerMsg::NoteResult {
+            id: id.clone(),
+            result: Some(json!({
+                "count": 2,
+                "total": 2,
+                "next_offset": null,
+                "notes": [
+                    {"name": "P-远端.md", "mtime": 1_700_000_000u64, "hint": "远端摘要"},
+                    {"name": "R-规则.md", "entry": {
+                        "term": "规则",
+                        "definition": "规则定义",
+                        "source": "规则摘要",
+                        "registered": "2026-12-18",
+                        "link": null
+                    }}
+                ],
+                "dictionary_entries": [{
+                    "term": "旧词",
+                    "definition": "旧定义",
+                    "source": "手工",
+                    "registered": "2026-01-01",
+                    "link": null
+                }]
+            })),
+            error: None,
+        };
+        let ServerMsg::NoteResult { result, error, .. } = reply else {
+            unreachable!()
+        };
+        assert!(apply_result(&mut ui, &id, result, error));
+        let catalog = ui.hub_notes.catalog().expect("清单收齐");
+        assert!(catalog.names.contains("P-远端"));
+        assert_eq!(catalog.notes[0].hint.as_deref(), Some("远端摘要"));
+        assert!(catalog.notes[0].mtime.is_some());
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].term, "规则");
+        assert_eq!(catalog.table.len(), 1);
+        assert_eq!(catalog.table[0].term, "旧词");
+        assert_eq!(ui.hub_notes.snapshot().missing("P-远端"), Some(false));
+    }
+
 }

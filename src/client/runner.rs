@@ -132,11 +132,13 @@ pub(crate) fn login(opts: &ClientOpts) -> Result<String, String> {
 
 pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::Error>> {
     let name = login(&opts)?;
-    opts.name = Some(name);
+    opts.name = Some(name.clone());
     let lock = instance_lock(&opts.data)?;
     let _runtime = crate::device_state::Registration::new(&opts.data, "runner")?;
     crate::agent::tools::task::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::note::configure(&opts.host, opts.port, &opts.token);
+    crate::agent::tools::cron::configure(&opts.host, opts.port, &opts.token);
+    crate::agent::tools::task::set_owner(&name);
     let bin = llm::which_bin();
     let cwd = llm::cwd();
     let (stop, mut stopped) = watch::channel(false);

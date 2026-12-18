@@ -47,6 +47,27 @@ impl Access {
         })
     }
 
+    pub(crate) fn for_rpc(asker: &str, room: bool) -> Result<Self, String> {
+        let asker = asker.trim();
+        if asker.is_empty() {
+            return Err("任务读请求缺少 asker".into());
+        }
+        let scope = if room {
+            rumi_core::protocol::Scope::Room
+        } else {
+            rumi_core::protocol::Scope::Dm
+        };
+        Self::for_session(scope, asker).ok_or_else(|| "任务读请求身份无效".into())
+    }
+
+    pub(crate) fn asker(&self) -> &str {
+        &self.asker
+    }
+
+    pub(crate) fn room(&self) -> bool {
+        self.room
+    }
+
     pub(crate) fn can_read(&self, record: &TaskRecord) -> bool {
         !record.deleted
             && if self.room {
@@ -137,10 +158,107 @@ pub(super) async fn call_if_read(access: &Access, args: &Value) -> Option<Result
     {
         return None;
     }
+    if super::task::configured_hub().is_some() {
+        if let Some(data) = crate::data_dir() {
+            if let Err(error) = ensure_allowed(&perm::load(Some(&data), Lane::Session)) {
+                return Some(Err(error));
+            }
+        }
+        return Some(call_remote(access, action, args).await);
+    }
     let Some(data) = crate::data_dir() else {
         return Some(Err("执行器读取缺少数据目录".into()));
     };
     Some(call_from(data, access, args).await)
+}
+
+const RPC_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn call_remote(access: &Access, action: &str, args: &Value) -> Result<Value, String> {
+    let hub = super::task::configured_hub().ok_or("当前进程没有 Rumi 连接")?;
+    let id = rumi_core::protocol::nid();
+    tokio::time::timeout(RPC_WAIT, async {
+        let mut client =
+            rumi_core::client::Client::connect_silent(&hub.host, hub.port, &hub.token)
+                .await
+                .map_err(|error| format!("连接 Hub 失败：{error}"))?;
+        match client.recv().await {
+            Some(Ok(rumi_core::protocol::ServerMsg::Ok { .. })) => {}
+            Some(Ok(rumi_core::protocol::ServerMsg::Err { message })) => return Err(message),
+            Some(Ok(_)) => return Err("Hub 未确认 rumi_task 读请求登录".into()),
+            Some(Err(error)) => return Err(format!("Hub 登录读取失败：{error}")),
+            None => return Err("Hub 已断开，未取得登录回执".into()),
+        }
+        client
+            .send(rumi_core::protocol::ClientMsg::TaskRead {
+                id: id.clone(),
+                action: action.to_string(),
+                args: args.clone(),
+                asker: access.asker().to_string(),
+                room: access.room(),
+            })
+            .await
+            .map_err(|error| format!("任务读请求写出失败：{error}"))?;
+        loop {
+            match client.recv().await {
+                Some(Ok(rumi_core::protocol::ServerMsg::TaskReadResult {
+                    id: rid,
+                    result,
+                    error,
+                })) if rid == id => {
+                    if let Some(message) = error {
+                        return Err(message);
+                    }
+                    return Ok(result.unwrap_or_else(|| json!({})));
+                }
+                Some(Ok(rumi_core::protocol::ServerMsg::Err { message })) => {
+                    return Err(message)
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(format!("任务读回执读取失败：{error}")),
+                None => return Err("Hub 已断开，未取得任务读回执".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "任务读请求超时；请先 show/board 核对，不要重发".to_string())?
+}
+
+pub(crate) fn execute_rpc(
+    data: &Path,
+    access: &Access,
+    args: &Value,
+) -> Result<Value, String> {
+    let action = Action::deserialize(args).map_err(|error| format!("{NAME} 参数无效：{error}"))?;
+    let resolve = |id| resolve_task_record(data, access, id);
+    match action {
+        Action::Board {
+            query,
+            statuses,
+            delivery,
+            completion,
+            page,
+            size,
+        } => read_board(
+            data,
+            access,
+            query.as_deref(),
+            statuses.as_deref(),
+            delivery.as_deref(),
+            completion,
+            page,
+            size,
+        ),
+        Action::Show {
+            task_id,
+            detail,
+            offset,
+        } => {
+            let record = resolve(&task_id)?;
+            super::task::show_record(&record, detail, offset)
+        }
+        Action::Tasks { .. } => Err("Hub 侧任务读不提供执行器任务列表".into()),
+    }
 }
 
 pub(crate) async fn call_from(data: &Path, access: &Access, args: &Value) -> Result<Value, String> {
@@ -726,4 +844,43 @@ mod tests {
             .unwrap();
         assert_eq!(shown["task"]["result"], "model receipt");
     }
+    #[test]
+    fn rpc_read_uses_session_access_and_serves_show() {
+        use rumi_core::protocol::Scope;
+
+        let fixture = Fixture::new();
+        task::save(
+            &fixture.0,
+            &TaskRecord {
+                id: "private".into(),
+                title: "私聊卡".into(),
+                scope: "dm".into(),
+                source: task::TaskSource {
+                    from: "bob".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let access = Access::for_rpc("bob", false).unwrap();
+        let shown = execute_rpc(
+            &fixture.0,
+            &access,
+            &json!({"action":"show","task_id":"private"}),
+        )
+        .unwrap();
+        assert_eq!(shown["task_id"], "private");
+        let denied = Access::for_rpc("alice", false).unwrap();
+        let error = execute_rpc(
+            &fixture.0,
+            &denied,
+            &json!({"action":"show","task_id":"private"}),
+        )
+        .unwrap_err();
+        assert_eq!(error, DENIED);
+        assert!(Access::for_rpc("", true).is_err());
+        assert!(Access::for_session(Scope::Room, "alice").is_some());
+    }
+
 }

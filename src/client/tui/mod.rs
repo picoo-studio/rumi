@@ -99,6 +99,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut _device_reporter = None;
     crate::agent::tools::task::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::note::configure(&opts.host, opts.port, &opts.token);
+    crate::agent::tools::cron::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
     spawn_keyboard_probe(tx.clone());
@@ -563,6 +564,23 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             snapshot_hub_identity(&opts.data, ui.hub_chain.get(connected_index));
                         let again = recon_fails > 0;
                         ui.conn_error = None;
+                        if let Some(connected) = ui.hub_chain.get(connected_index) {
+                            crate::agent::tools::task::configure(
+                                &connected.host,
+                                connected.port,
+                                &connected.token,
+                            );
+                            crate::agent::tools::note::configure(
+                                &connected.host,
+                                connected.port,
+                                &connected.token,
+                            );
+                            crate::agent::tools::cron::configure(
+                                &connected.host,
+                                connected.port,
+                                &connected.token,
+                            );
+                        }
                         apply_server(&mut ui, welcome);
                         save_name(&ui.name);
                         up_at = Some(Instant::now());

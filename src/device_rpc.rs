@@ -42,7 +42,10 @@ async fn request_with_route(action: DeviceAction, target: String) -> Result<Valu
     if let Some(dispatch) = dispatch {
         return dispatch(action, target, String::new(), owner);
     }
-    let route = rpc_target(&crate::data_dir_or_default(), "设备工具不可用")?;
+    let route = match crate::agent::tools::hub_link::current() {
+        Some(route) => route,
+        None => rpc_target(&crate::data_dir_or_default(), "设备工具不可用")?,
+    };
     request(route, owner, action, target).await
 }
 

@@ -452,6 +452,22 @@ pub enum ClientMsg {
         #[serde(default)]
         args: serde_json::Value,
     },
+    /// 交互会话的任务读请求（board / show），由 hub 侧按发起人范围过滤后回执。
+    TaskRead {
+        id: String,
+        action: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        asker: String,
+        #[serde(default)]
+        room: bool,
+    },
+    /// 任务工具只读转发（list / board / show），由 hub 侧账本执行后回执。
+    TaskToolRead {
+        id: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
     /// 最近删除：只在用户翻「最近删除」这一档时按需取，不随常规任务快照推送。
     /// 软删卡有百来条，放进每次快照会把推送撑大一个量级。
     DeletedTasks,
@@ -702,6 +718,21 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// 定时任务读请求（list/show），由 hub 侧统一读库回执。
+    CronRead {
+        id: String,
+        action: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    /// 定时任务增量更新，由 hub 侧合并并落盘后回执。
+    CronPatch {
+        id: String,
+        cron_id: String,
+        patch: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -933,6 +964,22 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// 任务读回执：按请求 id 对齐。
+    TaskReadResult {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// 任务工具只读回执。
+    TaskToolReadResult {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     LoopIntents {
         result: Result<Vec<LoopIntent>, String>,
     },
@@ -1090,6 +1137,22 @@ pub enum ServerMsg {
     /// Cron 列表，只发给发过 `ClientMsg::Crons` 的连接。
     Crons {
         crons: Vec<CronItem>,
+    },
+    /// 定时任务读回执。
+    CronReadResult {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// 定时任务增量更新回执。
+    CronPatchResult {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

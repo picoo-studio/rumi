@@ -2051,6 +2051,8 @@ struct RefCheck<'a> {
     task_cache: HashMap<String, bool>,
     note_cache: HashMap<String, bool>,
     data: Option<&'a std::path::Path>,
+    /// 远端 hub 时本机账本不作数；只有连本机 hub 或离线才回落本地账本。
+    task_data: Option<&'a std::path::Path>,
     /// hub 侧笔记清单：远端 hub 时本地盘上没有这些篇，按盘判会把它们全标成查无此篇。
     hub: super::notes::Snapshot,
 }
@@ -2059,16 +2061,27 @@ impl<'a> RefCheck<'a> {
     fn new(ui: &UiState) -> Self {
         let mut known_tasks = HashSet::new();
         for task in &ui.task_records {
-            let id = task.id.trim();
-            if !id.is_empty() {
-                known_tasks.insert(id.to_string());
+            for id in std::iter::once(task.id.as_str())
+                .chain(std::iter::once(task.job_id.as_str()))
+                .chain(task.jobs.iter().map(String::as_str))
+            {
+                let id = id.trim();
+                if !id.is_empty() {
+                    known_tasks.insert(id.to_string());
+                }
             }
         }
+        let data = crate::data_dir();
+        let local_hub = ui
+            .hub_connected_index
+            .and_then(|index| ui.hub_chain.get(index))
+            .is_none_or(|candidate| crate::client::device::is_loopback_host(&candidate.host));
         Self {
             known_tasks,
             task_cache: HashMap::new(),
             note_cache: HashMap::new(),
-            data: crate::data_dir(),
+            data,
+            task_data: data.filter(|_| local_hub),
             hub: ui.hub_notes.snapshot(),
         }
     }
@@ -2103,7 +2116,7 @@ impl<'a> RefCheck<'a> {
             return *hit;
         }
         let hit = self
-            .data
+            .task_data
             .is_some_and(|data| crate::task_ops::resolve_task_id(data, id).is_some());
         self.task_cache.insert(id.to_string(), hit);
         hit

@@ -26,6 +26,34 @@ impl Inner {
         request: crate::agent::tools::task::TaskToolRequest,
     ) -> Result<serde_json::Value, String> {
         match request {
+            crate::agent::tools::task::TaskToolRequest::Read { args } => {
+                crate::agent::tools::task::execute_read_in(&self.data, &args)
+            }
+            crate::agent::tools::task::TaskToolRequest::Link {
+                task_id,
+                kind,
+                reference,
+                open,
+                label,
+                ..
+            } => {
+                let (task_id, link) = crate::task_ops::link_task(
+                    &self.data,
+                    &task_id,
+                    &kind,
+                    &reference,
+                    open,
+                    label,
+                )?;
+                Ok(serde_json::json!({
+                    "phase": "linked",
+                    "task_id": task_id,
+                    "kind": link.kind,
+                    "reference": link.r#ref,
+                    "open": link.open,
+                    "label": link.label,
+                }))
+            }
             crate::agent::tools::task::TaskToolRequest::Create {
                 text,
                 runner,
@@ -221,6 +249,32 @@ impl Inner {
                 };
                 Ok(Some(ServerMsg::NoteResult { id, result, error }))
             }
+            ClientMsg::TaskToolRead { id, args } => {
+                let (result, error) =
+                    match crate::agent::tools::task::execute_read_in(&self.data, &args) {
+                        Ok(value) => (Some(value), None),
+                        Err(message) => (None, Some(message)),
+                    };
+                Ok(Some(ServerMsg::TaskToolReadResult { id, result, error }))
+            }
+            ClientMsg::TaskRead {
+                id,
+                action: _,
+                args,
+                asker,
+                room,
+            } => {
+                let (result, error) = match crate::agent::tools::task_read::Access::for_rpc(
+                    &asker, room,
+                )
+                .and_then(|access| {
+                    crate::agent::tools::task_read::execute_rpc(&self.data, &access, &args)
+                }) {
+                    Ok(value) => (Some(value), None),
+                    Err(message) => (None, Some(message)),
+                };
+                Ok(Some(ServerMsg::TaskReadResult { id, result, error }))
+            }
             ClientMsg::TaskUpdate {
                 id,
                 priority,
@@ -298,6 +352,35 @@ impl Inner {
                 who.ok_or_else(|| "缺少 --from，且工作区没有主人".into())
                     .and_then(|who| self.cron_put(&who, &def))
                     .map(|text| Some(sys_reply(text)))
+            }
+            ClientMsg::CronRead { id, action, args } => {
+                let (result, error) = match crate::agent::tools::cron::read_local(
+                    &self.data,
+                    &action,
+                    &args,
+                ) {
+                    Ok(value) => (Some(value), None),
+                    Err(message) => (None, Some(message)),
+                };
+                Ok(Some(ServerMsg::CronReadResult { id, result, error }))
+            }
+            ClientMsg::CronPatch {
+                id,
+                cron_id,
+                patch,
+                from,
+            } => {
+                let (result, error) = match self.cron_tool_local(
+                    crate::agent::tools::cron::CronToolRequest::Patch {
+                        id: cron_id,
+                        patch,
+                        from,
+                    },
+                ) {
+                    Ok(value) => (Some(value), None),
+                    Err(message) => (None, Some(message)),
+                };
+                Ok(Some(ServerMsg::CronPatchResult { id, result, error }))
             }
             _ => return false,
         };

@@ -14,8 +14,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     ui.input_cursor = None;
     let area = frame.area();
     let note_links = ui.note_links;
+    let hub_catalog = ui.hub_notes.catalog();
     ui.dictionary
-        .refresh_from_data_dir(crate::data_dir(), note_links);
+        .refresh_with_hub(crate::data_dir(), note_links, hub_catalog.as_deref());
     ui.progress.clear_frame_marks();
     sync_comp(ui);
     let foot = footer(ui, area.width);

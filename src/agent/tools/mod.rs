@@ -8,6 +8,7 @@
 //! 未配置时按 lane 默认策略放行。名单里没有的工具不进 `session.create`，也不执行。
 
 pub(crate) mod executor;
+pub(crate) mod hub_link;
 pub(crate) mod skill;
 pub(crate) mod task_read;
 pub(crate) mod note;

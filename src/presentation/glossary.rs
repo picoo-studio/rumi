@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use super::links::{parse_link, DictLink};
+use serde_json::{json, Value};
+
+use super::links::{parse_link, DictLink, LinkKind};
 use crate::agent::rule_notes::split_frontmatter;
 
 pub(crate) const ENTRY_PREFIX: &str = "R-";
@@ -16,6 +18,61 @@ pub(crate) struct DictEntry {
     pub source: String,
     pub registered: String,
     pub link: Option<DictLink>,
+}
+
+fn link_kind_name(kind: &LinkKind) -> &str {
+    match kind {
+        LinkKind::Url => "url",
+        LinkKind::Note => "note",
+        LinkKind::Task => "task",
+        LinkKind::Cron => "cron",
+        LinkKind::External => "external",
+        LinkKind::Cmd => "cmd",
+        LinkKind::ExecutorActionConfirm => "executor_action_confirm",
+        LinkKind::Other(name) => name.as_str(),
+    }
+}
+
+/// Hub note list 里附带的词条 JSON，客户端直接还原成词典项。
+pub(crate) fn entry_to_json(entry: &DictEntry) -> Value {
+    json!({
+        "term": entry.term,
+        "definition": entry.definition,
+        "source": entry.source,
+        "registered": entry.registered,
+        "link": entry.link.as_ref().map(|link| json!({
+            "kind": link_kind_name(&link.kind),
+            "target": link.target,
+        })),
+    })
+}
+
+pub(crate) fn entry_from_json(value: &Value) -> Option<DictEntry> {
+    let term = value.get("term")?.as_str()?.trim().to_string();
+    if term.is_empty() {
+        return None;
+    }
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let link = value
+        .get("link")
+        .and_then(|link| {
+            let kind = link.get("kind")?.as_str()?;
+            let target = link.get("target")?.as_str()?;
+            parse_link(&format!("{kind}:{target}"))
+        });
+    Some(DictEntry {
+        term,
+        definition: text("definition"),
+        source: text("source"),
+        registered: text("registered"),
+        link,
+    })
 }
 
 /// 只有 frontmatter 明写 `entry: true` 的篇才算词条；规则篇与纯词条同一判据。

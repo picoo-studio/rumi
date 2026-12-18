@@ -10,30 +10,23 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use std::{net::IpAddr, str::FromStr};
 
 use rumi_core::client::Client;
 use rumi_core::protocol::{ClientMsg, ServerMsg};
 use serde_json::{json, Value};
 use crate::agent::rule_notes;
 use crate::note_name::{self, stem};
+use crate::presentation::glossary::{entry_from_note, entry_to_json, note_hint, parse_entries};
 use crate::prompts::tools::note as prompt;
 
 pub struct Note;
 
 const WAIT: Duration = Duration::from_secs(10);
 
-struct Connection {
-    host: String,
-    port: u16,
-    token: String,
-}
-
 pub(crate) type HubDispatch = Arc<dyn Fn(NoteToolRequest) -> Result<Value, String> + Send + Sync>;
 static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
-static CONNECTION: OnceLock<Connection> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub(crate) struct NoteToolRequest {
@@ -56,20 +49,7 @@ pub(crate) fn notes_dir() -> PathBuf {
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
-    CONNECTION.get_or_init(|| Connection {
-        host: normalize_host(host),
-        port,
-        token: token.into(),
-    });
-}
-
-fn normalize_host(host: &str) -> String {
-    let host = host.trim().trim_matches(['[', ']']).to_string();
-    if IpAddr::from_str(&host).is_ok_and(|ip| ip.is_unspecified()) {
-        "127.0.0.1".into()
-    } else {
-        host
-    }
+    super::hub_link::configure(host, port, token);
 }
 
 pub(crate) fn install_hub_dispatch(dispatch: HubDispatch) {
@@ -998,22 +978,54 @@ fn list_action_in(notes: &Path, offset: usize) -> Result<Value, String> {
     }
     let end = offset.saturating_add(MAX_LIST_ENTRIES).min(total);
     let entries = &entries[offset..end];
-    Ok(json!({
-        "root": crate::short_path(notes),
-        "count": entries.len(),
-        "total": total,
-        "next_offset": (end < total).then_some(end),
-        "notes": entries
-            .iter()
-            .map(|e| json!({
+    let notes_json = entries
+        .iter()
+        .map(|e| {
+            let stem = stem(&e.name);
+            let wanted = ["R-", "P-", "A-"].iter().any(|prefix| {
+                crate::presentation::glossary::starts_with_ignore_case(&stem, prefix).is_some()
+            });
+            let path = notes.join(&e.name);
+            let content = wanted.then(|| std::fs::read_to_string(&path).ok()).flatten();
+            let hint = content.as_deref().and_then(note_hint);
+            let entry = note_name::is_rule(stem).then(|| {
+                content
+                    .as_deref()
+                    .and_then(|text| entry_from_note(&path, text))
+                    .map(|entry| entry_to_json(&entry))
+            });
+            json!({
                 "name": e.name,
                 "bytes": e.bytes,
                 "mtime": e.mtime,
                 "mtime_utc": format_utc(e.mtime),
                 "priority": e.priority,
-            }))
-            .collect::<Vec<_>>(),
-    }))
+                "hint": hint,
+                "entry": entry.flatten(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let dictionary_entries = if offset == 0 {
+        std::fs::read_to_string(notes.join("R-dictionary.md"))
+            .map(|text| parse_entries(&text))
+            .unwrap_or_default()
+            .iter()
+            .map(entry_to_json)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut body = json!({
+        "root": crate::short_path(notes),
+        "count": entries.len(),
+        "total": total,
+        "next_offset": (end < total).then_some(end),
+        "notes": notes_json,
+    });
+    if offset == 0 {
+        body["dictionary_entries"] = json!(dictionary_entries);
+    }
+    Ok(body)
 }
 
 /// epoch 秒 → `"YYYY-MM-DD HH:MM"`（UTC，纯整数算法，不加时区依赖）。
@@ -1277,25 +1289,12 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn is_remote_unavailable(error: &str) -> bool {
-    [
-        "连接 Hub 失败：",
-        "Hub 登录读取失败：",
-        "Hub 已断开",
-        "Hub 未确认",
-        "rumi_note 操作超时",
-    ]
-    .iter()
-    .any(|token| error.contains(token))
-}
-
 fn request_remote(request: NoteToolRequest) -> Result<Value, String> {
-    let connection = CONNECTION
-        .get()
+    let connection = super::hub_link::current()
         .ok_or("当前进程没有 Rumi 连接，rumi_note 不可用")?;
-    let host = connection.host.clone();
+    let host = connection.host;
     let port = connection.port;
-    let token = connection.token.clone();
+    let token = connection.token;
     super::run_async_in_new_thread(
         "rumi_note 运行时创建失败",
         "rumi_note 线程异常退出",
@@ -1365,13 +1364,8 @@ fn execute_routed(args: &Value, prefer_remote: bool) -> Result<Value, String> {
         if HUB_DISPATCH.lock().unwrap().is_some() {
             return request_local(request);
         }
-        if CONNECTION.get().is_some() {
-            let is_edit = request.action == "edit";
-            match request_remote(request) {
-                Ok(result) => return Ok(result),
-                Err(error) if is_edit || !is_remote_unavailable(&error) => return Err(error),
-                Err(_) => {}
-            }
+        if super::hub_link::current().is_some() {
+            return request_remote(request);
         }
     }
     execute_action_in(&notes_dir(), args)
@@ -1925,5 +1919,32 @@ mod tests {
         );
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&data);
+    }
+    #[test]
+    fn note_list_includes_hint_entry_and_dictionary_entries() {
+        let notes = temp_notes("list-meta");
+        std::fs::write(
+            notes.join("R-规则.md"),
+            "---\nentry: true\nsummary: 规则摘要\n---\n正文",
+        )
+        .unwrap();
+        std::fs::write(notes.join("P-项目.md"), "---\nsummary: 项目摘要\n---\n正文").unwrap();
+        std::fs::write(
+            notes.join("R-dictionary.md"),
+            "| 词条 | 定义 | 来源 | 登记日 |\n| --- | --- | --- | --- |\n| 旧词 | 旧定义 | 手工 | 2026-01-01 |\n",
+        )
+        .unwrap();
+        let value = list_action_in(&notes, 0).unwrap();
+        let items = value["notes"].as_array().unwrap();
+        let rule = items.iter().find(|item| item["name"] == "R-规则.md").unwrap();
+        assert_eq!(rule["hint"], "规则摘要");
+        assert_eq!(rule["entry"]["term"], "规则");
+        assert_eq!(rule["entry"]["definition"], "规则摘要");
+        let project = items.iter().find(|item| item["name"] == "P-项目.md").unwrap();
+        assert_eq!(project["hint"], "项目摘要");
+        assert!(project["entry"].is_null());
+        let table = value["dictionary_entries"].as_array().unwrap();
+        assert!(table.iter().any(|item| item["term"] == "旧词"));
+        std::fs::remove_dir_all(&notes).unwrap();
     }
 }

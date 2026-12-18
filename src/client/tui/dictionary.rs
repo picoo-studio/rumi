@@ -16,13 +16,16 @@
 //!
 //! 匹配：忽略大小写、显式字符串、最长优先；纯 ASCII 词条加词边界。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
 
 use crate::presentation::glossary::{
-    entry_from_note, eq_ignore_case, note_hint, parse_entries, starts_with_ignore_case,
-    strip_term_brackets, DictEntry, GlossaryIndex, ENTRY_EXT,
+    entry_from_json, entry_from_note, eq_ignore_case, note_hint, parse_entries,
+    starts_with_ignore_case, strip_term_brackets, DictEntry, GlossaryIndex, ENTRY_EXT,
 };
 
 pub(super) use crate::presentation::glossary::ENTRY_PREFIX;
@@ -64,6 +67,8 @@ pub(super) struct Dictionary {
     note_names: Option<NoteNameCache>,
     /// 上次扫目录的时刻，用于节流。
     checked_at: Option<Instant>,
+    /// 当前生效的 Hub 清单代数；None 表示按本地盘。
+    remote_generation: Option<u64>,
 }
 
 /// 词条篇的缓存签名：逐篇（路径、mtime、字节数）。任一变化就重读该目录。
@@ -71,6 +76,46 @@ type NoteSign = Vec<(PathBuf, Option<SystemTime>, u64)>;
 type NoteCache = (NoteSign, Vec<DictEntry>);
 /// 笔记名索引：签名 + 篇名（去 `.md`）与 `#` 补全用的 hint、mtime。
 type NoteNameCache = (NoteSign, Vec<NoteName>);
+
+/// Hub 侧笔记清单投影：篇名、补全 hint、词条与旧表格词条。
+#[derive(Debug, Clone, Default)]
+pub(super) struct HubCatalog {
+    pub generation: u64,
+    pub names: HashSet<String>,
+    pub notes: Vec<NoteName>,
+    pub entries: Vec<DictEntry>,
+    pub table: Vec<DictEntry>,
+}
+
+/// 解析 Hub `rumi_note list` 回执里的一条笔记；返回篇名索引项与该篇词条。
+pub(super) fn parse_hub_item(item: &Value) -> Option<(NoteName, Option<DictEntry>)> {
+    let raw = item.get("name")?.as_str()?;
+    let name = crate::note_name::stem(raw).to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let hint = item
+        .get("hint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .map(str::to_string);
+    let mtime = item
+        .get("mtime")
+        .and_then(Value::as_i64)
+        .filter(|secs| *secs > 0)
+        .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64)));
+    let entry = item.get("entry").and_then(entry_from_json);
+    Some((NoteName { name, hint, mtime }, entry))
+}
+
+/// 解析 Hub 清单顶层的旧表格词条。
+pub(super) fn parse_hub_table(value: Option<&Value>) -> Vec<DictEntry> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(entry_from_json).collect())
+        .unwrap_or_default()
+}
 
 impl Dictionary {
     /// 内容指纹：词条库变了，正文的缓存段落就要重算。
@@ -120,12 +165,14 @@ impl Dictionary {
             .collect()
     }
 
-    /// 篇名对回笔记签名里的 mtime；不在索引里（表行、已删篇）为 `None`。
+    /// 篇名对回笔记索引里的 mtime；不在索引里（表行、已删篇）为 `None`。
     fn note_mtime(&self, file_name: &str) -> Option<SystemTime> {
-        let (sign, _) = self.note_names.as_ref()?;
-        sign.iter()
-            .find(|(path, _, _)| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
-            .and_then(|(_, mtime, _)| *mtime)
+        let stem = file_name.strip_suffix(ENTRY_EXT).unwrap_or(file_name);
+        let (_, names) = self.note_names.as_ref()?;
+        names
+            .iter()
+            .find(|note| note.name == stem)
+            .and_then(|note| note.mtime)
     }
 
     pub(super) fn lookup(&self, name: &str) -> Option<&DictEntry> {
@@ -155,6 +202,38 @@ impl Dictionary {
     /// 从 `at` 起最长匹配。纯 ASCII 词条要求前后是词边界。
     pub(super) fn match_at(&self, text: &str, at: usize) -> Option<(usize, &DictEntry)> {
         self.glossary.match_at(text, at)
+    }
+
+    /// Hub 清单可用时以 Hub 为准：篇名、hint、词条与旧表格都来自 Hub 回执。
+    /// 清单不可用（未连上/旧 Hub/超时）才回落本地盘。
+    pub(super) fn refresh_with_hub(
+        &mut self,
+        data: Option<&Path>,
+        note_names: bool,
+        hub: Option<&HubCatalog>,
+    ) {
+        if let Some(hub) = hub {
+            if self.remote_generation == Some(hub.generation) {
+                return;
+            }
+            self.remote_generation = Some(hub.generation);
+            self.checked_at = None;
+            let mut all = hub.entries.clone();
+            all.extend(hub.table.iter().cloned());
+            self.glossary = GlossaryIndex::new(all);
+            self.notes = Some((Vec::new(), hub.entries.clone()));
+            self.table = Some((PathBuf::new(), None, hub.table.clone()));
+            self.note_names = Some((Vec::new(), hub.notes.clone()));
+            return;
+        }
+        if self.remote_generation.take().is_some() {
+            self.checked_at = None;
+            self.notes = None;
+            self.table = None;
+            self.note_names = None;
+            self.glossary = GlossaryIndex::new(Vec::new());
+        }
+        self.refresh_from_data_dir(data, note_names);
     }
 
     /// `note_names`：笔记内引用开关（`notes.inline_links`）开着才扫全量篇名——
@@ -517,4 +596,61 @@ mod tests {
         );
         assert_eq!(mtime("表行词"), None, "表行没有独立 mtime");
     }
+    #[test]
+    fn hub_catalog_drives_completions_and_glossary() {
+        let dir = temp_dir("hub-catalog");
+        let notes = dir.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        note(
+            &notes,
+            "R-本地",
+            "---\nentry: true\nsummary: 本地定义\n---\n",
+            1,
+        );
+        let hub = HubCatalog {
+            generation: 7,
+            names: ["P-远端".to_string(), "R-远端规则".to_string()]
+                .into_iter()
+                .collect(),
+            notes: vec![
+                NoteName {
+                    name: "P-远端".into(),
+                    hint: Some("远端摘要".into()),
+                    mtime: Some(UNIX_EPOCH + Duration::from_secs(BASE_SECS + 9)),
+                },
+                NoteName {
+                    name: "R-远端规则".into(),
+                    hint: Some("远端定义".into()),
+                    mtime: Some(UNIX_EPOCH + Duration::from_secs(BASE_SECS + 2)),
+                },
+            ],
+            entries: vec![DictEntry {
+                term: "远端规则".into(),
+                definition: "远端定义".into(),
+                source: "规则摘要".into(),
+                registered: String::new(),
+                link: None,
+            }],
+            table: Vec::new(),
+        };
+        let mut dict = Dictionary::default();
+        dict.refresh_with_hub(Some(&dir), true, Some(&hub));
+        let hits = dict.note_completions("P-", HASH_PREFIXES);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "P-远端");
+        assert_eq!(hits[0].hint, "远端摘要");
+        assert_eq!(dict.note_named("P-远端"), Some("P-远端"));
+        assert_eq!(dict.lookup("远端规则").unwrap().definition, "远端定义");
+        assert!(dict.lookup("本地").is_none(), "Hub 清单生效时本地盘不作数");
+        assert!(!dict
+            .entry_completions("")
+            .iter()
+            .any(|item| item.name == "本地"));
+        // 断回本地后才恢复本地词条。
+        dict.refresh_with_hub(Some(&dir), true, None);
+        assert_eq!(dict.lookup("本地").unwrap().definition, "本地定义");
+        assert!(dict.lookup("远端规则").is_none(), "回落本地后远端词条不能残留");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
 }

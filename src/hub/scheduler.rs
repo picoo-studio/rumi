@@ -560,9 +560,15 @@ impl Inner {
                 limit: usize::MAX,
             },
         );
+        let canonical = crate::task_ops::resolve_task_id(&self.data, id);
         let task = crate::ledger::task::view_with_deleted(&self.data, &rows, who)
             .into_iter()
-            .find(|task| task.id == id || task.job_id == id)
+            .find(|task| {
+                canonical.as_deref() == Some(task.id.as_str())
+                    || task.id == id
+                    || task.job_id == id
+                    || task.jobs.iter().any(|job| job == id)
+            })
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
         let mut record = crate::ledger::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
         // 软删卡与旧记录的 source.from 常为空串：不拦，否则这类卡永远改不动；

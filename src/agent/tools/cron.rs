@@ -3,8 +3,8 @@
 //! 调度权威仍在 Hub：本工具只是入口，写操作经 Hub 鉴权（`may_manage_cron`：发起人或
 //! 工作区主人）落盘，不绕过归属检查，也不自建调度状态。定义编辑复用集成层
 //! `cron::edit`，与人工通道 `rumi channel cron` 同一套合并/校验逻辑。
-//! 读侧（list/show）直接读本地 `log/cron`；写侧 Hub 在本进程时走锁内本地派发，
-//! 否则按配置的 Hub 地址 TCP 回落（与人工通道一致）。
+//! 连上 Hub 后读写都以 Hub 为准；Hub 在本进程时走锁内本地派发，
+//! 否则按当前连接的 Hub 地址 RPC（配置缺失时才回落本地默认实现）。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(10);
 pub(crate) type HubDispatch = Arc<dyn Fn(CronToolRequest) -> Result<Value, String> + Send + Sync>;
 static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
 
-/// 交给 Hub 的写请求。读侧（list/show）直接读本地 log，不在此列。
+/// 交给 Hub 的写请求。
 pub(crate) enum CronToolRequest {
     /// 新建或整份覆盖（create，以及 TCP 回落时本地合并好的 update）。
     Put { def: String, from: Option<String> },
@@ -50,6 +50,10 @@ pub(crate) fn install_hub_dispatch(dispatch: HubDispatch) {
 
 pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
+}
+
+pub(crate) fn configure(host: &str, port: u16, token: &str) {
+    super::hub_link::configure(host, port, token);
 }
 
 fn hub_dispatch() -> Option<HubDispatch> {
@@ -137,11 +141,13 @@ async fn call_async(args: Value) -> Result<Value, String> {
         serde_json::from_value(args).map_err(|error| format!("rumi_cron 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     let data = crate::data_dir_or_default();
-    let log = data.join("log");
     let from = resolve_from(args.from)?;
     match action {
-        Action::List => edit::list(&log),
-        Action::Show => edit::show(&log, edit::require_id(args.id.as_deref())?),
+        Action::List | Action::Show => {
+            let action = args.action.clone();
+            let read_args = json!({ "id": args.id });
+            read_cron(&data, &action, &read_args).await
+        }
         Action::Create => {
             let def = edit::parse_def(args.def.ok_or("create 需要 def")?)?;
             let text = serde_json::to_string(&def).map_err(|error| error.to_string())?;
@@ -150,6 +156,12 @@ async fn call_async(args: Value) -> Result<Value, String> {
         Action::Update => {
             let id = edit::require_id(args.id.as_deref())?.to_string();
             let patch = args.patch.ok_or("update 需要 patch")?;
+            if hub_dispatch().is_some() {
+                return mutate(&data, CronToolRequest::Patch { id, patch, from }).await;
+            }
+            if super::hub_link::current().is_some() {
+                return request_patch(&id, patch, from).await;
+            }
             mutate(&data, CronToolRequest::Patch { id, patch, from }).await
         }
         Action::Run | Action::Dry | Action::Pause | Action::Resume | Action::Delete => {
@@ -165,6 +177,115 @@ async fn call_async(args: Value) -> Result<Value, String> {
             mutate(&data, CronToolRequest::Control { id, action, from }).await
         }
     }
+}
+
+pub(crate) fn read_local(data: &Path, action: &str, args: &Value) -> Result<Value, String> {
+    let log = data.join("log");
+    match action.trim().to_ascii_lowercase().as_str() {
+        "list" => edit::list(&log),
+        "show" => {
+            let id = edit::require_id(args.get("id").and_then(Value::as_str))?;
+            edit::show(&log, id)
+        }
+        other => Err(format!("未知 rumi_cron 读操作：{other}")),
+    }
+}
+
+async fn read_cron(data: &Path, action: &str, args: &Value) -> Result<Value, String> {
+    if hub_dispatch().is_some() || super::hub_link::current().is_none() {
+        return read_local(data, action, args);
+    }
+    let id = rumi_core::protocol::nid();
+    let connection = super::hub_link::current().ok_or("rumi_cron 不可用")?;
+    connect_and_wait(
+        connection,
+        ClientMsg::CronRead {
+            id: id.clone(),
+            action: action.to_string(),
+            args: args.clone(),
+        },
+        |msg| match msg {
+            ServerMsg::CronReadResult {
+                id: rid,
+                result,
+                error,
+            } if rid == &id => Some(match error {
+                Some(message) => Err(message.clone()),
+                None => Ok(result.clone().unwrap_or_else(|| json!({}))),
+            }),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn request_patch(id: &str, patch: Value, from: Option<String>) -> Result<Value, String> {
+    let req_id = rumi_core::protocol::nid();
+    let connection = super::hub_link::current().ok_or("rumi_cron 不可用")?;
+    connect_and_wait(
+        connection,
+        ClientMsg::CronPatch {
+            id: req_id.clone(),
+            cron_id: id.to_string(),
+            patch,
+            from,
+        },
+        |msg| match msg {
+            ServerMsg::CronPatchResult {
+                id: rid,
+                result,
+                error,
+            } if rid == &req_id => Some(match error {
+                Some(message) => Err(message.clone()),
+                None => Ok(result.clone().unwrap_or_else(|| json!({}))),
+            }),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn connect_and_wait<F>(
+    connection: crate::client::device::HubCandidate,
+    msg: ClientMsg,
+    accept: F,
+) -> Result<Value, String>
+where
+    F: Fn(&ServerMsg) -> Option<Result<Value, String>>,
+{
+    let connection = connection;
+    let msg = msg;
+    tokio::time::timeout(WAIT, async {
+        let mut client =
+            Client::connect_silent(&connection.host, connection.port, &connection.token)
+                .await
+                .map_err(|error| format!("连接 Hub 失败：{error}"))?;
+        match client.recv().await {
+            Some(Ok(ServerMsg::Ok { .. })) => {}
+            Some(Ok(ServerMsg::Err { message })) => return Err(message),
+            _ => return Err("Hub 未确认 rumi_cron 登录".into()),
+        }
+        client
+            .send(msg)
+            .await
+            .map_err(|error| format!("cron 请求写出失败：{error}"))?;
+        loop {
+            match client.recv().await {
+                Some(Ok(message)) => {
+                    if let Some(result) = accept(&message) {
+                        return result;
+                    }
+                    if let ServerMsg::Err { message } = message {
+                        return Err(message);
+                    }
+                }
+                Some(Err(error)) => return Err(format!("cron 回执读取失败：{error}")),
+                None => return Err("Hub 已断开，未取得 cron 回执".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "rumi_cron 回执超时，执行状态未知；请先 list/show 核对，不要重发".to_string())?
 }
 
 /// 显式 from 优先（校验合法），否则取本机保存的身份；都没有就留空，
@@ -215,7 +336,10 @@ async fn mutate(data: &Path, req: CronToolRequest) -> Result<Value, String> {
 }
 
 async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, String> {
-    let connection = rpc_target(data, "rumi_cron 不可用")?;
+    let connection = match super::hub_link::current() {
+        Some(connection) => connection,
+        None => rpc_target(data, "rumi_cron 不可用")?,
+    };
     tokio::time::timeout(WAIT, async {
         let mut client =
             Client::connect_silent(&connection.host, connection.port, &connection.token)
