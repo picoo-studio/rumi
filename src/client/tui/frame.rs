@@ -61,9 +61,8 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
 }
 
 fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let (left_w, detail_area) = if ui.detail.is_open() && ui.detail.fullscreen {
-        (0, Some(area))
-    } else if ui.detail.is_open() && area.width >= super::detail::MIN_TOTAL_WIDTH {
+    // 详情面板永远只占右侧一栏：对话区始终留在左边，面板不占满整屏。
+    let (left_w, detail_area) = if ui.detail.is_open() && area.width >= super::detail::MIN_TOTAL_WIDTH {
         let panel_w = super::detail::panel_width(area.width);
         let left_w = area.width.saturating_sub(panel_w);
         (
@@ -442,20 +441,24 @@ mod tests {
     }
 
     #[test]
-    fn detail_fullscreen_fills_panel_and_supports_region_selection() {
+    fn detail_never_fills_the_row_and_supports_region_selection() {
         let mut ui = super::super::state::bare("tester");
         super::super::detail::open_note(&mut ui, "P-决策板");
         ui.detail.seed_note("P-决策板", "第一行abc\n\n第二行def");
-        ui.detail.fullscreen = true;
 
-        let mut terminal = Terminal::new(TestBackend::new(50, 12)).expect("terminal");
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("terminal");
         terminal
             .draw(|frame| {
-                draw_panel(frame, &mut ui, Rect::new(0, 0, 50, 12));
+                draw_panel(frame, &mut ui, Rect::new(0, 0, 80, 12));
             })
             .expect("draw");
-        assert_eq!(ui.detail.area, Rect::new(0, 0, 50, 12));
-        assert_eq!(ui.transcript_size.0, 0);
+        // 面板只占右侧一栏：对话区仍在左边，没有任何全屏形态。
+        assert!(ui.transcript_size.0 > 0, "对话区必须留在左边");
+        assert_eq!(
+            ui.detail.area.x,
+            ui.transcript_size.0 + crate::client::tui::paint::SCROLLBAR_RESERVE
+        );
+        assert!(ui.detail.area.width < 80);
         let body = ui.detail.body_area;
         assert!(!body.is_empty());
         let picked = super::super::detail::selected_text_between(
