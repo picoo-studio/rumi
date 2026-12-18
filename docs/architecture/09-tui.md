@@ -328,7 +328,7 @@
 ### `src/client/tui/frame.rs`（400 行）
 - 读取深度：全文读取（1–400 行）。
 - 职责：整帧拼装：上对话正文＋下通栏底栏（输入框＋提示行），按页别（Current/Tasks/Notes）决定布局；把 transcript 折行窗口渲染成 Paragraph，并把可点标记（ask/reply/name/notice/link）换算成屏幕坐标；维护鼠标选择高亮与选中文本提取。
-- 关键类型/函数/常量：`draw`（L13，主入口：清光标→dictionary refresh→`tasks::layout` 分派→底栏→`progress::draw_hint`→抽屉→mull 词云→追问聚焦时切换终端光标）；`draw_chat_body`（L65，底部留 pool 状态行）；`draw_detail_chat`（L80，笔记详情＋对话双栏，左留 3 列）；`draw_panel`（L130，核心：`transcript::layout` 折行→follow/scroll 窗口→五类 marks 坐标换算→selectable_lines→选择高亮→滚动条）；`in_transcript`（L242）、`selected_text`（L248，跨行按列切片）、`slice_by_columns`（L281）、`highlight_selection`（L298，accent 底色或 REVERSED）；`footer`（L359，非 current 页只一行提示）、`composer_lead`（L373）、`composer_bar`（L382，补全列表＋分隔线/确认横幅＋composer 行）。
+- 关键类型/函数/常量：`draw`（L13，主入口：清光标→dictionary refresh→`tasks::layout` 分派→底栏→`progress::draw_hint`→抽屉→mull 词云→追问聚焦时切换终端光标）；`draw_chat_body`（L65，底部留 pool 状态行）；`draw_detail_chat`（L80，笔记详情＋对话双栏，左留 3 列）；`draw_panel`（L130，核心：`transcript::layout` 折行→follow/scroll 窗口→五类 marks 坐标换算→selectable_lines→选择高亮→滚动条）；`in_transcript`（L242）、`selected_text`（L248，跨行按列切片）、`slice_by_columns`（L281）、`highlight_selection`（L298，accent 底色或 REVERSED）；详情面板复用同一套坐标选区：`selected_text_in`（按任意一块纯文本行切片，行数少于可见高度时末尾按空行处理）与 `highlight_selection_in`（换原点与宽度上高亮）。`footer`（L359，非 current 页只一行提示）、`composer_lead`（L373）、`composer_bar`（L382，补全列表＋分隔线/确认横幅＋composer 行）。
 - 上下游：依赖 `paint`/`composer`/`status`/`suggest`/`tasks`/`transcript`/`term_links`/`progress`/`mull`/`task_followup`/`dictionary`；被 `terminal::RawTerm::draw` 每帧调用；`highlight_selection` 亦被 `detail::Shell::paint` 复用。
 
 ### `src/client/tui/progress.rs`（408 行）
@@ -384,6 +384,7 @@
 - 职责：Cron/Notes/Tasks 三页共用的详情页外壳：Clear＋不滚动头部＋滚动正文＋底部留白＋可选 1 行 footer；统一折行、滚动条长度口径（正文总行数含留白）、点击命中行换算与翻页键。
 - 关键类型/函数/常量：`Shell{area,body,footer}`（L20）与 `open`（L45，`[Min(0),Length(1)]` 切 footer，套 `paint::detail_inner`）、`paint`（L65，折行→`row_of` 行号映射→补 `DETAIL_BOTTOM_PAD`=5 行留白（mod.rs L64）→reveal 行保证露出→写 selectable_lines/transcript_origin→选择高亮→滚动条，返回 `Painted`）；`Painted{body,start,row_of,content_length,max_scroll}`（L30）；`empty`（L152，空态清选择）、`section_header`（L163，加粗 mist）、`footer_controls`（L173，`  [名字]` 控件依次排、放不下整条丢、命中区进 `tasks.hits`）、`rule`（L209，分隔线宽度由调用方定）、`scroll_key`（L223，PgUp/PgDn 步长=视口-2 至少 1，Home/End 直达）。
 - 绘制：`draw`（L228，顶部留 1 空行、左侧留 4 列；正文宽 = inner.width - 5（4 列间隔 + 1 列滚动条），滚动条贴面板最右列，高度同 inner）。
+- 选择与复制（当前实现）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
 ### `src/client/tui/terminal.rs`（234 行）

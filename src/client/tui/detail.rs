@@ -42,6 +42,11 @@ pub(super) struct State {
     pub(super) max_scroll: usize,
     pub(super) view_h: usize,
     pub(super) area: Rect,
+    /// 正文区（不含留白与滚动条）的屏幕原点与尺寸；选区坐标换算用。
+    text_origin: (u16, u16),
+    text_size: (u16, u16),
+    /// 当前可见正文的纯文本行（高亮前），复制选区时按列切片。
+    selectable_lines: Vec<String>,
     note: Option<(String, Result<String, String>)>,
     task_detail: Option<(String, Task)>,
 }
@@ -97,6 +102,9 @@ impl State {
         self.max_scroll = 0;
         self.view_h = 0;
         self.area = Rect::default();
+        self.text_origin = (0, 0);
+        self.text_size = (0, 0);
+        self.selectable_lines.clear();
         self.note = None;
     }
 
@@ -121,6 +129,7 @@ pub(super) fn open_note(ui: &mut UiState, name: &str) {
     if name.is_empty() {
         return;
     }
+    drop_detail_selection(ui);
     ui.detail.open = Some(Target::Note(name.to_string()));
     ui.detail.scroll = 0;
     ui.detail.max_scroll = 0;
@@ -137,6 +146,7 @@ pub(super) fn open_cron(
     if target.is_empty() {
         return;
     }
+    drop_detail_selection(ui);
     ui.detail.open = Some(Target::Cron(target.to_string()));
     ui.detail.scroll = 0;
     ui.detail.max_scroll = 0;
@@ -161,6 +171,7 @@ pub(super) fn open_task(
     if target.is_empty() {
         return;
     }
+    drop_detail_selection(ui);
     ui.detail.open = Some(Target::Task(target.to_string()));
     ui.detail.scroll = 0;
     ui.detail.max_scroll = 0;
@@ -188,15 +199,57 @@ pub(super) fn carry_note(ui: &UiState, text: &str) -> String {
     }
 }
 
-/// 面板命中时的键盘响应：Esc 关闭，PgUp/PgDn 滚动；其余键仍交给输入框。
-pub(super) fn key(ui: &mut UiState, key: &ratatui::crossterm::event::KeyEvent) -> bool {
-    use ratatui::crossterm::event::KeyCode;
+/// 面板命中时的键盘响应：Esc 关闭（先清选区），PgUp/PgDn 滚动，
+/// Ctrl+G 键盘选中可见正文，Ctrl+Y 复制选区或全文；其余键仍交给输入框。
+pub(super) fn key(
+    ui: &mut UiState,
+    key: &ratatui::crossterm::event::KeyEvent,
+    mut copy: impl FnMut(&mut UiState, String, &str),
+) -> bool {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
     if !ui.detail.is_open() {
         return false;
     }
+    let selecting = has_select(ui);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::SUPER);
     match key.code {
+        KeyCode::Esc if selecting => {
+            ui.selection_anchor = None;
+            ui.selection_end = None;
+            ui.toast = "已取消选择".into();
+            true
+        }
         KeyCode::Esc => {
+            drop_detail_selection(ui);
             ui.detail.close();
+            true
+        }
+        KeyCode::Char('y' | 'Y') if ctrl => match copy_payload(ui) {
+            Some(text) => {
+                copy(ui, text, "已复制详情正文");
+                drop_detail_selection(ui);
+                true
+            }
+            None => false,
+        },
+        KeyCode::Char('g' | 'G') if ctrl => {
+            if select_visible(ui) {
+                ui.toast = "已选中可见正文：↑↓ 调整 · Shift+↑↓ 移起点 · Ctrl+Y 复制 · Esc 取消".into();
+                true
+            } else {
+                false
+            }
+        }
+        KeyCode::Up | KeyCode::Down
+            if selecting
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+        {
+            adjust_select(
+                ui,
+                key.code == KeyCode::Up,
+                key.modifiers.contains(KeyModifiers::SHIFT),
+            );
             true
         }
         KeyCode::PageUp => {
@@ -210,6 +263,105 @@ pub(super) fn key(ui: &mut UiState, key: &ratatui::crossterm::event::KeyEvent) -
             true
         }
         _ => false,
+    }
+}
+
+/// 点是否落在详情正文区；右边界放宽一列，容纳键盘整页选区的收尾坐标。
+pub(super) fn in_text(ui: &UiState, x: u16, y: u16) -> bool {
+    let (ox, oy) = ui.detail.text_origin;
+    let (width, height) = ui.detail.text_size;
+    width > 0
+        && height > 0
+        && x >= ox
+        && x <= ox.saturating_add(width)
+        && y >= oy
+        && y < oy.saturating_add(height)
+}
+
+fn has_select(ui: &UiState) -> bool {
+    ui.selection_anchor
+        .zip(ui.selection_end)
+        .is_some_and(|(a, b)| a != b && in_text(ui, a.0, a.1) && in_text(ui, b.0, b.1))
+}
+
+/// 换对象或关面板时丢掉落在旧正文上的选区；对话区的选区不受影响。
+fn drop_detail_selection(ui: &mut UiState) {
+    if has_select(ui) {
+        ui.selection_anchor = None;
+        ui.selection_end = None;
+    }
+}
+
+/// 详情选区的纯文本：按屏幕坐标从可见行切片，去掉样式，保留换行与缩进。
+pub(super) fn selected_text(ui: &UiState) -> Option<String> {
+    let (start, end) = ui.selection_anchor.zip(ui.selection_end)?;
+    if start == end {
+        return None;
+    }
+    super::frame::selected_text_in(
+        &ui.detail.selectable_lines,
+        ui.detail.text_origin,
+        ui.detail.text_size,
+        start,
+        end,
+    )
+    .filter(|text| !text.is_empty())
+}
+
+/// Ctrl+Y 的复制内容：有选区复制选区，否则复制整个面板正文（含滚动不可见部分）。
+pub(super) fn copy_payload(ui: &UiState) -> Option<String> {
+    if let Some(text) = selected_text(ui) {
+        return Some(text);
+    }
+    let width = ui.detail.text_size.0 as usize;
+    if !ui.detail.is_open() || width == 0 {
+        return None;
+    }
+    let text = build_lines(ui, width)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim_end().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// 键盘选择模式入口：整页可见正文选中，起点在首行行首、终点在末行行尾。
+fn select_visible(ui: &mut UiState) -> bool {
+    let (ox, oy) = ui.detail.text_origin;
+    let (width, height) = ui.detail.text_size;
+    if width == 0 || height == 0 {
+        return false;
+    }
+    ui.selection_anchor = Some((ox, oy));
+    ui.selection_end = Some((ox.saturating_add(width), oy.saturating_add(height - 1)));
+    true
+}
+
+/// ↑↓ 移动选区终点一行，Shift+↑↓ 移动起点；都收敛在可见正文内。
+fn adjust_select(ui: &mut UiState, up: bool, move_anchor: bool) {
+    let (_, oy) = ui.detail.text_origin;
+    let height = ui.detail.text_size.1;
+    if height == 0 {
+        return;
+    }
+    let point = if move_anchor {
+        &mut ui.selection_anchor
+    } else {
+        &mut ui.selection_end
+    };
+    if let Some((x, y)) = *point {
+        let y = if up {
+            y.saturating_sub(1).max(oy)
+        } else {
+            y.saturating_add(1).min(oy.saturating_add(height - 1))
+        };
+        *point = Some((x, y));
     }
 }
 
@@ -240,6 +392,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         ui.detail.view_h = 0;
         ui.detail.max_scroll = 0;
         ui.detail.area = Rect::default();
+        ui.detail.text_origin = (0, 0);
+        ui.detail.text_size = (0, 0);
+        ui.detail.selectable_lines.clear();
         return;
     };
     ui.detail.area = area;
@@ -253,6 +408,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     if inner.is_empty() {
         ui.detail.view_h = 0;
         ui.detail.max_scroll = 0;
+        ui.detail.text_origin = (0, 0);
+        ui.detail.text_size = (0, 0);
+        ui.detail.selectable_lines.clear();
         return;
     }
     let text_width = inner.width.saturating_sub(TEXT_RESERVE).max(1) as usize;
@@ -269,6 +427,30 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         width: inner.width.saturating_sub(TEXT_RESERVE),
         ..inner
     };
+    ui.detail.text_origin = (text_area.x, text_area.y);
+    ui.detail.text_size = (text_area.width, text_area.height);
+    ui.detail.selectable_lines = visible
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
+    let visible = visible
+        .into_iter()
+        .enumerate()
+        .map(|(at, line)| {
+            super::frame::highlight_selection_in(
+                ui,
+                (text_area.x, text_area.y),
+                text_area.width,
+                at,
+                line,
+            )
+        })
+        .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(visible), text_area);
     scrollbar_always(frame, inner, total, start, &ui.palette);
 }
@@ -1007,6 +1189,209 @@ mod tests {
         ] {
             assert!(text.contains(expected), "缺「{expected}」：\n{text}");
         }
+    }
+
+    fn draw_panel(ui: &mut UiState, width: u16, height: u16) {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        let area = Rect::new(0, 0, width, height);
+        terminal
+            .draw(|frame| draw(frame, ui, Some(area)))
+            .expect("draw");
+    }
+
+    /// 复制出来的必须是纯文本：没有控制符，也没有边框/滚动条字符。
+    fn assert_plain(text: &str) {
+        assert!(!text.contains('\u{1b}'), "不应带 ANSI 控制符：{text:?}");
+        assert!(
+            text.chars().all(|c| !c.is_control() || c == '\n'),
+            "不应带控制字符：{text:?}"
+        );
+        for glyph in ['│', '─', '█', '▐', '▌'] {
+            assert!(!text.contains(glyph), "不应带边框/滚动条字符：{text:?}");
+        }
+    }
+
+    fn select_visible_all(ui: &mut UiState) {
+        let (ox, oy) = ui.detail.text_origin;
+        let (width, height) = ui.detail.text_size;
+        ui.selection_anchor = Some((ox, oy));
+        ui.selection_end = Some((ox.saturating_add(width), oy.saturating_add(height - 1)));
+    }
+
+    #[test]
+    fn note_detail_selection_copies_plain_text_with_newlines() {
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "第一行内容\n\n第二行内容\n\n第三行内容");
+        draw_panel(&mut ui, 60, 12);
+        select_visible_all(&mut ui);
+        let text = selected_text(&ui).expect("应有选区文本");
+        assert_plain(&text);
+        assert!(text.contains("第一行内容"), "{text}");
+        assert!(text.contains("第二行内容"), "{text}");
+        assert!(text.contains('\n'), "应保留换行：{text}");
+    }
+
+    #[test]
+    fn note_detail_partial_drag_copies_only_selected_columns() {
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "第一行内容");
+        draw_panel(&mut ui, 60, 12);
+        let (ox, oy) = ui.detail.text_origin;
+        let first = ui
+            .detail
+            .selectable_lines
+            .first()
+            .cloned()
+            .expect("应有可见正文");
+        ui.selection_anchor = Some((ox, oy));
+        ui.selection_end = Some((ox + 2, oy));
+        let text = selected_text(&ui).expect("应有选区文本");
+        assert_plain(&text);
+        assert!(!text.is_empty() && first.starts_with(&text), "{text}");
+        // 选区按终端列算：2 列宽刚好盖住 1 个全角字。
+        assert_eq!(text.chars().count(), 1, "{text}");
+    }
+
+    #[test]
+    fn cron_detail_selection_copies_plain_text() {
+        let mut ui = state::bare("tester");
+        ui.cron_items.push(CronItem {
+            id: "cron-1".into(),
+            name: "每日巡检".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            enabled: true,
+            goal: "巡检磁盘与进程".into(),
+            steps: vec!["检查磁盘".into()],
+            ..Default::default()
+        });
+        open_cron(&mut ui, "每日巡检", None);
+        draw_panel(&mut ui, 60, 20);
+        select_visible_all(&mut ui);
+        let text = selected_text(&ui).expect("应有选区文本");
+        assert_plain(&text);
+        assert!(text.contains("每日巡检"), "{text}");
+        assert!(text.contains("巡检磁盘与进程"), "{text}");
+        assert!(text.contains("检查磁盘"), "{text}");
+    }
+
+    #[test]
+    fn task_detail_selection_copies_plain_text() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-1",
+            "job_id": "job-1",
+            "scope": "room",
+            "peer": null,
+            "from": "mac",
+            "runner": "rumi",
+            "title": "修复面板",
+            "status": "done",
+            "result": "已修复并通过测试",
+            "created_ms": 1,
+            "updated_ms": 2,
+            "goal": "恢复右侧详情",
+            "steps": [{"n": 1, "title": "加面板", "status": "done", "summary": "已加"}]
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-1", None);
+        draw_panel(&mut ui, 60, 20);
+        select_visible_all(&mut ui);
+        let text = selected_text(&ui).expect("应有选区文本");
+        assert_plain(&text);
+        assert!(text.contains("修复面板"), "{text}");
+        assert!(text.contains("恢复右侧详情"), "{text}");
+        assert!(text.contains("已修复并通过测试"), "{text}");
+    }
+
+    #[test]
+    fn ctrl_g_selects_visible_and_ctrl_y_copies_it() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "第一行内容\n第二行内容");
+        draw_panel(&mut ui, 60, 12);
+        let mut copied: Option<String> = None;
+        let mut copy = |ui: &mut UiState, text: String, toast: &str| {
+            copied = Some(text);
+            ui.toast = toast.into();
+        };
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &mut copy
+        ));
+        assert!(has_select(&ui));
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &mut copy
+        ));
+        let text = copied.expect("应复制出文本");
+        assert_plain(&text);
+        assert!(text.contains("第一行内容"), "{text}");
+        assert!(!has_select(&ui), "复制后应清掉选区");
+    }
+
+    #[test]
+    fn ctrl_y_without_selection_copies_whole_detail_body() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        let body = (1..=40)
+            .map(|n| format!("第{n}行内容"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        ui.detail.seed_note("P-决策板", &body);
+        draw_panel(&mut ui, 60, 12);
+        assert!(ui.detail.max_scroll > 0, "正文应超出可见区");
+        let mut copied: Option<String> = None;
+        let mut copy = |ui: &mut UiState, text: String, toast: &str| {
+            copied = Some(text);
+            ui.toast = toast.into();
+        };
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &mut copy
+        ));
+        let text = copied.expect("应复制出全文");
+        assert_plain(&text);
+        assert!(text.contains("第40行内容"), "应含滚动不可见的部分：{text}");
+    }
+
+    #[test]
+    fn esc_cancels_selection_before_closing_panel() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "第一行内容");
+        draw_panel(&mut ui, 60, 12);
+        select_visible_all(&mut ui);
+        let mut copy = |_: &mut UiState, _: String, _: &str| {};
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut copy
+        ));
+        assert!(ui.detail.is_open(), "第一次 Esc 只取消选择");
+        assert!(!has_select(&ui));
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut copy
+        ));
+        assert!(!ui.detail.is_open(), "第二次 Esc 关闭面板");
     }
 
     fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {

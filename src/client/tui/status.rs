@@ -79,6 +79,9 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if link.is_none() {
         actions.extend([("/", "命令")]);
     }
+    if ui.detail.is_open() {
+        actions.push(("^y", "复制详情"));
+    }
     let mut line = shortcuts(ui, cols, &labels, &actions);
     append_task_counts(ui, cols, &mut line);
     line

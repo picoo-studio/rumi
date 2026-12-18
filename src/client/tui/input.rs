@@ -301,9 +301,21 @@ pub(super) fn handle_key(
             false
         }
         Event::Mouse(mouse) => {
+            // Shift+左键拖选留给终端原生选择（多数终端按住 Shift 绕过鼠标上报）。
+            if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left)
+                )
+            {
+                return false;
+            }
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let inside = frame::in_transcript(ui, mouse.column, mouse.row);
+                    let inside = frame::in_transcript(ui, mouse.column, mouse.row)
+                        || super::detail::in_text(ui, mouse.column, mouse.row);
                     ui.selection_anchor = inside.then_some((mouse.column, mouse.row));
                     ui.selection_end = ui.selection_anchor;
                 }
@@ -323,6 +335,17 @@ pub(super) fn handle_key(
                         )
                     {
                         copy_selection(ui);
+                    } else if ui
+                        .selection_anchor
+                        .filter(|anchor| {
+                            super::detail::in_text(ui, mouse.column, mouse.row)
+                                && super::detail::in_text(ui, anchor.0, anchor.1)
+                        })
+                        .is_some()
+                    {
+                        if let Some(text) = super::detail::selected_text(ui) {
+                            copy_text(ui, text, "已复制选中文案");
+                        }
                     } else {
                         ui.selection_anchor = None;
                         ui.selection_end = None;
@@ -371,7 +394,9 @@ fn selected_chat_text(ui: &UiState) -> Option<String> {
     if start == end {
         return None;
     }
-    frame::selected_text(ui, start, end).filter(|text| !text.is_empty())
+    frame::selected_text(ui, start, end)
+        .or_else(|| super::detail::selected_text(ui))
+        .filter(|text| !text.is_empty())
 }
 
 fn copy_selection(ui: &mut UiState) {
@@ -394,7 +419,7 @@ fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) ->
     true
 }
 
-fn copy_text(ui: &mut UiState, text: String, success: &str) {
+pub(super) fn copy_text(ui: &mut UiState, text: String, success: &str) {
     match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
         Ok(()) => ui.toast = success.into(),
         Err(e) => ui.toast = format!("复制失败: {e}"),
@@ -412,7 +437,7 @@ fn room_key_tracked(
     if super::progress::key(ui, key) {
         return false;
     }
-    if super::detail::key(ui, &key) {
+    if super::detail::key(ui, &key, copy_text) {
         return false;
     }
 

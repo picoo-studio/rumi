@@ -195,11 +195,35 @@ pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
 }
 
 pub(super) fn selected_text(ui: &UiState, start: (u16, u16), end: (u16, u16)) -> Option<String> {
-    if !in_transcript(ui, start.0, start.1) || !in_transcript(ui, end.0, end.1) {
+    selected_text_in(
+        &ui.selectable_lines,
+        ui.transcript_origin,
+        ui.transcript_size,
+        start,
+        end,
+    )
+}
+
+/// 按屏幕坐标从一块纯文本行里切选区；对话区与详情面板共用。
+/// 右边界允许落在末列之外一列（键盘整页选区的收尾坐标），切片仍按行宽收敛。
+pub(super) fn selected_text_in(
+    lines: &[String],
+    origin: (u16, u16),
+    size: (u16, u16),
+    start: (u16, u16),
+    end: (u16, u16),
+) -> Option<String> {
+    let (ox, oy) = origin;
+    let (width, height) = size;
+    let inside = |p: (u16, u16)| {
+        p.0 >= ox
+            && p.0 <= ox.saturating_add(width)
+            && p.1 >= oy
+            && p.1 < oy.saturating_add(height)
+    };
+    if width == 0 || height == 0 || !inside(start) || !inside(end) {
         return None;
     }
-    let (ox, oy) = ui.transcript_origin;
-    let (width, _) = ui.transcript_size;
     let (mut first, mut last) = (start, end);
     if (last.1, last.0) < (first.1, first.0) {
         std::mem::swap(&mut first, &mut last);
@@ -208,7 +232,8 @@ pub(super) fn selected_text(ui: &UiState, start: (u16, u16), end: (u16, u16)) ->
     let end_line = last.1.saturating_sub(oy) as usize;
     let mut result = String::new();
     for line_index in start_line..=end_line {
-        let line = ui.selectable_lines.get(line_index)?;
+        // 文本行少于可见高度时，末尾的空行按空串处理，不能让整段选区作废。
+        let line = lines.get(line_index).map(String::as_str).unwrap_or("");
         let from = if line_index == start_line {
             first.0.saturating_sub(ox) as usize
         } else {
@@ -247,12 +272,23 @@ fn slice_by_columns(text: &str, from: usize, to: usize) -> String {
 pub(super) fn highlight_selection<'a>(
     ui: &UiState,
     line_index: usize,
+    line: Line<'a>,
+) -> Line<'a> {
+    highlight_selection_in(ui, ui.transcript_origin, ui.transcript_size.0, line_index, line)
+}
+
+/// 给一块文本行上选区高亮；对话区与详情面板共用同一套屏幕坐标选区。
+pub(super) fn highlight_selection_in<'a>(
+    ui: &UiState,
+    origin: (u16, u16),
+    width: u16,
+    line_index: usize,
     mut line: Line<'a>,
 ) -> Line<'a> {
     let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
         return line;
     };
-    let (ox, oy) = ui.transcript_origin;
+    let (ox, oy) = origin;
     let (mut first, mut last) = (start, end);
     if (last.1, last.0) < (first.1, first.0) {
         std::mem::swap(&mut first, &mut last);
@@ -269,9 +305,9 @@ pub(super) fn highlight_selection<'a>(
     let to = if row == last.1 {
         last.0.saturating_sub(ox) as usize
     } else {
-        ui.transcript_size.0 as usize
+        width as usize
     }
-    .min(ui.transcript_size.0 as usize);
+    .min(width as usize);
     let selection_style = if ui.palette.accent == Color::Reset {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
