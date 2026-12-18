@@ -4,9 +4,13 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Outbox {
+    /// 连接级唯一标识：发布合并槽用它做键，避免 Arc 指针被分配器复用后串槽。
+    pub(super) id: u64,
     pub(super) inner: Arc<StdMutex<OutInner>>,
     wake: Arc<Notify>,
 }
+
+static NEXT_OUTBOX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 整表任务快照的队列槽：同一客户端只留最新一份。
 const SNAPSHOT_SLOT: &str = "tasks";
@@ -31,6 +35,7 @@ pub(super) struct OutItem {
 impl Outbox {
     pub(super) fn new() -> Self {
         Self {
+            id: NEXT_OUTBOX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             inner: Arc::new(StdMutex::new(OutInner {
                 q: VecDeque::new(),
                 dead: None,
@@ -39,6 +44,11 @@ impl Outbox {
             })),
             wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.closed || g.dead.is_some()
     }
 
     /// Live Prog coalesces to `PROG_KEEP`. Droppable frames stay under `OUT_SOFT`

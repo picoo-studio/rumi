@@ -93,10 +93,10 @@
 | `ended_status`/`slim_ended_detail` | 79/85 | 结案卡（status=="done"）列表只留摘要，详情按需 `TaskDetail` 再拉 |
 | `queued_waiting_from_status` | 94 | 从 status 的「（排队中：…）」标记提取等待原因 |
 | `apply_missing_assignee` | 100 | 执行者已归档的卡补 `MISSING_ASSIGNEE` 标记；结案卡不动、已带标记不重复追加 |
-| `queue_task_publication` | 139 | 按 Outbox 指针合并快照（OnceLock 全局槽表）、`deliver_if_changed` 去重、发出后歇 `TASK_SNAPSHOT_GAP`、空转 75ms（:209）；PublicationGuard 在 runtime 关闭时清理合并槽 |
+| `queue_task_publication` | 139 | 按 Outbox 连接唯一 id 合并快照（OnceLock 全局槽表，不用 Arc 指针以免分配器复用串槽）、`deliver_if_changed` 去重、发出后歇 `TASK_SNAPSHOT_GAP`、连接已关立即退槽、空转 75ms；PublicationGuard 在 runtime 关闭时清理合并槽 |
 | `publish_now` | 215 | 无 tokio runtime 时的同步发布路径：直接编码投递，不走合并节流 |
 
-- 测试（L226–417）：packed 快照瘦身只留开放卡详情、排队标记提取、缺失执行者标记只作用于归档执行者、message 在途覆盖与孤儿暂停、合并槽每客户端只留最新快照。
+- 测试（L226–417）：packed 快照瘦身只留开放卡详情、排队标记提取、缺失执行者标记只作用于归档执行者、message 在途覆盖与孤儿暂停、合并槽每客户端只留最新快照、旧连接关闭不拖住新连接首份快照。
 
 #### 上下游
 

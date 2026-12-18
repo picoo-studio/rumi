@@ -140,8 +140,8 @@ fn apply_missing_assignee(
 
 pub(super) fn queue_task_publication(snapshot: TaskPublication) {
     struct PublicationGuard {
-        pending: &'static StdMutex<HashMap<usize, PendingPublication>>,
-        key: usize,
+        pending: &'static StdMutex<HashMap<u64, PendingPublication>>,
+        key: u64,
         slot: PendingPublication,
     }
 
@@ -157,10 +157,10 @@ pub(super) fn queue_task_publication(snapshot: TaskPublication) {
         }
     }
 
-    static PENDING: std::sync::OnceLock<StdMutex<HashMap<usize, PendingPublication>>> =
+    static PENDING: std::sync::OnceLock<StdMutex<HashMap<u64, PendingPublication>>> =
         std::sync::OnceLock::new();
     let pending = PENDING.get_or_init(StdMutex::default);
-    let key = Arc::as_ptr(&snapshot.out.inner) as usize;
+    let key = snapshot.out.id;
     let mut entries = pending.lock().unwrap();
     if let Some(slot) = entries.get(&key) {
         *slot.lock().unwrap() = Some(snapshot);
@@ -180,6 +180,7 @@ pub(super) fn queue_task_publication(snapshot: TaskPublication) {
         loop {
             let snapshot = { slot.lock().unwrap().take() };
             if let Some(snapshot) = snapshot {
+                let out = snapshot.out.clone();
                 let sent = tokio::task::spawn_blocking(move || match snapshot.message() {
                     Ok(message) => match deliver_if_changed(&snapshot.out, &message) {
                         Ok(sent) => sent,
@@ -195,9 +196,18 @@ pub(super) fn queue_task_publication(snapshot: TaskPublication) {
                 })
                 .await
                 .unwrap_or(false);
+                // 连接已关就立刻退槽，别把合并槽留到下一轮（指针复用会串到新连接）。
+                if out.is_closed() {
+                    pending.lock().unwrap().remove(&key);
+                    break;
+                }
                 // 没变化的那份不占带宽，也就不必等；真发出去一份再按间隔歇。
                 if sent {
                     tokio::time::sleep(TASK_SNAPSHOT_GAP).await;
+                    if out.is_closed() {
+                        pending.lock().unwrap().remove(&key);
+                        break;
+                    }
                 }
             }
             let entries = pending.lock().unwrap();
@@ -401,6 +411,57 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(out.inner.lock().unwrap().q.len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_client_does_not_delay_a_new_clients_snapshot() {
+        let data = std::env::temp_dir().join(format!("rumi-publication-reconnect-{}", nid()));
+        crate::ledger::persist_meta(
+            &data, "card", "alice", "mac/rumi", "queued", "卡", "", 100, "", "task", "room", "",
+        );
+        let snapshot = |out: Outbox| TaskPublication {
+            data: data.clone(),
+            person: "alice".into(),
+            out,
+            packed: false,
+            jobs: HashMap::new(),
+            active: HashMap::new(),
+            pool: rumi_core::protocol::TaskPool {
+                slots: Vec::new(),
+                devices: Vec::new(),
+                queued: 0,
+                turns: Vec::new(),
+            },
+        };
+        let old = Outbox::new();
+        let new = Outbox::new();
+        assert_ne!(old.id, new.id, "连接标识必须唯一，不能靠 Arc 指针");
+        queue_task_publication(snapshot(old.clone()));
+        // 等旧连接收到一份，发布器进入节流间隔。
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !old.inner.lock().unwrap().q.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        old.close();
+        // 旧连接已关：新连接的首份快照不该被旧发布器的间隔拖住。
+        queue_task_publication(snapshot(new.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !new.inner.lock().unwrap().q.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("新连接应 promptly 收到任务快照");
         std::fs::remove_dir_all(data).unwrap();
     }
 }
