@@ -49,6 +49,8 @@ struct HistoryEntry {
     scroll: usize,
     toc_open: bool,
     meta_open: bool,
+    steps_open: bool,
+    prompt_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,8 @@ enum ActionKind {
     ToggleToc,
     JumpLine(usize),
     ToggleMeta,
+    ToggleSteps,
+    TogglePrompt,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +104,7 @@ impl BodyRow {
 }
 
 struct DetailView {
+    kind_tag: &'static str,
     title: String,
     summary: Option<Line<'static>>,
     body: Vec<BodyRow>,
@@ -130,6 +135,8 @@ pub(super) struct State {
     toc_open: bool,
     toc_entries: Vec<TocEntry>,
     meta_open: bool,
+    steps_open: bool,
+    prompt_open: bool,
     note: Option<CachedNote>,
     task_detail: Option<(String, Task)>,
 }
@@ -157,6 +164,8 @@ impl Default for State {
             toc_open: true,
             toc_entries: Vec::new(),
             meta_open: false,
+            steps_open: false,
+            prompt_open: false,
             note: None,
             task_detail: None,
         }
@@ -279,6 +288,8 @@ impl State {
         self.toc_open = true;
         self.toc_entries.clear();
         self.meta_open = false;
+        self.steps_open = false;
+        self.prompt_open = false;
         self.note = None;
     }
 
@@ -413,17 +424,24 @@ pub(super) fn navigate_task(
     switch_target(ui, next, net);
 }
 
+fn capture_history(detail: &State, target: Target) -> HistoryEntry {
+    HistoryEntry {
+        target,
+        scroll: detail.scroll,
+        toc_open: detail.toc_open,
+        meta_open: detail.meta_open,
+        steps_open: detail.steps_open,
+        prompt_open: detail.prompt_open,
+    }
+}
+
 pub(super) fn go_back(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) -> bool {
     let Some(prev) = ui.detail.back_stack.pop() else {
         return false;
     };
     if let Some(current) = ui.detail.open.clone() {
-        ui.detail.forward_stack.push(HistoryEntry {
-            target: current,
-            scroll: ui.detail.scroll,
-            toc_open: ui.detail.toc_open,
-            meta_open: ui.detail.meta_open,
-        });
+        let entry = capture_history(&ui.detail, current);
+        ui.detail.forward_stack.push(entry);
     }
     restore_entry(ui, prev, net);
     true
@@ -434,12 +452,8 @@ pub(super) fn go_forward(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         return false;
     };
     if let Some(current) = ui.detail.open.clone() {
-        ui.detail.back_stack.push(HistoryEntry {
-            target: current,
-            scroll: ui.detail.scroll,
-            toc_open: ui.detail.toc_open,
-            meta_open: ui.detail.meta_open,
-        });
+        let entry = capture_history(&ui.detail, current);
+        ui.detail.back_stack.push(entry);
     }
     restore_entry(ui, next, net);
     true
@@ -447,12 +461,8 @@ pub(super) fn go_forward(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
 
 fn push_back_history(detail: &mut State) {
     if let Some(current) = detail.open.clone() {
-        detail.back_stack.push(HistoryEntry {
-            target: current,
-            scroll: detail.scroll,
-            toc_open: detail.toc_open,
-            meta_open: detail.meta_open,
-        });
+        let entry = capture_history(detail, current);
+        detail.back_stack.push(entry);
     }
     detail.forward_stack.clear();
 }
@@ -470,6 +480,8 @@ fn switch_target(ui: &mut UiState, target: Target, net: Option<&mpsc::Sender<Cli
     ui.detail.max_scroll = 0;
     ui.detail.toc_open = true;
     ui.detail.meta_open = false;
+    ui.detail.steps_open = false;
+    ui.detail.prompt_open = false;
     ui.detail.clear_search();
     ui.notice_focus = None;
 }
@@ -486,6 +498,8 @@ fn restore_entry(ui: &mut UiState, entry: HistoryEntry, net: Option<&mpsc::Sende
     ui.detail.scroll = entry.scroll;
     ui.detail.toc_open = entry.toc_open;
     ui.detail.meta_open = entry.meta_open;
+    ui.detail.steps_open = entry.steps_open;
+    ui.detail.prompt_open = entry.prompt_open;
     ui.detail.clear_search();
     ui.notice_focus = None;
 }
@@ -691,10 +705,26 @@ pub(super) fn key(
         }
         KeyCode::Char('i')
             if ui.input.is_empty()
-                && matches!(ui.detail.open, Some(Target::Cron(_)))
+                && matches!(ui.detail.open, Some(Target::Cron(_) | Target::Task(_)))
                 && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             ui.detail.meta_open = !ui.detail.meta_open;
+            true
+        }
+        KeyCode::Char('s')
+            if ui.input.is_empty()
+                && matches!(ui.detail.open, Some(Target::Task(_)))
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.steps_open = !ui.detail.steps_open;
+            true
+        }
+        KeyCode::Char('g')
+            if ui.input.is_empty()
+                && matches!(ui.detail.open, Some(Target::Task(_) | Target::Cron(_)))
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            ui.detail.prompt_open = !ui.detail.prompt_open;
             true
         }
         _ => false,
@@ -854,6 +884,12 @@ pub(super) fn click_action(
         ActionKind::ToggleMeta => {
             ui.detail.meta_open = !ui.detail.meta_open;
         }
+        ActionKind::ToggleSteps => {
+            ui.detail.steps_open = !ui.detail.steps_open;
+        }
+        ActionKind::TogglePrompt => {
+            ui.detail.prompt_open = !ui.detail.prompt_open;
+        }
     }
     true
 }
@@ -920,7 +956,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
 
     let text_w = inner.width.saturating_sub(TEXT_RESERVE).max(1);
     let text_width = text_w as usize;
-    let view = build_view(ui, text_width);
+    let mut view = build_view(ui, text_width);
     ui.detail.toc_entries = view.toc;
 
     // 搜索命中统计
@@ -950,19 +986,30 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     ui.detail.link_marks.clear();
     ui.detail.selectable_lines.clear();
 
-    // 四段纵向切分：固定顶栏(1) + 副标题摘要(0/1) + 正文阅读区(剩余) + 搜索行(0/1)
+    // CRAP 纵向分组：
+    //   头部组：固定顶栏(1) + 副标题状态行(0/1) — 紧靠成组
+    //   边界线：极淡横分割线(0/1) — 与正文拉开明确距离，绝不死贴
+    //   正文区：剩余高度（末尾保留 1 行呼吸空隙）
+    //   搜索栏：仅搜索时出现，上方留 1 行分隔空隙
     let mut top_y = inner.y;
     let mut remain_h = inner.height;
 
     // 1. 固定顶栏
     let top_rect = Rect::new(inner.x, top_y, text_w, 1);
-    let (top_line, top_actions) = build_top_bar(ui, &view.title, text_width, top_rect.x, top_rect.y);
+    let (top_line, top_actions) = build_top_bar(
+        ui,
+        view.kind_tag,
+        &view.title,
+        text_width,
+        top_rect.x,
+        top_rect.y,
+    );
     frame.render_widget(Paragraph::new(vec![top_line]), top_rect);
     ui.detail.action_marks.extend(top_actions);
     top_y = top_y.saturating_add(1);
     remain_h = remain_h.saturating_sub(1);
 
-    // 2. 副标题 / 状态摘要行（空间足够时固定展示）
+    // 2. 副标题 / 状态摘要行（与标题紧贴成同一亲密组）
     if let Some(summary_line) = view.summary {
         if remain_h >= 3 {
             let sum_rect = Rect::new(inner.x, top_y, text_w, 1);
@@ -972,15 +1019,38 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         }
     }
 
-    // 4. 底栏只在搜索时留一行，且只显示搜索状态：不搜索时整行让给正文，
-    //    面板底部不再出现任何操作提示。
+    // 2.5 头部与正文之间的极淡分割线（固定在正文区外，选区复制不会带入横线）
+    if remain_h >= 3 {
+        let rule_rect = Rect::new(inner.x, top_y, text_w, 1);
+        let rule_line = Line::from(Span::styled(
+            "─".repeat(text_width),
+            Style::default()
+                .fg(ui.palette.dim)
+                .add_modifier(Modifier::DIM),
+        ));
+        frame.render_widget(Paragraph::new(vec![rule_line]), rule_rect);
+        top_y = top_y.saturating_add(1);
+        remain_h = remain_h.saturating_sub(1);
+    }
+
+    // 4. 底栏只在搜索时出现，不搜索时整行让给正文；搜索时在正文与搜索栏之间留 1 行分隔空隙。
     let show_footer = (ui.detail.search_active || !ui.detail.search_query.is_empty())
         && remain_h >= 2;
-    let body_h = if show_footer {
+    let footer_gap = show_footer && remain_h >= 3;
+    let body_h = if footer_gap {
+        remain_h.saturating_sub(2)
+    } else if show_footer {
         remain_h.saturating_sub(1)
     } else {
         remain_h
     };
+    // 非搜索态在正文末尾补 1 行呼吸留白，滚到底时表格底边或末行不顶在面板最底。
+    if !show_footer
+        && !view.body.is_empty()
+        && !view.body.last().is_some_and(|r| r.rendered.plain.is_empty())
+    {
+        view.body.push(BodyRow::plain(RenderedLine::empty()));
+    }
 
     // 3. 正文阅读区
     let total = view.body.len();
@@ -1045,7 +1115,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     }
 
     if show_footer {
-        let foot_y = top_y.saturating_add(body_h);
+        let foot_y = top_y
+            .saturating_add(body_h)
+            .saturating_add(if footer_gap { 1 } else { 0 });
         let foot_rect = Rect::new(inner.x, foot_y, text_w, 1);
         let foot_line = build_footer_bar(ui, text_width);
         frame.render_widget(Paragraph::new(vec![foot_line]), foot_rect);
@@ -1056,6 +1128,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
 
 fn build_top_bar(
     ui: &UiState,
+    kind_tag: &str,
     title: &str,
     width: usize,
     x: u16,
@@ -1094,11 +1167,24 @@ fn build_top_bar(
     let close_label = "×";
     let right_w = UnicodeWidthStr::width(close_label);
     let show_right = width > left_used + right_w + 6;
-    let title_budget = if show_right {
+    let total_title_budget = if show_right {
         width.saturating_sub(left_used + right_w + 1)
     } else {
         width.saturating_sub(left_used)
     };
+
+    // 弱化类型微标 + 强对比粗体主标题，主次一眼分明。
+    let mut title_budget = total_title_budget;
+    if !kind_tag.is_empty() {
+        let prefix = format!("{kind_tag} · ");
+        let prefix_w = UnicodeWidthStr::width(prefix.as_str());
+        if total_title_budget > prefix_w + 4 {
+            spans.push(Span::styled(prefix, dim_style(ui)));
+            left_used += prefix_w;
+            title_budget = total_title_budget.saturating_sub(prefix_w);
+        }
+    }
+
     let shown_title = truncate_to_width(title, title_budget);
     let title_w = UnicodeWidthStr::width(shown_title.as_str());
     spans.push(Span::styled(shown_title, title_style(ui)));
@@ -1150,6 +1236,7 @@ fn build_view(ui: &UiState, width: usize) -> DetailView {
         Some(Target::Cron(target)) => build_cron_view(ui, target, width),
         Some(Target::Task(target)) => build_task_view(ui, target, width),
         None => DetailView {
+            kind_tag: "",
             title: String::new(),
             summary: None,
             body: Vec::new(),
@@ -1160,7 +1247,7 @@ fn build_view(ui: &UiState, width: usize) -> DetailView {
 
 fn title_style(ui: &UiState) -> Style {
     Style::default()
-        .fg(ui.palette.accent)
+        .fg(ui.palette.self_corner)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -1315,7 +1402,7 @@ fn push_indented(
 }
 
 fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
-    let title = format!("笔记 · {name}");
+    let title = name.to_string();
     let mut rows = Vec::new();
     match ui.detail.note_result(name) {
         Some(Ok(text)) => {
@@ -1329,6 +1416,7 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
                 rows.push(BodyRow::plain(line));
             }
             DetailView {
+                kind_tag: "笔记",
                 title,
                 summary,
                 body: rows,
@@ -1343,6 +1431,7 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
                 width,
             );
             DetailView {
+                kind_tag: "笔记",
                 title,
                 summary: None,
                 body: rows,
@@ -1357,6 +1446,7 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
                 width,
             );
             DetailView {
+                kind_tag: "笔记",
                 title,
                 summary: None,
                 body: rows,
@@ -1364,6 +1454,34 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
             }
         }
     }
+}
+
+/// 长正文默认预览行数（超过该阈值时定时任务先展示前几行并给折叠展开入口）。
+const CRON_GOAL_PREVIEW_LINES: usize = 6;
+const CRON_GOAL_COLLAPSE_LINES: usize = 12;
+const CRON_GOAL_COLLAPSE_WIDTH: usize = 600;
+/// 任务说明短于此阈值且不与标题重复时直接展示；更长的任务书默认折叠，不抢首屏。
+const TASK_GOAL_INLINE_LINES: usize = 3;
+const TASK_GOAL_INLINE_WIDTH: usize = 160;
+
+fn push_fold_row(
+    rows: &mut Vec<BodyRow>,
+    open: bool,
+    label: String,
+    action: ActionKind,
+    ui: &UiState,
+) {
+    if !rows.is_empty() && !rows.last().is_some_and(|r| r.rendered.plain.is_empty()) {
+        rows.push(BodyRow::plain(RenderedLine::empty()));
+    }
+    let marker = if open { "▾" } else { "▸" };
+    rows.push(BodyRow::with_action(
+        RenderedLine::from_spans(vec![
+            Span::styled(format!("{marker} "), Style::default().fg(ui.palette.accent)),
+            Span::styled(label, dim_style(ui)),
+        ]),
+        action,
+    ));
 }
 
 fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
@@ -1380,14 +1498,15 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             width,
         );
         return DetailView {
-            title: format!("定时任务 · {target}"),
+            kind_tag: "定时",
+            title: target.to_string(),
             summary: None,
             body: rows,
             toc: Vec::new(),
         };
     };
 
-    let title = format!("定时任务 · {}", display_or(&item.name, &item.id));
+    let title = display_or(&item.name, &item.id).to_string();
     let status = cron_status_text(item);
     let status_color = if !item.enabled {
         ui.palette.gold
@@ -1396,15 +1515,25 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     } else {
         ui.palette.online
     };
+    let schedule_label = cron_human_schedule(item);
     let next = if item.next_run > 0 {
         crate::ledger::format_ts(item.next_run as u64)
     } else {
         "未排期".to_string()
     };
+    let mut tail_parts = Vec::new();
+    if !schedule_label.is_empty() {
+        tail_parts.push(schedule_label);
+    }
+    tail_parts.push(format!("下次 {next}"));
+    let tail = format!(" · {}", tail_parts.join(" · "));
     let summary = Some(Line::from(vec![
         Span::styled(status.clone(), Style::default().fg(status_color)),
         Span::styled(
-            truncate_to_width(&format!(" · 下次 {next}"), width.saturating_sub(UnicodeWidthStr::width(status.as_str()))),
+            truncate_to_width(
+                &tail,
+                width.saturating_sub(UnicodeWidthStr::width(status.as_str())),
+            ),
             dim_style(ui),
         ),
     ]));
@@ -1412,24 +1541,58 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let mut rows = Vec::new();
     let mut toc = Vec::new();
 
-    // 状态、暂停原因与最近一次结论都已经在摘要行里说清楚了，正文只留成段的章节，
-    // 不再在正文顶上重复一遍。
-    if !item.goal.trim().is_empty() {
-        push_section_toc(&mut rows, &mut toc, "目标", ui);
-        push_markdown(ui, &mut rows, item.goal.trim(), width);
-    }
-    if !item.steps.is_empty() {
-        push_section_toc(&mut rows, &mut toc, "步骤", ui);
-        for (at, step) in item.steps.iter().enumerate() {
-            push_indented(
+    // 上半段核心信息：任务内容恒定置顶，不再把「要做什么」藏没导致整屏一片黑。
+    let goal = item.goal.trim();
+    push_section_toc(&mut rows, &mut toc, "任务内容", ui);
+    if !goal.is_empty() {
+        let total_lines = goal.lines().count();
+        let total_width = UnicodeWidthStr::width(goal);
+        let is_very_long =
+            total_lines > CRON_GOAL_COLLAPSE_LINES || total_width > CRON_GOAL_COLLAPSE_WIDTH;
+        if is_very_long && !ui.detail.prompt_open {
+            let preview: String = goal
+                .lines()
+                .take(CRON_GOAL_PREVIEW_LINES)
+                .collect::<Vec<_>>()
+                .join("\n");
+            push_markdown(ui, &mut rows, &preview, width);
+            push_fold_row(
                 &mut rows,
-                &format!("{}. {}", at + 1, step.trim()),
-                body_style(ui),
-                2,
-                width,
+                false,
+                format!("展开完整任务内容（共 {total_lines} 行）"),
+                ActionKind::TogglePrompt,
+                ui,
             );
+        } else {
+            push_markdown(ui, &mut rows, goal, width);
+            if is_very_long {
+                push_fold_row(
+                    &mut rows,
+                    true,
+                    format!("收起任务内容（共 {total_lines} 行）"),
+                    ActionKind::TogglePrompt,
+                    ui,
+                );
+            }
+        }
+    } else if item.steps.is_empty() {
+        push_text(&mut rows, "暂未配置任务说明", dim_style(ui), width);
+    }
+
+    if !item.steps.is_empty() {
+        push_section_toc(&mut rows, &mut toc, "执行步骤", ui);
+        for (at, step) in item.steps.iter().enumerate() {
+            let trimmed = step.trim();
+            let text = if trimmed.starts_with(&format!("{}.", at + 1)) {
+                trimmed.to_string()
+            } else {
+                format!("{}. {trimmed}", at + 1)
+            };
+            push_indented(&mut rows, &text, body_style(ui), 2, width);
         }
     }
+
+    // 下半段：最近运行记录紧随其后。
     push_section_toc(
         &mut rows,
         &mut toc,
@@ -1444,7 +1607,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         }
     }
 
-    // 沉底折叠：工程字段（编号、表达式、执行器、创建人）
+    // 底部默认折叠：低频工程字段（编号、原始表达式、时区、执行器、创建人）
     push_meta_fold(&mut rows, &mut toc, "编号 · 计划 · 执行器", ui);
     if ui.detail.meta_open {
         if !item.id.is_empty() {
@@ -1473,6 +1636,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     }
 
     DetailView {
+        kind_tag: "定时",
         title,
         summary,
         body: with_toc(ui, rows, &toc, width),
@@ -1561,84 +1725,184 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             width,
         );
         return DetailView {
-            title: format!("任务 · {target}"),
+            kind_tag: "任务",
+            title: target.to_string(),
             summary: None,
             body: rows,
             toc: Vec::new(),
         };
     };
 
-    let title = if task.title.trim().is_empty() {
-        format!("任务 · {}", task.id)
+    // 1. 头部：清洗冗余前缀，绝不与副标题/正文三连复读。
+    let raw_title = if task.title.trim().is_empty() {
+        task.id.as_str()
     } else {
-        format!("任务 · {}", task.title.trim())
+        task.title.trim()
     };
+    let title = clean_task_title(raw_title);
     let (state_label, state_color) = task_state(ui, task);
-    // 摘要只说「现在什么状态、下一步做什么」：回执原文留在正文里，不在这里重复一遍。
-    let next_text = task_next_step(task);
+
+    // 副标题只放高信号状态元信息（状态 · 耗时 · 步数 · 设备），绝不复读标题文字。
+    let mut meta_parts = Vec::new();
+    if let Some(dur) = task_duration_label(task) {
+        meta_parts.push(dur);
+    }
+    if !task.steps.is_empty() {
+        meta_parts.push(format!("{} 步", task.steps.len()));
+    } else if !task.todos.is_empty() {
+        meta_parts.push(format!("{} 项", task.todos.len()));
+    }
+    if !task.execution_device.is_empty() {
+        meta_parts.push(short_device_label(&task.execution_device));
+    }
     let summary = Some(Line::from(vec![
         Span::styled(state_label.clone(), Style::default().fg(state_color)),
-        match &next_text {
-            Some(text) => Span::styled(
+        if meta_parts.is_empty() {
+            Span::raw(String::new())
+        } else {
+            Span::styled(
                 truncate_to_width(
-                    &format!(" · 下一步 {text}"),
+                    &format!(" · {}", meta_parts.join(" · ")),
                     width.saturating_sub(UnicodeWidthStr::width(state_label.as_str())),
                 ),
                 dim_style(ui),
-            ),
-            None => Span::raw(String::new()),
+            )
         },
     ]));
 
     let mut rows = Vec::new();
-    // 任务卡不画目录块：章节名在正文里已经各占一行，再前置一份只会把同一批信息摊成两块，
-    // 目录锚点本身也是操作入口，任务卡上一律不展示。
-
-    // 1. 关键信息集中一处：状态与下一步在摘要行，卡号/执行器/设备/来源/时间收成紧挨着的一行，
-    //    不再散成「工程字段」折叠块（折叠行本身也是操作入口）。
-    push_text(&mut rows, &task_meta_line(task), dim_style(ui), width);
-
-    // 2. 回执置顶：有就渲染原文，没有就明说暂无，不把空回执甩到正文末尾。
-    push_section(&mut rows, "回执", ui);
+    let status = TaskStatus::from_name(&task.status);
+    let is_failed = matches!(task.status.as_str(), "failed" | "blocked");
+    let is_terminal = matches!(status, Some(TaskStatus::Done))
+        || matches!(task.status.as_str(), "failed" | "cancelled" | "stopped");
     let has_delivery = !task.delivery_result.trim().is_empty();
     let has_result = !task.result.trim().is_empty();
-    if !has_delivery && !has_result {
-        push_text(&mut rows, "暂无回执", dim_style(ui), width);
-    } else {
+
+    // 2. 首屏主内容按状态倒排：已完成/失败先给结论，进行中先给一两行当前进展。
+    if is_terminal || has_delivery || has_result {
+        if task.await_owner {
+            push_text(
+                &mut rows,
+                "当前等待你拍板确认",
+                Style::default()
+                    .fg(ui.palette.gold)
+                    .add_modifier(Modifier::BOLD),
+                width,
+            );
+        }
         if has_delivery {
-            push_text(&mut rows, "交付结果：", dim_style(ui), width);
+            push_section(&mut rows, "交付结果", ui);
             push_markdown(ui, &mut rows, task.delivery_result.trim(), width);
         }
-        if has_result {
-            if has_delivery {
-                rows.push(BodyRow::plain(RenderedLine::empty()));
+        if has_result && (!has_delivery || task.result.trim() != task.delivery_result.trim()) {
+            let heading = if is_failed { "失败原因" } else { "执行结果" };
+            push_section(&mut rows, heading, ui);
+            if is_failed {
+                push_text(
+                    &mut rows,
+                    task.result.trim(),
+                    Style::default().fg(ui.palette.err),
+                    width,
+                );
+            } else {
+                push_markdown(ui, &mut rows, task.result.trim(), width);
             }
-            push_text(&mut rows, "执行结果：", dim_style(ui), width);
-            push_markdown(ui, &mut rows, task.result.trim(), width);
+        }
+        if !has_delivery && !has_result {
+            push_section(&mut rows, "回执", ui);
+            push_text(&mut rows, "暂无回执", dim_style(ui), width);
+        }
+    } else {
+        push_section(&mut rows, "当前进展", ui);
+        if task.await_owner {
+            push_text(
+                &mut rows,
+                "等待你拍板确认",
+                Style::default()
+                    .fg(ui.palette.gold)
+                    .add_modifier(Modifier::BOLD),
+                width,
+            );
+        }
+        let progress = task_progress_summary(task);
+        push_text(&mut rows, &progress, body_style(ui), width);
+    }
+
+    // 3. 任务说明：与标题完全重复则不复读；短目标直接展示，长任务书默认折叠。
+    let raw_goal = task.goal.trim();
+    if !raw_goal.is_empty() && !goal_duplicates_title(&title, raw_goal) {
+        let goal_lines = raw_goal.lines().count();
+        let goal_width = UnicodeWidthStr::width(raw_goal);
+        let is_long_prompt =
+            goal_lines > TASK_GOAL_INLINE_LINES || goal_width > TASK_GOAL_INLINE_WIDTH;
+        if is_long_prompt {
+            push_fold_row(
+                &mut rows,
+                ui.detail.prompt_open,
+                format!("任务说明（{goal_lines} 行）"),
+                ActionKind::TogglePrompt,
+                ui,
+            );
+            if ui.detail.prompt_open {
+                push_markdown(ui, &mut rows, raw_goal, width);
+            }
+        } else {
+            push_section(&mut rows, "任务说明", ui);
+            push_markdown(ui, &mut rows, raw_goal, width);
         }
     }
 
-    // 3. 目标、步骤、范围、禁止事项、外部链接：章节各占一块，不再登记目录锚点。
-    let goal = if task.goal.trim().is_empty() {
-        task.title.trim()
-    } else {
-        task.goal.trim()
-    };
-    if !goal.is_empty() {
-        push_section(&mut rows, "目标", ui);
-        push_markdown(ui, &mut rows, goal, width);
-    }
+    // 4. 工具调用/步骤流水：默认折叠成一行摘要，展开时压成紧凑单行（去重执行器与冗长路径）。
+    let shared_step_agent = shared_step_executor(&task.steps);
     if !task.steps.is_empty() {
-        push_section(&mut rows, &format!("步骤（{}）", task.steps.len()), ui);
-        for (at, step) in task.steps.iter().enumerate() {
-            push_step(&mut rows, ui, at, step, width);
+        let steps_label = match steps_total_duration_ms(&task.steps) {
+            Some(ms) => format!(
+                "执行过程（{} 步 · {}）",
+                task.steps.len(),
+                format_duration_ms(ms)
+            ),
+            None => format!("执行过程（{} 步）", task.steps.len()),
+        };
+        push_fold_row(
+            &mut rows,
+            ui.detail.steps_open,
+            steps_label,
+            ActionKind::ToggleSteps,
+            ui,
+        );
+        if ui.detail.steps_open {
+            for (at, step) in task.steps.iter().enumerate() {
+                push_step_compact(
+                    &mut rows,
+                    ui,
+                    at,
+                    step,
+                    shared_step_agent.as_deref(),
+                    &task.runner,
+                    width,
+                );
+            }
         }
     } else if !task.todos.is_empty() {
-        push_section(&mut rows, &format!("步骤（{}）", task.todos.len()), ui);
-        for (at, todo) in task.todos.iter().enumerate() {
-            push_todo(&mut rows, ui, at, todo, width);
+        let done_count = task
+            .todos
+            .iter()
+            .filter(|t| matches!(t.status, TodoStatus::Completed | TodoStatus::NoChange))
+            .count();
+        push_fold_row(
+            &mut rows,
+            ui.detail.steps_open,
+            format!("执行计划（{done_count}/{} 项）", task.todos.len()),
+            ActionKind::ToggleSteps,
+            ui,
+        );
+        if ui.detail.steps_open {
+            for (at, todo) in task.todos.iter().enumerate() {
+                push_todo(&mut rows, ui, at, todo, width);
+            }
         }
     }
+
     if !task.scope_note.trim().is_empty() {
         push_section(&mut rows, "范围与落点", ui);
         push_markdown(ui, &mut rows, task.scope_note.trim(), width);
@@ -1646,53 +1910,140 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     if !task.no_go.is_empty() {
         push_section(&mut rows, "禁止事项", ui);
         for item in &task.no_go {
-            push_indented(&mut rows, &format!("· {}", item.trim()), body_style(ui), 2, width);
+            push_indented(
+                &mut rows,
+                &format!("· {}", item.trim()),
+                body_style(ui),
+                2,
+                width,
+            );
         }
     }
-    if !task.external_links.is_empty() {
-        push_section(&mut rows, "外部链接", ui);
-        for link in &task.external_links {
+
+    // 5. 区分真正的 URL 链接与本地命令（如 llm --resume）：只有真 URL 进「相关链接」，
+    //    本地命令统一收进底部默认折叠的工程字段。
+    let mut url_links = Vec::new();
+    let mut local_refs = Vec::new();
+    for link in &task.external_links {
+        if link.open.starts_with("http://") || link.open.starts_with("https://") {
+            url_links.push(link);
+        } else {
+            local_refs.push(link);
+        }
+    }
+    if !url_links.is_empty() {
+        push_section(&mut rows, "相关链接", ui);
+        for link in url_links {
             let label = if link.label.is_empty() {
                 link.r#ref.as_str()
             } else {
                 link.label.as_str()
             };
-            if link.open.starts_with("http://") || link.open.starts_with("https://") {
-                let shown = if label.is_empty() {
-                    detail_doc::short_url_label(&link.open)
-                } else {
-                    format!("{label} ↗")
-                };
-                let spans = vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        shown,
-                        Style::default()
-                            .fg(ui.palette.mention)
-                            .add_modifier(Modifier::UNDERLINED),
-                    ),
-                ];
-                let links = vec![
-                    None,
-                    Some(DictLink {
-                        kind: LinkKind::Url,
-                        target: link.open.clone(),
-                    }),
-                ];
-                for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 2) {
-                    rows.push(BodyRow::plain(RenderedLine::from_spans_links(
-                        wrapped.spans,
-                        wrapped.links,
-                    )));
-                }
+            let shown = if label.is_empty() {
+                detail_doc::short_url_label(&link.open)
             } else {
-                let text = join_nonempty(&[label, link.open.as_str()], " · ");
-                push_indented(&mut rows, &text, body_style(ui), 2, width);
+                format!("{label} ↗")
+            };
+            let spans = vec![
+                Span::raw("  "),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(ui.palette.mention)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ];
+            let links = vec![
+                None,
+                Some(DictLink {
+                    kind: LinkKind::Url,
+                    target: link.open.clone(),
+                }),
+            ];
+            for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 2) {
+                rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                    wrapped.spans,
+                    wrapped.links,
+                )));
+            }
+        }
+    }
+
+    // 6. 工程字段沉底默认折叠（卡号、执行器、设备、来源、时间、本地会话命令）。
+    let mut fold_tags = vec!["卡号", "执行器"];
+    if !local_refs.is_empty() {
+        fold_tags.push("会话");
+    }
+    push_fold_row(
+        &mut rows,
+        ui.detail.meta_open,
+        format!("工程字段（{}）", fold_tags.join(" · ")),
+        ActionKind::ToggleMeta,
+        ui,
+    );
+    if ui.detail.meta_open {
+        push_indented(
+            &mut rows,
+            &format!("卡号：{}", task.id),
+            dim_style(ui),
+            2,
+            width,
+        );
+        let exec_display = if !task.runner.is_empty() {
+            task.runner.as_str()
+        } else {
+            shared_step_agent.as_deref().unwrap_or("")
+        };
+        let mut run_parts = Vec::new();
+        if !exec_display.is_empty() {
+            run_parts.push(format!("执行器 {exec_display}"));
+        }
+        if let Some(step_agent) = shared_step_agent.as_deref() {
+            if !exec_display.is_empty() && step_agent != exec_display {
+                run_parts.push(format!("步骤执行器 {step_agent}"));
+            }
+        }
+        if !task.execution_device.is_empty() {
+            run_parts.push(format!("设备 {}", task.execution_device));
+        }
+        if !run_parts.is_empty() {
+            push_indented(&mut rows, &run_parts.join(" · "), dim_style(ui), 2, width);
+        }
+        let mut origin_parts = Vec::new();
+        if !task.source.is_empty() {
+            origin_parts.push(format!("来源 {}", task.source));
+        }
+        if !task.cron.is_empty() {
+            origin_parts.push(format!("定时 {}", task.cron));
+        }
+        if !origin_parts.is_empty() {
+            push_indented(&mut rows, &origin_parts.join(" · "), dim_style(ui), 2, width);
+        }
+        let mut time_parts = Vec::new();
+        if task.created_ms > 0 {
+            time_parts.push(format!("创建 {}", crate::ledger::format_ts(task.created_ms)));
+        }
+        if task.updated_ms > 0 {
+            time_parts.push(format!("更新 {}", crate::ledger::format_ts(task.updated_ms)));
+        }
+        if !time_parts.is_empty() {
+            push_indented(&mut rows, &time_parts.join(" · "), dim_style(ui), 2, width);
+        }
+        for link in local_refs {
+            let label = if link.label.is_empty() {
+                link.r#ref.as_str()
+            } else {
+                link.label.as_str()
+            };
+            let text = join_nonempty(&[label, link.open.as_str()], "：");
+            if !text.is_empty() {
+                push_indented(&mut rows, &text, dim_style(ui), 2, width);
             }
         }
     }
 
     DetailView {
+        kind_tag: "任务",
         title,
         summary,
         body: rows,
@@ -1700,80 +2051,263 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     }
 }
 
-/// 任务卡的工程字段收成一行：卡号、执行器、设备、来源、定时与时间并排，
-/// 不再各占一行，也不再藏在折叠入口后面。
-fn task_meta_line(task: &Task) -> String {
-    let mut meta = vec![format!("卡 {}", task.id)];
-    if !task.runner.is_empty() {
-        meta.push(format!("执行器 {}", task.runner));
+/// 清洗任务标题里的冗余前缀（「任务 · 」「目标：」等），取首行。
+fn clean_task_title(raw: &str) -> String {
+    let mut s = first_line(raw);
+    loop {
+        let next = s
+            .strip_prefix("任务 · ")
+            .or_else(|| s.strip_prefix("任务·"))
+            .or_else(|| s.strip_prefix("目标："))
+            .or_else(|| s.strip_prefix("目标:"))
+            .or_else(|| s.strip_prefix("Goal:"))
+            .or_else(|| s.strip_prefix("goal:"))
+            .map(str::trim_start);
+        match next {
+            Some(stripped) if !stripped.is_empty() => s = stripped,
+            _ => break,
+        }
     }
-    if !task.execution_device.is_empty() {
-        meta.push(format!("设备 {}", task.execution_device));
-    }
-    if !task.source.is_empty() {
-        meta.push(format!("来源 {}", task.source));
-    }
-    if !task.cron.is_empty() {
-        meta.push(format!("定时 {}", task.cron));
-    }
-    if task.created_ms > 0 {
-        meta.push(format!("创建 {}", crate::ledger::format_ts(task.created_ms)));
-    }
-    if task.updated_ms > 0 {
-        meta.push(format!("更新 {}", crate::ledger::format_ts(task.updated_ms)));
-    }
-    meta.join(" · ")
+    s.to_string()
 }
 
-fn task_next_step(task: &Task) -> Option<String> {
-    if task.await_owner {
-        return Some("等你拍板".to_string());
+/// 判断正文目标是否只是标题的复读（去掉前缀与空白后完全一致）。
+fn goal_duplicates_title(clean_title: &str, raw_goal: &str) -> bool {
+    let trimmed = raw_goal.trim();
+    if trimmed.contains('\n') {
+        return false;
     }
-    if let Some(step) = task
-        .steps
-        .iter()
-        .find(|s| matches!(s.status, StepStatus::Running | StepStatus::Pending))
-    {
-        return Some(format!(
-            "{} · {}",
-            step.title.trim(),
-            step_status_label(&step.status)
-        ));
-    }
-    if let Some(todo) = task
-        .todos
-        .iter()
-        .find(|t| matches!(t.status, TodoStatus::InProgress | TodoStatus::Pending))
-    {
-        return Some(format!(
-            "{} · {}",
-            todo.title.trim(),
-            todo_status_label(&todo.status)
-        ));
-    }
-    None
+    clean_task_title(trimmed) == clean_title
 }
 
-fn push_step(
+fn task_duration_label(task: &Task) -> Option<String> {
+    if task.created_ms > 0 && task.updated_ms > task.created_ms {
+        return Some(format_duration_ms(task.updated_ms - task.created_ms));
+    }
+    steps_total_duration_ms(&task.steps).map(format_duration_ms)
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{}s", ms / 1_000)
+    } else if ms < 3_600_000 {
+        let m = ms / 60_000;
+        let s = (ms % 60_000) / 1_000;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s}s")
+        }
+    } else {
+        let h = ms / 3_600_000;
+        let m = (ms % 3_600_000) / 60_000;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    }
+}
+
+fn short_device_label(device: &str) -> String {
+    let trimmed = device.trim();
+    if let Some(rest) = trimmed.strip_prefix("briefguode") {
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn step_duration_ms(step: &TaskStep) -> Option<u64> {
+    if step.started_ms > 0 && step.ended_ms >= step.started_ms {
+        return Some(step.ended_ms - step.started_ms);
+    }
+    // 兼容执行器把耗时写在 summary 里，如 "完成 (86ms)"。
+    let s = step.summary.trim();
+    let start = s.rfind('(')?;
+    let end = s[start..].find("ms)")?;
+    s[start + 1..start + end].trim().parse::<u64>().ok()
+}
+
+fn steps_total_duration_ms(steps: &[TaskStep]) -> Option<u64> {
+    let mut sum = 0u64;
+    let mut any = false;
+    for step in steps {
+        if let Some(ms) = step_duration_ms(step) {
+            sum = sum.saturating_add(ms);
+            any = true;
+        }
+    }
+    if any { Some(sum) } else { None }
+}
+
+/// 若所有带执行器的步骤共用同一个执行器，返回它以便收进工程字段，不再每条步骤重复打印。
+fn shared_step_executor(steps: &[TaskStep]) -> Option<String> {
+    let mut shared: Option<&str> = None;
+    for step in steps {
+        let a = step.agent.trim();
+        if a.is_empty() {
+            continue;
+        }
+        match shared {
+            None => shared = Some(a),
+            Some(prev) if prev == a => {}
+            Some(_) => return None,
+        }
+    }
+    shared.map(str::to_string)
+}
+
+/// 去掉工具步骤命令里的 worktree 绝对路径与 cd <worktree> && 样板，只留核心动作。
+fn compact_step_title(raw: &str) -> String {
+    let mut s = first_line(raw).to_string();
+    if let Some(cd_pos) = s.find("cd ") {
+        if let Some(and_rel) = s[cd_pos..].find(" && ") {
+            let segment = &s[cd_pos + 3..cd_pos + and_rel];
+            if segment.contains("/.worktrees/") || segment.contains("/Users/") {
+                let prefix = s[..cd_pos].trim_end();
+                let rest = s[cd_pos + and_rel + 4..].trim_start();
+                s = if prefix.is_empty() {
+                    rest.to_string()
+                } else {
+                    format!("{prefix} {rest}")
+                };
+            }
+        }
+    }
+    while let Some(wt_idx) = s.find("/.worktrees/") {
+        let before = &s[..wt_idx];
+        let path_start = before
+            .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let after_marker = &s[wt_idx + "/.worktrees/".len()..];
+        if let Some(slash) = after_marker.find('/') {
+            let rest_start = wt_idx + "/.worktrees/".len() + slash + 1;
+            s = format!("{}{}", &s[..path_start], &s[rest_start..]);
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// 进行中任务的一两行当前进展摘要：不铺满屏工具流水。
+fn task_progress_summary(task: &Task) -> String {
+    if !task.steps.is_empty() {
+        let total = task.steps.len();
+        if let Some((idx, running)) = task
+            .steps
+            .iter()
+            .enumerate()
+            .find(|(_, s)| matches!(s.status, StepStatus::Running))
+        {
+            let cmd = compact_step_title(&running.title);
+            return format!("正在执行第 {}/{total} 步：{cmd}", idx + 1);
+        }
+        if let Some(last) = task.steps.last() {
+            let cmd = compact_step_title(&last.title);
+            let st = step_status_label(&last.status);
+            let mut tail = st.to_string();
+            if let Some(ms) = step_duration_ms(last) {
+                if !tail.is_empty() {
+                    tail.push_str(" · ");
+                }
+                tail.push_str(&format_duration_ms(ms));
+            }
+            if tail.is_empty() {
+                return format!("已执行 {total} 步 · 最近：{cmd}");
+            }
+            return format!("已执行 {total} 步 · 最近：{cmd}（{tail}）");
+        }
+    }
+    if !task.todos.is_empty() {
+        let total = task.todos.len();
+        let done = task
+            .todos
+            .iter()
+            .filter(|t| matches!(t.status, TodoStatus::Completed | TodoStatus::NoChange))
+            .count();
+        if let Some(cur) = task
+            .todos
+            .iter()
+            .find(|t| matches!(t.status, TodoStatus::InProgress | TodoStatus::Pending))
+        {
+            return format!("已完成 {done}/{total} 项 · 当前：{}", cur.title.trim());
+        }
+        return format!("已完成 {done}/{total} 项");
+    }
+    "进行中，等待执行器回传进展…".to_string()
+}
+
+/// 紧凑单行步骤：去掉每条重复的执行器与冗长 worktree 路径，状态与耗时跟在行尾。
+fn push_step_compact(
     rows: &mut Vec<BodyRow>,
     ui: &UiState,
     at: usize,
     step: &TaskStep,
+    shared_agent: Option<&str>,
+    task_runner: &str,
     width: usize,
 ) {
     let n = if step.n == 0 { at + 1 } else { step.n as usize };
+    let cmd = compact_step_title(&step.title);
     let label = step_status_label(&step.status);
-    let mut head = format!("{n}. {}", step.title.trim());
+    let dur = step_duration_ms(step).map(format_duration_ms);
+
+    let mut tail_parts = Vec::new();
     if !label.is_empty() {
-        head.push_str(&format!(" · {label}"));
+        tail_parts.push(label.to_string());
     }
-    // 执行器并进标题行：步骤不再为它单起一行。
-    if !step.agent.is_empty() {
-        head.push_str(&format!(" · 执行器 {}", step.agent));
+    if let Some(d) = dur {
+        tail_parts.push(d);
     }
-    push_indented(rows, &head, body_style(ui), 2, width);
-    if !step.summary.trim().is_empty() {
-        push_indented(rows, step.summary.trim(), dim_style(ui), 5, width);
+    let agent = step.agent.trim();
+    if !agent.is_empty() && shared_agent != Some(agent) && agent != task_runner {
+        tail_parts.push(agent.to_string());
+    }
+
+    let status_style = match step.status {
+        StepStatus::Failed => Style::default().fg(ui.palette.err),
+        StepStatus::Running => Style::default().fg(ui.palette.accent),
+        _ => dim_style(ui),
+    };
+
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(format!("{n}. "), dim_style(ui)),
+        Span::styled(cmd, body_style(ui)),
+    ];
+    let mut links = vec![None, None, None];
+    if !tail_parts.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {}", tail_parts.join(" ")),
+            status_style,
+        ));
+        links.push(None);
+    }
+    for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 5) {
+        rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+            wrapped.spans,
+            wrapped.links,
+        )));
+    }
+
+    // 仅在步骤有实质补充说明（失败原因、非纯「完成 (86ms)」样板）时补一行缩进说明。
+    let summary = step.summary.trim();
+    let is_boilerplate = summary.is_empty()
+        || summary == label
+        || (summary.starts_with("完成") && summary.ends_with("ms)"));
+    if !is_boilerplate {
+        let style = if matches!(step.status, StepStatus::Failed) {
+            Style::default().fg(ui.palette.err)
+        } else {
+            dim_style(ui)
+        };
+        push_indented(rows, summary, style, 5, width);
     }
     if let Some(note) = &step.no_change {
         push_indented(
@@ -1806,6 +2340,45 @@ fn push_todo(rows: &mut Vec<BodyRow>, ui: &UiState, at: usize, todo: &Todo, widt
             width,
         );
     }
+}
+
+/// 定时任务的人类可读频率：优先用 item.human，缺省时将常见 5 段 cron 表达式转成人话。
+fn cron_human_schedule(item: &CronItem) -> String {
+    let human = item.human.trim();
+    if !human.is_empty() {
+        return human.to_string();
+    }
+    let expr = item.expr.trim();
+    if expr.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() == 5 {
+        let (min, hour, dom, mon, dow) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
+        if dom == "*" && mon == "*" && dow == "*" {
+            if let Some(step) = min.strip_prefix("*/") {
+                if hour == "*" && step.parse::<u32>().is_ok() {
+                    return format!("每 {step} 分钟");
+                }
+            }
+            if min == "0" {
+                if let Some(step) = hour.strip_prefix("*/") {
+                    if step.parse::<u32>().is_ok() {
+                        return format!("每 {step} 小时");
+                    }
+                }
+            }
+            if let (Ok(h), Ok(m)) = (hour.parse::<u32>(), min.parse::<u32>()) {
+                return format!("每天 {:02}:{:02}", h, m);
+            }
+        }
+        if dom == "*" && mon == "*" && dow == "1-5" {
+            if let (Ok(h), Ok(m)) = (hour.parse::<u32>(), min.parse::<u32>()) {
+                return format!("工作日 {:02}:{:02}", h, m);
+            }
+        }
+    }
+    expr.to_string()
 }
 
 fn highlight_search_line(
@@ -2089,8 +2662,8 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, Some(area)))
             .expect("draw");
         assert_eq!(ui.detail.area, area);
-        // 不搜索时底栏不占行：顶栏 1 行 + 正文 8 行。
-        assert_eq!(ui.detail.view_h, 8);
+        // 不搜索时底栏不占行：顶栏 1 行 + 分割线 1 行 + 正文 7 行。
+        assert_eq!(ui.detail.view_h, 7);
         assert!(ui.detail.max_scroll > 0);
         let before = buffer_text(&terminal);
         assert!(before.contains("笔记·P-决策板"), "{before}");
@@ -2211,14 +2784,25 @@ mod tests {
         });
         open_cron(&mut ui, "每日巡检", None);
         let view = build_view(&ui, 80);
-        assert_eq!(view.title, "定时任务 · 每日巡检");
+        assert_eq!(view.kind_tag, "定时");
+        assert_eq!(view.title, "每日巡检");
+        // 副标题直接包含状态与人类可读频率。
+        let summary_text: String = view
+            .summary
+            .as_ref()
+            .expect("应有副标题")
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(summary_text.contains("每天 03:00"), "{summary_text}");
         // 目录默认展开，锚点与正文里的章节一一对应。
         assert_eq!(
             view.toc
                 .iter()
                 .map(|entry| entry.title.as_str())
                 .collect::<Vec<_>>(),
-            ["目标", "步骤", "最近运行（1 次）", "工程字段（编号 · 计划 · 执行器）"]
+            ["任务内容", "执行步骤", "最近运行（1 次）", "工程字段（编号 · 计划 · 执行器）"]
         );
         let collapsed: String = view
             .body
@@ -2247,7 +2831,7 @@ mod tests {
     }
 
     #[test]
-    fn task_detail_concentrates_meta_without_toc_or_fold_entries() {
+    fn task_detail_dedups_title_folds_steps_and_moves_local_commands_to_meta() {
         let mut ui = state::bare("tester");
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "card-1",
@@ -2256,84 +2840,170 @@ mod tests {
             "peer": null,
             "from": "mac",
             "runner": "rumi",
-            "title": "修复面板",
-            "status": "done",
-            "result": "已修复并通过测试",
-            "delivery_result": "提交 abc123",
-            "created_ms": 1,
-            "updated_ms": 2,
-            "goal": "恢复右侧详情",
+            "execution_device": "briefguodeMac-Studio",
+            "source": "chat",
+            "title": "目标：简化 rumi TUI 中任务卡的信息密度",
+            "status": "running",
+            "result": "",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+            "goal": "目标：简化 rumi TUI 中任务卡的信息密度\n\n要求：\n1. 任务卡上的信息要集中。\n2. 不展示额外的操作按钮。\n3. 保持既有行为不回退。",
             "steps": [
-                {"n": 1, "title": "加面板", "status": "done", "summary": "已加", "agent": "copilot"},
-                {"n": 2, "title": "写测试", "status": "no_change", "summary": "",
-                 "no_change": {"reason": "已有覆盖", "evidence": "tests::panel"}}
+                {
+                    "n": 1,
+                    "title": "bash cd /Users/briefguo/Documents/GitHub/rumi/.worktrees/1a2882442b1-2d8 && git log --oneline -5",
+                    "status": "done",
+                    "agent": "*/briefguodeMac-Studio/copilot",
+                    "summary": "完成 (86ms)"
+                },
+                {
+                    "n": 2,
+                    "title": "view /Users/briefguo/Documents/GitHub/rumi/.worktrees/1a2882442b1-2d8/src/client/tui/detail.rs",
+                    "status": "done",
+                    "agent": "*/briefguodeMac-Studio/copilot",
+                    "summary": "完成 (14ms)"
+                }
+            ],
+            "external_links": [
+                {"label": "LLM 会话", "ref": "llm", "open": "llm --resume 5eabcb2d-4c46"},
+                {"label": "文档", "ref": "doc", "open": "https://example.com/spec"}
             ]
         }))
         .expect("task");
         ui.detail.apply_task_detail(&task);
         open_task(&mut ui, "card-1", None);
+
         let view = build_view(&ui, 80);
-        assert_eq!(view.title, "任务 · 修复面板");
-        // 任务卡不画目录块，也不带工程字段折叠入口。
-        assert!(view.toc.is_empty(), "任务详情不应再有目录：{:?}", view.toc);
+        assert_eq!(view.kind_tag, "任务");
+        assert_eq!(view.title, "简化 rumi TUI 中任务卡的信息密度");
+        let summary_text: String = view
+            .summary
+            .as_ref()
+            .expect("应有副标题")
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(summary_text.contains("12s"), "{summary_text}");
+        assert!(summary_text.contains("2 步"), "{summary_text}");
+        assert!(
+            !summary_text.contains("简化 rumi TUI"),
+            "副标题绝不复读标题：{summary_text}"
+        );
+
         let text: String = view
             .body
             .iter()
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.starts_with("卡 card-1 · 执行器 rumi"), "关键信息收在正文首行：{text}");
-        assert!(!text.contains("工程字段"), "不再有折叠入口：{text}");
-        assert!(!text.contains("目录（"), "不再有目录块：{text}");
-        let receipt_pos = text.find("交付结果：").expect("receipt");
-        let goal_pos = text.find("恢复右侧详情").expect("goal");
-        assert!(receipt_pos < goal_pos, "回执仍在目标之前：{text}");
-        assert!(text.contains("1. 加面板 · 完成 · 执行器 copilot"), "{text}");
-        assert!(text.contains("2. 写测试 · 无需改动"), "{text}");
-        assert!(text.contains("无需改动：已有覆盖 · 依据：tests::panel"), "{text}");
+        // 进行中首屏给当前进展，不把多行工具流水与长任务书摊满屏。
+        assert!(text.contains("▍当前进展"), "{text}");
+        assert!(text.contains("已执行 2 步"), "{text}");
+        assert!(text.contains("▸ 任务说明（6 行）"), "{text}");
+        assert!(text.contains("▸ 执行过程（2 步 · 100ms）"), "{text}");
+        assert!(
+            !text.contains("*/briefguodeMac-Studio/copilot"),
+            "默认不重复印执行器：{text}"
+        );
+        // 真 URL 进相关链接，本地命令收进工程字段。
+        assert!(text.contains("▍相关链接"), "{text}");
+        assert!(text.contains("文档 ↗"), "{text}");
+        assert!(
+            !text.contains("llm --resume"),
+            "本地命令默认折叠在工程字段内：{text}"
+        );
 
-        // 折叠开关对任务卡不再生效：开或关，呈现一致。
-        ui.detail.meta_open = true;
-        let toggled: String = build_view(&ui, 80)
+        // 按 s 展开执行过程：单行紧凑，去掉 worktree 路径前缀和重复执行器。
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            None,
+            |_, _, _| {}
+        ));
+        let steps_expanded: String = build_view(&ui, 80)
             .body
             .iter()
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(toggled, text, "任务卡不再随折叠开关变形");
+        assert!(
+            steps_expanded.contains("1. bash git log --oneline -5 · 完成 86ms"),
+            "{steps_expanded}"
+        );
+        assert!(
+            steps_expanded.contains("2. view src/client/tui/detail.rs · 完成 14ms"),
+            "{steps_expanded}"
+        );
+        assert!(!steps_expanded.contains(".worktrees/"), "{steps_expanded}");
+        assert!(
+            !steps_expanded.contains("*/briefguodeMac-Studio/copilot"),
+            "{steps_expanded}"
+        );
+
+        // 按 i 展开工程字段：本地会话命令与卡号、执行器都在这里。
+        assert!(key(
+            &mut ui,
+            &KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            None,
+            |_, _, _| {}
+        ));
+        let meta_expanded: String = build_view(&ui, 80)
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(meta_expanded.contains("卡号：card-1"), "{meta_expanded}");
+        assert!(
+            meta_expanded.contains("LLM 会话：llm --resume 5eabcb2d-4c46"),
+            "{meta_expanded}"
+        );
     }
 
     #[test]
-    fn empty_receipt_stays_on_top_instead_of_trailing_the_body() {
+    fn empty_receipt_stays_on_top_for_terminal_task() {
         let mut ui = state::bare("tester");
         let task: Task = serde_json::from_value(serde_json::json!({
-            "id": "card-2",
-            "job_id": "job-2",
+            "id": "card-empty",
+            "job_id": "job-empty",
             "scope": "room",
             "peer": null,
             "from": "mac",
             "runner": "rumi",
-            "title": "还没回执",
-            "status": "doing",
+            "title": "巡检",
+            "status": "done",
             "result": "",
-            "delivery_result": "",
             "created_ms": 1,
             "updated_ms": 2,
-            "goal": "把面板改好",
-            "steps": [{"n": 1, "title": "动手", "status": "running"}]
+            "goal": "检查全部节点"
         }))
         .expect("task");
         ui.detail.apply_task_detail(&task);
-        open_task(&mut ui, "card-2", None);
+        open_task(&mut ui, "card-empty", None);
         let text: String = build_view(&ui, 80)
             .body
             .iter()
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let empty_pos = text.find("暂无回执").expect("空回执");
-        let goal_pos = text.find("把面板改好").expect("goal");
-        assert!(empty_pos < goal_pos, "空回执也应置顶：{text}");
+        let receipt = text.find("▍回执").expect("应有回执节");
+        let none_text = text.find("暂无回执").expect("无回执时应明确写出暂无");
+        let goal = text.find("▍任务说明").expect("应有任务说明节");
+        assert!(receipt < none_text && none_text < goal, "{text}");
+    }
+
+    #[test]
+    fn cron_human_schedule_formats_common_expressions() {
+        let mut item = CronItem {
+            expr: "0 */2 * * *".into(),
+            ..Default::default()
+        };
+        assert_eq!(cron_human_schedule(&item), "每 2 小时");
+        item.expr = "*/15 * * * *".into();
+        assert_eq!(cron_human_schedule(&item), "每 15 分钟");
+        item.expr = "30 9 * * 1-5".into();
+        assert_eq!(cron_human_schedule(&item), "工作日 09:30");
     }
 
     fn draw_panel(ui: &mut UiState, width: u16, height: u16) {
@@ -2405,8 +3075,8 @@ mod tests {
         // 锚点换算后的行号必须正好落在对应章节标题上。
         let view = build_view(&ui, 51);
         let titles = [
-            "目标",
-            "步骤",
+            "任务内容",
+            "执行步骤",
             "最近运行（1 次）",
             "工程字段（编号 · 计划 · 执行器）",
         ];
@@ -2436,10 +3106,10 @@ mod tests {
                 .expect("draw");
             let buffer = terminal.backend().buffer();
             let body = ui.detail.body_area;
-            // 底栏正好落在正文区下面那一行；不搜索时那一行可能已在缓冲区外，按空行算。
-            let y = body.y.saturating_add(body.height);
+            // 底栏落在面板最底一行；上方与正文区隔着 1 行留白。
+            let y = 11u16;
             let mut out = String::new();
-            if y < 12 {
+            if body.y.saturating_add(body.height) <= y {
                 for x in body.x..body.x.saturating_add(body.width) {
                     out.push_str(buffer[(x, y)].symbol());
                 }

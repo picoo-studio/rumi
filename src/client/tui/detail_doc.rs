@@ -1346,10 +1346,13 @@ fn render_table_boxed(
     out: &mut Vec<RenderedLine>,
 ) {
     let border = Style::default().fg(ui.palette.dim);
-    out.push(RenderedLine::from_spans(border_line(
-        widths, '┌', '┬', '┐', '─', border,
-    )));
-    for (index, row) in table.rows.iter().enumerate() {
+    let row_sep = Style::default()
+        .fg(ui.palette.dim)
+        .add_modifier(Modifier::DIM);
+
+    // 预先折好所有行，判断是否包含多行数据行：多行表在数据行间加淡横线，单行表保持紧凑。
+    let mut wrapped_rows = Vec::with_capacity(table.rows.len());
+    for row in &table.rows {
         let mut wrapped_cells = Vec::with_capacity(columns);
         let mut height = 1usize;
         for col in 0..columns {
@@ -1378,6 +1381,17 @@ fn render_table_boxed(
             height = height.max(wrapped.len().max(1));
             wrapped_cells.push(wrapped);
         }
+        wrapped_rows.push((row.is_header, wrapped_cells, height));
+    }
+    let has_multiline_data = wrapped_rows
+        .iter()
+        .any(|(is_header, _, height)| !is_header && *height > 1);
+
+    out.push(RenderedLine::from_spans(border_line(
+        widths, '┌', '┬', '┐', '─', border,
+    )));
+    let total_rows = wrapped_rows.len();
+    for (index, (is_header, wrapped_cells, height)) in wrapped_rows.into_iter().enumerate() {
         for line_no in 0..height {
             let mut line = vec![Span::styled("│", border)];
             let mut line_links: Vec<Option<DictLink>> = vec![None];
@@ -1404,12 +1418,16 @@ fn render_table_boxed(
             }
             out.push(RenderedLine::from_spans_links(line, line_links));
         }
-        if row.is_header {
+        if is_header {
             out.push(RenderedLine::from_spans(border_line(
                 widths, '├', '┼', '┤', '─', border,
             )));
+        } else if has_multiline_data && index + 1 < total_rows {
+            out.push(RenderedLine::from_spans(border_line(
+                widths, '├', '┼', '┤', '─', row_sep,
+            )));
         }
-        if index + 1 == table.rows.len() {
+        if index + 1 == total_rows {
             out.push(RenderedLine::from_spans(border_line(
                 widths, '└', '┴', '┘', '─', border,
             )));
@@ -1566,5 +1584,27 @@ mod tests {
         let wide = render_note_doc(&ui, "P-表", md, 112);
         let wide_text: String = wide.lines.iter().map(|l| l.plain.as_str()).collect::<Vec<_>>().join("\n");
         assert!(wide_text.contains('┌'), "宽栏应保持表格：{wide_text}");
+    }
+
+    #[test]
+    fn multiline_boxed_table_inserts_row_dividers_while_single_line_stays_compact() {
+        let ui = state::bare("tester");
+        let compact = "| 会话 | 状态 |\n| --- | --- |\n| 下单 | 进行中 |\n| 结算 | 进行中 |\n";
+        let compact_doc = render_note_doc(&ui, "P-紧凑", compact, 60);
+        let compact_seps = compact_doc
+            .lines
+            .iter()
+            .filter(|l| l.plain.starts_with('├'))
+            .count();
+        assert_eq!(compact_seps, 1, "单行表只在表头下方画一条横线");
+
+        let multiline = "| 会话 | 下一步 |\n| --- | --- |\n| 下单 | 修复提交后重新构建包并完成真机回归与全量验证 |\n| 结算 | 按规则执行目录迁移并回报待产品口径项 |\n";
+        let multi_doc = render_note_doc(&ui, "P-多行", multiline, 36);
+        let multi_seps = multi_doc
+            .lines
+            .iter()
+            .filter(|l| l.plain.starts_with('├'))
+            .count();
+        assert_eq!(multi_seps, 2, "多行表在数据行之间应插入淡分隔线");
     }
 }

@@ -88,8 +88,11 @@ pub(super) fn wrap_spans_hanging(
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
             if used + cw > width && used > 0 {
-                if let Some(i) = word_break_at(&buf, ch, cw, width, hang) {
-                    // 正在切断一个 ASCII 词：整词搬到下一行，本行在词前断开
+                if let Some(i) = word_break_at(&buf, ch, cw, width, hang)
+                    .or_else(|| kinsoku_break_at(&buf, !row.is_empty(), ch, cw, width, hang))
+                {
+                    // 正在切断一个 ASCII 词，或避头点标点要掉到下一行行首：
+                    // 把词尾或前一字连同当前字符一起搬到下一行。
                     let tail = buf.split_off(i);
                     flush_span(&mut row, &mut buf, buf_style);
                     rows.push(std::mem::take(&mut row));
@@ -98,6 +101,28 @@ pub(super) fn wrap_spans_hanging(
                     if hang > 0 {
                         row.push(Span::raw(" ".repeat(hang)));
                         used += hang;
+                    }
+                } else if buf.is_empty() && is_no_line_start(ch) {
+                    if let Some((prev_ch, prev_style, prev_w)) =
+                        pop_kinsoku_from_row(&mut row, ch, cw, width, hang)
+                    {
+                        rows.push(std::mem::take(&mut row));
+                        used = 0;
+                        if hang > 0 {
+                            row.push(Span::raw(" ".repeat(hang)));
+                            used = hang;
+                        }
+                        buf.push(prev_ch);
+                        buf_style = prev_style;
+                        used += prev_w;
+                    } else {
+                        flush_span(&mut row, &mut buf, buf_style);
+                        rows.push(std::mem::take(&mut row));
+                        used = 0;
+                        if hang > 0 {
+                            row.push(Span::raw(" ".repeat(hang)));
+                            used = hang;
+                        }
                     }
                 } else {
                     flush_span(&mut row, &mut buf, buf_style);
@@ -159,8 +184,10 @@ pub(super) fn wrap_spans_links_hanging<T: Clone + PartialEq>(
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
             if used + cw > width && used > 0 {
-                if let Some(i) = word_break_at(&buf, ch, cw, width, hang) {
-                    // 与 wrap_spans_hanging 同规则：整词搬到下一行，链接标记随行不拆
+                if let Some(i) = word_break_at(&buf, ch, cw, width, hang)
+                    .or_else(|| kinsoku_break_at(&buf, !row.is_empty(), ch, cw, width, hang))
+                {
+                    // 与 wrap_spans_hanging 同规则：整词或避头点前一字搬到下一行，链接标记随行不拆
                     let tail = buf.split_off(i);
                     flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
                     rows.push(LinkedRow {
@@ -173,6 +200,37 @@ pub(super) fn wrap_spans_links_hanging<T: Clone + PartialEq>(
                         row.push(Span::raw(" ".repeat(hang)));
                         row_links.push(None);
                         used += hang;
+                    }
+                } else if buf.is_empty() && is_no_line_start(ch) {
+                    if let Some((prev_ch, prev_style, prev_link, prev_w)) =
+                        pop_kinsoku_from_linked_row(&mut row, &mut row_links, ch, cw, width, hang)
+                    {
+                        rows.push(LinkedRow {
+                            spans: std::mem::take(&mut row),
+                            links: std::mem::take(&mut row_links),
+                        });
+                        used = 0;
+                        if hang > 0 {
+                            row.push(Span::raw(" ".repeat(hang)));
+                            row_links.push(None);
+                            used = hang;
+                        }
+                        buf.push(prev_ch);
+                        buf_style = prev_style;
+                        buf_link = prev_link;
+                        used += prev_w;
+                    } else {
+                        flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+                        rows.push(LinkedRow {
+                            spans: std::mem::take(&mut row),
+                            links: std::mem::take(&mut row_links),
+                        });
+                        used = 0;
+                        if hang > 0 {
+                            row.push(Span::raw(" ".repeat(hang)));
+                            row_links.push(None);
+                            used = hang;
+                        }
                     }
                 } else {
                     flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
@@ -259,6 +317,106 @@ fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize) -> O
     } else {
         None
     }
+}
+
+/// 中文/全角闭标点避头点：这些字符软换行时不得孤零零掉到下一行行首。
+fn is_no_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〕' | '〉' | '”' | '’'
+    )
+}
+
+/// 满行断点落在避头点标点前时，把 buf 末尾最后一个字符连同标点一起带到下一行。
+fn kinsoku_break_at(
+    buf: &str,
+    row_has_content: bool,
+    ch: char,
+    cw: usize,
+    width: usize,
+    hang: usize,
+) -> Option<usize> {
+    if !is_no_line_start(ch) {
+        return None;
+    }
+    let (idx, prev) = buf.char_indices().next_back()?;
+    if idx == 0 && !row_has_content {
+        return None;
+    }
+    let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
+    if hang + prev_w + cw <= width {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// 跨 span 避头点：buf 为空时从当前行最后一个 span 末尾借一个字符带到下一行。
+fn pop_kinsoku_from_row(
+    row: &mut Vec<Span<'static>>,
+    ch: char,
+    cw: usize,
+    width: usize,
+    hang: usize,
+) -> Option<(char, Style, usize)> {
+    if !is_no_line_start(ch) {
+        return None;
+    }
+    let last = row.last()?;
+    if last.content.chars().all(|c| c == ' ') {
+        return None;
+    }
+    let char_count = last.content.chars().count();
+    if row.len() == 1 && char_count <= 1 {
+        return None;
+    }
+    let prev = last.content.chars().next_back()?;
+    let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
+    if hang + prev_w + cw > width {
+        return None;
+    }
+    let style = last.style;
+    let last_mut = row.last_mut()?;
+    last_mut.content.to_mut().pop();
+    if last_mut.content.is_empty() {
+        row.pop();
+    }
+    Some((prev, style, prev_w))
+}
+
+fn pop_kinsoku_from_linked_row<T: Clone>(
+    row: &mut Vec<Span<'static>>,
+    row_links: &mut Vec<Option<T>>,
+    ch: char,
+    cw: usize,
+    width: usize,
+    hang: usize,
+) -> Option<(char, Style, Option<T>, usize)> {
+    if !is_no_line_start(ch) {
+        return None;
+    }
+    let last = row.last()?;
+    if last.content.chars().all(|c| c == ' ') {
+        return None;
+    }
+    let char_count = last.content.chars().count();
+    if row.len() == 1 && char_count <= 1 {
+        return None;
+    }
+    let prev = last.content.chars().next_back()?;
+    let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
+    if hang + prev_w + cw > width {
+        return None;
+    }
+    let style = last.style;
+    let link = row_links.last().cloned().flatten();
+    let last_mut = row.last_mut()?;
+    last_mut.content.to_mut().pop();
+    if last_mut.content.is_empty() {
+        row.pop();
+        row_links.pop();
+    }
+    Some((prev, style, link, prev_w))
 }
 
 pub(super) fn span_width(spans: &[Span]) -> usize {
@@ -411,4 +569,38 @@ mod tests {
         assert_eq!(rows.concat(), word, "字符丢失或重排：{rows:?}");
     }
 
+    /// 中文闭标点（避头点）软换行时不能孤零零掉到下一行行首。
+    #[test]
+    fn wrap_prevents_orphan_cjk_closing_punctuation() {
+        // 5 个中文字符宽 10，第 6 个字符是「。」：宽 10 时不能让「。」单独占第二行。
+        let text = "模式产物测试。";
+        let rows = wrap_rows(text, 12);
+        assert!(rows.len() == 2, "应折成两行：{rows:?}");
+        assert!(
+            !rows[1].starts_with('。'),
+            "句号不应孤立在行首：{rows:?}"
+        );
+        assert_eq!(rows.concat(), text, "字符不能丢失：{rows:?}");
+
+        // 跨 span 场景（如行内加粗后紧跟句号）同样遵守避头点。
+        let linked = wrap_spans_links_hanging::<String>(
+            vec![
+                Span::raw("模式产物测试".to_string()),
+                Span::raw("。".to_string()),
+            ],
+            vec![None, None],
+            12,
+            0,
+        );
+        let texts: Vec<String> = linked
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(texts.len() == 2, "跨 span 应折成两行：{texts:?}");
+        assert!(
+            !texts[1].starts_with('。'),
+            "跨 span 句号不应孤立在行首：{texts:?}"
+        );
+        assert_eq!(texts.concat(), text);
+    }
 }

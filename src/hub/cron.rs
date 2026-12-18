@@ -889,7 +889,13 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
         next_run: if def.enabled { def.next_run } else { 0 },
         fail_streak: def.fail_streak,
         paused_reason: def.paused_reason.clone(),
-        goal: def.card.goal.clone(),
+        goal: match (def.card.goal.trim(), def.card.text.trim()) {
+            ("", "") => def.card.title.trim().to_string(),
+            (g, "") => g.to_string(),
+            ("", t) => t.to_string(),
+            (g, t) if t.contains(g) => t.to_string(),
+            (g, t) => format!("{g}\n\n{t}"),
+        },
         steps: def
             .card
             .steps
