@@ -691,7 +691,7 @@ pub(super) fn key(
         }
         KeyCode::Char('i')
             if ui.input.is_empty()
-                && matches!(ui.detail.open, Some(Target::Task(_) | Target::Cron(_)))
+                && matches!(ui.detail.open, Some(Target::Cron(_)))
                 && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             ui.detail.meta_open = !ui.detail.meta_open;
@@ -1591,10 +1591,15 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     ]));
 
     let mut rows = Vec::new();
-    let mut toc = Vec::new();
+    // 任务卡不画目录块：章节名在正文里已经各占一行，再前置一份只会把同一批信息摊成两块，
+    // 目录锚点本身也是操作入口，任务卡上一律不展示。
 
-    // 1. 回执置顶：有就渲染原文，没有就明说暂无，不把空回执甩到正文末尾。
-    push_section_toc(&mut rows, &mut toc, "回执", ui);
+    // 1. 关键信息集中一处：状态与下一步在摘要行，卡号/执行器/设备/来源/时间收成紧挨着的一行，
+    //    不再散成「工程字段」折叠块（折叠行本身也是操作入口）。
+    push_text(&mut rows, &task_meta_line(task), dim_style(ui), width);
+
+    // 2. 回执置顶：有就渲染原文，没有就明说暂无，不把空回执甩到正文末尾。
+    push_section(&mut rows, "回执", ui);
     let has_delivery = !task.delivery_result.trim().is_empty();
     let has_result = !task.result.trim().is_empty();
     if !has_delivery && !has_result {
@@ -1613,39 +1618,39 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         }
     }
 
-    // 2. 目标、步骤、范围、禁止事项、外部链接
+    // 3. 目标、步骤、范围、禁止事项、外部链接：章节各占一块，不再登记目录锚点。
     let goal = if task.goal.trim().is_empty() {
         task.title.trim()
     } else {
         task.goal.trim()
     };
     if !goal.is_empty() {
-        push_section_toc(&mut rows, &mut toc, "目标", ui);
+        push_section(&mut rows, "目标", ui);
         push_markdown(ui, &mut rows, goal, width);
     }
     if !task.steps.is_empty() {
-        push_section_toc(&mut rows, &mut toc, &format!("步骤（{}）", task.steps.len()), ui);
+        push_section(&mut rows, &format!("步骤（{}）", task.steps.len()), ui);
         for (at, step) in task.steps.iter().enumerate() {
             push_step(&mut rows, ui, at, step, width);
         }
     } else if !task.todos.is_empty() {
-        push_section_toc(&mut rows, &mut toc, &format!("步骤（{}）", task.todos.len()), ui);
+        push_section(&mut rows, &format!("步骤（{}）", task.todos.len()), ui);
         for (at, todo) in task.todos.iter().enumerate() {
             push_todo(&mut rows, ui, at, todo, width);
         }
     }
     if !task.scope_note.trim().is_empty() {
-        push_section_toc(&mut rows, &mut toc, "范围与落点", ui);
+        push_section(&mut rows, "范围与落点", ui);
         push_markdown(ui, &mut rows, task.scope_note.trim(), width);
     }
     if !task.no_go.is_empty() {
-        push_section_toc(&mut rows, &mut toc, "禁止事项", ui);
+        push_section(&mut rows, "禁止事项", ui);
         for item in &task.no_go {
             push_indented(&mut rows, &format!("· {}", item.trim()), body_style(ui), 2, width);
         }
     }
     if !task.external_links.is_empty() {
-        push_section_toc(&mut rows, &mut toc, "外部链接", ui);
+        push_section(&mut rows, "外部链接", ui);
         for link in &task.external_links {
             let label = if link.label.is_empty() {
                 link.r#ref.as_str()
@@ -1687,44 +1692,37 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         }
     }
 
-    // 3. 沉底折叠：工程字段（卡号、执行器、设备、来源、时间）
-    push_meta_fold(&mut rows, &mut toc, "卡号 · 执行器 · 设备 · 时间", ui);
-    if ui.detail.meta_open {
-        push_indented(&mut rows, &format!("卡号：{}", task.id), dim_style(ui), 2, width);
-        let mut meta = Vec::new();
-        if !task.runner.is_empty() {
-            meta.push(format!("执行器 {}", task.runner));
-        }
-        if !task.execution_device.is_empty() {
-            meta.push(format!("设备 {}", task.execution_device));
-        }
-        if !task.source.is_empty() {
-            meta.push(format!("来源 {}", task.source));
-        }
-        if !task.cron.is_empty() {
-            meta.push(format!("定时 {}", task.cron));
-        }
-        if !meta.is_empty() {
-            push_indented(&mut rows, &meta.join(" · "), dim_style(ui), 2, width);
-        }
-        let mut times = Vec::new();
-        if task.created_ms > 0 {
-            times.push(format!("创建 {}", crate::ledger::format_ts(task.created_ms)));
-        }
-        if task.updated_ms > 0 {
-            times.push(format!("更新 {}", crate::ledger::format_ts(task.updated_ms)));
-        }
-        if !times.is_empty() {
-            push_indented(&mut rows, &times.join(" · "), dim_style(ui), 2, width);
-        }
-    }
-
     DetailView {
         title,
         summary,
-        body: with_toc(ui, rows, &toc, width),
-        toc,
+        body: rows,
+        toc: Vec::new(),
     }
+}
+
+/// 任务卡的工程字段收成一行：卡号、执行器、设备、来源、定时与时间并排，
+/// 不再各占一行，也不再藏在折叠入口后面。
+fn task_meta_line(task: &Task) -> String {
+    let mut meta = vec![format!("卡 {}", task.id)];
+    if !task.runner.is_empty() {
+        meta.push(format!("执行器 {}", task.runner));
+    }
+    if !task.execution_device.is_empty() {
+        meta.push(format!("设备 {}", task.execution_device));
+    }
+    if !task.source.is_empty() {
+        meta.push(format!("来源 {}", task.source));
+    }
+    if !task.cron.is_empty() {
+        meta.push(format!("定时 {}", task.cron));
+    }
+    if task.created_ms > 0 {
+        meta.push(format!("创建 {}", crate::ledger::format_ts(task.created_ms)));
+    }
+    if task.updated_ms > 0 {
+        meta.push(format!("更新 {}", crate::ledger::format_ts(task.updated_ms)));
+    }
+    meta.join(" · ")
 }
 
 fn task_next_step(task: &Task) -> Option<String> {
@@ -1769,10 +1767,11 @@ fn push_step(
     if !label.is_empty() {
         head.push_str(&format!(" · {label}"));
     }
-    push_indented(rows, &head, body_style(ui), 2, width);
+    // 执行器并进标题行：步骤不再为它单起一行。
     if !step.agent.is_empty() {
-        push_indented(rows, &format!("执行器：{}", step.agent), dim_style(ui), 5, width);
+        head.push_str(&format!(" · 执行器 {}", step.agent));
     }
+    push_indented(rows, &head, body_style(ui), 2, width);
     if !step.summary.trim().is_empty() {
         push_indented(rows, step.summary.trim(), dim_style(ui), 5, width);
     }
@@ -2248,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn task_detail_puts_receipt_first_and_folds_meta() {
+    fn task_detail_concentrates_meta_without_toc_or_fold_entries() {
         let mut ui = state::bare("tester");
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "card-1",
@@ -2265,7 +2264,7 @@ mod tests {
             "updated_ms": 2,
             "goal": "恢复右侧详情",
             "steps": [
-                {"n": 1, "title": "加面板", "status": "done", "summary": "已加"},
+                {"n": 1, "title": "加面板", "status": "done", "summary": "已加", "agent": "copilot"},
                 {"n": 2, "title": "写测试", "status": "no_change", "summary": "",
                  "no_change": {"reason": "已有覆盖", "evidence": "tests::panel"}}
             ]
@@ -2275,29 +2274,33 @@ mod tests {
         open_task(&mut ui, "card-1", None);
         let view = build_view(&ui, 80);
         assert_eq!(view.title, "任务 · 修复面板");
-        assert!(view.toc.len() >= 3, "任务详情也应有目录：{:?}", view.toc);
+        // 任务卡不画目录块，也不带工程字段折叠入口。
+        assert!(view.toc.is_empty(), "任务详情不应再有目录：{:?}", view.toc);
         let text: String = view
             .body
             .iter()
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        assert!(text.starts_with("卡 card-1 · 执行器 rumi"), "关键信息收在正文首行：{text}");
+        assert!(!text.contains("工程字段"), "不再有折叠入口：{text}");
+        assert!(!text.contains("目录（"), "不再有目录块：{text}");
         let receipt_pos = text.find("交付结果：").expect("receipt");
         let goal_pos = text.find("恢复右侧详情").expect("goal");
-        assert!(receipt_pos < goal_pos, "回执应置顶在目标之前：{text}");
-        assert!(text.contains("1. 加面板 · 完成"), "{text}");
+        assert!(receipt_pos < goal_pos, "回执仍在目标之前：{text}");
+        assert!(text.contains("1. 加面板 · 完成 · 执行器 copilot"), "{text}");
         assert!(text.contains("2. 写测试 · 无需改动"), "{text}");
         assert!(text.contains("无需改动：已有覆盖 · 依据：tests::panel"), "{text}");
-        assert!(!text.contains("卡号：card-1"), "默认应折叠工程字段：{text}");
 
+        // 折叠开关对任务卡不再生效：开或关，呈现一致。
         ui.detail.meta_open = true;
-        let expanded: String = build_view(&ui, 80)
+        let toggled: String = build_view(&ui, 80)
             .body
             .iter()
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(expanded.contains("卡号：card-1"), "{expanded}");
+        assert_eq!(toggled, text, "任务卡不再随折叠开关变形");
     }
 
     #[test]

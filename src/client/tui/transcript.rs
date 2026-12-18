@@ -1117,7 +1117,7 @@ fn render_notice(
     let followup = tag == rumi_core::protocol::TAG_FOLLOWUP;
     let mut lines = Vec::new();
     let mut links = Vec::new();
-    // 折叠行只以箭头起首，图标已表意；类别词下沉到展开的次行——追问是例外，
+    // 折叠行只以箭头起首，图标已表意；类别词并进展开后的首行——追问是例外，
     // 它认的是「往里加了一条要求」这件事本身，两格箭头不足以表意，类别词留在头里。
     let mut head = if followup {
         format!("{mark} {label} ")
@@ -1136,8 +1136,22 @@ fn render_notice(
         }
     }
     if open {
-        // 展开：标题整行给全，卡号另起一行，正文按时间追在后面。
+        // 展开：标题与卡信息（类别、卡号、钟点、设备、次数）收在同一行，
+        // 不再为卡信息另起一行；正文按时间追在后面。
         head.push_str(&title);
+        if !followup {
+            head.push_str(&format!(" · {label}"));
+        }
+        if !card.is_empty() {
+            head.push_str(&format!(" · 卡 {card}"));
+        }
+        head.push_str(&format!(" · {}", hhmmss(newest)));
+        if !device.is_empty() {
+            head.push_str(&format!(" · {device}"));
+        }
+        if count > 1 {
+            head.push_str(&format!(" · 共 {count} 次"));
+        }
         notice_row_spans_linked(
             ui,
             &mut lines,
@@ -1146,29 +1160,6 @@ fn render_notice(
             indent,
             wrap_w,
         );
-        let mut sub = String::new();
-        sub.push_str(label);
-        if !card.is_empty() {
-            sub.push_str(&format!(" · 卡 {card}"));
-        }
-        if !sub.is_empty() {
-            sub.push_str(&format!(" · {}", hhmmss(newest)));
-        }
-        if !device.is_empty() {
-            if !sub.is_empty() {
-                sub.push_str(" · ");
-            }
-            sub.push_str(device);
-        }
-        if count > 1 {
-            if !sub.is_empty() {
-                sub.push_str(" · ");
-            }
-            sub.push_str(&format!("共 {count} 次"));
-        }
-        if !sub.is_empty() {
-            notice_row_linked(ui, &mut lines, &mut links, sub, style, indent, wrap_w);
-        }
         let body_pad = indent + 2;
         let body_w = wrap_w.saturating_sub(2);
         for (at, bubble) in group.iter().enumerate() {
@@ -2598,10 +2589,13 @@ mod tests {
             out[0].contains(&format!("· 卡 {}", notice_id(CARD))),
             "带上卡号尾段：{out:?}"
         );
-        // 展开后原「⏰ 定时任务…」正文逐字可见，类别词回到次行行首。
+        // 展开后原「⏰ 定时任务…」正文逐字可见，类别词与卡信息并进首行。
         let open = rows(&render_notice(&ui, &index, &[b], 120, true));
         assert!(open[0].contains(TITLE), "{open:?}");
-        assert!(open[1].trim_start().starts_with("派发 · 卡 "), "{open:?}");
+        assert!(
+            open[0].contains(&format!("· 派发 · 卡 {CARD}")),
+            "类别与卡号收在首行：{open:?}"
+        );
         assert!(
             open.iter().any(|row| row.contains(TEXT)),
             "正文要能展开：{open:?}"
