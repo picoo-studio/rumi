@@ -294,6 +294,27 @@ pub struct Device {
     pub deployment: Option<DeploymentState>,
 }
 
+/// 设备入会上报的执行器摘要。执行器归设备持有，Hub 只在内存里保存这份投影。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ExecutorCard {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub usage: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rules_scope: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub session_only: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub archived: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub duty: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MullTerm {
     pub label: String,
@@ -558,11 +579,12 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
     },
-    /// Sync the login user's LLM MCP configuration with the hub.
-    /// The config is never written to chat or task logs.
-    McpConfig {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        config: Option<String>,
+    /// 设备上报本机执行器清单与可用的 MCP server 名；设备持有，Hub 不落盘。
+    Executors {
+        #[serde(default)]
+        list: Vec<ExecutorCard>,
+        #[serde(default)]
+        mcp_servers: Vec<String>,
     },
     /// Start a job without a chat line. `from` is the asker label, not a peer.
     Assign {
@@ -959,11 +981,6 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "is_false")]
         packed_tasks: bool,
     },
-    /// Configuration returned only to the client that requested its own login identity.
-    McpConfig {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        config: Option<String>,
-    },
     Err {
         message: String,
     },
@@ -1010,10 +1027,6 @@ pub enum ServerMsg {
         asker: String,
         to: Option<String>,
         text: String,
-        /// MCP configuration belonging to the task initiator, not the runner.
-        /// It is transport-only and never persisted in task or chat records.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mcp_config: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
         transcript: Vec<Line>,
@@ -1029,12 +1042,6 @@ pub enum ServerMsg {
         /// Where the other rumi turn is, if this job is the second slot.
         #[serde(default)]
         prior: String,
-        /// 执行器职责正文；未登记时为空。
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        duty: String,
-        /// 执行器规则范围；空时使用运行配置或执行器名。
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        rules_scope: String,
         #[serde(default, skip_serializing_if = "is_false")]
         chat: bool,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1420,7 +1427,6 @@ pub struct CronItem {
     pub human: String,
     pub expr: String,
     pub tz: String,
-    pub machine: String,
     pub runner: String,
     pub owner: String,
     pub enabled: bool,

@@ -343,7 +343,6 @@ pub(crate) struct LinkedDevices {
     pub synced_ms: u64,
     pub devices: Vec<String>,
     pub roles: BTreeMap<String, Vec<String>>,
-    pub mcp_servers: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -376,12 +375,10 @@ pub(crate) fn load_linked_devices(data: &Path) -> LinkedDevices {
             synced_ms,
             devices,
             roles: BTreeMap::new(),
-            mcp_servers: BTreeMap::new(),
         },
     };
     linked.devices = normalize_devices(linked.devices);
     linked.roles = normalize_roles(linked.roles, &linked.devices);
-    linked.mcp_servers = normalize_mcp_servers(linked.mcp_servers, &linked.devices);
     linked
 }
 
@@ -389,13 +386,11 @@ pub(crate) fn save_linked_devices(data: &Path, devices: Vec<String>) -> Result<u
     let list = normalize_devices(devices);
     let linked = load_linked_devices(data);
     let roles = normalize_roles(linked.roles, &list);
-    let mcp_servers = normalize_mcp_servers(linked.mcp_servers, &list);
 
     let payload = LinkedDevices {
         synced_ms: rumi_core::protocol::now_ms(),
         devices: list,
         roles,
-        mcp_servers,
     };
     let bytes =
         serde_json::to_vec(&payload).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
@@ -444,8 +439,6 @@ pub(crate) fn set_device_roles(
         linked.roles.insert(device.clone(), roles);
     }
     linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
-    linked.mcp_servers =
-        normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
     linked.synced_ms = rumi_core::protocol::now_ms();
     let bytes =
         serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
@@ -458,46 +451,6 @@ pub(crate) fn set_device_roles(
         format!("写入配置失败: {e}")
     })?;
     Ok(())
-}
-
-pub(crate) fn device_mcp_servers(data: &Path, device: &str) -> Vec<String> {
-    let device = normalize_device(device);
-    if device.is_empty() {
-        return Vec::new();
-    }
-    load_linked_devices(data)
-        .mcp_servers
-        .get(&device)
-        .cloned()
-        .unwrap_or_default()
-}
-
-pub(crate) fn device_has_mcp_server(data: &Path, device: &str, server: &str) -> bool {
-    let server = normalize_mcp_server(server);
-    if server.is_empty() {
-        return false;
-    }
-    device_mcp_servers(data, device)
-        .iter()
-        .any(|current| current == &server)
-}
-
-pub(crate) fn devices_with_mcp_server(data: &Path, server: &str) -> Vec<String> {
-    let server = normalize_mcp_server(server);
-    if server.is_empty() {
-        return Vec::new();
-    }
-    let linked = load_linked_devices(data);
-    linked
-        .devices
-        .into_iter()
-        .filter(|device| {
-            linked
-                .mcp_servers
-                .get(device)
-                .is_some_and(|servers| servers.iter().any(|name| name == &server))
-        })
-        .collect()
 }
 
 pub(crate) fn normalize_mcp_server(raw: &str) -> String {
@@ -561,14 +514,6 @@ pub(crate) fn save_mcp_config(data: &Path, config: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("保存 MCP 配置失败: {e}")
     })
-}
-
-pub(crate) fn import_mcp_config_if_missing(data: &Path, config: &str) -> Result<bool, String> {
-    if mcp_config_path(data).is_file() {
-        return Ok(false);
-    }
-    save_mcp_config(data, config)?;
-    Ok(true)
 }
 
 fn normalize_mcp_config(config: &str) -> Result<String, String> {
@@ -691,36 +636,6 @@ fn normalize_roles(
         let roles = normalize_role_list(roles);
         if !roles.is_empty() {
             out.insert(device, roles);
-        }
-    }
-    out
-}
-
-fn normalize_mcp_server_list(servers: Vec<String>) -> Vec<String> {
-    let mut unique = BTreeSet::new();
-    for server in servers {
-        let server = normalize_mcp_server(&server);
-        if !server.is_empty() {
-            unique.insert(server);
-        }
-    }
-    unique.into_iter().collect()
-}
-
-fn normalize_mcp_servers(
-    servers: BTreeMap<String, Vec<String>>,
-    known_devices: &[String],
-) -> BTreeMap<String, Vec<String>> {
-    let known: BTreeSet<_> = known_devices.iter().cloned().collect();
-    let mut out = BTreeMap::new();
-    for (device, values) in servers {
-        let device = normalize_device(&device);
-        if device.is_empty() || !known.contains(&device) {
-            continue;
-        }
-        let values = normalize_mcp_server_list(values);
-        if !values.is_empty() {
-            out.insert(device, values);
         }
     }
     out

@@ -142,6 +142,20 @@ impl Inner {
                     agent: RUMI.into(),
                 });
             }
+            for card in &seat.executors {
+                if card.archived
+                    || card.id.is_empty()
+                    || card.id == seat.person
+                    || rumi_core::protocol::is_rumi(&card.id)
+                {
+                    continue;
+                }
+                endpoints.push(Endpoint {
+                    target: device_agent_target(&seat.person, &seat.device, &card.id),
+                    host: host.clone(),
+                    agent: card.id.clone(),
+                });
+            }
         }
         for endpoint in &mut endpoints {
             endpoint.host = self.execution_host(endpoint.host.clone(), endpoint.agent == RUMI);

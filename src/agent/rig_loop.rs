@@ -47,8 +47,8 @@ fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     })
 }
 
-/// 失败回执：只有 5xx 追加私网/代理诊断，其余错误原样抛出。
-fn failure_message(error: &str, config: &ChatConfig) -> String {
+/// 失败回执：5xx 追加私网/代理诊断；上下文压缩失败或超出窗口时写明具体原因。
+fn failure_message(error: &str, config: &ChatConfig, context_hint: Option<&str>) -> String {
     let mut message = format!("Rig loop 失败：{error}");
     if is_gateway_5xx(&message) {
         if let Some(hint) = crate::agent::model_gateway::gateway_hint(config) {
@@ -56,7 +56,42 @@ fn failure_message(error: &str, config: &ChatConfig) -> String {
             message.push_str(&hint);
         }
     }
+    if let Some(hint) = context_hint {
+        message.push('｜');
+        message.push_str(hint);
+    }
     message
+}
+
+/// 上下文相关失败的具体原因：压缩失败在前，发送前已超窗口在后；都没命中就不猜。
+fn context_failure_hint(
+    tokens_before: u64,
+    tokens_after: u64,
+    settings: MemorySettings,
+    compact_error: Option<&str>,
+    overflow_error: bool,
+) -> Option<String> {
+    if let Some(error) = compact_error {
+        return Some(format!(
+            "会话上下文压缩失败（{error}），本轮未压缩发送，约 {tokens_before} tokens，窗口 {}",
+            settings.context_window_tokens
+        ));
+    }
+    let budget = settings
+        .context_window_tokens
+        .saturating_sub(settings.reserve_tokens);
+    if tokens_after > budget {
+        return Some(format!(
+            "会话上下文超出模型窗口：约 {tokens_after} tokens，窗口 {}（预留 {}）",
+            settings.context_window_tokens, settings.reserve_tokens
+        ));
+    }
+    overflow_error.then(|| {
+        format!(
+            "模型上下文超限（约 {tokens_after} tokens，窗口 {}）",
+            settings.context_window_tokens
+        )
+    })
 }
 
 /// 网关 5xx：只有这里会附加私网/代理诊断，其余错误原样抛出。
@@ -265,6 +300,8 @@ pub(crate) async fn run(
             .add_hook(crate::agent::rig_hook::ContextBudgetHook::new(
                 settings.compact_at_tokens,
                 settings.keep_recent_tokens,
+                settings.history_trim_at_tokens,
+                settings.tool_result_head_chars,
                 opts.rec.clone(),
             ))
             .build();
@@ -291,12 +328,16 @@ pub(crate) async fn run(
             },
             overflowed,
         );
+        let mut compact_error: Option<String> = None;
         if prepared.needs_compaction() {
             let _ = tx.send(Ev::Milestone("正在压缩会话上下文".into())).await;
             match compact_with_gateway(config, cancel, &mut prepared, ckpt_dir.as_deref()).await {
                 Ok(()) => {}
                 Err(error) if error == STOPPED => return Err(error),
-                Err(error) => crate::log_err_here(&format!("会话上下文压缩失败：{error}")),
+                Err(error) => {
+                    crate::log_err_here(&format!("会话上下文压缩失败：{error}"));
+                    compact_error = Some(error);
+                }
             }
         }
         // 压缩会替换起始历史；重试输入在其后追加，保留原文。
@@ -376,12 +417,21 @@ pub(crate) async fn run(
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
-                let message = failure_message(&error.to_string(), config);
-                if !overflowed && is_context_overflow(&message) {
+                let raw_error = error.to_string();
+                let overflow_error = is_context_overflow(&raw_error);
+                if !overflowed && overflow_error {
                     overflowed = true;
                     delivered_tool_feedback.clear();
                     continue;
                 }
+                let hint = context_failure_hint(
+                    prepared.tokens_before,
+                    prepared.tokens_after,
+                    settings,
+                    compact_error.as_deref(),
+                    overflow_error,
+                );
+                let message = failure_message(&raw_error, config, hint.as_deref());
                 let PromptError::UnknownToolCall { tool_name, .. } = &error else {
                     return Err(message);
                 };
@@ -684,6 +734,44 @@ mod tests {
     }
 
     #[test]
+    fn failure_message_names_the_context_cause_only_when_known() {
+        let config = ChatConfig::default();
+        let settings = MemorySettings {
+            context_window_tokens: 128_000,
+            reserve_tokens: 16_384,
+            keep_recent_tokens: 20_000,
+            keep_head_tokens: 4_000,
+            compact_at_tokens: 1_000_000,
+            history_trim_at_tokens: 48_000,
+            tool_result_head_chars: 512,
+        };
+        let raw = "ProviderResponseError: status 400 Bad Request: refused";
+        assert_eq!(
+            failure_message(raw, &config, None),
+            format!("Rig loop 失败：{raw}")
+        );
+        assert_eq!(
+            context_failure_hint(120_000, 90_000, settings, None, false),
+            None
+        );
+        assert!(
+            context_failure_hint(120_000, 120_000, settings, None, false)
+                .unwrap()
+                .contains("会话上下文超出模型窗口")
+        );
+        let failed =
+            context_failure_hint(120_000, 120_000, settings, Some("网关 HTTP 400"), false).unwrap();
+        assert!(failed.contains("会话上下文压缩失败（网关 HTTP 400）"));
+        assert!(context_failure_hint(1_000, 1_000, settings, None, true)
+            .unwrap()
+            .contains("模型上下文超限"));
+        assert_eq!(
+            failure_message(raw, &config, Some("会话上下文压缩失败")),
+            format!("Rig loop 失败：{raw}｜会话上下文压缩失败")
+        );
+    }
+
+    #[test]
     fn tool_correction_checks_local_policy_only_for_known_local_tools() {
         let mcp = (0..DEFER_MCP_TOOLS_MIN)
             .rev()
@@ -812,10 +900,7 @@ mod tests {
             (
                 REPLAY_PROMPT,
                 {
-                    let mut first = tool_call(
-                        "read",
-                        json!({"path": "src/agent/fixtures/replay-task-log.txt"}),
-                    );
+                    let mut first = tool_call("rumi_skill", json!({}));
                     first["message"]["content"] = json!("I am getting started.");
                     let mut next = first.clone();
                     next["message"]["content"] = json!(ANCHOR);
@@ -985,7 +1070,7 @@ mod tests {
             if completed_tools != 0 {
                 assert!(requests[1].0["messages"]
                     .to_string()
-                    .contains("does not run the tasks again"));
+                    .contains("\\\"skills\\\""));
             }
         }
         std::fs::remove_dir_all(data).unwrap();

@@ -64,16 +64,17 @@ pub(super) fn detect(data: &Path, text: &str) -> Option<LinkMcpBinding> {
     None
 }
 
-pub(super) fn devices_for_binding(data: &Path, binding: &LinkMcpBinding) -> Vec<String> {
-    let linked = crate::client::device::load_linked_devices(data);
+pub(super) fn devices_for_binding(
+    servers: &std::collections::BTreeMap<String, Vec<String>>,
+    binding: &LinkMcpBinding,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for device in linked.devices {
-        if linked.mcp_servers.get(&device).is_some_and(|servers| {
-            servers
-                .iter()
-                .any(|server| supports(server, &binding.capabilities))
-        }) {
-            out.push(device);
+    for (device, list) in servers {
+        if list
+            .iter()
+            .any(|server| supports(server, &binding.capabilities))
+        {
+            out.push(device.clone());
         }
     }
     out.sort();
@@ -81,18 +82,28 @@ pub(super) fn devices_for_binding(data: &Path, binding: &LinkMcpBinding) -> Vec<
     out
 }
 
-pub(super) fn device_supports_binding(data: &Path, device: &str, binding: &LinkMcpBinding) -> bool {
-    crate::client::device::device_mcp_servers(data, device)
-        .iter()
-        .any(|server| supports(server, &binding.capabilities))
+pub(super) fn device_supports_binding(
+    servers: &std::collections::BTreeMap<String, Vec<String>>,
+    device: &str,
+    binding: &LinkMcpBinding,
+) -> bool {
+    servers.get(device).is_some_and(|list| {
+        list.iter()
+            .any(|server| supports(server, &binding.capabilities))
+    })
 }
 
-pub(super) fn executor_hint_sentence(data: &Path, device: &str, text: &str) -> Option<String> {
+pub(super) fn executor_hint_sentence(
+    data: &Path,
+    servers: &std::collections::BTreeMap<String, Vec<String>>,
+    device: &str,
+    text: &str,
+) -> Option<String> {
     if device.trim().is_empty() {
         return None;
     }
     let binding = detect(data, text)?;
-    if !device_supports_binding(data, device, &binding) {
+    if !device_supports_binding(servers, device, &binding) {
         return None;
     }
     Some(crate::prompts::runtime::link_mcp_hint(

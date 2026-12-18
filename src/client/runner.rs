@@ -372,10 +372,16 @@ pub(crate) async fn connection_once(
         },
     )
     .await?;
-    let config = crate::client::device::prepare_mcp_config(&opts.data)?;
-    write_msg_with_timeout(&mut write, &ClientMsg::McpConfig { config })
-        .await
-        .map_err(|e| e.to_string())?;
+    crate::client::device::prepare_mcp_config(&opts.data)?;
+    write_msg_with_timeout(
+        &mut write,
+        &ClientMsg::Executors {
+            list: crate::executor::cards(&opts.data),
+            mcp_servers: crate::agent::rig_rmcp::local_server_names(&opts.data),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     *connected_at = Some(std::time::Instant::now());
     let snapshot = super::device::local_update_snapshot();
     write_msg_with_timeout(
@@ -476,14 +482,6 @@ pub(crate) async fn connection_once(
                             }
                             name = renamed;
                             opts.name = Some(name.clone());
-                        }
-                        ServerMsg::McpConfig { config: Some(config) } => {
-                            if let Err(error) = crate::client::device::import_mcp_config_if_missing(
-                                &opts.data,
-                                &config,
-                            ) {
-                                crate::log_err(&opts.data, &format!("runner MCP 配置保存失败: {error}"));
-                            }
                         }
                         ServerMsg::Job { .. } => {
                             let job = JobReq::from_server(msg, &name).expect("job frame");

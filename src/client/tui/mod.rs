@@ -639,16 +639,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Clipboard(content) => apply_paste(&mut ui, content),
             Note::Srv(msg) => {
-                if let ServerMsg::McpConfig {
-                    config: Some(config),
-                } = &msg
-                {
-                    if let Err(error) =
-                        crate::client::device::import_mcp_config_if_missing(&opts.data, config)
-                    {
-                        ui.toast = error;
-                    }
-                } else if let ServerMsg::DeviceUpdate { .. } = msg {
+                if let ServerMsg::DeviceUpdate { .. } = msg {
                 } else if matches!(msg, ServerMsg::Job { .. }) {
                     let req = JobReq::from_server(msg, &ui.name).expect("job frame");
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);

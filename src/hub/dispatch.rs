@@ -660,8 +660,8 @@ impl Inner {
                 );
                 return name.into();
             }
-            ClientMsg::McpConfig { config } => {
-                self.sync_mcp_config(name, config);
+            ClientMsg::Executors { list, mcp_servers } => {
+                self.set_executors(name, list, mcp_servers);
                 return name.into();
             }
             ClientMsg::RunnerDrain { id } => {
@@ -1093,7 +1093,7 @@ impl Inner {
             }
             ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}
-            ClientMsg::McpConfig { .. } => {}
+            ClientMsg::Executors { .. } => {}
             ClientMsg::Assign {
                 text,
                 runner,
@@ -1436,51 +1436,6 @@ impl Inner {
             }
         }
         name.to_string()
-    }
-
-    fn sync_mcp_config(&mut self, name: &str, config: Option<String>) {
-        let person = self.person_of(name);
-        let mut changed = false;
-        if let Some(config) = config {
-            let valid = config.len() <= 1024 * 1024
-                && serde_json::from_str::<serde_json::Value>(&config).is_ok_and(|object| {
-                    object
-                        .get("mcpServers")
-                        .or_else(|| object.get("servers"))
-                        .is_some_and(serde_json::Value::is_object)
-                });
-            if !valid {
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "MCP 配置无效，未保存".into(),
-                    },
-                );
-                return;
-            }
-            self.mcp_configs
-                .insert(person.clone(), Arc::new(McpConfigSnapshot::new(config)));
-            changed = true;
-        } else if self.mcp_configs.remove(&person).is_some() {
-            changed = true;
-        }
-        if changed {
-            if let Err(error) = super::save_mcp_configs(&self.data, &self.mcp_configs) {
-                crate::log_err(&self.data, &format!("MCP 配置保存失败: {error}"));
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "MCP 配置保存失败".into(),
-                    },
-                );
-                return;
-            }
-        }
-        let config = self
-            .mcp_configs
-            .get(&person)
-            .map(|config| config.raw().to_owned());
-        self.send_to(name, &ServerMsg::McpConfig { config });
     }
 
     pub(super) fn retry_job(
@@ -1917,7 +1872,7 @@ impl Inner {
 
     fn link_device_hint(&self, host: &str, text: &str) -> Option<String> {
         let binding = super::link_mcp::detect(&self.data, text)?;
-        let mut devices = super::link_mcp::devices_for_binding(&self.data, &binding);
+        let mut devices = super::link_mcp::devices_for_binding(&self.online_mcp_servers(), &binding);
         if devices.is_empty() {
             return None;
         }
@@ -1938,13 +1893,12 @@ impl Inner {
     }
 
     fn identity_server_hint(&self, text: &str) -> Option<String> {
-        let linked = crate::client::device::load_linked_devices(&self.data);
-        if linked.mcp_servers.is_empty() {
+        let servers = self.online_mcp_servers();
+        if servers.is_empty() {
             return None;
         }
         let needle = text.to_ascii_lowercase();
-        let mut matches: Vec<String> = linked
-            .mcp_servers
+        let mut matches: Vec<String> = servers
             .values()
             .flat_map(|servers| servers.iter())
             .filter(|server| !server.is_empty() && needle.contains(server.as_str()))
@@ -1960,7 +1914,12 @@ impl Inner {
         let Some(server) = self.identity_server_hint(text) else {
             return Ok(None);
         };
-        let mut devices = crate::client::device::devices_with_mcp_server(&self.data, &server);
+        let servers = self.online_mcp_servers();
+        let mut devices: Vec<String> = servers
+            .iter()
+            .filter(|(_, list)| list.iter().any(|name| name == &server))
+            .map(|(device, _)| device.clone())
+            .collect();
         if devices.is_empty() {
             return Ok(None);
         }
@@ -1986,7 +1945,11 @@ impl Inner {
     fn identity_runner_rejection(&self, runner: &str, text: &str) -> Option<String> {
         let server = self.identity_server_hint(text)?;
         let (_, device, _) = rumi_core::protocol::device_agent_parts(runner)?;
-        if crate::client::device::device_has_mcp_server(&self.data, &device, &server) {
+        if self
+            .online_mcp_servers()
+            .get(&device)
+            .is_some_and(|list| list.iter().any(|name| name == &server))
+        {
             return None;
         }
         Some(format!(

@@ -466,7 +466,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         }
         ServerMsg::Job { .. }
         | ServerMsg::Compact { .. }
-        | ServerMsg::McpConfig { .. }
         | ServerMsg::NoteResult { .. }
         | ServerMsg::RoomResult { .. } => {}
         ServerMsg::Compacted { .. } => {}

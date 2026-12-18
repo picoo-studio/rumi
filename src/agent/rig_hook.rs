@@ -34,11 +34,6 @@ pub(super) const HANDOFF_STOP: &str = "rumi-session-handoff";
 const LOG_REASON_MAX_CHARS: usize = 240;
 /// 工具事件目标摘要上限（低于 ledger 的 96 字符校验上限）。
 const TOOL_TARGET_MAX_CHARS: usize = 80;
-/// 回合内历史超过它就先压掉旧工具输出：一回合几十轮工具调用时，历史里堆的
-/// 主要是当轮才有用的工具输出，留着会让后面每轮都重发一遍。
-const HISTORY_TRIM_AT_TOKENS: u64 = 48_000;
-/// 压旧工具输出时保留的开头长度（字符）。
-const TOOL_RESULT_HEAD_CHARS: usize = 512;
 
 struct Pending {
     started: Instant,
@@ -450,11 +445,13 @@ impl AgentHook for ObservabilityHook {
 /// 只改工具结果正文，不删消息、不动调用与结果的配对，也不额外调模型；
 /// 尾部最近消息按 `keep_recent_tokens` 原样保留。
 ///
-/// 压缩线跟 `llm.json` 的 `compact_at_tokens` 走，但不超过 `HISTORY_TRIM_AT_TOKENS`：
-/// 默认 1M 时按 48K，写小了就跟着更早压，改完下一条消息生效。
+/// 压缩线取 `llm.json` 的 `compact_at_tokens` 与 `history_trim_at_tokens` 中更早者
+/// （默认 1M / 48K），保留开头字符数取 `tool_result_head_chars`（默认 512），
+/// 配置每轮重读，改完下一条消息生效。
 pub(super) struct ContextBudgetHook {
     trim_at_tokens: u64,
     keep_recent_tokens: u64,
+    head_chars: usize,
     rec: Option<Arc<Rec>>,
     logged: AtomicBool,
 }
@@ -463,11 +460,14 @@ impl ContextBudgetHook {
     pub(super) fn new(
         compact_at_tokens: u64,
         keep_recent_tokens: u64,
+        history_trim_at_tokens: u64,
+        head_chars: usize,
         rec: Option<Arc<Rec>>,
     ) -> Self {
         Self {
-            trim_at_tokens: compact_at_tokens.min(HISTORY_TRIM_AT_TOKENS),
+            trim_at_tokens: compact_at_tokens.min(history_trim_at_tokens),
             keep_recent_tokens,
+            head_chars,
             rec,
             logged: AtomicBool::new(false),
         }
@@ -480,9 +480,12 @@ impl AgentHook for ContextBudgetHook {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        let Some(history) =
-            trim_history(event.history, self.trim_at_tokens, self.keep_recent_tokens)
-        else {
+        let Some(history) = trim_history(
+            event.history,
+            self.trim_at_tokens,
+            self.keep_recent_tokens,
+            self.head_chars,
+        ) else {
             return CompletionCallAction::Continue;
         };
         if !self.logged.swap(true, Ordering::Relaxed) {
@@ -510,11 +513,14 @@ fn estimate_tokens(history: &[Arc<Message>]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-/// 超出预算返回压过的历史，否则 `None`。尾部按 token 预算原样保留。
+/// 超出预算返回压过的历史，否则 `None`。尾部按 token 预算原样保留；
+/// 单条就超预算的消息（如一次返回几 MB 的工具输出）不能靠「最后一条」身份逃过压缩，
+/// 否则下一轮请求会直接撑爆模型窗口。
 fn trim_history(
     history: &[Arc<Message>],
     trim_at_tokens: u64,
     keep_recent_tokens: u64,
+    head_chars: usize,
 ) -> Option<Vec<Arc<Message>>> {
     if estimate_tokens(history) <= trim_at_tokens {
         return None;
@@ -523,8 +529,7 @@ fn trim_history(
     let mut kept = 0u64;
     while tail > 0 {
         let tokens = message_tokens(&history[tail - 1]);
-        // 最后一条无论如何原样保留；再往前的按预算截断。
-        if kept > 0 && kept.saturating_add(tokens) > keep_recent_tokens {
+        if kept.saturating_add(tokens) > keep_recent_tokens {
             break;
         }
         kept = kept.saturating_add(tokens);
@@ -533,7 +538,9 @@ fn trim_history(
     let mut changed = false;
     let mut trimmed = Vec::with_capacity(history.len());
     for (index, message) in history.iter().enumerate() {
-        let shrunk = (index < tail).then(|| shrunken_message(message)).flatten();
+        let shrunk = (index < tail)
+            .then(|| shrunken_message(message, head_chars))
+            .flatten();
         match shrunk {
             Some(message) => {
                 changed = true;
@@ -545,7 +552,7 @@ fn trim_history(
     changed.then_some(trimmed)
 }
 
-fn shrunken_message(message: &Message) -> Option<Message> {
+fn shrunken_message(message: &Message, head_chars: usize) -> Option<Message> {
     let Message::User { content } = message else {
         return None;
     };
@@ -561,10 +568,13 @@ fn shrunken_message(message: &Message) -> Option<Message> {
                 .iter()
                 .map(|part| match part {
                     ToolResultContent::Text(text)
-                        if text.text.chars().count() > TOOL_RESULT_HEAD_CHARS =>
+                        if text.text.chars().count() > head_chars
+                            && !is_clipped_tool_text(&text.text) =>
                     {
                         changed = true;
-                        ToolResultContent::Text(Text::new(clipped_tool_text(&text.text)))
+                        ToolResultContent::Text(Text::new(clipped_tool_text(
+                            &text.text, head_chars,
+                        )))
                     }
                     ToolResultContent::Image(_) => {
                         changed = true;
@@ -582,10 +592,15 @@ fn shrunken_message(message: &Message) -> Option<Message> {
     changed.then_some(Message::User { content })
 }
 
-fn clipped_tool_text(text: &str) -> String {
+fn clipped_tool_text(text: &str, head_chars: usize) -> String {
     let total = text.chars().count();
-    let head: String = text.chars().take(TOOL_RESULT_HEAD_CHARS).collect();
-    format!("[早先的工具输出已压缩：原文 {total} 字，只留开头]\n{head}")
+    let head: String = text.chars().take(head_chars).collect();
+    format!("[工具输出已压缩：原文 {total} 字，只留开头]\n{head}")
+}
+
+/// 已压缩过的工具输出不再二次压缩（兼容旧版前缀，避免每轮越压越短）。
+fn is_clipped_tool_text(text: &str) -> bool {
+    text.starts_with("[工具输出已压缩：") || text.starts_with("[早先的工具输出已压缩：")
 }
 
 /// 流式思考摘录：取累计推理的最后一行（当前正在想的那句），裁到 60 字。
@@ -941,6 +956,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::model_gateway::DEFAULT_HISTORY_TRIM_AT_TOKENS;
     use rig_core::message::{CallId, ToolName};
 
     fn tool_result_message(call: &str, text: &str) -> Arc<Message> {
@@ -959,8 +975,8 @@ mod tests {
         let history: Vec<_> = (0..4)
             .map(|index| tool_result_message(&format!("call-{index}"), &big))
             .collect();
-        let trimmed =
-            trim_history(&history, HISTORY_TRIM_AT_TOKENS, 25_000).expect("应压掉旧工具输出");
+        let trimmed = trim_history(&history, DEFAULT_HISTORY_TRIM_AT_TOKENS, 25_000, 512)
+            .expect("应压掉旧工具输出");
         assert_eq!(trimmed.len(), history.len());
         assert!(estimate_tokens(&trimmed) < estimate_tokens(&history));
         // 最近一条在保留预算内，原样不动。
@@ -972,18 +988,57 @@ mod tests {
         let text = content[0].as_tool_result().unwrap().content[0]
             .as_text()
             .unwrap();
-        assert!(text.starts_with("[早先的工具输出已压缩：原文 20000 字"));
+        assert!(text.starts_with("[工具输出已压缩：原文 20000 字"));
+    }
+
+    #[test]
+    fn context_budget_compresses_an_oversized_newest_tool_output() {
+        let history = vec![
+            tool_result_message("call-old", "ok"),
+            tool_result_message("call-huge", &"a".repeat(3_000_000)),
+        ];
+        let trimmed = trim_history(&history, DEFAULT_HISTORY_TRIM_AT_TOKENS, 25_000, 512)
+            .expect("最后一条也应被压缩");
+        assert!(estimate_tokens(&trimmed) < DEFAULT_HISTORY_TRIM_AT_TOKENS);
+        let Message::User { content } = trimmed[1].as_ref() else {
+            panic!("结构应保持为用户消息");
+        };
+        let text = content[0].as_tool_result().unwrap().content[0]
+            .as_text()
+            .unwrap();
+        assert!(text.starts_with("[工具输出已压缩：原文 3000000 字"));
+    }
+
+    #[test]
+    fn context_budget_head_chars_is_configurable() {
+        let history = vec![tool_result_message("call-huge", &"a".repeat(3_000_000))];
+        let trimmed = trim_history(&history, DEFAULT_HISTORY_TRIM_AT_TOKENS, 25_000, 64)
+            .expect("应压掉超大工具输出");
+        let Message::User { content } = trimmed[0].as_ref() else {
+            panic!("结构应保持为用户消息");
+        };
+        let text = content[0].as_tool_result().unwrap().content[0]
+            .as_text()
+            .unwrap();
+        let head = text.rsplit('\n').next().unwrap();
+        assert_eq!(head.chars().count(), 64);
     }
 
     #[test]
     fn context_budget_line_follows_compact_at_tokens_below_the_cap() {
         assert_eq!(
-            ContextBudgetHook::new(20_000, 20_000, None).trim_at_tokens,
+            ContextBudgetHook::new(20_000, 20_000, DEFAULT_HISTORY_TRIM_AT_TOKENS, 512, None)
+                .trim_at_tokens,
             20_000
         );
         assert_eq!(
-            ContextBudgetHook::new(1_000_000, 20_000, None).trim_at_tokens,
-            HISTORY_TRIM_AT_TOKENS
+            ContextBudgetHook::new(1_000_000, 20_000, DEFAULT_HISTORY_TRIM_AT_TOKENS, 512, None)
+                .trim_at_tokens,
+            DEFAULT_HISTORY_TRIM_AT_TOKENS
+        );
+        assert_eq!(
+            ContextBudgetHook::new(1_000_000, 20_000, 100_000, 512, None).trim_at_tokens,
+            100_000
         );
     }
 
@@ -993,7 +1048,7 @@ mod tests {
             tool_result_message("call-1", &"界".repeat(1_000)),
             tool_result_message("call-2", "ok"),
         ];
-        assert!(trim_history(&history, HISTORY_TRIM_AT_TOKENS, 25_000).is_none());
+        assert!(trim_history(&history, DEFAULT_HISTORY_TRIM_AT_TOKENS, 25_000, 512).is_none());
     }
 
     #[test]

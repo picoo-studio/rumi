@@ -156,9 +156,12 @@ async fn decide_room_mention(
     context: MentionContext,
     session_tools_granted: bool,
     actions: &BTreeMap<String, crate::executor::ExecutorAction>,
+    card: Option<&rumi_core::protocol::ExecutorCard>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
-    let duty = crate::executor::read_duty(data, &mention.runner);
+    let duty = card
+        .map(|card| card.duty.clone())
+        .filter(|duty| !duty.trim().is_empty());
     if let Some(body) = duty.as_deref() {
         let chars = body.chars().count();
         if chars > DUTY_WARN_CHARS {
@@ -171,7 +174,10 @@ async fn decide_room_mention(
             );
         }
     }
-    let usage = crate::executor::read_usage(data, &mention.runner);
+    let usage = card
+        .map(|card| card.usage.trim())
+        .filter(|usage| !usage.is_empty())
+        .map(|usage| crate::clip_head(usage, 1_000));
     let (tools, tools_unavailable) = if session_tools_granted {
         let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
         match crate::agent::rig_rmcp::load_mention_tools(data, &mention.runner, &policy).await {
@@ -547,6 +553,7 @@ impl Inner {
         pending.insert(decision_id.clone());
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
+        let card = self.executor_card(&mention.runner);
         let workspace_owner = self.is_workspace_owner(&mention.asker);
         let session_tools_granted = self.session_mcp_granted(&mention.asker);
         let can_write = workspace_owner
@@ -578,6 +585,7 @@ impl Inner {
                         context,
                         session_tools_granted,
                         &actions,
+                        card.as_ref(),
                     )
                     .await
                     {

@@ -113,6 +113,16 @@ pub(crate) struct ChatConfig {
     /// (the default sits far above any window, so the soft line stays off).
     #[serde(default = "default_compact_at_tokens")]
     pub compact_at_tokens: u64,
+    /// Tokens kept verbatim at the head of history when compacting.
+    #[serde(default = "default_keep_head_tokens")]
+    pub keep_head_tokens: u64,
+    /// While a turn runs, clip old tool outputs once history grows past this many
+    /// tokens (takes effect earlier if compact_at_tokens is lower).
+    #[serde(default = "default_history_trim_at_tokens")]
+    pub history_trim_at_tokens: u64,
+    /// Characters of a clipped tool output kept as head.
+    #[serde(default = "default_tool_result_head_chars")]
+    pub tool_result_head_chars: u64,
     /// Character cap for outline/summary. Zero disables rule-note injection in all modes.
     #[serde(default = "default_rule_notes_preamble_max_chars")]
     pub rule_notes_preamble_max_chars: u64,
@@ -187,6 +197,10 @@ pub(crate) const DEFAULT_KEEP_HEAD_TOKENS: u64 = 4_000;
 /// 现取 1_000_000（≈任何窗口的 8 倍以上）先放到等于关闭，观察一段再定最终值；
 /// 需要软线时在 llm.json 显式写 compact_at_tokens 覆盖。
 pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 1_000_000;
+/// 回合内历史涨过它就先压旧工具输出（token）；与 compact_at_tokens 取更早者。
+pub(crate) const DEFAULT_HISTORY_TRIM_AT_TOKENS: u64 = 48_000;
+/// 工具输出被压短时保留的开头字符数。
+pub(crate) const DEFAULT_TOOL_RESULT_HEAD_CHARS: u64 = 512;
 const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
@@ -264,6 +278,18 @@ fn default_keep_recent_tokens() -> u64 {
 
 fn default_compact_at_tokens() -> u64 {
     DEFAULT_COMPACT_AT_TOKENS
+}
+
+fn default_keep_head_tokens() -> u64 {
+    DEFAULT_KEEP_HEAD_TOKENS
+}
+
+fn default_history_trim_at_tokens() -> u64 {
+    DEFAULT_HISTORY_TRIM_AT_TOKENS
+}
+
+fn default_tool_result_head_chars() -> u64 {
+    DEFAULT_TOOL_RESULT_HEAD_CHARS
 }
 
 const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
@@ -353,6 +379,9 @@ impl Default for ChatConfig {
             reserve_tokens: default_reserve_tokens(),
             keep_recent_tokens: default_keep_recent_tokens(),
             compact_at_tokens: default_compact_at_tokens(),
+            keep_head_tokens: default_keep_head_tokens(),
+            history_trim_at_tokens: default_history_trim_at_tokens(),
+            tool_result_head_chars: default_tool_result_head_chars(),
             rule_notes_preamble_max_chars: default_rule_notes_preamble_max_chars(),
             rule_notes_preamble_mode: default_rule_notes_preamble_mode(),
             rule_notes_section_lead_max_chars: default_rule_notes_section_lead_max_chars(),
@@ -1004,6 +1033,44 @@ mod tests {
         assert_eq!(config.model, "second");
         assert_eq!(config.card_goal_max_chars, 900);
         assert_eq!(config.shell_timeout_secs, 43);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn context_budget_keys_parse_default_and_reload_live() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-model-budget-config-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let file = data.join(crate::config::RUNTIME.1.unwrap());
+        std::fs::write(&file, r#"{"model":"m"}"#).unwrap();
+        let defaults = config_from(&data).unwrap().unwrap();
+        assert_eq!(defaults.keep_head_tokens, DEFAULT_KEEP_HEAD_TOKENS);
+        assert_eq!(
+            defaults.history_trim_at_tokens,
+            DEFAULT_HISTORY_TRIM_AT_TOKENS
+        );
+        assert_eq!(
+            defaults.tool_result_head_chars,
+            DEFAULT_TOOL_RESULT_HEAD_CHARS
+        );
+
+        std::fs::write(
+            &file,
+            r#"{"model":"m","keep_head_tokens":600,"history_trim_at_tokens":30000,"tool_result_head_chars":128}"#,
+        )
+        .unwrap();
+        let tuned = config_from(&data).unwrap().unwrap();
+        assert_eq!(tuned.keep_head_tokens, 600);
+        assert_eq!(tuned.history_trim_at_tokens, 30_000);
+        assert_eq!(tuned.tool_result_head_chars, 128);
+
+        std::fs::write(&file, r#"{"model":"m","history_trim_at_tokens":9000}"#).unwrap();
+        assert_eq!(
+            config_from(&data).unwrap().unwrap().history_trim_at_tokens,
+            9_000
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 

@@ -107,11 +107,10 @@ const RUNTIME_KEYS: [&str; 7] = [
 ];
 
 /// 定义里允许 patch 的顶层字段（card 单独处理，见 `normalize_patch`）。
-const SAVE_KEYS: [&str; 12] = [
+const SAVE_KEYS: [&str; 11] = [
     "name",
     "schedule",
     "tz",
-    "machine",
     "runner",
     "on_miss",
     "on_overlap",
@@ -519,14 +518,14 @@ mod tests {
     fn existing_whitelist_fields_still_work() {
         let log = temp_log("whitelist");
         probe(&log);
-        let (def, changed) = update_def(&log, "c-probe", json!({"enabled":false,"machine":"mac"}))
+        let (def, changed) = update_def(&log, "c-probe", json!({"enabled":false,"runner":"mac"}))
             .expect("照旧可改");
         assert!(!def.enabled);
-        assert_eq!(def.machine, "mac");
+        assert_eq!(def.runner, "mac");
         // 只改调度字段时不编造 card 摘要，但贴出被改字段的新值
         assert!(changed.get("card").is_none());
         assert_eq!(changed["enabled"], json!(false));
-        assert_eq!(changed["machine"], json!("mac"));
+        assert_eq!(changed["runner"], json!("mac"));
     }
 
     #[test]

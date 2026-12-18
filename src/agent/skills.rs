@@ -53,7 +53,11 @@ fn preamble_block_in(roots: &[PathBuf], scope: &str) -> String {
     let mut text = format!("{HEADER}{HINT}");
     let mut listed = 0;
     for skill in all.iter().filter(|skill| skill.admits(&wanted)) {
-        let line = format!("- {}\n", skill.name);
+        let line = if skill.description.is_empty() {
+            format!("- {}\n", skill.name)
+        } else {
+            format!("- {}：{}\n", skill.name, skill.description)
+        };
         if text.len() + line.len() > BLOCK_MAX_BYTES {
             break;
         }

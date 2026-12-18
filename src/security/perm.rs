@@ -183,8 +183,6 @@ fn default_for_lane(lane: Lane) -> Policy {
         Lane::Task => default_policy(),
         Lane::Session => Policy::AllowList {
             patterns: [
-                "read",
-                "search",
                 "rumi_task",
                 "rumi_executor",
                 "rumi_cron",
@@ -1312,7 +1310,8 @@ mod tests {
         }
         let empty = temp_dir("empty");
         let session = load(Some(&empty), Lane::Session);
-        assert!(session.allow("read") && session.allow("rumi_task"));
+        assert!(!session.allow("read") && !session.allow("search"));
+        assert!(session.allow("rumi_task"));
         assert!(session.allow("rumi_skill"));
         assert!(!session.allow("edit") && !session.allow("shell") && !session.allow("rumi_note"));
         assert_eq!(load(Some(&empty), Lane::Task), Policy::AllowAll);

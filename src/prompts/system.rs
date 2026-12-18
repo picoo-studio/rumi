@@ -16,7 +16,7 @@ pub(crate) const SKILLS_HINT: &str =
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n任务用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill。已知路径用 read、write、edit，查找用 search。专用工具做不到时才用 shell。";
+pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n任务用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill。排障、查代码、改代码用 rumi_task create 建卡交给执行器；会话不自己翻源码，除非权限明确开放 read、search。专用工具做不到时才用 shell。";
 pub(crate) const PROCESS_EVIDENCE: &str = "问进程是否在运行，只看该设备的实时进程。账本、席位和命令可用性不能当证据。看不到就说无法确认。";
 
 pub(crate) fn for_chat_reply(kind: &str) -> bool {
@@ -202,6 +202,7 @@ mod tests {
             "## 回复口径",
         ]
         .iter()
+        .filter(|part| !part.is_empty())
         .map(|part| prompt.find(part).expect("分区缺失"))
         .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));

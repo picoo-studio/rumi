@@ -282,6 +282,53 @@ fn rig_conversation_uses_configured_permissions() {
 
 #[cfg(test)]
 #[test]
+fn session_lane_needs_explicit_permission_to_browse_source() {
+    let names = |kind, policy: &dyn PermissionPolicy| {
+        advertised_rig_for_session_with_policy(
+            policy,
+            kind,
+            true,
+            Path::new("."),
+            ShellTimeoutSettings::default(),
+            None,
+            None,
+        )
+        .iter()
+        .map(|tool| tool.name().as_str().to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+    };
+    let empty = std::env::temp_dir().join(format!(
+        "rumi-tool-session-default-{}-{}",
+        std::process::id(),
+        rumi_core::protocol::nid()
+    ));
+    std::fs::create_dir_all(&empty).unwrap();
+    let default = crate::security::perm::load(Some(&empty), Lane::Session);
+    let task_default = crate::security::perm::load(Some(&empty), Lane::Task);
+    std::fs::remove_dir_all(&empty).unwrap();
+    for kind in ["chat", "foreground"] {
+        let session = names(kind, &default);
+        assert!(
+            !session.contains("read"),
+            "{kind} 默认不该读源码：{session:?}"
+        );
+        assert!(
+            !session.contains("search"),
+            "{kind} 默认不该翻源码：{session:?}"
+        );
+        assert!(session.contains("rumi_task"));
+        let allowed = names(kind, &crate::security::perm::Policy::AllowAll);
+        assert!(
+            allowed.contains("read") && allowed.contains("search"),
+            "{kind} 显式放行时应可读源码：{allowed:?}"
+        );
+    }
+    let task = names("workspace", &task_default);
+    assert!(task.contains("read") && task.contains("search"));
+}
+
+#[cfg(test)]
+#[test]
 fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
     let dir = std::env::temp_dir().join(format!(
         "rumi-tool-shell-rules-{}-{}",
@@ -408,7 +455,7 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     std::fs::write(
         dir.join(crate::config::CONFIG_FILE),
         r#"{"permissions":{
-            "session":{"allow":["read","rumi_task","rumi_note","write"]},
+            "session":{"allow":["read","search","rumi_task","rumi_note","write"]},
             "task":{"allow":["search","shell"]}
         }}"#,
     )
@@ -432,9 +479,10 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     };
     let results = (names("chat"), names("foreground"), names("continue"));
     std::fs::remove_dir_all(dir).unwrap();
+    // 会话 lane 默认不给 read/search；写进 session.allow 就生效（配置决定）。
     assert_eq!(
         results.0,
-        ["edit", "read", "rumi_note", "rumi_task", "write"]
+        ["edit", "read", "rumi_note", "rumi_task", "search", "write"]
     );
     assert_eq!(results.1, results.0);
     assert_eq!(results.2, ["search", "shell"]);

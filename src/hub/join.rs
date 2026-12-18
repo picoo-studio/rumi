@@ -113,6 +113,8 @@ impl Inner {
                 editor: editor && !claimed,
                 gen,
                 session: session.to_string(),
+                executors: Vec::new(),
+                mcp_servers: Vec::new(),
             },
         );
         self.greet(tx, name, name, true, claimed)
@@ -156,6 +158,8 @@ impl Inner {
                 editor: editor && !claimed,
                 gen,
                 session: session.to_string(),
+                executors: Vec::new(),
+                mcp_servers: Vec::new(),
             },
         );
         self.greet(tx, &key, name, true, claimed)
@@ -207,6 +211,8 @@ impl Inner {
                 editor: editor && !claimed,
                 gen,
                 session: session.to_string(),
+                executors: Vec::new(),
+                mcp_servers: Vec::new(),
             },
         );
         self.greet(tx, key, name, false, claimed)

@@ -244,21 +244,6 @@ fn usage_hint(usage: &str) -> Option<String> {
     (!usage.is_empty()).then(|| crate::clip_head(usage, 1_000))
 }
 
-pub(crate) fn read_usage(data: &Path, runner: &str) -> Option<String> {
-    let id = crate::prompts::duty::executor_name(false, "", runner);
-    logged(data, read_manifest(data, &id))
-        .filter(|entry| !entry.archived)
-        .and_then(|entry| usage_hint(&entry.usage))
-}
-
-pub(crate) fn require_task_executor(data: &Path, runner: &str) -> Result<(), String> {
-    let id = crate::prompts::duty::executor_name(false, "", runner);
-    if safe_id(&id) && read_manifest(data, &id)?.is_some_and(|entry| entry.is_session_only()) {
-        return Err(format!("执行器 {id} 仅用于会话操作；未建卡或派单"));
-    }
-    Ok(())
-}
-
 pub(crate) fn executor_actions(
     data: &Path,
     id: &str,
@@ -586,6 +571,33 @@ pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
         .collect()
 }
 
+/// 本机执行器摘要（设备入会上报用；按 id 排序）。
+pub(crate) fn cards(data: &Path) -> Vec<rumi_core::protocol::ExecutorCard> {
+    logged(data, manifests(data))
+        .into_values()
+        .filter(|entry| safe_id(&entry.id))
+        .map(|entry| card_of(data, &entry))
+        .collect()
+}
+
+pub(crate) fn card(data: &Path, id: &str) -> Option<rumi_core::protocol::ExecutorCard> {
+    let entry = logged(data, read_manifest(data, id))?;
+    Some(card_of(data, &entry))
+}
+
+fn card_of(data: &Path, entry: &Manifest) -> rumi_core::protocol::ExecutorCard {
+    rumi_core::protocol::ExecutorCard {
+        id: entry.id.clone(),
+        display_name: entry.display_name.clone(),
+        description: entry.description.clone(),
+        usage: entry.usage.clone(),
+        rules_scope: entry.rules_scope.clone(),
+        session_only: entry.is_session_only(),
+        archived: entry.archived,
+        duty: logged(data, duty::load(data, &entry.id)).unwrap_or_default(),
+    }
+}
+
 pub(crate) fn has_local_turn_manifest(data: &Path, name: &str) -> bool {
     logged(data, read_manifest(data, name)).is_some_and(|entry| entry.local && !entry.archived)
 }
@@ -800,7 +812,7 @@ mod tests {
             let row = Identity::from(read_manifest(&data, id).unwrap().unwrap());
             assert_eq!(row.backend, expected_backend, "{id}");
             assert_eq!(
-                require_task_executor(&data, id).is_err(),
+                card(&data, id).is_some_and(|entry| entry.session_only),
                 expected_backend == "session"
             );
         }
@@ -849,10 +861,7 @@ mod tests {
         );
         let (identity, _) = identity_with_duty(&data, "connected").unwrap();
         assert_eq!(serde_json::to_value(identity).unwrap()["usage"], usage);
-        assert_eq!(
-            read_usage(&data, "owner/device/connected").as_deref(),
-            Some(usage)
-        );
+        assert_eq!(card(&data, "connected").unwrap().usage, usage);
         assert_eq!(
             fs::read_to_string(directory(&data, "connected").join("executor.json"))
                 .unwrap()

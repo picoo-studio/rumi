@@ -16,7 +16,7 @@
 | git（仓库内构建） | 必需，`build.rs` 编译期读 `HEAD` | `build.rs:7`（`expect("Git is required …")`）、`:31`（HEAD 必须是 commit id）、`:35`（前 7 位写进 `RUMI_BUILD_COMMIT`） |
 | 模型网关（`llm.json`）**或** headless 命令（`RUMI_LLM_BIN` 或 PATH 中的 `llm`） | Rumi agent 默认回合需要其一，不是 Hub 启动或外部执行器接入的前置条件 | §3.4 |
 | python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py:1` 等 |
-| macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs:6` |
+| macOS：`scutil` | 取电脑名（本机设备名、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs:6` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
 | Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs:795`、`:896`；`src/agent/tools/tailscale.rs:47` |
 
@@ -222,7 +222,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### shell 只开给指定命令（`<lane>.shell`）
 
@@ -231,7 +231,7 @@ rumi config show
 ```json
 "permissions": {
   "session": {
-    "allow": ["read", "search", "rumi_skill"],
+    "allow": ["rumi_skill"],
     "shell": ["dws", "git status"]
   }
 }
@@ -260,7 +260,7 @@ rumi config show
 
 动作目录的唯一定义在 `src/agent/tools/task.rs` 的 `ACTION_CATALOG`；动作面派生在 `action_surface`，匹配复用 `src/security/perm.rs` 的 `Policy::allow`。每次工具调用现读配置，修改在下一轮生效，无需重启。回读核对：人工用 `rumi config show` 看生效文件，或直接读 `~/.rumi/rumi.config.json` 的 `permissions.task.allow`；程序化核对跑 `cargo test --locked --lib agent::tools::task::tests::task_allow_opens_cancel`。此面不影响 shell 硬拒黑名单（`rumi channel` 等人工专用通道仍然拒绝）。
 
-目录树用 `search` 的 `tree: true`，可传 `depth`、`limit` 和 `offset`，默认跳过噪声目录的子树。旧白名单中的 `list` 不再生效，也不会自动授予 `search`；需要该能力时显式启用 `search`。
+目录树用 `search` 的 `tree: true`，可传 `depth`、`limit` 和 `offset`，默认跳过噪声目录的子树。`search`（正文查找与目录树）单次上限 30 秒：超时直接报错并提示缩小 `path` 或用 `glob`；根路径为家目录、数据目录（`~/.rumi`）或其祖先时直接拒绝；查找时跳过 `target`、`cargo-target`、`node_modules`、`dist`、`build` 等构建缓存目录。旧白名单中的 `list` 不再生效，也不会自动授予 `search`；需要该能力时显式启用 `search`（默认只在任务 lane 开放，会话需要时在 `session.allow` 显式放行）。
 
 #### 任务通道的聚焦清单
 
@@ -311,7 +311,7 @@ rumi config show
 "allow": ["read", "search", "rumi_task", "rumi_note"]
 ```
 
-只读 + 任务卡 + 笔记，不含 `write`／`edit`／`shell`。要它改代码再加 `write`。
+只读 + 任务卡 + 笔记，不含 `write`／`edit`／`shell`。`read`／`search` 默认只在任务 lane 生效，会话要自己查需把这两个显式写进 `permissions.session.allow`；要它改代码再加 `write`。
 
 #### 执行命令
 
@@ -379,7 +379,8 @@ url      https://llm-gw.maxiot-inc.com/v1/chat/completions
 model    sh-Qwen3.8-Flash-Next-FP8
 key_file ~/.rumi/llm.key
 context_window_tokens 128000 · reserve_tokens 16384 · keep_recent_tokens 20000
-compact_at_tokens 1000000 · timeout_ms 120000
+compact_at_tokens 1000000 · keep_head_tokens 4000
+history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 ```
 
 **这个结构体带 `deny_unknown_fields`**：多写一个不认识的键会直接解析失败并点名字段——别照别人的完整配置乱抄。
@@ -472,7 +473,7 @@ rumi notify status                                 # 看最近投递结果
 
 `R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名前缀），用 `scope: global` 标记所有执行器共用的规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
 
-**座位的常驻口径有两个来源**：`executors/<id>/duty.md`（职责正文，每轮前置注入）和匹配 scope 的 `R-` 规则。`id` 是本轮执行器名，私信与房间座位名就是它（`mac`、`dws`），不一定是 `rumi`——`R-Rumi-xxx` 默认 scope 是 `rumi`，对 `mac` 座位不生效。duty 只读文件、不需要 `executor.json`（`src/executor/duty.rs` 的 `load`／`executor_prompt`），所以未登记的设备座位也能靠同名目录拿到职责。两者都没有时这个座位没有任何常驻口径，每次都要现查身份与手册，轮次自然多。外部 CLI 的固定配方放 duty（例如 `executors/dws/duty.md`），长期结论与事项才写笔记。
+**座位的常驻口径有两个来源**：执行器所在设备的 `executors/<id>/duty.md`（职责正文，设备入会时随执行器摘要上报给 Hub，每轮前置注入）和匹配 scope 的 `R-` 规则。`id` 是本轮执行器名，私信与房间座位名就是它（`mac`、`dws`），不一定是 `rumi`——`R-Rumi-xxx` 默认 scope 是 `rumi`，对 `mac` 座位不生效。duty 只读文件、不需要 `executor.json`（`src/executor/duty.rs` 的 `load`／`executor_prompt`），执行器由设备持有、Hub 只在内存保存上报表。两者都没有时这个座位没有任何常驻口径，每次都要现查身份与手册，轮次自然多。外部 CLI 的固定配方放 duty（例如设备上的 `executors/dws/duty.md`），长期结论与事项才写笔记。
 
 **`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs:131-136`）。
 
@@ -490,9 +491,8 @@ rumi notify status                                 # 看最近投递结果
 
 | 文件 | 是什么 |
 |---|---|
-| `mcp.json` | Hub 本机的会话 MCP 服务器清单；设备侧同名文件用于任务运行环境。文件权限 `0600` |
-| `linked-devices.json` | `rumi device sync` 的写入目标（`src/client/device.rs:685`、`:716`） |
-| `mcp-configs.json` | Hub 按人缓存的任务执行 MCP 配置；本机任务在该快照缺失或为空时回落 Hub 的 `mcp.json`，远端任务用执行设备自己的 `mcp.json`，不用于会话 |
+| `mcp.json` | Hub 本机的会话 MCP 服务器清单；设备侧同名文件用于任务运行环境（任务执行端本地读取，Hub 不再下发任务 MCP 配置）。文件权限 `0600`。`mcp-configs.json` 已移除 |
+| `linked-devices.json` | `rumi device sync` 的写入目标（`src/client/device.rs:685`、`:716`）；只保留设备名单与 roles，MCP server 能力改由设备入会 `ClientMsg::Executors` 在线申明 |
 | `hub.token` | 旧口令文件，`--token-file`／service／客户端候选链仍在读，保留回落 |
 
 Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找不到时读取旧根层 `tailscale.json`，缺省不猜本机用户名。笔记同步脚本同样首选 `~/.rumi/runtime/config/peer.json`，兼容旧根层 `peer.json`。
@@ -565,7 +565,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 **执行器（executor）是谁接任务；执行端（runner）是任务在哪跑。** `rumi` 是内置执行器；其他执行器有自己的 ID、职责和规则范围。建卡或改派用 `assignee` 指定执行器；只有需要绑定具体设备时才写 `owner/device/agent`。Hub 负责选运行位置；登记名单不代表执行端已在线。协议和既有卡片里的 `runner` 字段是历史命名，记录指派目标，不代表实际运行设备。
 
-外部执行器由 `{data}/executors/<id>/executor.json` 登记。选择 Python 后端时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。headless 命令和已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以 Hub 的本机账户权限运行。
+执行器由设备持有：每台设备（含 Hub 本机）在自己的 `{data}/executors/<id>/executor.json` 登记，入会后由客户端发 `ClientMsg::Executors` 上报摘要（id、描述、usage、rules_scope、duty、session_only、archived）与 MCP server 名；Hub 只存内存投影、不落盘、不跨设备同步。寻址用 `owner/device/<executor>`，裸名仅在唯一宿主（在线设备上报或 Hub 本机）时可用，多设备同名报歧义；设备断线后其执行器自动从名单消失。`ServerMsg::Job` 不再携带 duty/mcp_config，执行端启动时从本机 `duty.md`、`mcp.json`、`permissions` 读取。Hub 本机执行器（`local:true` / process / Python adapter）仍按原方式运行：选择 Python 后端时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。headless 命令和已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以所在设备账户权限运行。`rumi_executor` 写动作只对 Hub 本机执行器可用。
 
 业务查询直接在会话里说，依照外部 MCP 发布的工具和回执，不需要执行器命令。维护任务执行身份时，`rumi_executor` 的 `create`、`update`、`archive` 仍需 `rumi_executor/manage`。维护本机任务运行配置用 `rumi executor --help`。
 
@@ -619,7 +619,7 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 
 | lane | 拿到什么 | shell |
 |---|---|---|
-| **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
+| **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具（默认不含 `read`／`search`：排障与改码建卡交执行器；写进 `session.allow` 即可开放）；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
 查任务用 `rumi_task`。`show` 按 `task_id` 查账本状态、历史和产物。兼容入口 `tasks`（别名 `list`）列 Hub 当前可见的在途任务：不传 `channel` 查全部，传执行器 ID 或 `owner/device/agent` 筛选。可按任务卡限定，并用 `page` / `size` 分页。外部会话由其执行器处理，不通过执行器 ID 隐式调用外部服务。

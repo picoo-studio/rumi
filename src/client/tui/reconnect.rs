@@ -172,10 +172,16 @@ pub(super) async fn dial(
         },
     )
     .await?;
-    let config = crate::client::device::prepare_mcp_config(data).map_err(JoinFail::Transient)?;
-    crate::client::handshake::write_msg_with_timeout(&mut w, &ClientMsg::McpConfig { config })
-        .await
-        .map_err(|e| JoinFail::Transient(e.to_string()))?;
+    crate::client::device::prepare_mcp_config(data).map_err(JoinFail::Transient)?;
+    crate::client::handshake::write_msg_with_timeout(
+        &mut w,
+        &ClientMsg::Executors {
+            list: crate::executor::cards(data),
+            mcp_servers: crate::agent::rig_rmcp::local_server_names(data),
+        },
+    )
+    .await
+    .map_err(|e| JoinFail::Transient(e.to_string()))?;
     Ok((r, w, welcome))
 }
 

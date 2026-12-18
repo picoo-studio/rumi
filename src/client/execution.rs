@@ -19,17 +19,12 @@ pub(super) struct JobReq {
     pub(super) asker: String,
     pub(super) to: Option<String>,
     pub(super) text: String,
-    pub(super) mcp_config: Option<String>,
     pub(super) images: Vec<Image>,
     pub(super) transcript: Vec<rumi_core::protocol::Line>,
     pub(super) edit: bool,
     pub(super) rumi: bool,
     pub(super) reissue: bool,
     pub(super) voice: String,
-    /// Hub 按执行器选择的职责正文。
-    pub(super) duty: String,
-    /// 执行器规则范围；空时用运行配置或当前执行器名。
-    pub(super) rules_scope: String,
     pub(super) chat: bool,
     pub(super) task: bool,
     pub(super) foreground: bool,
@@ -62,15 +57,12 @@ impl JobReq {
             asker,
             to,
             text,
-            mcp_config,
             images,
             mut transcript,
             edit,
             rumi,
             voice,
             prior: _,
-            duty,
-            rules_scope,
             chat,
             task,
             foreground,
@@ -108,15 +100,12 @@ impl JobReq {
             asker,
             to,
             text,
-            mcp_config,
             images,
             transcript,
             edit,
             rumi,
             reissue: false,
             voice,
-            duty,
-            rules_scope,
             chat,
             task,
             foreground,
@@ -227,7 +216,6 @@ pub(super) async fn run_plain(
             turn_rec_with_relay(&job, relay.clone()),
         );
         attach_session(&mut opts, &job);
-        opts.mcp_config = job.mcp_config.clone();
         let (res, gateway_diag) =
             drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
         finish_with_diag(&net, &job, res, gateway_diag).await;
@@ -246,7 +234,6 @@ pub(super) async fn run_plain(
     let mut opts = packed(bin, cwd, prompt, "plain", rec);
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
-    opts.mcp_config = job.mcp_config.clone();
     let (res, gateway_diag) = drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
     finish_with_diag(&net, &job, res, gateway_diag).await;
 }
@@ -344,9 +331,6 @@ async fn run_manual_continue(
         turn_rec_with_relay(job, relay),
     );
     attach_session(&mut opts, &job);
-    opts.mcp_config = job.mcp_config.clone();
-    opts.duty.clone_from(&job.duty);
-    opts.rules_scope.clone_from(&job.rules_scope);
     opts.task_id = Some(request.task_id.clone());
     opts.source_job_id = (!job.job_id.is_empty()).then(|| job.job_id.clone());
     if let Err(error) = prepare_execution_context(&mut opts, job, crate::data_dir()).await {
@@ -629,7 +613,6 @@ async fn run_rumi_turn(
     );
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
-    opts.mcp_config = job.mcp_config.clone();
     let (res, gateway_diag) =
         drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await;
     finish_with_diag(net, job, res, gateway_diag).await;
@@ -779,8 +762,6 @@ pub(super) async fn drive(
     Option<rumi_core::protocol::GatewayDiag>,
 ) {
     opts.images = job.images.clone();
-    opts.duty = job.duty.clone();
-    opts.rules_scope = job.rules_scope.clone();
     opts.source_device = job.execution_device.clone();
     opts.source_role = job.execution_role.clone();
     opts.source_job_id = if job.job_id.is_empty() {
@@ -923,6 +904,13 @@ async fn prepare_execution_context(
         opts.command_args = command.args;
         opts.omit_rumi_mcp = !command.inherit_mcp;
         opts.session_options = command.session_options;
+    }
+    match crate::executor::executor_prompt(data, job.rumi, &job.voice, &job.runner) {
+        Ok((duty, scope)) => {
+            opts.duty = duty;
+            opts.rules_scope = scope;
+        }
+        Err(error) => crate::log_err_here(&error),
     }
     prepare_task_context(opts, job);
     if !opts.allow_tools || !opts.command_only || !job.is_command_task() {

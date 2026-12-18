@@ -367,7 +367,7 @@ fn home(s: &str) -> String {
     out
 }
 
-/// 内置模板。默认 03:00；machine 留空即本机；dry-run 只做标 dry 的步骤。
+/// 内置模板。默认 03:00；dry-run 只做标 dry 的步骤。
 /// 不自动安装。建好后按计划直接运行。
 pub fn builtin(from: &str, now: i64) -> CronDef {
     CronDef {
@@ -377,8 +377,6 @@ pub fn builtin(from: &str, now: i64) -> CronDef {
             expr: "0 3 * * *".into(),
             human: "每天 03:00".into(),
         },
-        // 留空即本机：不写死「Studio」这类对不上的名字，免得每天到点记 failed。
-        machine: String::new(),
         created_by: CreatedBy {
             kind: "builtin".into(),
             from: from.into(),
@@ -453,9 +451,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_template_defaults_to_local_machine_with_full_card() {
+    fn builtin_template_defaults_with_full_card() {
         let def = builtin("smc", 0);
-        assert!(def.machine.is_empty(), "内置模板不写死机器名，缺省即本机");
         assert!(!def.card.title.trim().is_empty());
         assert!(!def.card.goal.trim().is_empty());
         assert!(def.card.steps.iter().any(|step| step.dry));

@@ -50,12 +50,6 @@ pub(super) fn machine_names() -> Vec<String> {
         .collect()
 }
 
-/// `machine` 缺省（空）= 本机；显式名字与本机名精确比对（忽略大小写与首尾空白）。
-pub(super) fn machine_ok(names: &[String], want: &str) -> bool {
-    let want = want.trim().to_lowercase();
-    want.is_empty() || names.iter().any(|name| name.trim().to_lowercase() == want)
-}
-
 pub(super) async fn run_ticks(hub: Weak<Mutex<Inner>>) {
     let period = std::time::Duration::from_millis(TICK_MS as u64);
     let mut every = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -288,15 +282,6 @@ impl Inner {
                 }
                 continue;
             }
-            if !machine_ok(&self.machine, &def.machine) {
-                // 机器对不上不许静默跳过：到点记失败并按 on_fail 通知／自动暂停。
-                changed |= self.cron_machine_mismatch(&mut def, now);
-                if changed {
-                    self.cron_save(&def);
-                    touched = true;
-                }
-                continue;
-            }
             if def.schedule.human.is_empty() {
                 def.schedule.human = cron_expr::human(&def.schedule.expr);
                 changed = true;
@@ -378,30 +363,6 @@ impl Inner {
             self.publish_crons();
         }
         self.schedule();
-    }
-
-    /// 机器名对不上：排期照常推进，到点落一条 failed 运行并带原因，
-    /// 走 `cron_record` 的连续失败计数、on_fail 通知与自动暂停，界面可见「有问题」。
-    fn cron_machine_mismatch(&mut self, def: &mut CronDef, now: i64) -> bool {
-        let (decision, next) = decide(def, now);
-        let mut changed = false;
-        if next != def.next_run {
-            def.next_run = next;
-            changed = true;
-        }
-        let (due, trigger) = match decision {
-            Decision::Fire { due, trigger } | Decision::Skip { due, trigger, .. } => (due, trigger),
-            Decision::Idle => return changed,
-        };
-        def.last_due = due;
-        let reason = format!(
-            "到点未执行：定义要求机器「{}」，本机是「{}」，名字对不上",
-            def.machine,
-            self.machine.join("、")
-        );
-        let run = self.cron_run(def, due, trigger, now, RunStatus::Failed, &reason);
-        self.cron_record(def, run);
-        true
     }
 
     pub(super) fn cron_run(
@@ -701,9 +662,6 @@ impl Inner {
                 return Ok(format!("定时任务 {id} 已删除"));
             }
             CronAction::Run | CronAction::Dry => {
-                if !machine_ok(&self.machine, &def.machine) {
-                    return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
-                }
                 if busy(&def) && (def.on_overlap == OnOverlap::Skip || def.watch.is_some()) {
                     return Err("上次运行未结束，先处理上一次".into());
                 }
@@ -748,19 +706,12 @@ impl Inner {
         edit::validate_def(def).map_err(|error| format!("创建校验失败：{error}"))?;
         edit::validate_steps(&def.card.steps)
             .map_err(|error| format!("创建校验失败：{error}"))?;
-        if !machine_ok(&self.machine, &def.machine) {
-            return Err(format!(
-                "创建校验失败：定义要求机器「{}」，本机是「{}」，到点只会记失败；machine 留空即本机，跨机请到目标机器的 Hub 上创建",
-                def.machine,
-                self.machine.join("、")
-            ));
-        }
         let runner = if def.runner.trim().is_empty() {
             RUMI.to_string()
         } else {
             def.runner.trim().to_string()
         };
-        crate::executor::require_task_executor(&self.data, &runner)
+        self.ensure_task_executor(&runner)
             .map_err(|error| format!("创建校验失败：{error}"))?;
         if let Some(why) = self.assignee_rejection(&runner) {
             return Err(format!("创建校验失败：{why}"));
@@ -927,7 +878,6 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
         },
         expr: def.schedule.expr.clone(),
         tz: def.tz.clone(),
-        machine: def.machine.clone(),
         runner: if def.runner.is_empty() {
             RUMI.into()
         } else {

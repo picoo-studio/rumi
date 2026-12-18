@@ -26,6 +26,7 @@ pub(super) async fn run(
     job_id: String,
     backend: Result<Backend, String>,
     request: ServerMsg,
+    duty: String,
     mut cancel: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<LocalJobEvent>,
 ) {
@@ -42,7 +43,6 @@ pub(super) async fn run(
         let ServerMsg::Job {
             text,
             transcript,
-            duty,
             chat,
             foreground,
             images,

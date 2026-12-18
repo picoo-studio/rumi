@@ -26,8 +26,6 @@ use rumi_core::protocol::{
 };
 use rumi_core::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
-use crate::agent::rig_rmcp::McpConfigSnapshot;
-
 mod runner_seats;
 
 pub(crate) const TASK_FROM: &str = "[rumi task state]";
@@ -79,8 +77,6 @@ pub(super) struct Inner {
     contexts: HashMap<String, Context>,
     legacy_review_receipts: LegacyReviewReceipts,
     jobs: HashMap<String, Job>,
-    /// Per-login task runtime MCP config. Session MCP comes from the Hub's mcp.json.
-    mcp_configs: HashMap<String, Arc<McpConfigSnapshot>>,
     scheduling: bool,
     task_publication_pending: std::cell::Cell<bool>,
     task_subscribers: HashSet<String>,
@@ -139,47 +135,6 @@ impl Hub {
     }
 }
 
-fn mcp_configs_path(data: &Path) -> PathBuf {
-    data.join("mcp-configs.json")
-}
-
-fn load_mcp_configs(data: &Path) -> HashMap<String, Arc<McpConfigSnapshot>> {
-    let Ok(bytes) = std::fs::read(mcp_configs_path(data)) else {
-        return HashMap::new();
-    };
-    let Ok(values) = serde_json::from_slice::<HashMap<String, Arc<McpConfigSnapshot>>>(&bytes)
-    else {
-        return HashMap::new();
-    };
-    values
-        .into_iter()
-        .filter(|(name, config)| {
-            rumi_core::protocol::valid_name(name) && config.raw().len() <= 1024 * 1024
-        })
-        .collect()
-}
-
-pub(super) fn save_mcp_configs(
-    data: &Path,
-    configs: &HashMap<String, Arc<McpConfigSnapshot>>,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec(configs).map_err(|e| format!("序列化 MCP 配置失败: {e}"))?;
-    std::fs::create_dir_all(data).map_err(|e| format!("创建 MCP 配置目录失败: {e}"))?;
-    let path = mcp_configs_path(data);
-    let tmp = data.join("mcp-configs.json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入 MCP 配置失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("设置 MCP 配置权限失败: {e}"))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("保存 MCP 配置失败: {e}")
-    })
-}
-
 fn spawn_session_keepalive(inner: &Arc<Mutex<Inner>>) {
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
@@ -218,7 +173,6 @@ pub async fn start_hub(
     let notify = crate::notify::start(data.clone(), Some(task_notice_tx))?;
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
-    let mcp_configs = load_mcp_configs(&data);
     let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
     let seq = jobs
         .values()
@@ -255,7 +209,6 @@ pub async fn start_hub(
         contexts,
         legacy_review_receipts,
         jobs,
-        mcp_configs,
         scheduling: false,
         task_publication_pending: std::cell::Cell::new(false),
         task_subscribers: HashSet::new(),

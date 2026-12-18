@@ -22,8 +22,8 @@ use tokio::sync::watch;
 use crate::agent::archive::Rec;
 use crate::agent::model_gateway::{
     chat_completion, ChatConfig, ModelError, DEFAULT_COMPACT_AT_TOKENS,
-    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_HEAD_TOKENS, DEFAULT_KEEP_RECENT_TOKENS,
-    DEFAULT_RESERVE_TOKENS,
+    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_HISTORY_TRIM_AT_TOKENS, DEFAULT_KEEP_HEAD_TOKENS,
+    DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS, DEFAULT_TOOL_RESULT_HEAD_CHARS,
 };
 use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI, STOPPED};
 
@@ -38,6 +38,10 @@ pub(crate) struct MemorySettings {
     pub keep_head_tokens: u64,
     /// 软触发线：输入涨过它就压一轮，不等窗口塞满。0 表示只按窗口判。
     pub compact_at_tokens: u64,
+    /// 回合内工具输出压缩触发线（token）；与 compact_at_tokens 取更早者。
+    pub history_trim_at_tokens: u64,
+    /// 工具输出压缩保留的开头字符数。
+    pub tool_result_head_chars: usize,
 }
 
 impl MemorySettings {
@@ -63,6 +67,22 @@ impl MemorySettings {
         } else {
             config.compact_at_tokens
         };
+        let keep_head_tokens = if config.keep_head_tokens == 0 {
+            DEFAULT_KEEP_HEAD_TOKENS
+        } else {
+            config.keep_head_tokens
+        };
+        let history_trim_at_tokens = if config.history_trim_at_tokens == 0 {
+            DEFAULT_HISTORY_TRIM_AT_TOKENS
+        } else {
+            config.history_trim_at_tokens
+        };
+        let tool_result_head_chars = usize::try_from(if config.tool_result_head_chars == 0 {
+            DEFAULT_TOOL_RESULT_HEAD_CHARS
+        } else {
+            config.tool_result_head_chars
+        })
+        .unwrap_or(usize::MAX);
         if reserve_tokens >= context_window_tokens {
             reserve_tokens = DEFAULT_RESERVE_TOKENS.min(context_window_tokens / 2).max(1);
         }
@@ -70,8 +90,10 @@ impl MemorySettings {
             context_window_tokens,
             reserve_tokens,
             keep_recent_tokens,
-            keep_head_tokens: DEFAULT_KEEP_HEAD_TOKENS,
+            keep_head_tokens,
             compact_at_tokens,
+            history_trim_at_tokens,
+            tool_result_head_chars,
         }
     }
 
@@ -872,6 +894,39 @@ mod tests {
     }
 
     #[test]
+    fn memory_settings_read_compaction_knobs_from_config() {
+        let config = ChatConfig {
+            context_window_tokens: 64_000,
+            reserve_tokens: 8_000,
+            keep_recent_tokens: 12_000,
+            compact_at_tokens: 30_000,
+            keep_head_tokens: 2_000,
+            history_trim_at_tokens: 24_000,
+            tool_result_head_chars: 300,
+            ..ChatConfig::default()
+        };
+        let settings = MemorySettings::from_config(&config);
+        assert_eq!(settings.context_window_tokens, 64_000);
+        assert_eq!(settings.reserve_tokens, 8_000);
+        assert_eq!(settings.keep_recent_tokens, 12_000);
+        assert_eq!(settings.compact_at_tokens, 30_000);
+        assert_eq!(settings.keep_head_tokens, 2_000);
+        assert_eq!(settings.history_trim_at_tokens, 24_000);
+        assert_eq!(settings.tool_result_head_chars, 300);
+
+        let defaults = MemorySettings::from_config(&ChatConfig::default());
+        assert_eq!(defaults.keep_head_tokens, DEFAULT_KEEP_HEAD_TOKENS);
+        assert_eq!(
+            defaults.history_trim_at_tokens,
+            DEFAULT_HISTORY_TRIM_AT_TOKENS
+        );
+        assert_eq!(
+            defaults.tool_result_head_chars,
+            DEFAULT_TOOL_RESULT_HEAD_CHARS as usize
+        );
+    }
+
+    #[test]
     fn follow_up_replay_preserves_history_and_checkpoint_boundary() {
         let turns = [
             ("old", "runner", "初步排查完了。"),
@@ -895,6 +950,8 @@ mod tests {
             keep_recent_tokens: 1,
             keep_head_tokens: 0,
             compact_at_tokens: 0,
+            history_trim_at_tokens: DEFAULT_HISTORY_TRIM_AT_TOKENS,
+            tool_result_head_chars: DEFAULT_TOOL_RESULT_HEAD_CHARS as usize,
         };
         let checkpoint = Checkpoint {
             version: 1,
@@ -1015,6 +1072,8 @@ mod tests {
             keep_recent_tokens: 1,
             keep_head_tokens: head_budget,
             compact_at_tokens: 1,
+            history_trim_at_tokens: DEFAULT_HISTORY_TRIM_AT_TOKENS,
+            tool_result_head_chars: DEFAULT_TOOL_RESULT_HEAD_CHARS as usize,
         };
         let dir = std::env::temp_dir().join(format!(
             "rumi-plan-b-checkpoint-{}",

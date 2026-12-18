@@ -1,6 +1,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use rig_core::completion::ToolAnnotations;
 use rig_core::tool::{Scope, Tool, ToolContext, ToolExecutionError, Touches};
@@ -9,9 +11,12 @@ use rig_tools::FilesListed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const NOISE_DIRS: [&str; 11] = [
+mod guard;
+
+const NOISE_DIRS: [&str; 12] = [
     ".git",
     "target",
+    "cargo-target",
     "node_modules",
     "__pycache__",
     ".venv",
@@ -51,6 +56,7 @@ struct Listing {
     root: PathBuf,
     limit: usize,
     skip: usize,
+    deadline: Instant,
     entries: Vec<String>,
 }
 
@@ -116,11 +122,18 @@ impl Tool for Search {
             })?;
             return self.tree(context, args).await;
         }
-        let args = serde_json::from_value(args).map_err(|error| {
+        let args: rig_tools::SearchArgs = serde_json::from_value(args).map_err(|error| {
             ToolExecutionError::invalid_args(format!("search 参数无效：{error}"))
         })?;
+        refuse_broad_root(&self.root.place(args.path.as_deref().unwrap_or("."))?)?;
         rig_tools::Search {
-            root: self.root.clone(),
+            root: Root {
+                workspace: Arc::new(guard::Bounded::new(
+                    self.root.workspace.clone(),
+                    guard::SEARCH_TIMEOUT,
+                )),
+                ..self.root.clone()
+            },
         }
         .call(context, args)
         .await
@@ -142,12 +155,14 @@ impl Search {
             return Err(ToolExecutionError::invalid_args("limit 必须至少为 1"));
         }
         let root = self.root.place(args.path.as_deref().unwrap_or("."))?;
+        refuse_broad_root(&root)?;
         let offset = args.offset;
         let mut listing = Listing {
             args,
             root: root.clone(),
             limit: limit + 1,
             skip: offset,
+            deadline: Instant::now() + guard::SEARCH_TIMEOUT,
             entries: Vec::new(),
         };
         let mut entries = rig_tools::blocking(move || {
@@ -195,6 +210,9 @@ impl Listing {
         depth: usize,
     ) -> Result<(), ToolExecutionError> {
         let mut entries = Vec::new();
+        if Instant::now() >= self.deadline {
+            return Err(ToolExecutionError::other(guard::TIMEOUT_HINT));
+        }
         for entry in fs::read_dir(dir).map_err(|error| map_io(dir, error))? {
             let entry = entry.map_err(|error| map_io(dir, error))?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -232,6 +250,20 @@ impl Listing {
         }
         Ok(())
     }
+}
+
+/// 家目录、数据目录及其祖先不查：整棵树扫一遍就是几十秒到上百秒。
+fn refuse_broad_root(root: &Path) -> Result<(), ToolExecutionError> {
+    let canonical = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+    let home = std::env::var_os("HOME").map(PathBuf::from).map(canonical);
+    let data = crate::data_dir().map(Path::to_path_buf).map(canonical);
+    if !guard::too_broad(root, home.as_deref(), data.as_deref()) {
+        return Ok(());
+    }
+    Err(ToolExecutionError::refused(format!(
+        "拒绝扫描 {}：范围过宽（覆盖家目录或数据目录）。请把 path 指到具体项目目录，或用 glob 限定；不要原样重试。",
+        root.display()
+    )))
 }
 
 fn map_io(path: &Path, error: io::Error) -> ToolExecutionError {
@@ -372,6 +404,38 @@ mod tests {
             .call(&mut context, json!({"tree":true,"pattern":"matching"}))
             .await
             .is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 构建缓存（含自定义 CARGO_TARGET_DIR 名 `cargo-target`）不进正文查找。
+    #[tokio::test]
+    async fn pattern_search_skips_build_caches() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-search-cache-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        for folder in ["src", "cargo-target/debug", "node_modules/pkg"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("a.rs"), "needle here\n").unwrap();
+        }
+        let tool = Search {
+            root: Root {
+                base: Some(dir.clone()),
+                confine: true,
+                ..Root::default()
+            },
+        };
+        let text = tool
+            .call(&mut ToolContext::default(), json!({"pattern":"needle"}))
+            .await
+            .unwrap();
+        assert_eq!(text, "src/a.rs:1: needle here", "{text}");
+        let text = tool
+            .call(&mut ToolContext::default(), json!({"tree":true,"depth":3}))
+            .await
+            .unwrap();
+        assert_eq!(text, "cargo-target/\nnode_modules/\nsrc/\nsrc/a.rs\n");
         fs::remove_dir_all(dir).unwrap();
     }
 }

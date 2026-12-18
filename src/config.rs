@@ -3,8 +3,8 @@
 //! 合并范围（与用户定，口径见 `docs/GETTING-STARTED.md`）：配置文件里四个节 ——
 //! `permissions`、`prefer_hub`、`notify`，外加 `runtime`（原 `llm.json` 里
 //! 属于 rumi 自身的参数，不是 LLM 连接参数）；密钥文件里三个 —— `llm`、`hub_token`、`github`。
-//! **不并**：`mcp.json`（整份当字符串转发给 hub 与 llm 二进制）、`linked-devices.json`
-//! （device sync 写）、`mcp-configs.json`（hub 运行态按人分片）、`hub.token` 文件本身
+//! **不并**：`mcp.json`（设备本机任务运行环境与 Hub 会话清单）、`linked-devices.json`
+//! （device sync 写）、`hub.token` 文件本身
 //! （`--token-file`／service／客户端候选链在用，保留回落）。
 //!
 //! 三条行为约定：

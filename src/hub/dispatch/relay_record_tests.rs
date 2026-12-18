@@ -32,7 +32,6 @@ fn scratch_inner(tag: &str) -> Inner {
         contexts: HashMap::new(),
         legacy_review_receipts: HashMap::new(),
         jobs: HashMap::new(),
-        mcp_configs: HashMap::new(),
         scheduling: true,
         task_publication_pending: std::cell::Cell::new(false),
         task_subscribers: HashSet::new(),
@@ -202,7 +201,7 @@ async fn named_executor_mention_routes_to_normal_chat_not_one_shot() {
     let (duty, _scope) = crate::executor::prompt_for(&hub.data, "reviewer");
     assert_eq!(duty, "维护评审会话，按页查询。");
     assert_eq!(
-        crate::executor::read_usage(&hub.data, "reviewer").as_deref(),
+        hub.executor_usage("reviewer").as_deref(),
         Some("查询评审会话走已授权的工具。")
     );
     // 点名正文里的确认码仍走一次性确认通道，不建会话 job。
@@ -641,18 +640,6 @@ async fn verify_room_mention_transport(rig: bool) {
         .to_string(),
     )
     .unwrap();
-    let mcp_config = json!({"mcpServers":{
-        "reviewer":{"disabled":true}, "other":{"disabled":true}
-    }})
-    .to_string();
-    hub.sync_mcp_config("smc", Some(mcp_config.clone()));
-    let stored = std::fs::read(hub.data.join("mcp-configs.json")).unwrap();
-    let stored: HashMap<String, String> = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(stored["smc"], mcp_config);
-    assert_eq!(
-        super::super::load_mcp_configs(&hub.data)["smc"].raw(),
-        mcp_config
-    );
     std::fs::write(hub.data.join("rumi.config.json"), r#"{"permissions":{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}}"#).unwrap();
     assert!(matches!(
         hub.presence(), ServerMsg::Presence { agents, .. }
@@ -670,7 +657,7 @@ async fn verify_room_mention_transport(rig: bool) {
     let policy = crate::security::perm::load(Some(&hub.data), crate::security::perm::Lane::Session);
     let loaded = crate::agent::rig_rmcp::load(
         Some(&hub.data),
-        hub.mcp_configs.get("smc").map(|config| config.raw()),
+        None,
         &policy,
         crate::security::perm::Lane::Session,
     )
@@ -1361,6 +1348,8 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
             editor: false,
             gen: 1,
             session: String::new(),
+            executors: Vec::new(),
+            mcp_servers: Vec::new(),
         },
     );
     inner.scheduling = false;
@@ -1890,7 +1879,7 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
         .send(response(
             json!({
                 "role": "assistant", "content": "接下来查看资料清单。",
-                "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"search","arguments":"{\"tree\":true}"}}]
+                "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"rumi_skill","arguments":"{}"}}]
             }),
             "tool_calls",
         ))
@@ -1913,7 +1902,7 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
             result,
         } = event
         {
-            listed |= action == "列出文件" && result.starts_with("完成");
+            listed |= action == "读取技能" && result.starts_with("完成");
             if action == followup::INJECTED_ACTION {
                 inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
             }
@@ -2051,7 +2040,6 @@ fn cron_for_test(inner: &mut Inner, tag: &str) -> crate::integrations::cron::Cro
     let mut def = CronDef {
         id: tag.into(),
         name: tag.into(),
-        machine: "test-machine".into(),
         schedule: Schedule {
             expr: "@every 1h".into(),
             ..Default::default()
@@ -2073,29 +2061,6 @@ fn cron_for_test(inner: &mut Inner, tag: &str) -> crate::integrations::cron::Cro
 }
 
 #[test]
-fn cron_rejects_partial_machine_names() {
-    use crate::integrations::cron;
-    use rumi_core::protocol::CronAction;
-
-    let mut inner = scratch_inner("cron-exact-machine");
-    let mut def = cron_for_test(&mut inner, "exact-machine");
-    for wrong in ["test", "test-machine-backup"] {
-        def.machine = wrong.into();
-        cron::save(&inner.data.join("log"), &def).unwrap();
-        for action in [CronAction::Run, CronAction::Dry] {
-            let error = inner.cron_control("smc", &def.id, action).unwrap_err();
-            assert!(error.contains("本机不跑"), "{error}");
-        }
-        assert!(inner.jobs.is_empty());
-    }
-    def.machine = " TEST-MACHINE ".into();
-    cron::save(&inner.data.join("log"), &def).unwrap();
-    inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
-    assert_eq!(inner.jobs.len(), 1);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
 fn cron_put_defaults_to_local_machine_and_tick_claims_it() {
     use crate::integrations::cron::{self, RunStatus};
 
@@ -2109,9 +2074,6 @@ fn cron_put_defaults_to_local_machine_and_tick_claims_it() {
         .into_iter()
         .find(|d| d.name == "默认本机")
         .unwrap();
-    assert!(def.machine.trim().is_empty());
-    assert!(crate::hub::cron::machine_ok(&inner.machine, &def.machine));
-    assert!(crate::hub::cron::machine_ok(&[], &def.machine));
     // 拨到应运行时刻：缺省 machine 的定义必须被本机调度器认领执行。
     let due = def.next_run;
     assert!(due > 0);
@@ -2152,42 +2114,6 @@ fn cron_card_text_reaches_round_job_face() {
     // 轮次卡卡面（派给执行器的 job 正文）必须带上执行说明。
     let job = &inner.jobs[&run.job_id];
     assert!(job.text.contains(body), "{}", job.text);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn cron_machine_mismatch_records_visible_failure_not_silent_skip() {
-    use crate::integrations::cron::{self, RunStatus};
-
-    let mut inner = scratch_inner("cron-machine-mismatch");
-    let mut def = cron_for_test(&mut inner, "mismatch");
-    def.machine = "other-machine".into();
-    let now = now_ms() as i64;
-    let due = now - 500;
-    def.created_by.at = due - 3_600_000;
-    def.next_run = due;
-    let log = inner.data.join("log");
-    cron::save(&log, &def).unwrap();
-
-    inner.cron_tick(now);
-
-    // 到点没跑必须落一条 failed 运行并带原因，不许静默 continue。
-    let saved = cron::load(&log, &def.id).unwrap();
-    let run = saved.last().expect("机器对不上也要落记录");
-    assert_eq!(run.status, RunStatus::Failed);
-    assert!(run.reason.contains("other-machine"), "{}", run.reason);
-    assert!(run.reason.contains("test-machine"), "{}", run.reason);
-    assert!(run.reason.contains("到点未执行"), "{}", run.reason);
-    assert!(inner.jobs.is_empty());
-    assert_eq!(saved.last_due, run.due_at);
-    assert!(saved.fail_streak >= 1);
-    // cron_for_test 的 pause_after=1：连续失败自动暂停，状态不再是绿色启用。
-    assert!(!saved.enabled);
-    assert!(saved.paused_reason.contains("失败"));
-    assert_eq!(cron::load_runs(&log, &def.id).len(), 1);
-    // 同一应运行时刻不重复记失败。
-    inner.cron_tick(now + 1_000);
-    assert_eq!(cron::load_runs(&log, &def.id).len(), 1);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -2266,24 +2192,6 @@ fn cron_paused_task_closes_run_and_next_due_fires() {
 }
 
 #[test]
-fn cron_machine_names_cover_short_hostname() {
-    // 设备身份（client/device.rs）用 hostname -s；hub 认领 cron 的机器名必须包含它，
-    // 否则全名带 .local 等后缀时精确比对永远不中。
-    let Ok(out) = std::process::Command::new("hostname").arg("-s").output() else {
-        return;
-    };
-    let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || short.is_empty() {
-        return;
-    }
-    let names = crate::hub::cron::machine_names();
-    assert!(
-        crate::hub::cron::machine_ok(&names, &short),
-        "本机短名 {short} 不在 {names:?}"
-    );
-}
-
-#[test]
 fn cron_tool_local_gates_writes_by_owner_and_merges_patch() {
     use crate::agent::tools::cron::CronToolRequest;
     use crate::integrations::cron;
@@ -2356,8 +2264,6 @@ fn cron_create_rejects_unrunnable_defs_without_persisting() {
     let base = json!({"name":"探针","schedule":{"expr":"@every 1h"},"tz":"UTC"});
     let mut bad_runner = base.clone();
     bad_runner["runner"] = json!("ghost-executor");
-    let mut bad_machine = base.clone();
-    bad_machine["machine"] = json!("other-machine");
     let mut bad_steps = base.clone();
     bad_steps["card"] =
         json!({"title":"探针卡","goal":"验证","steps":[{"n":2,"title":"第二步"}]});
@@ -2365,7 +2271,6 @@ fn cron_create_rejects_unrunnable_defs_without_persisting() {
     empty_goal["card"] = json!({"title":"探针卡","goal":"  "});
     for (input, expected) in [
         (bad_runner.clone(), "未知执行器"),
-        (bad_machine, "要求机器"),
         (bad_steps, "必须从 1 起连续"),
         (empty_goal, "card.goal 不能为空"),
     ] {
@@ -3362,9 +3267,12 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
     assert_eq!(host, HUB_CHAT_HOST);
     assert!(matches!(
         request,
-        Some(ServerMsg::Job { voice, duty, .. })
-            if voice == "worker-alpha" && duty == "本地执行职责"
+        Some(ServerMsg::Job { voice, .. }) if voice == "worker-alpha"
     ));
+    let (duty, _) =
+        crate::executor::executor_prompt(&inner.data, false, "worker-alpha", "worker-alpha")
+            .unwrap();
+    assert_eq!(duty, "本地执行职责");
     inner
         .continue_task("smc", id, "/reassign worker-beta")
         .unwrap();
@@ -4989,6 +4897,8 @@ fn session_mcp_grant_covers_owner_aliases_and_authorized_editors() {
             editor: true,
             gen: 1,
             session: String::new(),
+            executors: Vec::new(),
+            mcp_servers: Vec::new(),
         },
     );
     assert!(hub.session_mcp_granted("smc-studio"));
@@ -5173,5 +5083,109 @@ fn task_link_writes_note_link_to_hub_ledger() {
         .external_links
         .iter()
         .any(|link| link.kind == "note" && link.r#ref == "demo-note"));
+    let _ = std::fs::remove_dir_all(&hub.data);
+}
+
+fn make_seat(person: &str, device: &str, agent: bool) -> super::super::types::Seat {
+    super::super::types::Seat {
+        person: person.into(),
+        device: device.into(),
+        kind: rumi_core::protocol::ClientKind::Desktop,
+        sha: String::new(),
+        update_state: String::new(),
+        update_error: String::new(),
+        deployment: None,
+        agent,
+        editor: false,
+        gen: 1,
+        session: String::new(),
+        executors: Vec::new(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+#[test]
+fn device_declared_executors_route_and_supply_duty() {
+    use rumi_core::protocol::ExecutorCard;
+
+    let mut hub = scratch_inner("device-declared-executors");
+    hub.clients.insert("mac".into(), Outbox::new());
+    hub.seats
+        .insert("mac".into(), make_seat("mac", "laptop", true));
+    hub.set_executors(
+        "mac",
+        vec![ExecutorCard {
+            id: "aide".into(),
+            duty: "设备职责".into(),
+            usage: "会话直达".into(),
+            ..Default::default()
+        }],
+        vec!["Aide".into()],
+    );
+    assert_eq!(hub.runner_host("aide").as_deref(), Some("mac"));
+    assert_eq!(hub.runner_host("mac/laptop/aide").as_deref(), Some("mac"));
+    assert!(hub.runner_host("other/laptop/aide").is_none());
+    assert_eq!(hub.executor_prompt("aide").0, "设备职责");
+    assert_eq!(hub.executor_usage("aide").as_deref(), Some("会话直达"));
+    assert!(hub.executor_names().contains(&"aide".to_string()));
+    assert_eq!(
+        hub.online_mcp_servers()
+            .get("laptop")
+            .cloned()
+            .unwrap_or_default(),
+        vec!["aide".to_string()]
+    );
+    assert!(hub.assignee_rejection("aide").is_none());
+
+    let mut flags = AskFlags::task(None);
+    flags.task = true;
+    let id = hub
+        .assign_checked("aide", Scope::Room, "smc", None, "跑一下".into(), flags)
+        .unwrap();
+    let (host, request) = hub.job_request(&id).unwrap().unwrap();
+    assert_eq!(host, "mac");
+    let request = request.expect("task job request");
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(value["voice"], json!("aide"));
+    assert!(value.get("duty").is_none());
+    assert!(value.get("rules_scope").is_none());
+    assert!(value.get("mcp_config").is_none());
+
+    // 第二台设备也上报同名执行器：非限定名报歧义，限定名仍可路由。
+    hub.clients.insert("/mac/other".into(), Outbox::new());
+    hub.seats
+        .insert("/mac/other".into(), make_seat("mac", "other", true));
+    hub.set_executors(
+        "/mac/other",
+        vec![ExecutorCard {
+            id: "aide".into(),
+            ..Default::default()
+        }],
+        Vec::new(),
+    );
+    let why = hub.assignee_rejection("aide").unwrap();
+    assert!(why.contains("多台设备"), "{why}");
+    assert!(hub.runner_host("aide").is_none());
+    assert_eq!(hub.runner_host("mac/laptop/aide").as_deref(), Some("mac"));
+
+    // 设备断线即从名单消失；归档按已归档拒绝。
+    hub.clients.remove("/mac/other");
+    hub.seats.remove("/mac/other");
+    assert_eq!(hub.runner_host("aide").as_deref(), Some("mac"));
+    hub.set_executors(
+        "mac",
+        vec![ExecutorCard {
+            id: "aide".into(),
+            archived: true,
+            ..Default::default()
+        }],
+        Vec::new(),
+    );
+    assert!(hub.assignee_missing("aide"));
+    assert!(hub
+        .assignee_rejection("aide")
+        .unwrap()
+        .contains("已归档"));
+    assert!(hub.runner_host("aide").is_none());
     let _ = std::fs::remove_dir_all(&hub.data);
 }

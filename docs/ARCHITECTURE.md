@@ -15,11 +15,11 @@ Rumi 是「单 Hub 多客户端」的房间式协作系统：所有状态权威�
 | **Hub** | `rumi --serve`（缺省端口 8787，cli/mod.rs:655；服务安装的 18787 hub 受自更新保护，cli/mod.rs:1269） | 房间/DM 路由、任务账本、队列调度、执行收口、cron 到点调度、权限门控；可选 HTTP 通道（`spawn_http`） | `src/hub/mod.rs::start_hub`；启动元数据写 `{data}/hub.json`（cli/mod.rs:1163） |
 | **TUI 客户端** | `rumi`（交互界面；`--edit` 控制工作区编辑能力，缺省 true） | 人用的聊天/任务/笔记/琢磨/cron 面板；只渲染与发命令，**本地不做任务状态机**；本机无 hub 时可自动拉起（`auto_spawn_hub`） | `src/client/tui/mod.rs`；`src/cli/mod.rs::run` |
 | **runner 执行端** | `rumi --runner` | 领 `ServerMsg::Job`、在本机跑 headless 执行（LLM 回合 + 工具）、上报进度、交回执；占执行位（seat） | `src/client/runner.rs`、`src/client/execution.rs` |
-| **外部执行器** | 不启动 rumi 二进制；按 [rumi-executor-python](https://github.com/picoo-studio/rumi-executor-python) 适配器契约接入 | 内核不固化执行器 ID/业务路由；清单登记在 `executors/<id>/executor.json`，后端五类 `turn`/`headless`/`process`/`adapter`(Python)/`external`（另有 `session` 仅会话禁派单） | `src/executor.rs`、`src/hub/external_executor.rs`、`executors/_runner/executor.py` |
+| **外部执行器** | 不启动 rumi 二进制；按 [rumi-executor-python](https://github.com/picoo-studio/rumi-executor-python) 适配器契约接入 | 内核不固化执行器 ID/业务路由；**执行器归设备持有**：清单只存设备本机 `executors/<id>/executor.json` + `duty.md`，Join 后由设备发 `ClientMsg::Executors` 上报摘要（duty/usage/rules_scope/session_only/archived）与 MCP server 名，Hub 只在内存 Seat 保存投影、不落盘不同步；后端五类 `turn`/`headless`/`process`/`adapter`(Python)/`external`（另有 `session` 仅会话禁派单） | `src/executor.rs`、`src/hub/external_executor.rs`、`executors/_runner/executor.py` |
 
 辅助姿态：`rumi send`（静默派发客户端，名字固定 `send`，只可 assign，`rumi-core client.rs::Join::silent`）；手机 chat-only 入会（`agent=false`、`editor=false`、`client_kind=phone`，LLM 与工作区编辑留在桌面进程）；`rumi channel cron`、`rumi device`、`rumi notify`、`rumi result` 等命令行入口（`src/cli/mod.rs::entry_command`）。旧命令 `fix/task/jobs/log/cron/prefs/agent` 已移除并给出改用指引（cli/mod.rs:60–71）。
 
-Hub 内部执行位置决策（jobs.rs `launch`）：chat → Hub 本机 LLM 会话；`host == HUB_CHAT_HOST`（`"__hub_chat__"`，hub/types.rs:66）且非 chat → rumi 或有本地 turn manifest 走本机 headless（`client/execution.rs`），否则外部执行器（先 `local_process` 再 Python adapter，未登记拒派）；其他 host → 远端 runner 客户端。
+Hub 内部执行位置决策（jobs.rs `launch`）：chat → Hub 本机 LLM 会话；`host == HUB_CHAT_HOST`（`"__hub_chat__"`，hub/types.rs:66）且非 chat → rumi 或有本地 turn manifest 走本机 headless（`client/execution.rs`），否则外部执行器（先 `local_process` 再 Python adapter，未登记拒派）；其他 host → 远端 runner 客户端。执行器寻址：`owner/device/<executor>`（设备端点由席位上报的执行器扩展），裸名仅在唯一宿主（在线设备上报或 Hub 本机目录）时可用，多设备同名报歧义；Hub 本身是持有 `{hub_data}/executors` 的一台设备。`ServerMsg::Job` 不携带 duty/rules_scope/mcp_config，执行端启动时从本机数据目录读取。
 
 ## 2. crate 与模块依赖方向
 
@@ -68,9 +68,9 @@ src/（rumi 应用）
 | `skills/<技能>/` | **只读外部数据**：技能手册 `SKILL.md`（frontmatter 的 name/description ＋正文）与自带分册；rumi 不写这里。另一根是 `~/.agents/skills`（跨 agent 共享），同名以 `{data}/skills` 为准 | agent/skills.rs:74（发现）、:121（读取）；开场清单由 prompts/system.rs:160 注入 |
 | `ruminations/` | 琢磨词云 `<sha256(云名)>.json`；循环意图 `ruminations/loop-intents/` | mulling.rs:17；hub/loop_intents.rs:122 |
 | `runtime/` | 进程注册表 `<pid>.json`（Role/pid/sha/lstart，退出即删）；`runtime/notify/outbox/`（通知外发队列）；`runtime/hub-tunnel/`（SSH 隧道）；`runtime/cargo-target/<sha256(git-common-dir)>`（主仓与 worktree 共享编译目录）；`runtime/*.update-ready`（更新标记） | device_state.rs:161；notify.rs:239；hub_tunnel.rs；update.rs:191–202 |
-| `executors/<id>/` | 执行器清单 `executor.json`（0o600）+ 职责 `duty.md`；`executors/_runner/executor.py` 通用 Python 执行端 | executor.rs、executor/configuration.rs |
+| `executors/<id>/` | 执行器清单 `executor.json`（0o600）+ 职责 `duty.md`；**设备持有**（各设备含 Hub 本机的数据目录各管各的，不跨设备同步）；`executors/_runner/executor.py` 通用 Python 执行端 | executor.rs、executor/configuration.rs、client/runner.rs、client/tui/reconnect.rs |
 | `memory/checkpoints/<key>.json` | 上下文压缩检查点（v2）；键 room／dm-a-b／task-<id>／bg-<job> | agent/rig_memory.rs L219–394 |
-| `mcp.json`、`log/mcp/` | Hub 会话 MCP 配置（≤1MiB）；stdio MCP 子进程 stderr | agent/rig_rmcp.rs L43/L637 |
+| `mcp.json`、`log/mcp/` | Hub 本机会话 MCP 配置（≤1MiB）；设备侧同名文件用于任务运行环境，远端任务不经 Hub 下发、用执行设备自己的 `mcp.json`；stdio MCP 子进程 stderr | agent/rig_rmcp.rs L43/L637、client/device.rs |
 | `rumi.config.json`、`rumi.key` | 配置四节（runtime/permissions/tool_roots/notify…）与三密钥（llm/hub_token/github）；新文件优先、旧文件回落（llm.json、prefer-hub.json、notify.json 等） | config.rs:27–47；cli/config.rs 备份迁移 |
 | `hub.json`、`prefer-hub.json` | Hub 启动元数据；客户端首选 Hub（回落链见 client/device/hub_config.rs，`DEFAULT_HUB_PORT = 8787`，L29） | cli/mod.rs:1163；client/device.rs |
 | `log/backups/`、`log/service/error.log` | 配置迁移/历史损坏备份；服务错误日志 | backups.rs；lib.rs `log_err` |
@@ -82,7 +82,7 @@ src/（rumi 应用）
 ### 4.1 派单 → 执行 → 收尾判断
 
 1. **建卡/派单**：`rumi_task` 工具或 TUI/静默客户端发 `TaskCreate`/`Assign` → `hub/dispatch.rs` 路由 → `jobs.rs::start_independent`（1503）：校验 dispatch 坐标（可选）与执行者 → `duplicate_submission`（1013，60s 窗口去重）→ `merge_similar_task`（1736，同主题唯一卡才并，上限 1 次）→ `assign_checked`（2784）建 `Job{Queued}` 入队 + `save_queue` 持久化。建卡不再要求验收清单与交付坐标：目标＋可选 TODO 即可。
-2. **调度**：`scheduler.rs::schedule`（978）按执行位（`BACKGROUND_SLOTS = 8` 兜底、`CRON_SLOTS = 1`）、依赖、资源与 lane 让位挑 job → `jobs.rs::launch_eligible`（2953）→ `launch`（2942）组装 `ServerMsg::Job`（duty、transcript、任务状态、input 摘录 8000 字）→ 三路执行：Hub 本机 LLM 会话（`launch_local_chat` 643）／本机 headless 或外部执行器（`launch_local_job` 3049 → `external_executor::run` 或 `execution::run_from_server_job`）／远端 runner（`send_to`）。
+2. **调度**：`scheduler.rs::schedule`（978）按执行位（`BACKGROUND_SLOTS = 8` 兜底、`CRON_SLOTS = 1`）、依赖、资源与 lane 让位挑 job → `jobs.rs::launch_eligible`（2953）→ `launch`（2942）组装 `ServerMsg::Job`（transcript、任务状态、input 摘录 8000 字；duty/mcp_config 由执行端本地读）→ 三路执行：Hub 本机 LLM 会话（`launch_local_chat` 643）／本机 headless 或外部执行器（`launch_local_job` 3049 → `external_executor::run` 或 `execution::run_from_server_job`）／远端 runner（`send_to`）。
 3. **在途**：执行端 `Prog`/`TurnStats` → `on_job_prog`（919）→ `touch_job_progress`（1218）写 `log/jobs` inflight 行；活性按 `RUNNER_HEARTBEAT_LEASE_MS = 180_000`（jobs.rs:14）判死，失联自动回排队上限 `EXECUTION_LOST_REQUEUE_MAX = 2`（jobs.rs:16），超限停在 doing（卡上已有结论则不重跑），不引入新状态。
 4. **收口**：Done/Error → `finish_inflight`（3551）→ `settle`（3665）→ `archive_card`（1249）写 `log/jobs` 终态行 + 卡片投影。**执行结束 ≠ 任务结案**：Done 后卡停 doing，等一次独立收尾判断。
 5. **收尾判断**（一次独立推理，取代旧逐项验收/只读复核链路）：job 终态经 `emit_terminal_as`（3291）投影到卡后触发 `maybe_finalize`（3345），门控 `finalize_ready`（lifecycle.rs:158）＝TODO 全了结**或**回执结构化声明无事可做；spawn `rig_loop::complete_once`（系统提示 `finalize::system_prompt`）→ `LocalJobEvent::Finalize` → `finish_finalize`（3416）`apply_verdict`：done→Done 结案；gaps→新 TODO 经 `redispatch_for_gaps`（3461）续派；连续第 `FORCE_CLOSE_AFTER = 4`（finalize.rs:20）次判未完成强制收尾；执行器连续声明无事可做则收敛到待提出人拍板（可机读标记 `owner_decision`，提出人 stop＝结案、start/resume/改派/追加要求＝继续）。未配模型时 `note_finalize_unavailable`（3395）写一行停在 doing。旧 `TaskVerify` 逐项回写、`queue_receipt_recheck` 只读复核（`RECEIPT_REVIEW` 轮）、`raise_closure_confirmation`/`confirm_owner_closure` 结案确认、`apply_task_verification` 回写与 `project_closure_confirmations` 已随 d228bbc8「任务卡机制极简化」整体移除。
@@ -94,17 +94,17 @@ src/（rumi 应用）
 
 ### 4.3 cron
 
-定义留在集成层：`integrations/cron/`（表达式解析 expr.rs、编辑 edit.rs、进度 progress.rs），存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。到点由 `hub/cron.rs` 判定（`machine_ok` 执行机器、`busy`/`decide` 只占空当）交 Hub 调度**普通任务**：`CRON_SLOTS = 1`（limits.rs:16），本地队列等候上限 `CRON_QUEUE_GRACE_MS = 30_000`（protocol.rs:1339），超时落 `QUEUE_SKIPPED = "排队超时已跳过"` → paused 而非 error。写入按创建人/主人门控（`may_manage_cron`），创建期先经 `cron_create_check` 静态干跑校验（定义/步骤合法、执行机器与执行器可达），不合法当场拒绝不落盘；TUI cron 面板（tui/cron.rs）与 `rumi channel cron`（cli/channel/cron.rs）只是命令入口。
+定义留在集成层：`integrations/cron/`（表达式解析 expr.rs、编辑 edit.rs、进度 progress.rs），存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。到点由 `hub/cron.rs` 判定（`busy`/`decide` 只占空当）交 Hub 调度**普通任务**：`CRON_SLOTS = 1`（limits.rs:16），本地队列等候上限 `CRON_QUEUE_GRACE_MS = 30_000`（protocol.rs:1339），超时落 `QUEUE_SKIPPED = "排队超时已跳过"` → paused 而非 error。写入按创建人/主人门控（`may_manage_cron`），创建期先经 `cron_create_check` 静态干跑校验（定义/步骤合法、执行器可达——按在线设备上报与 Hub 本机目录），不合法当场拒绝不落盘；`runner` 裸名/限定名直接决定执行设备（无独立 `machine` 字段）。TUI cron 面板（tui/cron.rs）与 `rumi channel cron`（cli/channel/cron.rs）只是命令入口。
 
 ### 4.4 本机工具调用
 
-模型侧工具经三道权限门（`security/perm.rs`：广告过滤 → `tools::invoke` 先 allow 再查表 → shell 黑名单）：本地文件工具（read/write/edit/search/shell）就地执行；技能工具（`rumi_skill`）只读本机技能目录（`{data}/skills`、`~/.agents/skills`），清单进开场提示、正文与分册命中后现读，不经 Hub；账本类工具（`rumi_task`/`rumi_note`/`rumi_cron`）经 `device_rpc.rs` 静默客户端回 Hub（回执超时统一 10s，超时口径「状态未知，先核对不重发/不重派」），Hub 侧 `dispatch/workspace.rs` 的 `task_tool_local`/`cron_tool_local` 落到 ledger/integrations；读侧 `task_read.rs` 本地直读投影。MCP 外部工具经 `rig_rmcp.rs` 装载（stdio/HTTP、白名单、命名消毒）；执行器动作（`rumi_executor`）须逐条显式授权 `executor_action/<id>/<name>` 且两阶段主人确认。
+模型侧工具经三道权限门（`security/perm.rs`：广告过滤 → `tools::invoke` 先 allow 再查表 → shell 黑名单）：本地文件工具（read/write/edit/search/shell，会话 lane 默认不放 read/search，按名单可开）就地执行；技能工具（`rumi_skill`）只读本机技能目录（`{data}/skills`、`~/.agents/skills`），清单进开场提示、正文与分册命中后现读，不经 Hub；账本类工具（`rumi_task`/`rumi_note`/`rumi_cron`）经 `device_rpc.rs` 静默客户端回 Hub（回执超时统一 10s，超时口径「状态未知，先核对不重发/不重派」），Hub 侧 `dispatch/workspace.rs` 的 `task_tool_local`/`cron_tool_local` 落到 ledger/integrations；读侧 `task_read.rs` 本地直读投影。MCP 外部工具经 `rig_rmcp.rs` 装载（stdio/HTTP、白名单、命名消毒）；执行器动作（`rumi_executor`）须逐条显式授权 `executor_action/<id>/<name>` 且两阶段主人确认。
 
 ## 5. 横切约束
 
 - **只写一本账**：任务卡快照（`log/task`）是当前状态权威；队列只恢复待派单；`log/jobs` 是执行历史。`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理。重复终帧幂等；改派换 `dispatch_id` 使旧回执整体失效。
 - **话术不是协议**：不用固定词句、前缀或关键词推断自然语言意图；执行、权限和状态以显式命令、结构化数据与真实回执为准。声称建卡/派单/写入必须有本轮成功工具回执，否则替换为固定「任务回执」文案（回归测试 `relay_record_tests.rs` 的 12 组矩阵直接编码此原则）。
-- **执行器外部注入**：内核不固化执行器 ID、业务逻辑或产品路由；外部执行器按 rumi-executor-python 适配器契约接入，`session_options` 原样透传内核不解释。
+- **执行器外部注入**：内核不固化执行器 ID、业务逻辑或产品路由；执行器由设备持有并上报（`ClientMsg::Executors`），Hub 只保留在线投影与路由；外部执行器按 rumi-executor-python 适配器契约接入，`session_options` 原样透传内核不解释。`rumi_executor` 写动作只对 Hub 本机执行器可用。
 - **prompts 三层划界**：协议层（冻结：决策 JSON、交付与回执拼装 `task_acceptance_assemble`（函数名与签名保留，口径已是交付/回执指引）、RUMI_COMMIT 契约）／内核策略与口径层（PROCESS_EVIDENCE、REPLY_STYLE 引用、runtime/tools 描述；`prompts/review.rs` 与 NOT_EXECUTED 出口提示已随验收链路删除）／数据层（duty、链接规则、规则笔记、cron 内容等运行期可调，prompts 只引用拼装）。详见分册 03。
 - **权限与隐私**：身份判据三分（`same_agent` 显示归属／`same_requester_identity` 控制权限／`matches_runner_target` 回执等待）；SessionUpdate/终帧 details/Mull 结果只到请求者或主人；日志脱敏（security/log_redaction.rs）；密钥值绝不外泄。
 - **退役路径不复活**：旧会话命令、promote_task、self_heal、旧复核队列、retired adapter 一律拒绝或暂停，保留历史不重放。

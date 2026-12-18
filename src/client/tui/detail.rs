@@ -400,9 +400,6 @@ fn cron_lines(ui: &UiState, target: &str, width: usize, lines: &mut Vec<Line<'st
     };
     push_text(lines, &format!("下次运行：{next}"), dim_style(ui), width);
     let mut where_parts = Vec::new();
-    if !item.machine.is_empty() {
-        where_parts.push(format!("机器 {}", item.machine));
-    }
     if !item.runner.is_empty() {
         where_parts.push(format!("执行器 {}", item.runner));
     }

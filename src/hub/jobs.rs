@@ -34,25 +34,6 @@ enum MergeOutcome {
     Split(String),
 }
 
-/// 任务 MCP 配置：发单人快照优先；快照缺失或为空时，本机任务回落 Hub 的会话清单，
-/// 远端任务交给执行设备自己的 `mcp.json`。
-fn task_mcp_config(
-    configs: &HashMap<String, Arc<McpConfigSnapshot>>,
-    data: &Path,
-    asker: &str,
-    local: bool,
-) -> Option<String> {
-    configs
-        .get(asker)
-        .filter(|config| config.has_servers())
-        .map(|config| config.raw().to_owned())
-        .or_else(|| {
-            local
-                .then(|| crate::agent::rig_rmcp::session_mcp_config_raw(data))
-                .flatten()
-        })
-}
-
 pub(super) enum StartIndependentOutcome {
     Created {
         task_id: String,
@@ -746,6 +727,12 @@ impl Inner {
             } else {
                 None
             };
+        let (mention_duty, mention_rules_scope, mention_usage) = if mention {
+            let (duty, scope) = self.executor_prompt(&runner);
+            (duty, scope, self.executor_usage(&runner))
+        } else {
+            (String::new(), String::new(), None)
+        };
         let session_key =
             crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner);
         let data = self.data.clone();
@@ -756,8 +743,9 @@ impl Inner {
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             // 点名对话着重被点名执行器：注入它的 duty 与 usage；其余仍走正常会话。
             let (duty, rules_scope) = if mention {
-                let (duty, scope) = crate::executor::prompt_for(&data, &runner);
-                let duty = match crate::executor::read_usage(&data, &runner) {
+                let duty = mention_duty.clone();
+                let scope = mention_rules_scope.clone();
+                let duty = match mention_usage.clone() {
                     Some(usage) if duty.trim().is_empty() => {
                         format!("适用场景与操作边界：\n{usage}")
                     }
@@ -1553,7 +1541,7 @@ impl Inner {
         } else if !runner.contains('/') && !rumi_core::protocol::valid_runner(runner) {
             Some("执行者名称不合法".to_string())
         } else {
-            crate::executor::require_task_executor(&self.data, runner)
+            self.ensure_task_executor(runner)
                 .err()
                 .or_else(|| self.assignee_rejection(runner))
         };
@@ -1723,7 +1711,7 @@ impl Inner {
             "phase": "created",
             "status": crate::ledger::task::load(&self.data, task_id).map(|card| card.status)
         });
-        if let Some(usage) = crate::executor::read_usage(&self.data, runner) {
+        if let Some(usage) = self.executor_usage(runner) {
             receipt["assignee_usage"] = serde_json::json!(usage);
         }
         receipt
@@ -2770,7 +2758,7 @@ impl Inner {
             runner.trim()
         };
         if !flags.chat {
-            crate::executor::require_task_executor(&self.data, runner)?;
+            self.ensure_task_executor(runner)?;
         }
         if flags.chat
             && !flags.task
@@ -3028,10 +3016,24 @@ impl Inner {
         let edit = job.edit;
         if self.uses_external_executor(&runner) {
             let backend = self.external_backend(&runner);
+            let (rumi, voice) = match &request {
+                ServerMsg::Job { rumi, voice, .. } => (*rumi, voice.clone()),
+                _ => (false, String::new()),
+            };
+            let duty = crate::executor::executor_prompt(&self.data, rumi, &voice, &runner)
+                .map(|(duty, _)| duty)
+                .unwrap_or_default();
             tokio::spawn(with_local_heartbeat(
                 id.into(),
                 event_tx.clone(),
-                super::external_executor::run(id.into(), backend, request, cancel_rx, event_tx),
+                super::external_executor::run(
+                    id.into(),
+                    backend,
+                    request,
+                    duty,
+                    cancel_rx,
+                    event_tx,
+                ),
                 std::time::Duration::from_secs(30),
             ));
             return;
@@ -3071,7 +3073,7 @@ impl Inner {
             return Ok(None);
         };
         if !job.chat {
-            crate::executor::require_task_executor(&self.data, &job.runner)?;
+            self.ensure_task_executor(&job.runner)?;
         }
         let Some(host) = self.runner_host_for_job(job) else {
             return Ok(None);
@@ -3093,11 +3095,6 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
-        let mcp_config = if job.chat {
-            None
-        } else {
-            task_mcp_config(&self.mcp_configs, &self.data, &asker, host == HUB_CHAT_HOST)
-        };
         let runner_device = self
             .seats
             .get(&host)
@@ -3107,9 +3104,12 @@ impl Inner {
                 rumi_core::protocol::device_agent_parts(&runner).map(|(_, device, _)| device)
             })
             .unwrap_or_default();
-        if let Some(hint) =
-            super::link_mcp::executor_hint_sentence(&self.data, &runner_device, &text)
-        {
+        if let Some(hint) = super::link_mcp::executor_hint_sentence(
+            &self.data,
+            &self.online_mcp_servers(),
+            &runner_device,
+            &text,
+        ) {
             text.push_str("\n\n");
             text.push_str(&hint);
         }
@@ -3142,8 +3142,8 @@ impl Inner {
                     let duty = if backend.name == RUMI {
                         None
                     } else {
-                        crate::executor::read_duty(&self.data, &backend.name)
-                            .map(|body| crate::clip_head(&body, 600))
+                        let duty = self.executor_prompt(&backend.name).0;
+                        (!duty.trim().is_empty()).then(|| crate::clip_head(&duty, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
                 })
@@ -3203,8 +3203,6 @@ impl Inner {
         } else {
             String::new()
         };
-        let (duty, rules_scope) =
-            crate::executor::executor_prompt(&self.data, rumi, &voice, &runner)?;
         Ok(Some((
             host,
             Some(ServerMsg::Job {
@@ -3213,15 +3211,12 @@ impl Inner {
                 asker,
                 to,
                 text,
-                mcp_config,
                 images,
                 transcript,
                 edit,
                 rumi,
                 voice,
                 prior,
-                duty,
-                rules_scope,
                 chat,
                 task,
                 foreground,
@@ -3858,44 +3853,6 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn task_mcp_falls_back_to_hub_config_when_asker_snapshot_is_empty() {
-        let data = std::env::temp_dir().join(format!("rumi-task-mcp-{}", nid()));
-        std::fs::create_dir_all(&data).unwrap();
-        let hub = r#"{"mcpServers":{"mind":{"url":"https://example.test/mcp"}}}"#;
-        std::fs::write(data.join("mcp.json"), hub).unwrap();
-
-        let mut configs = HashMap::new();
-        configs.insert(
-            "alice".to_string(),
-            Arc::new(McpConfigSnapshot::new(r#"{"mcpServers":{}}"#.into())),
-        );
-        assert_eq!(
-            task_mcp_config(&configs, &data, "alice", true).as_deref(),
-            Some(hub)
-        );
-        assert_eq!(
-            task_mcp_config(&configs, &data, "bob", true).as_deref(),
-            Some(hub)
-        );
-        // 远端任务不发 Hub 的凭据，交给执行设备自己的 mcp.json。
-        assert_eq!(task_mcp_config(&configs, &data, "bob", false), None);
-
-        let own = r#"{"mcpServers":{"figma":{"command":"npx"}}}"#;
-        configs.insert(
-            "alice".to_string(),
-            Arc::new(McpConfigSnapshot::new(own.into())),
-        );
-        assert_eq!(
-            task_mcp_config(&configs, &data, "alice", false).as_deref(),
-            Some(own)
-        );
-
-        std::fs::remove_file(data.join("mcp.json")).unwrap();
-        assert_eq!(task_mcp_config(&configs, &data, "bob", true), None);
-        std::fs::remove_dir_all(data).unwrap();
-    }
 
     #[test]
     fn startup_pauses_live_rows_for_visible_cards_only() {

@@ -1,8 +1,8 @@
 # 03 · Agent 工具与提示词
 
-本组覆盖 rumi 的模型工具面与固定提示词层。工具侧由 `src/agent/tools/` 提供内置工具：headless 桥（LLM CLI `session.create`）广告 `rumi_task`/`rumi_note`/`rumi_cron`/`rumi_skill`/`rumi_reach` 五件核心工具，rig 会话桥另加 `rumi_executor` 与工作区五件编码工具 `read`/`write`/`edit`/`search`/`shell`（search 为本地扩展版）。每次调用先过 `crate::security::perm::PermissionPolicy`（`rumi.config.json` 的 `permissions` 节，按 session/task lane 区分）；写操作统一路由到 Hub（进程内 dispatch 闭包或 TCP 回落），不自建第二本账。提示词侧 `src/prompts/` 按 mod.rs 头注释明确三层划界：**协议**（决策 JSON、机器标记，冻结）、**内核策略与口径**（路由判据、进程证据、修复指令等内核固定持有）、**数据**（duty/usage、链接规则、规则笔记、cron 卡内容等运行期可调，不在 prompts 维护）。回复口径常量 `REPLY_STYLE` 定义在 `src/presentation/reply.rs:1`，prompts/system.rs 仅引用拼装。
+本组覆盖 rumi 的模型工具面与固定提示词层。工具侧由 `src/agent/tools/` 提供内置工具：headless 桥（LLM CLI `session.create`）广告 `rumi_task`/`rumi_note`/`rumi_cron`/`rumi_skill`/`rumi_reach` 五件核心工具，rig 会话桥另加 `rumi_executor` 与工作区五件编码工具 `read`/`write`/`edit`/`search`/`shell`（search 为本地扩展版；会话 lane 默认权限不含 `read`/`search`，显式授权后同样可用）。每次调用先过 `crate::security::perm::PermissionPolicy`（`rumi.config.json` 的 `permissions` 节，按 session/task lane 区分）；写操作统一路由到 Hub（进程内 dispatch 闭包或 TCP 回落），不自建第二本账。提示词侧 `src/prompts/` 按 mod.rs 头注释明确三层划界：**协议**（决策 JSON、机器标记，冻结）、**内核策略与口径**（路由判据、进程证据、修复指令等内核固定持有）、**数据**（duty/usage、链接规则、规则笔记、cron 卡内容等运行期可调，不在 prompts 维护）。回复口径常量 `REPLY_STYLE` 定义在 `src/presentation/reply.rs:1`，prompts/system.rs 仅引用拼装。
 
-### `src/agent/tools/mod.rs`（1365 行）
+### `src/agent/tools/mod.rs`（1391 行）
 - 读取深度：部分读取（注册表、广告面与描述预算段；其余沿用上一轮）
 - 职责：本地工具注册与两条执行桥（headless CLI 协议 v3 与 rig 会话）的公共入口；负责权限门、lane 选择、工作区根目录约束、shell 参数归一与超时、让位后写锁拒绝，以及工具描述字节预算测试。
 - 关键类型/函数/常量：
@@ -14,6 +14,7 @@
   - `advertised_rig_for_session`（L143）：会话桥工具面；`task_read::Access::for_turn` 成立时按 policy 追加 `executor::rig()` 并用 `task_read::rig()` 替换同名 `rumi_task`（读侧优先）。`advertised_rig_for_session_with_policy`（L229）：`allow_tools=false` 返回空；否则按 `Lane::for_turn(kind)` 定权限线走 `advertised_rig_for_at`（旧 RECEIPT_REVIEW 只读工具面已随验收链路移除）。
   - 权限门三处：广告过滤（`rig_tools_for` L402、`push_coding_tool` L679、`push_multi_root_coding_tool` L576 均 `policy.allow`）；执行入口 `invoke`（L1043，先 `policy.allow` 再查注册表，未知/拒绝均不 `call`）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。`invoke_builtin_async`（L1066）对 `rumi_task` 走 `task::call_async_task`。
   - 让位写锁：`push_coding_tool` 内对 `shell|write|edit` 查 `followup::write_lock(job_id)`，命中即 refused（两个 job 不能改同一 checkout）。
+  - 会话 lane 默认权限不含 `read`/`search`（`default_for_lane`），需要时由 `permissions.session.allow` 显式放行；会话侧默认由建卡交执行器处理排障与改码（测试 `session_lane_needs_explicit_permission_to_browse_source`）。
   - 工作区根：`coding_roots_from`（L547）＝cwd（confine=true）+ 配置 `tool_roots` 额外只读根；read/search 多根适配器按 path 选根（`select_root_for_path_arg` L621），目录外错误追加提示（`with_outside_root_guidance` L751：notes 路径→改用 rumi_note，其余→改用 shell）。
   - `normalize_shell_args`（L881）：只认字符串 `command`，兼容 cmd/script 与 argv 数组；`apply_shell_timeout`（L913）：`timeout_secs` 缺省 default、上限 max；`waits_with_sleep`（L937）：命令段以 `sleep`/`wait` 起头即 refused（`SHELL_WAIT_DENIAL`），回合内不等待。
   - `handle_event`（L1231）：协议 v3 `external_tool.requested`→`session.tools.handlePendingToolCall`；校验 sid/requestId/toolName；`read_access` 命中时 executor/task_read 走会话读路径，否则按 lane `invoke_builtin`；无 lane 报 `HEADLESS_TOOLS_DISABLED = "当前执行会话未启用该工具"`（L1229）。
@@ -69,17 +70,29 @@
   - 路由 `execute_routed`（L1466）：prefer_remote 时 HUB_DISPATCH→CONNECTION 远端（edit 失败不回落本地，其余仅「远端不可用」类错误回落）→本地 `execute_action_in`（L1194）。`execute_request_in`（L1491 附近）是 Hub 侧入口。UI 辅助 `list_notes_for_ui`/`read_note_for_ui` 翻页聚合远端列表。
 - 上下游：use `rumi_core::client/protocol`（Note/NoteResult）、`agent::rule_notes`（frontmatter）、`crate::note_name`（stem/is_rule/is_archived）、`prompts::tools::note`；被 mod.rs 注册、Hub note 派发、TUI 笔记页、prompts/system.rs（notes_dir）使用。
 
-### `src/agent/tools/search.rs`（377 行）
-- 读取深度：全文读取（1–377 行）
-- 职责：rig 会话的 `search` 工具：在 `rig_tools::Search`（正文/文件搜索）之上扩展 `tree=true` 目录树模式，带噪声目录跳过、glob 过滤与 offset 分页；只读（annotations read_only=true）。
+### `src/agent/tools/search.rs`（441 行）
+- 读取深度：全文读取（1–441 行）
+- 职责：rig 会话的 `search` 工具：在 `rig_tools::Search`（正文/文件搜索）之上扩展 `tree=true` 目录树模式，带噪声目录跳过、glob 过滤与 offset 分页；只读（annotations read_only=true）。两种模式都先拒绝过宽根（家目录、数据目录 `~/.rumi` 及其祖先），并受单次 30 秒上限约束（`guard`）。
 - 关键类型/函数/常量：
-  - `NOISE_DIRS: [&str; 11] = [".git","target","node_modules","__pycache__",".venv","venv","dist","build","coverage",".next",".cache"]`（L12）。
-  - `DEFAULT_DEPTH = 1`、`MAX_DEPTH = 5`、`DEFAULT_LIMIT = 200`、`MAX_LIMIT = 500`（L26–29）。
+  - `NOISE_DIRS: [&str; 12] = [".git","target","cargo-target","node_modules","__pycache__",".venv","venv","dist","build","coverage",".next",".cache"]`（L15；`cargo-target` 是自定义 `CARGO_TARGET_DIR` 名，数据目录里 27G 编译缓存曾整棵扫完）。
+  - `DEFAULT_DEPTH = 1`、`MAX_DEPTH = 5`、`DEFAULT_LIMIT = 200`、`MAX_LIMIT = 500`。
   - `Search { root: Root }`，`NAME = "search"`；parameters 基于 rig_tools::Search schema 去掉 required、追加 tree/depth/limit/offset 字段；tree 模式禁传 pattern/files。
-  - `tree()`：depth/limit 取 min 封顶，0 报错；`Listing::walk` 按名排序 DFS，噪声目录只列一层；`limit+1` 探测得 `next_offset`；结果经 `context.insert_result(FilesListed{…})` 回写 rig 事实。
+  - `call`：tree 走本地 `tree()`；pattern/files 把 `self.root.workspace` 包进 `guard::Bounded`（限时 + 跳过构建缓存）再交 `rig_tools::Search::call`，路径解析与回执仍由 rig 负责。
+  - `refuse_broad_root`：家目录、数据目录或其祖先直接 `refused`，报错提示把 `path` 指到具体项目目录或用 `glob` 限定，不要原样重试。
+  - `Listing`（tree 模式）：`deadline: Instant`（`SEARCH_TIMEOUT`），walk 每目录先查超时；`Listing::walk` 按名排序 DFS，噪声目录只列一层；`limit+1` 探测得 `next_offset`；结果经 `context.insert_result(FilesListed{…})` 回写 rig 事实。
   - `glob_match`/`wildcard_match`：自实现 `*`/`?` 通配；含 `/` 的 pattern 匹配全路径，否则名字或全路径。
   - `footprint`：`Touches::Reads(Scope::Paths)` 声明只读触达。
-- 上下游：use `rig_core::tool`、`rig_tools::{Search, FilesListed, workspace::Root}`；仅被 mod.rs `coding_tools_for` 以多根适配器方式装配（每个可读根一个实例）。
+- 上下游：use `rig_core::tool`、`rig_tools::{Search, FilesListed, workspace::Root}`、`guard`；仅被 mod.rs `coding_tools_for` 以多根适配器方式装配（每个可读根一个实例；是否下发由权限名单决定，会话 lane 默认不含）。
+
+### `src/agent/tools/search/guard.rs`（231 行）
+- 读取深度：全文读取（1–231 行）
+- 职责：给 `search` 的正文/文件查找加单次查找硬边界——拒绝过宽根、跳过构建缓存、到点即停，避免整棵树扫几十秒到上百秒。
+- 关键类型/函数/常量：
+  - `SEARCH_TIMEOUT = 30s`；`TIMEOUT_HINT`（超时错误文案，提示缩小 `path` 或用 `glob`，不要原样重试）。
+  - `too_broad(root, home, data)`：文件系统根、家目录/数据目录及其祖先为过宽根。
+  - `Bounded { inner: Arc<dyn Workspace>, deadline: Instant }`：实现 `rig_tools::workspace::Workspace`，除 `files`/`read_files` 外全部转发内层；`files` 用 `ignore::WalkBuilder`（沿用 `Listing::keeps` 与 `.gitignore`）加噪声目录过滤并逐条检查 deadline，超时返回 `io::Error`；`read_files` 超时后把余下文件记为 `Observation::Failed`。
+  - 测试：过宽根判定、跳过 `cargo-target`/`node_modules`/`target`、零预算立即超时。
+- 上下游：use `ignore`（新增直接依赖，版本已在 Cargo.lock）、`rig_tools::workspace::{Workspace, Listing, Listed, Observation, …}`；被 search.rs 在 `call`/`tree` 两处使用。
 
 ### `src/agent/tools/skill.rs`（97 行）
 - 读取深度：全文读取（1–97 行）
@@ -180,7 +193,7 @@
   - 旧 `receipt_review_system_prompt()`（独立只读验收员 prompt）已随验收链路移除。
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
-  - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；文件按已知程度分流（已知路径 read/write/edit，未知或全仓 search，目录外/构建/一次性命令 shell）；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
+  - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；排障、查代码、改代码用 `rumi_task create` 建卡交给执行器，会话不自己翻源码，除非权限明确开放 `read`/`search`；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
   - `system_prompt`（L148）：preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block(scope)` 的可用技能清单（scope 取 `opts.rules_scope` 非空否则 `executor_scope`，与规则笔记同口径，只收窄清单不改可读范围）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`，task 轮不附加**（测试 L175 起验证）。
   - `compose_prompt`（L108）/`rule_notes_block`（L122，cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`（L140）/`duty_body_in`（L62，opts.duty→盘上 duty→内嵌）/`executor_scope`（L77，rumi-tui 归一到 RUMI）/`for_chat_reply`（L31，kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`agent::skills`（技能清单）；被 agent::llm 各轮与 Hub 房间路由/联想调用。
@@ -222,7 +235,7 @@
 
 **工具清单（模型可见名）**
 - headless 桥（`advertised_for`）：`rumi_task`、`rumi_note`、`rumi_cron`、`rumi_skill`、`rumi_reach`（core_builtin 五件，过 policy 后广告）。
-- rig 会话桥另加：`read`、`write`、`edit`、`search`（本地 tree 扩展版）、`shell`；chat/foreground 轮按权限追加 `rumi_executor`，并以读侧版替换 `rumi_task`（board/show/tasks 本地读，其余回落完整工具）。
+- rig 会话桥另加：`read`、`write`、`edit`、`search`（本地 tree 扩展版）、`shell`；`read`/`search` 是否广告由权限名单决定：会话 lane 默认名单不含，写进 `session.allow` 才下发。chat/foreground 轮按权限追加 `rumi_executor`，并以读侧版替换 `rumi_task`（board/show/tasks 本地读，其余回落完整工具）。
 - `rumi_executor` 模型 schema 只有 list/get/create/update/archive；configure/files/config/restore/test/help 仅主人会话通道。点名对话且主人身份、执行器有登记动作时，rig 会话桥另在 schema 追加 `prepare_action`（action_name＋arguments），草稿准备交回 Hub 走两阶段确认。
 
 **权限判定入口**
@@ -240,7 +253,8 @@
 - note：名字 ≤120B；单篇硬上限 32KB、软告警 5KB（R-/P- 同 5KB）；get 上限 128KB；list 页 200；篇数上限 500；目录软预算 4MB；edit 须 64 位 hex sha256 且原文唯一。
 - task：ACTION_CATALOG 14 动作；show 摘要 ≤8KB、普通字段 ≤1536B、detail 页 1024 源字节；wait 预算 10s、轮询 250ms、结果预览 512 字符；create 必填 text+assignee，dispatch 可选，旧 acceptance 只并入目标正文（不再作门禁）；from 1–24 字符不含 `/`。
 - task_read：board query ≤120 字、size 1–100（默认 20）、页 ≥1。
-- search tree：depth 默认 1 上限 5；limit 默认 200 上限 500；11 个噪声目录。
+- search tree：depth 默认 1 上限 5；limit 默认 200 上限 500；12 个噪声目录（含 `cargo-target`）。
+- search 硬边界：单次查找超时 30 秒（正文查找与目录树同）；家目录、数据目录 `~/.rumi` 及其祖先拒绝扫描；构建缓存目录不进 walk。
 - cron/note/task 的 Hub 回执超时统一 10s，超时口径均为「状态未知，先核对不重发/不重派」。
 - 工具描述预算：rumi_task ≤216B、rumi_note ≤288B、rumi_executor ≤272B、rumi_cron ≤208B、rumi_skill ≤192B，合计 ≤1120B；rumi_task schema ≤2800B。
 - skill：清单块 ≤16KiB（超出只列前几条并提示用 rumi_skill 列全）；单次读取 ≤256KiB（超限拒读，不截断）；分册清单最多列 200 篇（超出报 files_truncated）。

@@ -261,6 +261,10 @@ pub(super) struct Seat {
     pub(super) gen: u64,
     /// Empty for old clients. Same person + device + session is one socket.
     pub(super) session: String,
+    /// 设备上报的执行器摘要（只存内存，断线即失）。
+    pub(super) executors: Vec<rumi_core::protocol::ExecutorCard>,
+    /// 设备上报的 MCP server 名（只存内存，供链接/身份提示）。
+    pub(super) mcp_servers: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
