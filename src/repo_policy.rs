@@ -203,10 +203,6 @@ fn repo_root_with_fallback(cwd: &Path, exe_dir: Option<&Path>) -> Result<PathBuf
         .and_then(|dir| git_text(dir, &["rev-parse", "--show-toplevel"]).ok())
         .filter(|root| !root.is_empty())
     {
-        eprintln!(
-            "cwd {} 不在 Git 工作树，回落可执行文件所在仓库 {root}",
-            cwd.display()
-        );
         return Ok(PathBuf::from(root));
     }
     Err(error)
