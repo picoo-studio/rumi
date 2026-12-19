@@ -1,7 +1,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
@@ -27,17 +27,28 @@ use crate::prompts::system::system_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
-// rig API 强制要求传入 usize；不设轮次上限，使用 usize::MAX。本层已无总耗时/连续失败刹车，
-// 结束只依赖模型自行收口、上下文溢出处理与 cancel 路径。
+// rig API 强制要求传入 usize；任务线不设硬轮次上限，使用 usize::MAX。
+// 任务线另有基于结构化数据的重复失败保护（repeat_guard），不加硬轮次上限。
 const RIG_MAX_TURNS: usize = usize::MAX;
 
-/// 交互线（`kind == "foreground"`）单轮预算。
+/// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
 ///
-/// 前台 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算，
+/// 交互线 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算，
 /// 任务线（后台）不受影响。超限即收口，并把「该转任务」的提示交给用户。
-const FOREGROUND_MAX_TURNS: usize = 12;
-const FOREGROUND_MAX_SECS: u64 = 180;
-const FOREGROUND_BUDGET_HINT: &str = "交互线到了单轮预算上限，已收口（对话线互斥，继续拖会卡住后面的对话）。这件事建议升卡跑：rumi_task promote（把当前计划直接升成卡）或 rumi_task create。";
+const SESSION_MAX_TURNS: usize = 12;
+const SESSION_MAX_SECS: u64 = 180;
+const SESSION_BUDGET_HINT: &str = "交互线到了单轮预算上限，已收口（对话线互斥，继续拖会卡住后面的对话）。这件事建议升卡跑：rumi_task promote（把当前计划直接升成卡）或 rumi_task create。";
+
+/// 单轮预算只由交互线本身决定，不按具体渠道写死。
+fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
+    (Lane::for_turn(kind) == Lane::Session).then_some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
+}
+
+async fn session_budget_reply(tx: &mpsc::Sender<Ev>) -> Result<String, String> {
+    let hint = SESSION_BUDGET_HINT.to_string();
+    let _ = tx.send(Ev::Replace(hint.clone())).await;
+    Ok(hint)
+}
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     json!({
@@ -204,6 +215,10 @@ pub(crate) async fn run(
         opts.history_key.clone()
     };
     let lane = Lane::for_turn(opts.kind);
+    let session_budget = session_turn_budget(opts.kind);
+    let repeat_state = (lane == Lane::Task).then(|| {
+        Arc::new(Mutex::new(super::repeat_guard::RepeatFailureState::default()))
+    });
     // 会话从 Hub 的 mcp.json 装载；任务没有派发配置时用执行设备自己的 mcp.json。
     let mcp_data: Option<&Path> = opts
         .session_mcp_data
@@ -277,12 +292,12 @@ pub(crate) async fn run(
             preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
         }
         preamble.push_str(&prepared_tools.deferred_block);
-        let handoff_batch = matches!(opts.kind, "chat" | "foreground").then(|| {
+        let handoff_batch = (lane == Lane::Session).then(|| {
             Arc::new(std::sync::Mutex::new(
                 super::rig_hook::HandoffBatch::default(),
             ))
         });
-        let agent = AgentBuilder::new(model.clone())
+        let builder = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools)
@@ -303,8 +318,13 @@ pub(crate) async fn run(
                 settings.history_trim_at_tokens,
                 settings.tool_result_head_chars,
                 opts.rec.clone(),
-            ))
-            .build();
+            ));
+        let builder = if let Some(state) = &repeat_state {
+            builder.add_hook(super::repeat_guard::RepeatFailureHook::new(Arc::clone(state)))
+        } else {
+            builder
+        };
+        let agent = builder.build();
 
         let started = Instant::now();
         let mut prepared = plan_context(
@@ -358,12 +378,9 @@ pub(crate) async fn run(
             prepared_tools.budget.chars,
         );
 
-        let foreground = opts.kind == "foreground";
-        let mut run = agent.prompt(opts.prompt.as_str()).max_turns(if foreground {
-            FOREGROUND_MAX_TURNS
-        } else {
-            RIG_MAX_TURNS
-        });
+        let mut run = agent
+            .prompt(opts.prompt.as_str())
+            .max_turns(session_budget.map_or(RIG_MAX_TURNS, |(turns, _)| turns));
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
@@ -372,15 +389,15 @@ pub(crate) async fn run(
         let (drive, events) = run.run_channel();
         drop(events);
         let drive = Box::pin(drive);
-        let result = if foreground {
+        let result = if let Some((_, max_secs)) = session_budget {
             tokio::select! {
                 _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
                     return Err(STOPPED.into());
                 }
-                result = tokio::time::timeout(Duration::from_secs(FOREGROUND_MAX_SECS), drive) => {
+                result = tokio::time::timeout(Duration::from_secs(max_secs), drive) => {
                     match result {
                         Ok(result) => result,
-                        Err(_) => return Err(FOREGROUND_BUDGET_HINT.into()),
+                        Err(_) => return session_budget_reply(tx).await,
                     }
                 }
             }
@@ -402,6 +419,13 @@ pub(crate) async fn run(
                 return Ok(answer);
             }
             Err(error) => {
+                if session_budget.is_some() && matches!(error, PromptError::MaxTurns { .. }) {
+                    return session_budget_reply(tx).await;
+                }
+                if let Some(text) = repeat_failure_receipt(&error, repeat_state.as_ref()) {
+                    let _ = tx.send(Ev::Replace(text.clone())).await;
+                    return Ok(text);
+                }
                 let receipt = match local_session_stop(&error) {
                     Some(SessionStop::Handoff) => handoff_batch.as_ref().and_then(|batch| {
                         let batch = batch.lock().unwrap();
@@ -464,6 +488,13 @@ fn local_session_stop(error: &PromptError) -> Option<SessionStop> {
         return None;
     };
     (reason == super::rig_hook::HANDOFF_STOP).then_some(SessionStop::Handoff)
+}
+
+fn repeat_failure_receipt(
+    error: &PromptError,
+    state: Option<&Arc<Mutex<super::repeat_guard::RepeatFailureState>>>,
+) -> Option<String> {
+    state.and_then(|state| super::repeat_guard::receipt(error, state))
 }
 
 /// 估算用的工具编码：按这一轮真正下发的 schema 序列化，含 MCP 工具。
@@ -1063,6 +1094,148 @@ mod tests {
                     .contains("\\\"skills\\\""));
             }
         }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn session_budget_is_decided_by_lane_not_channel() {
+        assert_eq!(
+            session_turn_budget("chat"),
+            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
+        );
+        assert_eq!(
+            session_turn_budget("foreground"),
+            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
+        );
+        assert_eq!(session_turn_budget("task"), None);
+        assert_eq!(session_turn_budget("cron"), None);
+    }
+
+    #[tokio::test]
+    async fn chat_kind_closes_at_session_turn_budget_with_build_card_hint() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-chat-budget-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let index = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&index);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let round = served.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let choice = if round < 13 {
+                        tool_call("rumi_skill", json!({}))
+                    } else {
+                        answer("fixture should not reach this round")
+                    };
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_reply(&choice)))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
+        opts.prompt = "keep going until the session budget closes the turn".into();
+        opts.allow_tools = true;
+        opts.source_role = "hub".into();
+        let (tx, mut events) = mpsc::channel(256);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
+                .await
+                .expect("chat budget replay timed out");
+        server.abort();
+
+        assert_eq!(index.load(Ordering::Relaxed), SESSION_MAX_TURNS);
+        assert_eq!(outcome.as_deref(), Ok(SESSION_BUDGET_HINT));
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Ev::Replace(text) if text == SESSION_BUDGET_HINT)));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_kind_stops_repeated_identical_tool_failures_and_wraps_up() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-task-repeat-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let index = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&index);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let round = served.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let choice = if round < 5 {
+                        tool_call("search", json!({"tree": true, "depth": 0}))
+                    } else {
+                        answer("fixture should not reach this round")
+                    };
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_reply(&choice)))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "task".into();
+        opts.prompt = "retry the same failing tool call".into();
+        opts.allow_tools = true;
+        opts.source_role = "hub".into();
+        let (tx, mut events) = mpsc::channel(256);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
+                .await
+                .expect("task repeat replay timed out");
+        server.abort();
+
+        assert_eq!(index.load(Ordering::Relaxed), 3);
+        let answer = outcome.expect("wrap-up should be a normal reply");
+        for expected in [
+            "已有结论：",
+            "缺什么/阻塞项：",
+            "换哪条通道：",
+            "search",
+            "invalid_args",
+            "3 次",
+        ] {
+            assert!(answer.contains(expected), "missing {expected}: {answer}");
+        }
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Ev::Replace(text) if text == &answer)));
         std::fs::remove_dir_all(data).unwrap();
     }
 
