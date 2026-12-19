@@ -49,10 +49,10 @@ fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
         .map(|text| text.trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.')));
     match (progress, handed_off) {
         (Some(progress), true) => format!(
-            "这一轮先做到这里：{progress}。剩下的已转到后台继续处理，完成后把结果交到这里。"
+            "{progress}。剩下的已转到后台继续处理，完成后把结果交到这里。"
         ),
         (Some(progress), false) => format!(
-            "这一轮先做到这里：{progress}。剩下的还没做完，如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。"
+            "{progress}。剩下的还没做完，如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。"
         ),
         (None, true) => "这一轮先到这里，剩下的事已经接过去了，完成后把结果交到这里。".into(),
         (None, false) => SESSION_BUDGET_FALLBACK.into(),
@@ -70,9 +70,10 @@ async fn session_budget_reply(
     tx: &mpsc::Sender<Ev>,
     progress: Option<String>,
 ) -> Result<String, String> {
-    let text = session_budget_takeover(opts, allow_handoff, progress).await;
-    let _ = tx.send(Ev::Replace(text.clone())).await;
-    Ok(text)
+    // 转后台照做，但这轮收口不再往对话里发话。
+    let _ = session_budget_takeover(opts, allow_handoff, progress).await;
+    let _ = tx.send(Ev::Replace(String::new())).await;
+    Ok(String::new())
 }
 
 /// 超限收口时自动把当前请求转成后台任务，让任务线接着跑。
