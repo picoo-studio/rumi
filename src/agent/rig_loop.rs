@@ -49,10 +49,10 @@ fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
         .map(|text| text.trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.')));
     match (progress, handed_off) {
         (Some(progress), true) => format!(
-            "这一轮先做到这里：{progress}。剩下的已转到后台继续处理，完成后把结果交到这里。"
+            "{progress}。剩下的已转到后台继续处理，完成后把结果交到这里。"
         ),
         (Some(progress), false) => format!(
-            "这一轮先做到这里：{progress}。剩下的还没做完，如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。"
+            "{progress}。剩下的还没做完，如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。"
         ),
         (None, true) => "这一轮先到这里，剩下的事已经接过去了，完成后把结果交到这里。".into(),
         (None, false) => SESSION_BUDGET_FALLBACK.into(),
