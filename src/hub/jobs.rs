@@ -3742,24 +3742,7 @@ impl Inner {
                 return;
             }
         }
-        if phase == Phase::Done && !job.chat && (job.managed || job.task) {
-            if let Some(claim) =
-                crate::ledger::task::unsupported_completion(&self.data, job_id, &text)
-            {
-                if let Some(task_id) = card_owner(&self.data, job) {
-                    crate::ledger::task::append_log(
-                        &self.data,
-                        &task_id,
-                        "unverified_executor_report",
-                        None,
-                        job_id,
-                        &text,
-                    );
-                }
-                phase = Phase::Error;
-                text = format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执");
-            }
-        }
+        // 完成态核实改走 attach_receipt_status（结构化回执），不再扫正文词表改相。
         let stop = phase == Phase::Error && text == STOPPED;
         let Some(job) = self.jobs.remove(job_id) else {
             return;
@@ -3875,8 +3858,9 @@ impl Inner {
         }
         if job.chat {
             let report = if phase == Phase::Done {
-                crate::ledger::task::chat_task_report(&self.data, &job.id, &full)
-                    .unwrap_or_else(|| full.clone())
+                let base = crate::ledger::task::chat_task_report(&self.data, &job.id, &full)
+                    .unwrap_or_else(|| full.clone());
+                crate::ledger::task::attach_receipt_status(&self.data, &job.id, &base)
             } else {
                 full.clone()
             };

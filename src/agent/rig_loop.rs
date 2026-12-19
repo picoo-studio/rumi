@@ -1706,19 +1706,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&notes);
     }
 
-    /// duty 取值顺序：job 带过来的 → 盘上 `executors/rumi/duty.md`（改盘即生效）→ 内嵌兜底。
+    /// duty 取值：job 带过来的 → 内嵌仓库口径；盘上短稿不再盖住。
     #[test]
-    fn duty_body_prefers_job_then_disk_then_embedded() {
+    fn duty_body_prefers_job_then_embedded_over_disk() {
         let data = temp_notes("duty-body");
         let mut opts = crate::agent::llm::Opts::for_test();
         assert_eq!(
             duty_body_in(Some(&data), &opts),
             crate::prompts::duty::EMBEDDED_RUMI_DUTY.trim(),
-            "盘上没有 duty 时走内嵌兜底"
+            "无 job duty 时走内嵌"
         );
         std::fs::create_dir_all(data.join("executors/rumi")).expect("建 duty 目录");
         std::fs::write(data.join("executors/rumi/duty.md"), "# rumi\n盘上人格\n").expect("写 duty");
-        assert_eq!(duty_body_in(Some(&data), &opts), "# rumi\n盘上人格");
+        assert_eq!(
+            duty_body_in(Some(&data), &opts),
+            crate::prompts::duty::EMBEDDED_RUMI_DUTY.trim(),
+            "盘上短稿不再盖住内嵌口径"
+        );
         opts.duty = "job 带来的 duty".into();
         assert_eq!(duty_body_in(Some(&data), &opts), "job 带来的 duty");
         opts.duty.clear();

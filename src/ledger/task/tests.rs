@@ -257,7 +257,9 @@ mod requirement_merge_tests {
 
 #[cfg(test)]
 mod completion_claim_guard_tests {
-    use super::{chat_task_report, link, save, unsupported_completion, TaskRecord, TaskStatus};
+    use super::{
+        attach_receipt_status, record_tool_event, turn_receipt_status, unsupported_completion,
+    };
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -269,88 +271,29 @@ mod completion_claim_guard_tests {
     }
 
     #[test]
-    fn chat_claim_checks_current_statements_after_quotes_and_questions() {
-        let dir = scratch("chat-current");
-        let background = "快照显示：已派；「已建卡」只是例子。已建卡？";
-        assert_eq!(chat_task_report(&dir, "job-chat-current", background), None);
-        assert_eq!(
-            chat_task_report(
-                &dir,
-                "job-chat-current",
-                &format!("{background}\n本轮我**已*经*建卡**。")
-            ),
-            None
-        );
-        std::fs::remove_dir_all(dir).unwrap();
+    fn unsupported_completion_no_longer_scans_prose() {
+        let dir = scratch("no-scan");
+        assert_eq!(unsupported_completion(&dir, "job", "已写入并完成"), None);
+        assert_eq!(unsupported_completion(&dir, "job", "已建卡"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn snapshot_progress_does_not_claim_a_write_in_this_turn() {
-        let dir = scratch("snapshot");
-        let snapshot =
-            "查了本地的会话快照（`tmp/design_worker_recent_sessions.md`），注意这是快照，不是实时状态：\n\
-                        \n**最新活跃会话的进展**（结算页任务书，最后 AI 回复 12-12 11:38）：\n\
-                        - **关键点：源码已落盘但还没提交**——这是待办，卡在 DESIGN_WORKER 侧的提交动作。";
-        let check = |text: &str| unsupported_completion(&dir, "job-snapshot", text);
-        assert_eq!(check(snapshot), None);
-        assert_eq!(check("快照显示：源码已落盘但还没提交。"), None);
+    fn turn_receipt_status_uses_structured_events_only() {
+        let dir = scratch("receipt-status");
+        let job = "job-receipt";
         assert_eq!(
-            check("**最新活跃会话的进展**：\n- 报告已落盘。"),
-            Some("写入")
+            turn_receipt_status(&dir, job),
+            "未核实：本轮无成功工具回执"
         );
-        assert_eq!(check("快照显示：旧报告已写入。已建卡"), Some("建卡"));
+        record_tool_event(&dir, job, "管理笔记", "write sample", "完成", "rumi").unwrap();
         assert_eq!(
-            check("快照显示：旧报告已写入；「已建卡」只是例子。\n已写入新报告，已建卡。"),
-            Some("写入")
+            turn_receipt_status(&dir, job),
+            "本轮回执：管理笔记 write"
         );
-        assert_eq!(
-            check(&format!("{snapshot}\n- 本轮已写入结算报告。")),
-            Some("写入")
-        );
-        assert_eq!(
-            check(&format!("{snapshot}\n\n**本轮结果**：\n- 报告已落盘。")),
-            Some("写入")
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn table_examples_are_not_claims_but_result_cells_still_are() {
-        let dir = scratch("claim-examples");
-        let examples = "| 声明关键词（举例） | 要求的成功工具回执 |\n\
-                        |---|---|\n\
-                        | 已建卡 / 建卡成功 | 管理任务 create |\n\
-                        | **已写入 / 写入成功 / 已落盘** | **写入文件 / 修改文件（或写笔记）** |";
-        let check = |text: &str| unsupported_completion(&dir, "job-claim-examples", text);
-        assert_eq!(check(examples), None);
-        assert_eq!(check(&format!("{examples}\n\n已建卡。")), Some("建卡"));
-        assert_eq!(
-            check("示例 | 本轮结果\n---|---\n已建卡 | 报告已落盘"),
-            Some("写入")
-        );
-        assert_eq!(
-            check("| 操作 | 结果 |\n|---|---|\n| 任务卡 | 已建卡 |"),
-            Some("建卡")
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn task_claim_still_requires_tool_receipt() {
-        let dir = scratch("unverified");
-        let task_id = "1a-claim-unverified";
-        let job_id = "job-claim-unverified";
-        let rec = TaskRecord {
-            id: task_id.into(),
-            status: TaskStatus::Doing,
-            ..Default::default()
-        };
-        save(&dir, &rec).expect("写卡");
-        link(&dir, job_id, task_id);
-        assert_eq!(
-            unsupported_completion(&dir, job_id, "已写入并完成"),
-            Some("写入")
-        );
+        let text = attach_receipt_status(&dir, job, "笔记好了。");
+        assert!(text.starts_with("笔记好了。"));
+        assert!(text.contains("〔核实〕本轮回执：管理笔记 write"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

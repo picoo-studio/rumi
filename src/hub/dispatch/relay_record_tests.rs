@@ -4324,7 +4324,8 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
             panic!("missing chat result");
         };
         assert_eq!(*actual, Phase::Done);
-        assert_eq!(text, answer);
+        assert!(text.starts_with(answer), "{text}");
+        assert!(text.contains("〔核实〕"), "{text}");
         assert_eq!(tool_actions.len(), receipt_count);
         assert!(turn.is_some());
         if receipt_count > 0 {
@@ -4341,8 +4342,8 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
     let turns = crate::agent::rig_memory::load_turns(&hist, "room", "smc", "", "rumi");
     let lines = inner.transcript(Scope::Room, "smc", "rumi");
     for answer in [with_receipts, snapshot, explanation] {
-        assert_eq!(turns.iter().filter(|turn| turn.text == answer).count(), 1);
-        assert!(lines.iter().any(|line| line.text == answer));
+        assert_eq!(turns.iter().filter(|turn| turn.text.starts_with(answer) && turn.text.contains("〔核实〕")).count(), 1);
+        assert!(lines.iter().any(|line| line.text.starts_with(answer) && line.text.contains("〔核实〕")));
     }
     assert!(turns.iter().all(|turn| !turn.text.contains("本轮工具回执")));
     assert!(lines.iter().all(|line| !line.text.contains("本轮工具回执")));
@@ -4521,27 +4522,40 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
             panic!("missing chat result");
         };
         assert_eq!(*phase, Phase::Done);
-        assert_eq!(*text, expected);
+        assert!(text.starts_with(&expected), "{text}");
+        assert!(text.contains("〔核实〕"), "{text}");
     }
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
 #[tokio::test]
-async fn task_completion_rejects_claim_without_current_receipt() {
-    let mut inner = scratch_inner("task-completion-claim");
-    create(&mut inner, "核对常量原文并汇报结论", None);
-    let job = inner.jobs.values_mut().next().unwrap();
-    let id = job.id.clone();
+async fn chat_completion_attaches_unverified_receipt_status_without_tools() {
+    let mut inner = scratch_inner("chat-completion-unverified");
+    let id = inner
+        .assign(
+            RUMI,
+            Scope::Room,
+            "smc",
+            None,
+            "随便记一下".into(),
+            AskFlags {
+                chat: true,
+                ..AskFlags::task(None)
+            },
+        )
+        .unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
     job.host = HUB_CHAT_HOST.into();
     job.life = Life::Inflight;
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已写入笔记。".into(), None);
+    let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
+        panic!("missing chat result");
+    };
+    assert_eq!(*phase, Phase::Done);
+    assert!(text.starts_with("已写入笔记。"), "{text}");
     assert!(
-        inner.room.iter().any(|entry| matches!(entry,
-            Hist::Prog { job_id, phase: Phase::Error, text, .. }
-                if job_id == &id && text.contains("完成声明未验证：写笔记缺少本轮对应的成功工具回执")
-        )),
-        "{:?}",
-        inner.room
+        text.contains("〔核实〕未核实：本轮无成功工具回执"),
+        "{text}"
     );
     let _ = std::fs::remove_dir_all(&inner.data);
 }

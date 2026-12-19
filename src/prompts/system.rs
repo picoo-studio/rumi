@@ -48,8 +48,10 @@ pub(crate) fn room_mention_prompt() -> String {
 const SESSION_FOLLOWUP: &str = "## 会话追问\n先接当前这句话在问的对象；普通应答、选方向、只记下问题不等于授权开工。";
 
 pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n缺关键事实且会改变结论时先自查（笔记、账本、既有文档或实现）；确实查不到才问，并写清查过哪些、缺哪项。";
+pub(crate) const DECISION_DEFAULT_RULE: &str = "## 默认即执行\n能给出默认口径就按该默认做完，并在回复里写明用了哪个默认。只有不可逆、范围不清、或缺的事实只有用户知道时，才停下来问。";
 
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
+    let _ = data; // 盘上 duty 不再盖住内嵌口径；改人格改仓库 duty.md 后重编。
     let duty = opts.duty.trim();
     if !duty.is_empty() {
         return duty.to_string();
@@ -57,11 +59,8 @@ pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     if executor_scope(&opts.runner) != rumi_core::protocol::RUMI {
         return String::new();
     }
-    data.and_then(|dir| executor::read_duty(dir, rumi_core::protocol::RUMI))
-        .as_deref()
-        .unwrap_or(super::duty::EMBEDDED_RUMI_DUTY)
-        .trim()
-        .to_string()
+    // rumi 开场只认内嵌职责（随仓库产品口径），避免 ~/.rumi 过时短稿盖住当前口径。
+    super::duty::EMBEDDED_RUMI_DUTY.trim().to_string()
 }
 
 pub(crate) fn executor_scope(runner: &str) -> String {
@@ -211,6 +210,7 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
             tail.push(SESSION_FOLLOWUP.to_string());
         }
         tail.push(SELF_CHECK_RULE.to_string());
+        tail.push(DECISION_DEFAULT_RULE.to_string());
         if opts.allow_tools {
             tail.push(TOOL_ROUTING.to_string());
         }
@@ -263,6 +263,7 @@ mod tests {
             assert!(prompt.ends_with(REPLY_STYLE) && prompt.contains(PROCESS_EVIDENCE));
             assert_eq!(prompt.contains(SESSION_FOLLOWUP), runner == "rumi");
             assert!(prompt.contains(SELF_CHECK_RULE) && prompt.contains("查过哪些") && prompt.contains("缺哪项"));
+            assert!(prompt.contains(DECISION_DEFAULT_RULE) && prompt.contains("默认即执行"));
             assert!(!prompt.contains("可自查的事不许推回给人"));
         }
         opts.kind = "chat";
@@ -270,7 +271,7 @@ mod tests {
         opts.allow_tools = true;
         let prompt = system_prompt(&config, &opts);
         let positions: Vec<usize> = [
-            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, SELF_CHECK_RULE, TOOL_ROUTING, "## 进程证据", "## 回复口径",
+            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, SELF_CHECK_RULE, DECISION_DEFAULT_RULE, TOOL_ROUTING, "## 进程证据", "## 回复口径",
         ]
         .iter()
         .filter(|part| !part.is_empty())

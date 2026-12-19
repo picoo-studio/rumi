@@ -1,8 +1,4 @@
-//! Tool evidence and completion-claim checks.
-
-use std::{borrow::Cow, ops::ControlFlow};
-
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+//! Tool evidence and structured turn receipt status.
 
 use super::*;
 
@@ -415,295 +411,54 @@ pub(crate) fn cron_note_write_receipt(data: &Path, job_id: &str, note: &str) -> 
     })
 }
 
-fn walk_completion_clauses(
-    text: &str,
-    separators: &[char],
-    mut visit: impl FnMut(&str) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let mut fenced = false;
-    let mut snapshot_report = false;
-    let mut historical_section = false;
-    let text = without_example_cells(text);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced || line.starts_with('>') || line.is_empty() {
-            continue;
-        }
-        let line = without_quoted_text(line);
-        let heading = claim_heading(&line);
-        if let Some(heading) = heading {
-            historical_section =
-                snapshot_report && heading.contains("会话") && heading.contains("进展");
-        }
-        // 只把明确来自快照的进展条目当转述，不豁免整段回复。
-        let historical_bullet =
-            historical_section && (line.starts_with("- ") || line.starts_with("* "));
-        if !historical_bullet && heading.is_none() {
-            historical_section = false;
-        }
-        snapshot_report |= line.contains("会话快照") && line.contains("不是实时");
-        for sentence in line
-            .split_inclusive(['。', '；', ';'])
-            .filter(|sentence| !historical_statement(sentence, historical_bullet))
-        {
-            for clause in sentence.split(separators) {
-                visit(clause)?;
-            }
-        }
-    }
-    ControlFlow::Continue(())
-}
-
-/// 会话转后台的统一口径：不露卡号与建卡仪式，结论回到对话里。
-pub(crate) fn session_handoff_reply() -> String {
-    "已接手，完成后把结果交到这里。".into()
-}
-
-pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
-    // 先按账本里的结构化来源关联找本轮建出的卡（source.anchor_job = 本轮回合）。
-    let mut created = std::collections::BTreeMap::new();
-    for card in matching(data, |record| {
-        !record.deleted && !job_id.trim().is_empty() && record.source.anchor_job == job_id
-    }) {
-        created.insert(card.id.clone(), card);
-    }
-    // 兼容没有来源标识的旧卡：退回本轮工具回执里记下的建卡记录。
-    if created.is_empty() {
-        let events = read_tool_events(data, job_id);
-        for event in events
-            .iter()
-            .filter(|event| event.succeeded() && event.action == "管理任务")
-        {
-            let Some((action, id)) = event.target.split_once(' ') else {
-                continue;
-            };
-            if action == "create" {
-                if let Some(card) = load(data, id) {
-                    created.insert(card.id.clone(), card);
-                }
-            }
-        }
-    }
-    // 本轮已真实建卡：若已有同步交付则直出交付；
-    // 否则保留模型本轮原本回复（不强覆盖「已接手」，避免盖掉同轮已完成的工作）。
-    if !created.is_empty() {
-        let mut deliveries = Vec::new();
-        for card in created.values() {
-            let result = card.current_delivery_result();
-            if !result.is_empty() {
-                let preview = crate::clip_head(result, 1_000);
-                let mut block = preview.clone();
-                if preview != result {
-                    block.push_str("\n（预览；全文可续读。）");
-                }
-                deliveries.push(block);
-            }
-        }
-        if !deliveries.is_empty() {
-            return Some(deliveries.join("\n\n"));
-        }
-        if text.trim().is_empty() {
-            return Some(session_handoff_reply());
-        }
-        return None;
-    }
-
-    None
-}
-
-fn normalize_claim_clause(clause: &str) -> Cow<'_, str> {
-    let clause = if clause.contains('*') {
-        Cow::Owned(clause.replace('*', ""))
-    } else {
-        Cow::Borrowed(clause)
-    };
-    if clause.contains("已经") {
-        Cow::Owned(clause.replace("已经", "已"))
-    } else {
-        clause
-    }
-}
-
-pub(crate) fn unsupported_completion(
-    data: &Path,
-    job_id: &str,
-    text: &str,
-) -> Option<&'static str> {
-    let mut claims = Vec::new();
-    let _ = walk_completion_clauses(text, &['。', '；', '，', ';', ','], |clause| {
-        let clause = normalize_claim_clause(clause);
-        let has = |phrases: &[&str]| phrases.iter().any(|phrase| clause.contains(phrase));
-        let created = has(&[
-            "已创建",
-            "已建立",
-            "已新建",
-            "已建 ",
-            "创建成功",
-            "新建成功",
-        ]);
-        let wrote = has(&["已写", "已落盘", "已更新", "写入成功", "保存成功"]);
-        if has(&["已建卡", "建卡成功", "任务卡已建"]) || created && has(&["任务卡", "卡片"])
-        {
-            claims.push(("建卡", "管理任务", &["create"][..]));
-        }
-        if (created || wrote || has(&["笔记已保存"])) && has(&["笔记"]) {
-            claims.push(("写笔记", "管理笔记", &["write", "edit"][..]));
-        }
-        if (created || wrote || has(&["定时已建", "定时已配", "已设好", "已设置"]))
-            && has(&["定时", "cron", "Cron"])
-        {
-            claims.push(("设置定时", "管理定时", &["create", "update", "builtin"][..]));
-        }
-        let bare_write = clause
-            .trim_start_matches([' ', '-', '•'])
-            .strip_prefix("已写")
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '：', ':']));
-        if (has(&[
-            "已写入",
-            "已写好",
-            "已写完",
-            "已写文件",
-            "已落盘",
-            "写入成功",
-        ]) || bare_write)
-            && !has(&["笔记", "定时", "cron", "Cron"])
-        {
-            claims.push(("写入", "写入文件", &[][..]));
-        }
-        if has(&["回读命中", "已回读", "回读成功"]) {
-            claims.push(("回读", "", &[][..]));
-        }
-        ControlFlow::Continue(())
-    });
-    if claims.is_empty() {
-        return None;
-    }
+/// 本轮核实状态：只认工具事件里的结构化成功回执，不扫模型正文。
+pub(crate) fn turn_receipt_status(data: &Path, job_id: &str) -> String {
     let events = read_tool_events(data, job_id);
-    claims.into_iter().find_map(|(claim, action, operations)| {
-        (!events.iter().any(|event| {
-            event.succeeded()
-                && match claim {
-                    "回读" => event.is_readback(),
-                    "写入" => {
-                        matches!(event.action.as_str(), "写入文件" | "修改文件" | "修改")
-                            || raw_tool_is_write(&event.action)
-                            || (event.action == "管理笔记"
-                                && matches!(event.operation(), "write" | "edit"))
-                    }
-                    _ => event.action == action && operations.contains(&event.operation()),
-                }
-        }))
-        .then_some(claim)
-    })
-}
-
-fn claim_heading(line: &str) -> Option<&str> {
-    if let Some((marks, title)) = line.split_once(' ') {
-        if !marks.is_empty() && marks.bytes().all(|byte| byte == b'#') {
-            return Some(title);
+    let mut parts = Vec::new();
+    for event in &events {
+        if !event.succeeded() {
+            continue;
         }
-    }
-    let (title, suffix) = line.strip_prefix("**")?.split_once("**")?;
-    let suffix = suffix.trim_end_matches(['：', ':']).trim();
-    (suffix.is_empty() || (suffix.starts_with('（') && suffix.ends_with('）'))).then_some(title)
-}
-
-fn historical_statement(sentence: &str, historical_bullet: bool) -> bool {
-    let sourced = sentence.split_once(['：', ':']).is_some_and(|(prefix, _)| {
-        matches!(
-            prefix.trim_start_matches(['-', '*', ' ']).trim(),
-            "快照显示" | "历史记录显示" | "据快照" | "据历史记录"
-        )
-    });
-    (historical_bullet || sourced)
-        && !["本轮", "这轮", "本次", "刚刚", "我已", "我们已"]
-            .iter()
-            .any(|marker| sentence.contains(marker))
-}
-
-fn without_example_cells(text: &str) -> Cow<'_, str> {
-    if !text.contains('|') {
-        return text.into();
-    }
-    let mut output = String::new();
-    let mut cursor = 0;
-    let mut header = false;
-    let mut column = 0;
-    let mut examples = Vec::new();
-    let mut title = String::new();
-    for (event, range) in Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter() {
-        match event {
-            Event::Start(Tag::TableHead) => {
-                header = true;
-                column = 0;
-                examples.clear();
-            }
-            Event::End(TagEnd::TableHead) => header = false,
-            Event::Start(Tag::TableRow) => column = 0,
-            Event::Start(Tag::TableCell) if header => title.clear(),
-            Event::Text(value) | Event::Code(value) if header => title.push_str(&value),
-            Event::Start(Tag::TableCell) if examples.contains(&column) => {
-                output.push_str(&text[cursor..range.start]);
-                output.push(' ');
-                cursor = range.end;
-            }
-            Event::End(TagEnd::TableCell) => {
-                if header
-                    && matches!(
-                        title.trim(),
-                        "示例" | "举例" | "关键词示例" | "声明关键词（举例）" | "声明关键词(举例)"
-                    )
-                {
-                    examples.push(column);
-                }
-                column += 1;
-            }
-            _ => {}
-        }
-    }
-    if cursor == 0 {
-        return text.into();
-    }
-    output.push_str(&text[cursor..]);
-    output.into()
-}
-
-fn without_quoted_text(line: &str) -> Cow<'_, str> {
-    let opener_at = |text: &str| {
-        text.char_indices()
-            .find(|&(_, ch)| matches!(ch, '「' | '『' | '“' | '"'))
-    };
-    let Some((mut start, mut opener)) = opener_at(line) else {
-        return Cow::Borrowed(line);
-    };
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    loop {
-        let closer = match opener {
-            '「' => '」',
-            '『' => '』',
-            '“' => '”',
-            other => other,
-        };
-        out.push_str(&rest[..start]);
-        rest = &rest[start + opener.len_utf8()..];
-        if let Some(end) = rest.find(closer) {
-            out.push(' ');
-            rest = &rest[end + closer.len_utf8()..];
+        let operation = event.operation();
+        let label = if matches!(
+            event.action.as_str(),
+            "管理任务" | "管理笔记" | "管理定时"
+        ) && !operation.is_empty()
+        {
+            format!("{} {operation}", event.action)
         } else {
-            out.push(opener);
-        }
-        let Some(next) = opener_at(rest) else {
-            break;
+            event.action.clone()
         };
-        (start, opener) = next;
+        if !parts.iter().any(|part| part == &label) {
+            parts.push(label);
+        }
     }
-    out.push_str(rest);
-    Cow::Owned(out)
+    if parts.is_empty() {
+        "未核实：本轮无成功工具回执".into()
+    } else {
+        format!("本轮回执：{}", parts.join("；"))
+    }
+}
+
+/// 在面向用户的终态正文后附上系统核实行。状态只来自账本工具事件。
+pub(crate) fn attach_receipt_status(data: &Path, job_id: &str, text: &str) -> String {
+    let status = turn_receipt_status(data, job_id);
+    let text = text.trim_end();
+    if text.is_empty() {
+        format!("〔核实〕{status}")
+    } else {
+        format!("{text}\n\n〔核实〕{status}")
+    }
+}
+
+/// 已废弃：完成态不得靠扫正文词表。保留空实现以免旧调用方编译失败；请改用 turn_receipt_status / attach_receipt_status。
+pub(crate) fn unsupported_completion(
+    _data: &Path,
+    _job_id: &str,
+    _text: &str,
+) -> Option<&'static str> {
+    // 不再扫正文词表判完成态；核实改走 turn_receipt_status。
+    None
 }
 
 /// 让位快照用：按发生顺序取该 job 的工具事件「动作 + 结果」行。

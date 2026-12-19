@@ -325,7 +325,7 @@ fn fingerprint(_: &File, _: &str) -> io::Result<Option<Fingerprint>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::ledger::task::{record_tool_event, unsupported_completion};
+    use crate::ledger::task::{record_tool_event, turn_receipt_status, unsupported_completion};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -363,9 +363,10 @@ mod tests {
         assert!(status.success());
         record_tool_event(&root, job, "执行", "命令", "完成", "workerone").unwrap();
         receipt.observe("执行", "命令", "完成");
+        assert_eq!(unsupported_completion(&root, job, "已写入报告"), None);
         assert_eq!(
-            unsupported_completion(&root, job, "已写入报告"),
-            Some("写入")
+            turn_receipt_status(&root, job),
+            "本轮回执：执行"
         );
 
         let Some(ClientMsg::TaskEvent {
@@ -381,9 +382,10 @@ mod tests {
         assert_eq!(job_id, job);
         record_tool_event(&root, &job_id, &action, &observed, &result, "workerone").unwrap();
         assert_eq!(unsupported_completion(&root, job, "已写入报告"), None);
+        assert_eq!(unsupported_completion(&root, "other-job", "已写入报告"), None);
         assert_eq!(
-            unsupported_completion(&root, "other-job", "已写入报告"),
-            Some("写入")
+            turn_receipt_status(&root, "other-job"),
+            "未核实：本轮无成功工具回执"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

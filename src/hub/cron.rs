@@ -558,13 +558,6 @@ impl Inner {
                 }
                 Err(error) => (RunStatus::Failed, error),
             }
-        } else if let Some(claim) =
-            crate::ledger::task::unsupported_completion(&self.data, &job.id, text)
-        {
-            (
-                RunStatus::Failed,
-                format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执"),
-            )
         } else if !run.input_version.is_empty() {
             (
                 RunStatus::Failed,
