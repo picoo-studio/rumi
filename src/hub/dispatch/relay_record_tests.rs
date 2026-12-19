@@ -4146,6 +4146,40 @@ fn todo_card_can_start_from_snapshot_when_history_is_missing() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 停止清掉派单后重新 start：新 job 重新绑定派单号，记录不留在无派单状态。
+#[test]
+fn start_after_stop_rebinds_dispatch_to_new_job() {
+    use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
+    use rumi_core::protocol::TaskAction;
+    let mut inner = scratch_inner("restart-after-stop");
+    let id = "stopped-card";
+    task::save(
+        &inner.data,
+        &TaskRecord {
+            id: id.into(),
+            goal: "继续跑完".into(),
+            runner: "rumi".into(),
+            scope: "room".into(),
+            source: TaskSource {
+                from: "smc".into(),
+                ..Default::default()
+            },
+            status: TaskStatus::Todo,
+            result: rumi_core::protocol::STOPPED.into(),
+            jobs: vec!["old-job".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    inner
+        .control_task("smc", id, TaskAction::Start, None)
+        .unwrap();
+    let job = inner.jobs.values().next().unwrap();
+    assert!(!job.dispatch_id.is_empty(), "新派单应有自己的派单号");
+    assert_eq!(task::load(&inner.data, id).unwrap().dispatch_id, job.dispatch_id);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[tokio::test]
 async fn code_worker_receipts_never_dispatch_another_execution_job() {
     for (phase, output) in [

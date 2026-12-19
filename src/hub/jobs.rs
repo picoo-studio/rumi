@@ -1567,7 +1567,11 @@ impl Inner {
             .jobs
             .iter()
             .map(|(id, job)| {
-                if job.life == Life::Inflight && !job.foreground && !job.chat {
+                if job.life == Life::Inflight
+                    && !job.foreground
+                    && !job.chat
+                    && !job.isolated_stop
+                {
                     if let Some(owner) = crate::ledger::task::owner(&self.data, id) {
                         active.insert(owner, id.clone());
                     }
@@ -2415,13 +2419,20 @@ impl Inner {
                 };
                 let (scope, peer, job_id) = (task.scope, task.peer.clone(), task.job_id.clone());
                 let id = task.id.clone();
-                if self
-                    .assign(&runner, scope, who, peer, text, flags)
-                    .is_none()
-                {
+                let Some(assigned) = self.assign(&runner, scope, who, peer, text, flags) else {
                     return Err("执行者不在线，任务未恢复".into());
+                };
+                if let Some(mut record) = crate::ledger::task::load(&self.data, &id) {
+                    if record.dispatch_id.is_empty() {
+                        record.dispatch_id = assigned;
+                        if let Err(error) = crate::ledger::task::save(&self.data, &record) {
+                            return Err(format!("任务派单绑定失败：{error}"));
+                        }
+                    }
                 }
                 crate::ledger::control::record(&self.data, &id, action, who, &job_id, None)?;
+                self.schedule();
+                self.publish_tasks();
             }
         }
         Ok(crate::ledger::task::load(&self.data, &task.id)
@@ -2913,7 +2924,14 @@ impl Inner {
             crate::ledger::task::owner(&self.data, &flags.parent)
                 .or_else(|| (!flags.parent.is_empty()).then(|| flags.parent.clone()))
                 .and_then(|id| crate::ledger::task::load(&self.data, &id))
-                .map_or_else(String::new, |record| record.dispatch_id)
+                .map_or_else(String::new, |record| {
+                    // 停止后回到待办的卡已清掉旧派单，续跑时重新绑定新派单。
+                    if record.dispatch_id.is_empty() {
+                        job_id.clone()
+                    } else {
+                        record.dispatch_id
+                    }
+                })
         } else {
             String::new()
         };

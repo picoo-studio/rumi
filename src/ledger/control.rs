@@ -113,6 +113,10 @@ pub fn record(
             TaskAction::Stop => {
                 rec.pause_req = false;
                 rec.pending.clear();
+                // 停止即退出在途：清掉派单与回执标记，不再留在「已派单待回执」。
+                rec.dispatch_id.clear();
+                rec.delivery_job.clear();
+                rec.delivery_result.clear();
                 if rec.owner_decision.is_some() {
                     // 待提出人拍板的卡：stop＝结案（close，默认动作）。
                     task::close_by_owner(rec);

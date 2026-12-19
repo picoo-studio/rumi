@@ -424,6 +424,60 @@ fn stop_on_owner_decision_card_closes_to_done() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 停止一张在跑的卡：回到 todo 的同时清掉派单与回执标记，彻底退出待回执；
+/// 对外投影也不再把它抬成 doing。
+#[test]
+fn stop_clears_dispatch_and_receipt_marks() {
+    let dir = std::env::temp_dir().join(format!("rumi-stop-clear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let id = "1a283a1d9d7-c3";
+    let rec = TaskRecord {
+        id: id.into(),
+        title: "在跑的卡".into(),
+        goal: "跑完并回报".into(),
+        status: TaskStatus::Doing,
+        dispatch_id: "job-1".into(),
+        delivery_job: String::new(),
+        delivery_result: String::new(),
+        ..Default::default()
+    };
+    save(&dir, &rec).expect("写卡");
+    let before = load(&dir, id).expect("读 stop 前卡");
+    assert_eq!(before.delivery_label(), "awaiting", "在跑派单待回执");
+    crate::ledger::control::record(
+        &dir,
+        id,
+        rumi_core::protocol::TaskAction::Stop,
+        "smc",
+        id,
+        None,
+    )
+    .expect("stop");
+    let after = load(&dir, id).expect("读 stop 后卡");
+    assert_eq!(after.status, TaskStatus::Todo);
+    assert!(after.dispatch_id.is_empty(), "清掉在途派单");
+    assert!(after.delivery_job.is_empty() && after.delivery_result.is_empty());
+    assert_eq!(after.delivery_label(), "none", "不再停在待回执");
+    let state = after.delivery_state();
+    assert_eq!(state["delivery"], "none");
+    assert!(state["dispatch_id"].is_null());
+    assert!(state["receipt"].is_null());
+    assert!(state["execution_delivered"].is_null());
+    // 对外标签与孤儿投影都不把回到 todo 的停止卡算成在做。
+    assert_eq!(public_state_label(after.status, after.owner_decision.is_some()), "待办");
+    let mut task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+        "id": id, "job_id": id, "scope": "room", "from": "smc", "runner": "mac/rumi",
+        "title": "在跑的卡", "status": "todo", "result": rumi_core::protocol::STOPPED,
+        "updated_ms": 1
+    }))
+    .unwrap();
+    assert!(!crate::ledger::task::pause_orphan(&mut task, false));
+    assert_eq!(task.status, "todo");
+    assert_eq!(task.result, rumi_core::protocol::STOPPED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 待提出人拍板的卡：start/resume＝继续（continue），清除标记、清零失败计数、回 todo。
 #[test]
 fn start_on_owner_decision_card_continues() {

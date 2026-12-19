@@ -128,7 +128,9 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             .flatten();
         let card = record.as_ref().or(parent_card.as_ref());
         if !job.dispatch_id.is_empty() {
-            let Some(card) = card.filter(|card| card.dispatch_id == job.dispatch_id) else {
+            let Some(card) = card.filter(|card| {
+                card.dispatch_id.is_empty() || card.dispatch_id == job.dispatch_id
+            }) else {
                 crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
                 continue;
             };

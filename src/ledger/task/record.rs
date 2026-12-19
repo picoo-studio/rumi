@@ -23,15 +23,17 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-/// 对外三态口径：在做 / 等你拍板 / 做完了。内部 todo/doing 都投影成「在做」，
-/// 待提出人拍板标记优先；排队、席位、内部重试不对外露。
+/// 对外三态口径：待办 / 在做 / 做完了。待提出人拍板标记优先；
+/// 只有账本状态 doing 才算在做，todo（含已停止回到待办的卡）不投影成在做。
 pub fn public_state_label(status: TaskStatus, await_owner: bool) -> &'static str {
     if await_owner {
         "等你拍板"
-    } else if status == TaskStatus::Done {
-        "做完了"
     } else {
-        "在做"
+        match status {
+            TaskStatus::Todo => "待办",
+            TaskStatus::Doing => "在做",
+            TaskStatus::Done => "做完了",
+        }
     }
 }
 
@@ -407,23 +409,12 @@ impl TaskRecord {
         })
     }
 
-    /// 结果文本是否表示已手动停止。
-    pub(crate) fn is_stopped_result(&self) -> bool {
-        let r = self.result.trim();
-        r == rumi_core::protocol::STOPPED
-            || r.starts_with("已停止：")
-            || r.starts_with("已停止:")
-    }
-
-    /// 是否已退出默认会话活跃视图：已完成、已删除、已归档、自动收口，或已停止（且未待拍板）。
+    /// 是否已退出默认会话活跃视图：已完成、已删除、已归档、自动收口。
     pub(crate) fn is_inactive_for_session(&self) -> bool {
         self.deleted
             || self.archive_moved()
             || self.auto_closed
             || self.status.is_closed()
-            || (self.status == TaskStatus::Todo
-                && self.owner_decision.is_none()
-                && self.is_stopped_result())
     }
 
     /// 交付状态三态枚举，供只读枚举按交付状态筛任务。

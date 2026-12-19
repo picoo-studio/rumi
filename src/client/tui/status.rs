@@ -90,13 +90,6 @@ pub(super) fn classify_background_task(
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return None;
     }
-    let r = task.result.trim();
-    let stopped = r == rumi_core::protocol::STOPPED
-        || r.starts_with("已停止：")
-        || r.starts_with("已停止:");
-    if stopped && !task.await_owner {
-        return None;
-    }
     let is_anomaly = task.await_owner
         || task.status == "error"
         || task.status == "failed"
@@ -106,10 +99,9 @@ pub(super) fn classify_background_task(
         || task.result.contains("未自动排队");
     if is_anomaly {
         Some(StatusBadgeKind::Anomaly)
-    } else if matches!(
-        task.status.as_str(),
-        "doing" | "inflight" | "running" | "queued" | "todo"
-    ) {
+    } else if crate::ledger::task::TaskStatus::from_name(&task.status)
+        == Some(crate::ledger::task::TaskStatus::Doing)
+    {
         Some(StatusBadgeKind::Doing)
     } else {
         None
@@ -117,7 +109,7 @@ pub(super) fn classify_background_task(
 }
 
 /// 统计后台任务：返回 (在做 N, 异常/待拍板 M)。
-/// 仅计未结案的后台任务（排除普通对话、已结案、以及未待拍板的已停止任务）。
+/// 在做只按账本状态 doing 计数；todo（含已停止回到待办的卡）与待回执不算在做。
 pub(super) fn background_task_counts(ui: &UiState) -> (usize, usize) {
     let mut doing = 0usize;
     let mut anomaly = 0usize;
@@ -299,14 +291,58 @@ mod tests {
             make("t-run2", "slash", "queued", false, ""),
             make("t-err1", "slash", "todo", true, "执行端失联；未自动排队"),
         ];
-        assert_eq!(background_task_counts(&ui), (2, 1));
+        // t-run1 是执行中的卡，算在做；t-run2（queued→todo）、t-stop（todo 已停止）都不算在做。
+        assert_eq!(background_task_counts(&ui), (1, 1));
         let (line, hits) = hint_with_hits(&ui, 80);
         let rendered = line.to_string();
-        assert!(rendered.contains("在做 2"), "{rendered}");
+        assert!(rendered.contains("在做 1"), "{rendered}");
         assert!(rendered.contains("异常 1"), "{rendered}");
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].2, StatusBadgeKind::Doing);
         assert_eq!(hits[1].2, StatusBadgeKind::Anomaly);
         assert!(hits[0].1 >= 4 && hits[1].1 >= 4);
+    }
+
+    #[test]
+    fn stopped_card_falls_out_of_doing_count() {
+        let mut ui = super::super::state::bare("mac");
+        let task = |id: &str, status: &str, result: &str| rumi_core::protocol::Task {
+            id: id.into(),
+            job_id: id.into(),
+            jobs: Vec::new(),
+            scope: rumi_core::protocol::Scope::Room,
+            peer: None,
+            from: "mac".into(),
+            runner: rumi_core::protocol::RUMI.into(),
+            execution_device: String::new(),
+            context_bytes: None,
+            title: id.into(),
+            status: status.into(),
+            await_owner: false,
+            result: result.into(),
+            delivery_result: String::new(),
+            created_ms: 0,
+            updated_ms: 0,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            queue_order: 0,
+            todos: Vec::new(),
+            kind: "simple".into(),
+            source: "slash".into(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: String::new(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            cron: String::new(),
+            external_links: Vec::new(),
+        };
+        ui.task_records = vec![
+            task("stopped", "todo", rumi_core::protocol::STOPPED),
+            task("queued", "queued", "排队：等待调度派发"),
+            task("running", "doing", ""),
+        ];
+        assert_eq!(background_task_counts(&ui), (1, 0));
     }
 }

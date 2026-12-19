@@ -611,6 +611,58 @@ mod tests {
         assert!(rpc(&fixture.0, &room, &bad).is_err());
     }
 
+    /// 停止一张在跑的卡：回到待办、不在待回执，在跑卡计数不变。
+    #[tokio::test]
+    async fn stopped_running_card_shows_as_todo_and_leaves_doing() {
+        let fixture = Fixture::new();
+        for id in ["stop-me", "still-running"] {
+            save(
+                &fixture.0,
+                &TaskRecord {
+                    id: id.into(),
+                    title: "在跑".into(),
+                    scope: "room".into(),
+                    status: TaskStatus::Doing,
+                    dispatch_id: format!("job-{id}"),
+                    ..Default::default()
+                },
+            );
+        }
+        crate::ledger::control::record(
+            &fixture.0,
+            "stop-me",
+            rumi_core::protocol::TaskAction::Stop,
+            "alice",
+            "stop-me",
+            None,
+        )
+        .unwrap();
+        let room = Access::for_session(rumi_core::protocol::Scope::Room, "alice").unwrap();
+        let board = rpc(
+            &fixture.0,
+            &room,
+            &json!({"action":"board","size":100,"statuses":["todo","doing","done"]}),
+        )
+        .unwrap();
+        assert_eq!(board["counts_by_status"], json!({"todo":1,"doing":1}));
+        let rows = board["tasks"].as_array().unwrap();
+        let stopped = rows.iter().find(|row| row["task_id"] == "stop-me").unwrap();
+        assert_eq!(stopped["status"], "todo");
+        assert_eq!(stopped["delivery"], "none");
+        assert_eq!(stopped["complete"], false);
+        let awaiting = rpc(
+            &fixture.0,
+            &room,
+            &json!({"action":"board","size":100,"statuses":["todo","doing","done"],"delivery":"awaiting"}),
+        )
+        .unwrap();
+        assert_eq!(awaiting["total"], 1);
+        assert_eq!(awaiting["tasks"][0]["task_id"], "still-running");
+        // 默认看板也能把停止的卡当待办列出来。
+        let default = rpc(&fixture.0, &room, &json!({"action":"board","size":100})).unwrap();
+        assert_eq!(default["counts_by_status"], json!({"todo":1,"doing":1}));
+    }
+
     #[tokio::test]
     async fn protects_private_cards_on_the_generic_read_path() {
         let fixture = Fixture::new();

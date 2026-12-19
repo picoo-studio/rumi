@@ -516,9 +516,10 @@ pub const DISCONNECT_NOTE: &str = "客户端断线，停在 doing，可重派";
 pub const EXECUTION_LOST_NOTE: &str = "执行端重启/断线，进程已不在，停在 doing";
 
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）停在 doing，可重派，不再算失败。
+/// 只对账本状态已经是 doing 的孤卡补说明；todo 卡（包括停止后回到待办的卡）不抬成 doing。
 /// 入参是三态线协议状态（todo/doing/done）；返回是否改了。
 pub fn pause_orphan(task: &mut rumi_core::protocol::Task, alive: bool) -> bool {
-    if alive || !matches!(task.status.as_str(), "todo" | "doing") {
+    if alive || task.status != "doing" {
         return false;
     }
     task.status = "doing".into();
