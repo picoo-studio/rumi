@@ -885,7 +885,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
         assert!(text.contains("- A-常驻口径：常驻口径的一句话定位"), "{text}");
-        assert!(text.contains("这是目录，动手前读全文"), "{text}");
+        assert!(text.contains("目录仅用于定位，动手前用 rumi_note get 读全文"), "{text}");
         for absent in ["旧前缀全文判据", "R-旧规矩", "口径正文不该进开场", "项目正文", "归档正文"] {
             assert!(!text.contains(absent), "{absent}：{text}");
         }

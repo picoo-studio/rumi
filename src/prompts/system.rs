@@ -14,15 +14,13 @@ pub(crate) const RULE_NOTES_HINT: &str =
     "细节用 rumi_note 读全文。\n";
 /// 常驻口径（`A-`）只注入目录：标题与提示都只在这里定义。
 pub(crate) const RULE_INDEX_HEADER: &str = "## 常驻口径目录\n";
-pub(crate) const RULE_INDEX_HINT: &str =
-    "这是目录，动手前读全文（rumi_note get）；summary 只用于定位，不是可执行口径。\n";
+pub(crate) const RULE_INDEX_HINT: &str = "目录仅用于定位，动手前用 rumi_note get 读全文。\n";
 pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
-pub(crate) const SKILLS_HINT: &str =
-    "命中某条技能时，先用 rumi_skill 读正文再做。\n";
+pub(crate) const SKILLS_HINT: &str = "命中技能先用 rumi_skill 读正文。\n";
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n任务用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill。排障、查代码、改代码用 rumi_task create 建卡交给执行器；会话不自己翻源码，除非权限明确开放 read、search。专用工具做不到时才用 shell。";
+pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证建卡交给执行器；无 read/search 权限时不借 shell 翻源码，专用工具做不到时才用 shell。";
 pub(crate) const PROCESS_EVIDENCE: &str = "问进程是否在运行，只看该设备的实时进程。账本、席位和命令可用性不能当证据。看不到就说无法确认。";
 
 pub(crate) fn for_chat_reply(kind: &str) -> bool {
@@ -41,16 +39,9 @@ pub(crate) fn room_mention_prompt() -> String {
     format!("{ROOM_MENTION}\n{PROCESS_EVIDENCE}\n\n仅当 kind 是 reply 时，text 字段内遵循以下回复口径；外层仍是 JSON：\n{REPLY_STYLE}")
 }
 
-const SESSION_FOLLOWUP: &str = "## 会话追问\n\
-先接当前这句话在问的对象。\n\
-查进展：有卡号用 rumi_task show；只有名称或问总览用 board。tasks 只列在途。\n\
-能在会话里做完的查询或操作，不建卡。\n\
-未收尾的卡要补要求用 continue，不另建卡。\n\
-普通应答、选方向、只记下问题，不等于授权开工。";
+const SESSION_FOLLOWUP: &str = "## 会话追问\n先接当前这句话在问的对象；普通应答、选方向、只记下问题不等于授权开工。";
 
-pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n\
-可自查的事不许推回给人。收到待决先自查 PRD、设计稿、接口契约、说明文档、笔记与账本、同仓库既有实现；\
-查到就按查到的办并写出出处；确实查不到才问，问时必须列清「查过哪些、缺哪项」。";
+pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n缺关键事实且会改变结论时先自查（笔记、账本、既有文档或实现）；确实查不到才问，并写清查过哪些、缺哪项。";
 
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     let duty = opts.duty.trim();
@@ -238,6 +229,7 @@ mod tests {
             assert!(prompt.ends_with(REPLY_STYLE) && prompt.contains(PROCESS_EVIDENCE));
             assert_eq!(prompt.contains(SESSION_FOLLOWUP), runner == "rumi");
             assert!(prompt.contains(SELF_CHECK_RULE) && prompt.contains("查过哪些") && prompt.contains("缺哪项"));
+            assert!(!prompt.contains("可自查的事不许推回给人"));
         }
         opts.kind = "chat";
         opts.runner = "rumi".into();
@@ -252,8 +244,11 @@ mod tests {
         .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!prompt.lines().any(|line| line.starts_with("# ")), "分区标题统一二级：{prompt}");
+        assert!(!prompt.contains("查进展：") && !prompt.contains("任务用 rumi_task"), "重复句应已删除：{prompt}");
+        assert!(!prompt.contains("## 会话进展"), "会话进展不再带独立标题：{prompt}");
         assert_eq!(chat_tail("本轮正文").lines().last(), Some("本轮正文"));
         assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
+        assert!(REPLY_STYLE.contains("没有新进展就只调用工具，不报开工或等待。"));
         opts.allow_tools = false;
         assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
         opts.allow_tools = true;
