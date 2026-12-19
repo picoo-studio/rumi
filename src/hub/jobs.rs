@@ -21,6 +21,10 @@ const CONCLUDED_LOST_NOTE: &str =
     "执行端失联；卡上已有结论，未自动排队。可重派续跑，或人工处理";
 /// 反复失联或执行者未接通时的停留说明。
 const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
+/// 长任务进展播报：轮次阈值。到这一轮才往来源会话播一行，快速卡（少手轮）不额外播报。
+const PROGRESS_MIN_TURNS: u32 = 3;
+/// 同一张卡两次进展播报的最小间隔（频率上限）。
+const PROGRESS_INTERVAL_MS: u64 = 60_000;
 /// 「最近删除」一屏只放这么多条：够翻回误删的那几张，又不至于把一帧拖慢。
 const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
@@ -1062,6 +1066,66 @@ impl Inner {
             return;
         }
         job.turn = Some(stats);
+        job.turns = job.turns.saturating_add(1);
+        self.maybe_broadcast_task_progress(job_id);
+    }
+
+    /// 长任务在跑期间向发起方（来源会话）周期播报一行进展。
+    ///
+    /// 只用已有结构化字段（轮次、最近工具调用是否成功、同一调用连续失败次数）；
+    /// 不读自然语言、不新增状态；有轮次阈值与频率上限；卡收尾（job 不再 inflight）自然就停。
+    fn maybe_broadcast_task_progress(&mut self, job_id: &str) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        if job.life != Life::Inflight
+            || job.chat
+            || job.cron_only()
+            || !(job.task || job.managed)
+        {
+            return;
+        }
+        let turns = job.turns;
+        if turns < PROGRESS_MIN_TURNS {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(job.progress_ms) < PROGRESS_INTERVAL_MS {
+            return;
+        }
+        let Some(card) = crate::ledger::task::owner(&self.data, job_id) else {
+            return;
+        };
+        let Some(record) = crate::ledger::task::load(&self.data, &card) else {
+            return;
+        };
+        let Some((scope, asker, to)) = self.origin_route(Some(&record)) else {
+            return;
+        };
+        let text = task_progress_line(&record, &card, job_id, turns);
+        if let Some(job) = self.jobs.get_mut(job_id) {
+            job.progress_ms = now;
+        }
+        self.publish(
+            ServerMsg::Prog {
+                job_id: card.clone(),
+                scope,
+                asker,
+                runner: RUMI.to_string(),
+                to,
+                phase: Phase::Note,
+                text,
+                ts: now,
+                gateway_diag: None,
+                details: None,
+                tag: rumi_core::protocol::TAG_RESULT.to_string(),
+                task_id: card,
+            },
+            None,
+            Some(false),
+            None,
+            None,
+        );
     }
 
     pub(super) fn on_job_prog(
@@ -2979,6 +3043,8 @@ impl Inner {
                 held: false,
                 turn: None,
                 progress_archived_ms: 0,
+                turns: 0,
+                progress_ms: 0,
             },
         );
         let create_card = flags.create_card || flags.require_new_card;
@@ -3500,6 +3566,54 @@ impl Inner {
             &rec.id,
         );
         self.publish_tasks();
+        // 卡收尾：结果行已在 emit_terminal_as 投递；这里再起一轮对话把来源会话唤醒。
+        self.wake_origin_session(&rec);
+    }
+
+    /// 卡收尾后唤回来源会话：用带卡号与结果的自动回执起一轮新对话。
+    ///
+    /// 只在来源会话那一轮已经让位（anchor job 不在 inflight）时发：还在轮内说明这一轮
+    /// 自己会看到结果（chat_task_report 直出），不另起一轮。
+    /// 让位期间用户新消息不等卡（会话 lane 已空出来），唤醒按同一会话串行排队。
+    fn wake_origin_session(&mut self, record: &crate::ledger::task::TaskRecord) {
+        let Some((scope, asker, to)) = self.origin_route(Some(record)) else {
+            return;
+        };
+        let anchor = record.source.anchor_job.trim();
+        if !anchor.is_empty()
+            && self
+                .jobs
+                .values()
+                .any(|job| job.id == anchor && job.life == Life::Inflight)
+        {
+            return;
+        }
+        let text = wake_text(record);
+        // 用当初那一轮对话的 runner 起新一轮；查不到帐时回落 rumi 本人。
+        let runner = if anchor.is_empty() {
+            RUMI.to_string()
+        } else {
+            crate::ledger::query(
+                &self.data,
+                &crate::ledger::JobQuery {
+                    id: Some(anchor.to_string()),
+                    limit: 1,
+                },
+            )
+            .first()
+            .map(|row| row.runner.clone())
+            .filter(|runner| !runner.trim().is_empty())
+            .unwrap_or_else(|| RUMI.to_string())
+        };
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        flags.submission_id = format!("task-wake:{}", record.id);
+        if let Err(message) = self.assign_checked(&runner, scope, &asker, to, text, flags) {
+            crate::log_err(
+                &self.data,
+                &format!("卡 {} 收尾唤醒来源会话失败：{message}", record.id),
+            );
+        }
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。
@@ -4063,6 +4177,61 @@ mod tests {
         }
         std::fs::remove_dir_all(data).unwrap();
     }
+}
+
+/// 卡收尾后唤起来源会话的那轮对话的正文：带卡号与结果，并声明不是用户新消息。
+fn wake_text(record: &crate::ledger::task::TaskRecord) -> String {
+    let result = record.result.trim();
+    let total = result.chars().count();
+    let clip: String = result.chars().take(1200).collect();
+    let tail = if total > 1200 {
+        format!("\n（结果较长，这里只截开头；全文用 rumi_task show {} 查）", record.id)
+    } else {
+        String::new()
+    };
+    format!(
+        "〔卡收尾回执，不是用户新消息〕卡 {}《{}》已收尾。\n结果：\n{}{}\n\n请据此向用户交代结论与下一步。",
+        record.id, record.title, clip, tail
+    )
+}
+
+/// 长任务的一行进展。只读卡上已有结构化字段：轮次、最近一次工具调用是否成功、
+/// 同一调用连续失败次数（看 `TaskStep.status` 的 Failed 尾串）。不读自然语言。
+fn task_progress_line(
+    record: &crate::ledger::task::TaskRecord,
+    card: &str,
+    job_id: &str,
+    turns: u32,
+) -> String {
+    use rumi_core::protocol::StepStatus;
+    let steps: Vec<&rumi_core::protocol::TaskStep> = record
+        .events
+        .iter()
+        .filter(|step| step.job_id == job_id)
+        .collect();
+    let last_tool = match steps.last().map(|step| &step.status) {
+        Some(StepStatus::Done) | Some(StepStatus::NoChange) => "成功",
+        Some(StepStatus::Failed) => "失败",
+        _ => "无记录",
+    };
+    let mut streak = 0u32;
+    let mut same: Option<&str> = None;
+    for step in steps.iter().rev() {
+        if step.status != StepStatus::Failed {
+            break;
+        }
+        match same {
+            None => {
+                same = Some(step.title.as_str());
+                streak = 1;
+            }
+            Some(title) if title == step.title => streak = streak.saturating_add(1),
+            _ => break,
+        }
+    }
+    format!(
+        "进展：卡 {card} 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
+    )
 }
 
 /// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。

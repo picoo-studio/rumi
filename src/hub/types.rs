@@ -178,6 +178,12 @@ pub(super) struct Job {
     /// 上次把 inflight 进度行写进 log/jobs 的时间（只在内存里节流）。
     #[serde(skip)]
     pub(super) progress_archived_ms: u64,
+    /// 已跑的轮数：任务线长任务进展播报的阈值与内容只看这个结构化字段。
+    #[serde(skip)]
+    pub(super) turns: u32,
+    /// 上次向来源会话播报进展的时间（只在内存里，用于频率上限）。
+    #[serde(skip)]
+    pub(super) progress_ms: u64,
 }
 
 impl Job {

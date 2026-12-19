@@ -7,8 +7,8 @@ use rumi_core::protocol::{Line, Scope};
 use crate::prompts::system::SELF_CHECK_RULE;
 
 pub(crate) const DETAIL: &str = "仅 show；省略返回摘要";
-pub(crate) const HANDOFF: &str = "只回卡号时 true";
-pub(crate) const AWAIT_RESULT: &str = "create 后等一次；不与 handoff 同用";
+pub(crate) const HANDOFF: &str = "已弃用：建卡即自动让位";
+pub(crate) const AWAIT_RESULT: &str = "已弃用：不在轮内等结果";
 pub(crate) const ASSIGNEE: &str =
     "可选：执行器 ID 或 owner/device/agent 设备目标；缺省由 rumi 按能力与在线状态自动选择执行位置，无需人工派单";
 pub(crate) const DEPENDS_ON: &str = "前置卡号";

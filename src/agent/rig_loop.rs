@@ -1374,8 +1374,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handoff_does_not_hide_reuse_or_a_waited_delivery() {
+    async fn handoff_does_not_hide_reuse_of_an_existing_card() {
         assert_handoff_batch(Some(("duplicate", "existing-card")), false).await;
+    }
+
+    #[tokio::test]
+    async fn awaited_create_also_yields_the_session_lane() {
+        // 会话轮建卡即让位：await_result 不再把对话轮留在 lane 里等结果。
         assert_handoff_batch(Some(("wait", "actual-delivery")), false).await;
     }
 
@@ -1400,11 +1405,14 @@ mod tests {
         let followup_text = "Please summarize the task you just created.";
         let _inbox_guard = TurnInboxGuard(followup.then_some(job));
         let second_create = sibling.is_some_and(|(mode, _)| mode == "created");
+        let waited_create = sibling.is_some_and(|(mode, _)| mode == "wait");
         let large_output = sibling
             .filter(|(mode, _)| *mode == "large")
             .map(|(_, output)| Arc::<str>::from(output));
         let sibling = sibling.map(|(mode, result)| (mode.to_owned(), result.to_owned()));
-        let needs_reply = followup || (sibling.is_some() && !second_create);
+        // 建卡（含 await_result 的卡）一律让位；只有需要模型回话的兄弟调用/追问才多跑一轮。
+        let yields = second_create || waited_create;
+        let needs_reply = followup || (sibling.is_some() && !yields);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1510,7 +1518,7 @@ mod tests {
                 panic!("handoff did not stop Rig");
             };
             assert_eq!(local_session_stop(&error), Some(SessionStop::Handoff));
-            let expected = if second_create {
+            let expected = if yields {
                 vec!["card-1", "card-2"]
             } else {
                 vec!["card-1"]

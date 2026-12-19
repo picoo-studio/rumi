@@ -5734,3 +5734,201 @@ fn continue_appends_to_running_card_and_restarts_without_new_card() {
     );
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
+
+#[test]
+fn finalized_card_wakes_origin_session_with_card_and_result() {
+    use rumi_core::protocol::{Hist, Phase, Scope, RUMI, TAG_RESULT};
+    let mut inner = scratch_inner("wake-origin-session");
+    let origin = crate::ledger::task::TaskOrigin {
+        session: "room".into(),
+        anchor_job: "chat-room-1".into(),
+    };
+    let created = create_from_session(&mut inner, "把导出改成 CSV", origin);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    {
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+    }
+    // 会话那一轮已经让位（anchor job 不在跑）→ 卡收尾应唤醒来源会话。
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into(), None);
+
+    let wake = inner
+        .jobs
+        .values()
+        .find(|job| job.submission_id == format!("task-wake:{id}"))
+        .expect("卡收尾应起一轮对话唤醒来源会话");
+    assert!(wake.chat);
+    assert_eq!(wake.scope, Scope::Room);
+    assert_eq!(wake.asker, "smc");
+    assert_eq!(wake.runner, RUMI);
+    assert!(wake.text.contains(&id), "唤醒应带卡号：{}", wake.text);
+    assert!(
+        wake.text.contains("已改完并验证。"),
+        "唤醒应带结果：{}",
+        wake.text
+    );
+
+    // 已交付的投递路径不回归：结果行照旧带 result 标记 + 卡号回来源会话。
+    assert!(inner.room.iter().any(|item| matches!(
+        item,
+        Hist::Prog { tag, task_id, .. } if tag == TAG_RESULT && task_id == &id
+    )));
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn card_finishing_inside_the_session_turn_does_not_start_a_second_turn() {
+    use rumi_core::protocol::Phase;
+    let mut inner = scratch_inner("no-wake-while-turn-running");
+    inner.on_client("smc", room_ask("chat-room-live", "把导出改成 CSV"));
+    let chat_id = inner
+        .jobs
+        .values()
+        .find(|job| job.submission_id == "chat-room-live")
+        .expect("房间问答应建对话轮")
+        .id
+        .clone();
+    inner.jobs.get_mut(&chat_id).unwrap().life = Life::Inflight;
+    let origin = crate::ledger::task::TaskOrigin {
+        session: "room".into(),
+        anchor_job: chat_id.clone(),
+    };
+    let created = create_from_session(&mut inner, "把导出改成 CSV", origin);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    {
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+    }
+    // 建卡的那轮对话还在跑：结果会由这一轮的 chat_task_report 直出，不另起一轮。
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into(), None);
+    assert!(
+        !inner
+            .jobs
+            .values()
+            .any(|job| job.submission_id == format!("task-wake:{id}")),
+        "会话轮还在跑时不应另起唤醒轮"
+    );
+    // 用户在同一会话里插话：并入在跑的那一轮，不丢。
+    inner.on_client("smc", room_ask("chat-room-live-follow", "表头保留中文"));
+    assert!(inner
+        .followups
+        .get(&chat_id)
+        .is_some_and(|items| items.iter().any(|item| item.text.contains("表头保留中文"))));
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn user_message_during_yield_starts_a_new_turn_without_waiting_for_the_card() {
+    use rumi_core::protocol::Phase;
+    let mut inner = scratch_inner("message-while-waiting");
+    let origin = crate::ledger::task::TaskOrigin {
+        session: "room".into(),
+        anchor_job: "chat-room-1".into(),
+    };
+    let created = create_from_session(&mut inner, "把导出改成 CSV", origin);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    {
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+    }
+    // 会话轮已让位：对话 lane 空着，用户插话立即开新的一轮（打断等待，不排队）。
+    inner.on_client("smc", room_ask("chat-room-live-2", "进展呢"));
+    let follow = inner
+        .jobs
+        .values()
+        .find(|job| job.submission_id == "chat-room-live-2")
+        .expect("插话应直接开新对话轮");
+    assert_eq!(follow.asker, "smc");
+    assert!(inner.waiting_reason(follow).is_none(), "插话不排在卡后面");
+    assert!(
+        crate::ledger::task::load(&inner.data, &id).is_some(),
+        "插话不改卡"
+    );
+    let _ = Phase::Done;
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn long_task_broadcasts_one_progress_line_after_threshold_only() {
+    use rumi_core::protocol::{Hist, StepStatus, TaskStep, TurnStats, RUMI, TAG_RESULT};
+    let mut inner = scratch_inner("task-progress-line");
+    let origin = crate::ledger::task::TaskOrigin {
+        session: "room".into(),
+        anchor_job: "chat-room-1".into(),
+    };
+    let created = create_from_session(&mut inner, "把导出改成 CSV", origin);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    // 结构化工具事件：同一调用连续失败 2 次（只看 StepStatus，不看正文）。
+    let mut record = crate::ledger::task::load(&inner.data, &id).unwrap();
+    for _ in 0..2 {
+        record.events.push(TaskStep {
+            title: "write".into(),
+            status: StepStatus::Failed,
+            job_id: id.clone(),
+            ..TaskStep::default()
+        });
+    }
+    crate::ledger::task::save(&inner.data, &record).unwrap();
+    {
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+    }
+    let stats = TurnStats {
+        tool_calls: 1,
+        elapsed_ms: 10,
+    };
+    let progress_count = |inner: &Inner| -> usize {
+        inner
+            .room
+            .iter()
+            .filter(|item| {
+                matches!(item, Hist::Prog { tag, task_id, text, .. }
+                    if tag == TAG_RESULT && task_id == &id && text.contains("进展："))
+            })
+            .count()
+    };
+
+    // 前两轮：未跨阈值，不播。
+    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
+    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
+    assert_eq!(progress_count(&inner), 0, "快速卡不额外播报");
+
+    // 第三轮：跨阈值，播一行结构化进展。
+    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
+    assert_eq!(progress_count(&inner), 1);
+    let line = inner
+        .room
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Hist::Prog { text, .. } if text.contains("进展：") => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(line.contains(&id), "{line}");
+    assert!(line.contains("第 3 轮"), "{line}");
+    assert!(line.contains("最近工具调用失败"), "{line}");
+    assert!(line.contains("同一调用连续失败 2 次"), "{line}");
+
+    // 频率上限：同一分钟内再报轮次也不重复播。
+    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
+    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
+    assert_eq!(progress_count(&inner), 1, "进展播报有频率上限");
+
+    // 收尾即停。
+    inner.finish_inflight(
+        HUB_CHAT_HOST,
+        &id,
+        rumi_core::protocol::Phase::Done,
+        "已改完并验证。".into(),
+        None,
+    );
+    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
+    assert_eq!(progress_count(&inner), 1, "卡收尾后不再播报");
+    let _ = RUMI;
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
