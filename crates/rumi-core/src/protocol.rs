@@ -1358,6 +1358,9 @@ pub struct Task {
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub delivery_result: String,
+    /// 给人看的短结论；空表示卡上没有单独写出的结论。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conclusion: String,
     #[serde(default)]
     pub created_ms: u64,
     pub updated_ms: u64,

@@ -298,6 +298,8 @@ mod completion_claim_guard_tests {
     }
 }
 
+/// start 是重做：重新入队（todo），清零连续收尾失败计数。
+#[test]
 fn start_requeues_card_and_resets_finalize_failures() {
     let dir = std::env::temp_dir().join(format!("rumi-start-requeue-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

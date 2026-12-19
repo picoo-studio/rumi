@@ -52,6 +52,7 @@ struct HistoryEntry {
     meta_open: bool,
     steps_open: bool,
     prompt_open: bool,
+    receipt_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ enum ActionKind {
     ToggleMeta,
     ToggleSteps,
     TogglePrompt,
+    ToggleReceipt,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +140,7 @@ pub(super) struct State {
     meta_open: bool,
     steps_open: bool,
     prompt_open: bool,
+    receipt_open: bool,
     note: Option<CachedNote>,
     task_detail: Option<(String, Task)>,
 }
@@ -167,6 +170,7 @@ impl Default for State {
             meta_open: false,
             steps_open: false,
             prompt_open: false,
+            receipt_open: false,
             note: None,
             task_detail: None,
         }
@@ -291,6 +295,7 @@ impl State {
         self.meta_open = false;
         self.steps_open = false;
         self.prompt_open = false;
+        self.receipt_open = false;
         self.note = None;
     }
 
@@ -440,6 +445,7 @@ fn capture_history(detail: &State, target: Target) -> HistoryEntry {
         meta_open: detail.meta_open,
         steps_open: detail.steps_open,
         prompt_open: detail.prompt_open,
+        receipt_open: detail.receipt_open,
     }
 }
 
@@ -490,6 +496,7 @@ fn switch_target(ui: &mut UiState, target: Target, net: Option<&mpsc::Sender<Cli
     ui.detail.meta_open = false;
     ui.detail.steps_open = false;
     ui.detail.prompt_open = false;
+    ui.detail.receipt_open = false;
     ui.detail.clear_search();
     ui.notice_focus = None;
 }
@@ -508,6 +515,7 @@ fn restore_entry(ui: &mut UiState, entry: HistoryEntry, net: Option<&mpsc::Sende
     ui.detail.meta_open = entry.meta_open;
     ui.detail.steps_open = entry.steps_open;
     ui.detail.prompt_open = entry.prompt_open;
+    ui.detail.receipt_open = entry.receipt_open;
     ui.detail.clear_search();
     ui.notice_focus = None;
 }
@@ -897,6 +905,9 @@ pub(super) fn click_action(
         }
         ActionKind::TogglePrompt => {
             ui.detail.prompt_open = !ui.detail.prompt_open;
+        }
+        ActionKind::ToggleReceipt => {
+            ui.detail.receipt_open = !ui.detail.receipt_open;
         }
     }
     true
@@ -1966,31 +1977,43 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 width,
             );
         } else if has_delivery || has_result {
-            // 近重复时仍只取一份正文做结论，避免两栏各铺一遍。
-            let _near_dup = has_delivery
-                && has_result
-                && crate::ledger::task::result_near_duplicate(&task.result, &task.delivery_result);
-            let body = if has_delivery {
-                task.delivery_result.trim()
-            } else {
-                task.result.trim()
-            };
-            let conclusion = crate::ledger::task::task_conclusion_text(body, 320);
+            // 首屏只给卡上单独保存的结论；完整交付默认折叠，点开可看全文。
+            let conclusion = task.conclusion.trim();
             push_section(&mut rows, "结论", ui);
             if conclusion.is_empty() {
-                push_text(&mut rows, "暂无结论", dim_style(ui), width);
+                push_text(&mut rows, "暂无单独写出的结论", dim_style(ui), width);
             } else {
-                push_markdown(ui, &mut rows, &conclusion, width);
+                push_markdown(ui, &mut rows, conclusion, width);
             }
-            let full_chars = body.chars().count();
-            let conclusion_chars = conclusion.chars().count();
-            if full_chars > conclusion_chars.saturating_add(20) {
-                push_text(
+            let delivery = task.delivery_result.trim();
+            let result = task.result.trim();
+            let near_dup = has_delivery
+                && has_result
+                && crate::ledger::task::result_near_duplicate(result, delivery);
+            let mut full = String::new();
+            if has_delivery {
+                full.push_str(delivery);
+            } else if has_result {
+                full.push_str(result);
+            }
+            let show_result_too = has_delivery && has_result && !near_dup && result != delivery;
+            if show_result_too {
+                if !full.is_empty() {
+                    full.push_str("\n\n");
+                }
+                full.push_str(result);
+            }
+            if !full.trim().is_empty() {
+                push_fold_row(
                     &mut rows,
-                    &format!("完整回执共 {full_chars} 字，未在首屏展开"),
-                    dim_style(ui),
-                    width,
+                    ui.detail.receipt_open,
+                    format!("完整回执（{} 字）", full.chars().count()),
+                    ActionKind::ToggleReceipt,
+                    ui,
                 );
+                if ui.detail.receipt_open {
+                    push_markdown(ui, &mut rows, full.trim(), width);
+                }
             }
         } else {
             push_section(&mut rows, "回执", ui);
@@ -4025,6 +4048,7 @@ mod tests {
                 await_owner: false,
                 result: String::new(),
                 delivery_result: String::new(),
+                conclusion: String::new(),
                 created_ms: 1_000,
                 updated_ms: 16_000,
                 priority: 0,
@@ -4057,6 +4081,7 @@ mod tests {
                 await_owner: true,
                 result: "执行端失联".into(),
                 delivery_result: String::new(),
+                conclusion: String::new(),
                 created_ms: 2_000,
                 updated_ms: 5_000,
                 priority: 0,

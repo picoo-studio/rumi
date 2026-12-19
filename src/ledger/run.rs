@@ -399,6 +399,7 @@ pub(crate) fn task_list(
                 scope_note: String::new(),
                 no_go: Vec::new(),
                 delivery_result: String::new(),
+                conclusion: String::new(),
                 external_links: Vec::new(),
                 cron: String::new(),
             },

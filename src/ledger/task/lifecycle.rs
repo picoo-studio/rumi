@@ -328,6 +328,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
         apply_self_check_from_result(&mut rec, ev.result);
+        apply_conclusion_from_result(&mut rec, ev.result);
         // 收工 TODO 写回：回执 todos 字段更新已有步骤（命令式执行器的写回通道）。
         let receipt_todos = rec
             .self_check

@@ -316,6 +316,10 @@ pub struct TaskRecord {
     pub(crate) delivery_job: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) delivery_result: String,
+    /// 收尾时执行器单独写出的、给人看的短结论（RUMI_CONCLUSION）。
+    /// 回对话与详情首屏只展示它；完整交付仍在 delivery_result / result。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conclusion: String,
     /// Commit sha reported by executor output (RUMI_COMMIT marker).
     pub commit_sha: String,
     /// Files reported with commit sha.
@@ -561,6 +565,23 @@ fn parse_self_check(result: &str) -> Option<DeliverySelfCheck> {
         }
     }
     Some(check)
+}
+
+/// 解析执行器单独写出的结论行：RUMI_CONCLUSION {"text":"..."}。只认这一行结构化标记。
+pub(crate) fn parse_conclusion(result: &str) -> Option<String> {
+    let marker = result
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("RUMI_CONCLUSION "))?;
+    let value: serde_json::Value = serde_json::from_str(marker).ok()?;
+    let text = value.get("text")?.as_str()?.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn apply_conclusion_from_result(rec: &mut TaskRecord, result: &str) {
+    if let Some(text) = parse_conclusion(result) {
+        rec.conclusion = text;
+    }
 }
 
 pub(crate) fn apply_self_check_from_result(rec: &mut TaskRecord, result: &str) {

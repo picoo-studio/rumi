@@ -684,6 +684,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         await_owner: record.owner_decision.is_some(),
         result: crate::clip_ends(&record.result, 2000),
         delivery_result: delivery_preview(&record),
+        conclusion: record.conclusion.clone(),
         created_ms: record.created_ms,
         updated_ms: record.updated_ms,
         priority: record.priority,
@@ -876,6 +877,7 @@ fn view_in_repo_recs(
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.delivery_result = delivery_preview(rec);
+            task.conclusion = rec.conclusion.clone();
             task.external_links = rec.external_links.clone();
             task.execution_device = rec.execution_device.clone();
             task.await_owner = rec.owner_decision.is_some();
@@ -978,6 +980,7 @@ fn view_in_repo_recs(
             scope_note: String::new(),
             no_go: Vec::new(),
             delivery_result: String::new(),
+            conclusion: String::new(),
             external_links: Vec::new(),
             cron: String::new(),
         });

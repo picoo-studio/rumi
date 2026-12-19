@@ -772,6 +772,10 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
     }
     // 任务结果回灌：卡上的结论进通知，不占对话气泡。聊天 lane 的原话不是通知。
     if b.kind == Kind::Llm {
+        // 卡收尾回到对话的结论行：作为对话里看得见的结果展示，不折成通知。
+        if b.tag == TAG_RESULT && b.phase == Phase::Done {
+            return false;
+        }
         return task_result(index, b) || routine_receipt(b);
     }
     // 事件特征优先于身份：带设备路由头的自动化消息剥掉前缀就认得出事件，

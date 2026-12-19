@@ -447,59 +447,29 @@ pub(crate) fn attach_receipt_status(_data: &Path, _job_id: &str, text: &str) -> 
     text.to_string()
 }
 
-/// 从交付/结果正文抽出给人看的短结论：按行截取，不扫语义词表。
-pub(crate) fn task_conclusion_text(body: &str, max_chars: usize) -> String {
-    let max_chars = max_chars.max(1);
-    let mut out = String::new();
-    let mut lines_kept = 0usize;
-    for line in body.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() {
-            continue;
-        }
-        let candidate = if out.is_empty() {
-            line.to_string()
-        } else {
-            format!("{out}\n{line}")
-        };
-        if candidate.chars().count() > max_chars {
-            if out.is_empty() {
-                return crate::clip_head(line, max_chars);
-            }
-            break;
-        }
-        out = candidate;
-        lines_kept += 1;
-        if lines_kept >= 4 {
-            break;
-        }
-    }
-    out
+/// 卡上单独保存的、给人看的短结论。没有就为空，不从交付正文里截取或挑选。
+pub(crate) fn stored_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
+    crate::clip_head(card.conclusion.trim(), 240)
 }
 
-/// 卡上给人看的正文：优先交付回执，否则用 result。
-pub(crate) fn preferred_result_body(card: &crate::ledger::task::TaskRecord) -> &str {
-    let delivery = card.current_delivery_result().trim();
-    if !delivery.is_empty() {
-        delivery
-    } else {
-        card.result.trim()
-    }
+/// 任务卡链接。
+pub(crate) fn task_card_link(card: &crate::ledger::task::TaskRecord) -> String {
+    let title = crate::clip_head(card.title.trim(), 40)
+        .replace('[', "（")
+        .replace(']', "）");
+    let label = if title.is_empty() { card.id.clone() } else { title };
+    format!("[{label}](<rumi-task:{}>)", card.id)
 }
 
-/// 对话里一条卡的结论：短结论 + 任务卡链接。完整交付留在详情。
+/// 对话里一条卡的汇报：单独保存的结论 + 任务卡链接。
 pub(crate) fn task_chat_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
-    let body = preferred_result_body(card);
-    let mut conclusion = task_conclusion_text(body, 240);
-    if conclusion.is_empty() {
-        conclusion = "已完成。".into();
-    }
-    let title = crate::clip_head(card.title.trim(), 40);
-    if title.is_empty() {
-        format!("{conclusion}\n详情见任务卡 {}", card.id)
+    let conclusion = stored_conclusion(card);
+    let conclusion = if conclusion.is_empty() {
+        "已收尾，卡上没有单独写出的结论。".to_string()
     } else {
-        format!("《{title}》\n{conclusion}\n详情见任务卡 {}", card.id)
-    }
+        conclusion
+    };
+    format!("{conclusion}\n{}", task_card_link(card))
 }
 
 /// 多张卡合流成一次汇报：每张一句结论加链接。
@@ -509,17 +479,6 @@ pub(crate) fn task_chat_conclusions(cards: &[crate::ledger::task::TaskRecord]) -
         .map(task_chat_conclusion)
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-/// 回灌通知行用的短结论（折叠摘要也靠它）。
-pub(crate) fn task_result_notice(card: &crate::ledger::task::TaskRecord) -> String {
-    let body = preferred_result_body(card);
-    let conclusion = task_conclusion_text(body, 160);
-    if conclusion.is_empty() {
-        format!("已完成 · 卡 {}", card.id)
-    } else {
-        format!("{conclusion} · 卡 {}", card.id)
-    }
 }
 
 /// result 是否只是 delivery 加上很短的收尾附注（避免详情页同一篇显示两遍）。
@@ -583,7 +542,10 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
     if !created.is_empty() {
         let cards: Vec<_> = created
             .into_values()
-            .filter(|card| !preferred_result_body(card).is_empty())
+            .filter(|card| {
+                !card.conclusion.trim().is_empty()
+                    || !card.current_delivery_result().trim().is_empty()
+            })
             .collect();
         if !cards.is_empty() {
             return Some(task_chat_conclusions(&cards));

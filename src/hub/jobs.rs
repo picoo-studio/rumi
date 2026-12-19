@@ -3481,7 +3481,7 @@ impl Inner {
         {
             record
                 .as_ref()
-                .map(crate::ledger::task::task_result_notice)
+                .map(crate::ledger::task::task_chat_conclusion)
                 .unwrap_or_else(|| self.terminal_report(job, phase, &text))
         } else {
             self.terminal_report(job, phase, &text)
