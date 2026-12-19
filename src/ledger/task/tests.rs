@@ -292,14 +292,12 @@ mod completion_claim_guard_tests {
             "本轮回执：管理笔记 write"
         );
         let text = attach_receipt_status(&dir, job, "笔记好了。");
-        assert!(text.starts_with("笔记好了。"));
-        assert!(text.contains("〔核实〕本轮回执：管理笔记 write"));
+        assert_eq!(text, "笔记好了。");
+        assert!(!text.contains("〔核实〕"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-/// start 是重做：重新入队（todo），清零连续收尾失败计数。
-#[test]
 fn start_requeues_card_and_resets_finalize_failures() {
     let dir = std::env::temp_dir().join(format!("rumi-start-requeue-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

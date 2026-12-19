@@ -3473,8 +3473,19 @@ impl Inner {
         }
         let watch = job.watch.clone();
         let lane = Some(hidden_report(job));
-        let report = self.terminal_report(job, phase, &text);
         let (tag, task_id) = self.result_marker(job);
+        // 回程给人看的是短结论，完整交付留在卡上；错误仍用原文。
+        let report = if phase == Phase::Done
+            && tag == rumi_core::protocol::TAG_RESULT
+            && !task_id.is_empty()
+        {
+            record
+                .as_ref()
+                .map(crate::ledger::task::task_result_notice)
+                .unwrap_or_else(|| self.terminal_report(job, phase, &text))
+        } else {
+            self.terminal_report(job, phase, &text)
+        };
         // 回程按卡上的来源会话送回那段对话：结构化关联（result 标记 + 卡号）随行，
         // 续问在原会话里能直接接上原卡。
         let (scope, asker, to) = self
@@ -3570,11 +3581,11 @@ impl Inner {
         self.wake_origin_session(&rec);
     }
 
-    /// 卡收尾后唤回来源会话：用带卡号与结果的自动回执起一轮新对话。
+    /// 卡收尾后唤回来源会话：用短结论起一轮新对话，让 rumi 向用户交代。
     ///
     /// 只在来源会话那一轮已经让位（anchor job 不在 inflight）时发：还在轮内说明这一轮
     /// 自己会看到结果（chat_task_report 直出），不另起一轮。
-    /// 让位期间用户新消息不等卡（会话 lane 已空出来），唤醒按同一会话串行排队。
+    /// 同来源、刚收尾的多张卡合流成一次汇报，避免一张卡一篇连续砸过来。
     fn wake_origin_session(&mut self, record: &crate::ledger::task::TaskRecord) {
         let Some((scope, asker, to)) = self.origin_route(Some(record)) else {
             return;
@@ -3588,7 +3599,14 @@ impl Inner {
         {
             return;
         }
-        let text = wake_text(record);
+        if wake_submission_covers(&self.jobs, &record.id) {
+            return;
+        }
+        let cards = wake_batch_cards(&self.data, &self.jobs, record);
+        if cards.is_empty() {
+            return;
+        }
+        let text = wake_text_for_cards(&cards);
         // 用当初那一轮对话的 runner 起新一轮；查不到帐时回落 rumi 本人。
         let runner = if anchor.is_empty() {
             RUMI.to_string()
@@ -3607,7 +3625,7 @@ impl Inner {
         };
         let mut flags = AskFlags::task(None);
         flags.chat = true;
-        flags.submission_id = format!("task-wake:{}", record.id);
+        flags.submission_id = wake_submission_id(&cards);
         if let Err(message) = self.assign_checked(&runner, scope, &asker, to, text, flags) {
             crate::log_err(
                 &self.data,
@@ -4164,23 +4182,74 @@ mod tests {
 }
 
 /// 卡收尾后唤起来源会话的那轮对话的正文：带卡号与结果，并声明不是用户新消息。
-fn wake_text(record: &crate::ledger::task::TaskRecord) -> String {
-    let result = record.result.trim();
-    let total = result.chars().count();
-    let clip: String = result.chars().take(1200).collect();
-    let tail = if total > 1200 {
-        format!("\n（结果较长，这里只截开头；全文用 rumi_task show {} 查）", record.id)
+fn wake_submission_id(cards: &[crate::ledger::task::TaskRecord]) -> String {
+    if cards.len() == 1 {
+        format!("task-wake:{}", cards[0].id)
     } else {
-        String::new()
-    };
+        let ids = cards
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        format!("task-wake-batch:{ids}")
+    }
+}
+
+fn wake_submission_covers(
+    jobs: &std::collections::HashMap<String, Job>,
+    card_id: &str,
+) -> bool {
+    let single = format!("task-wake:{card_id}");
+    jobs.values().any(|job| {
+        if job.submission_id == single {
+            return true;
+        }
+        job.submission_id
+            .strip_prefix("task-wake-batch:")
+            .is_some_and(|ids| ids.split('+').any(|id| id == card_id))
+    })
+}
+
+/// 同来源、近两分钟内收尾、尚未被唤醒覆盖的卡，合成一批。
+fn wake_batch_cards(
+    data: &std::path::Path,
+    jobs: &std::collections::HashMap<String, Job>,
+    record: &crate::ledger::task::TaskRecord,
+) -> Vec<crate::ledger::task::TaskRecord> {
+    use crate::ledger::task::TaskStatus;
+    let session = record.source.session.trim();
+    let mut cards = vec![record.clone()];
+    if session.is_empty() {
+        return cards;
+    }
+    let from = record.source.from.trim();
+    let window_start = record.updated_ms.saturating_sub(120_000);
+    let window_end = record.updated_ms.saturating_add(5_000);
+    for other in crate::ledger::task::matching(data, |other| {
+        !other.deleted
+            && other.id != record.id
+            && other.status == TaskStatus::Done
+            && other.source.session.trim() == session
+            && (from.is_empty() || other.source.from.trim() == from)
+            && other.updated_ms >= window_start
+            && other.updated_ms <= window_end
+    }) {
+        if wake_submission_covers(jobs, &other.id) {
+            continue;
+        }
+        cards.push(other);
+    }
+    cards.sort_by(|a, b| a.updated_ms.cmp(&b.updated_ms).then(a.id.cmp(&b.id)));
+    cards
+}
+
+fn wake_text_for_cards(cards: &[crate::ledger::task::TaskRecord]) -> String {
+    let report = crate::ledger::task::task_chat_conclusions(cards);
     format!(
-        "〔卡收尾回执，不是用户新消息〕卡 {}《{}》已收尾。\n结果：\n{}{}\n\n请据此向用户交代结论与下一步。",
-        record.id, record.title, clip, tail
+        "〔卡收尾回执，不是用户新消息〕\n{report}\n\n请据此向用户交代。只写每张卡一两句结论，并带上对应任务卡链接；不要粘贴全文、路径、哈希或进程号。多张卡合成一次回复。"
     )
 }
 
-/// 长任务的一行进展。只读卡上已有结构化字段：轮次、最近一次工具调用是否成功、
-/// 同一调用连续失败次数（看 `TaskStep.status` 的 Failed 尾串）。不读自然语言。
 fn task_progress_line(
     record: &crate::ledger::task::TaskRecord,
     card: &str,

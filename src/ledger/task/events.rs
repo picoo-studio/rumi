@@ -440,15 +440,112 @@ pub(crate) fn turn_receipt_status(data: &Path, job_id: &str) -> String {
     }
 }
 
-/// 在面向用户的终态正文后附上系统核实行。状态只来自账本工具事件。
-pub(crate) fn attach_receipt_status(data: &Path, job_id: &str, text: &str) -> String {
-    let status = turn_receipt_status(data, job_id);
-    let text = text.trim_end();
-    if text.is_empty() {
-        format!("〔核实〕{status}")
-    } else {
-        format!("{text}\n\n〔核实〕{status}")
+/// 面向用户的终态正文不再附核实行。
+///
+/// 核实仍可经 turn_receipt_status 供内部使用；不要把核对过程写进对话展示。
+pub(crate) fn attach_receipt_status(_data: &Path, _job_id: &str, text: &str) -> String {
+    text.to_string()
+}
+
+/// 从交付/结果正文抽出给人看的短结论：按行截取，不扫语义词表。
+pub(crate) fn task_conclusion_text(body: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(1);
+    let mut out = String::new();
+    let mut lines_kept = 0usize;
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let candidate = if out.is_empty() {
+            line.to_string()
+        } else {
+            format!("{out}\n{line}")
+        };
+        if candidate.chars().count() > max_chars {
+            if out.is_empty() {
+                return crate::clip_head(line, max_chars);
+            }
+            break;
+        }
+        out = candidate;
+        lines_kept += 1;
+        if lines_kept >= 4 {
+            break;
+        }
     }
+    out
+}
+
+/// 卡上给人看的正文：优先交付回执，否则用 result。
+pub(crate) fn preferred_result_body(card: &crate::ledger::task::TaskRecord) -> &str {
+    let delivery = card.current_delivery_result().trim();
+    if !delivery.is_empty() {
+        delivery
+    } else {
+        card.result.trim()
+    }
+}
+
+/// 对话里一条卡的结论：短结论 + 任务卡链接。完整交付留在详情。
+pub(crate) fn task_chat_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
+    let body = preferred_result_body(card);
+    let mut conclusion = task_conclusion_text(body, 240);
+    if conclusion.is_empty() {
+        conclusion = "已完成。".into();
+    }
+    let title = crate::clip_head(card.title.trim(), 40);
+    if title.is_empty() {
+        format!("{conclusion}\n详情见任务卡 {}", card.id)
+    } else {
+        format!("《{title}》\n{conclusion}\n详情见任务卡 {}", card.id)
+    }
+}
+
+/// 多张卡合流成一次汇报：每张一句结论加链接。
+pub(crate) fn task_chat_conclusions(cards: &[crate::ledger::task::TaskRecord]) -> String {
+    cards
+        .iter()
+        .map(task_chat_conclusion)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// 回灌通知行用的短结论（折叠摘要也靠它）。
+pub(crate) fn task_result_notice(card: &crate::ledger::task::TaskRecord) -> String {
+    let body = preferred_result_body(card);
+    let conclusion = task_conclusion_text(body, 160);
+    if conclusion.is_empty() {
+        format!("已完成 · 卡 {}", card.id)
+    } else {
+        format!("{conclusion} · 卡 {}", card.id)
+    }
+}
+
+/// result 是否只是 delivery 加上很短的收尾附注（避免详情页同一篇显示两遍）。
+pub(crate) fn result_near_duplicate(result: &str, delivery: &str) -> bool {
+    let result = result.trim();
+    let delivery = delivery.trim();
+    if result.is_empty() || delivery.is_empty() {
+        return result == delivery;
+    }
+    if result == delivery {
+        return true;
+    }
+    let (longer, shorter) = if result.len() >= delivery.len() {
+        (result, delivery)
+    } else {
+        (delivery, result)
+    };
+    if !longer.starts_with(shorter) {
+        return false;
+    }
+    let rest = longer[shorter.len()..].trim();
+    if rest.is_empty() {
+        return true;
+    }
+    rest.lines().count() <= 2
+        && rest.lines().all(|line| line.chars().count() <= 40)
 }
 
 /// 会话转后台的统一口径：不露卡号与建卡仪式，结论回到对话里。
@@ -481,23 +578,15 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
             }
         }
     }
-    // 本轮已真实建卡：若已有同步交付则直出交付；
+    // 本轮已真实建卡：有同步交付则合流成结论汇报（短结论 + 卡链接）；
     // 否则保留模型本轮原本回复（不强覆盖「已接手」，避免盖掉同轮已完成的工作）。
     if !created.is_empty() {
-        let mut deliveries = Vec::new();
-        for card in created.values() {
-            let result = card.current_delivery_result();
-            if !result.is_empty() {
-                let preview = crate::clip_head(result, 1_000);
-                let mut block = preview.clone();
-                if preview != result {
-                    block.push_str("\n（预览；全文可续读。）");
-                }
-                deliveries.push(block);
-            }
-        }
-        if !deliveries.is_empty() {
-            return Some(deliveries.join("\n\n"));
+        let cards: Vec<_> = created
+            .into_values()
+            .filter(|card| !preferred_result_body(card).is_empty())
+            .collect();
+        if !cards.is_empty() {
+            return Some(task_chat_conclusions(&cards));
         }
         if text.trim().is_empty() {
             return Some(session_handoff_reply());
@@ -508,7 +597,7 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
     None
 }
 
-/// 已废弃：完成态不得靠扫正文词表。保留空实现以免旧调用方编译失败；请改用 turn_receipt_status / attach_receipt_status。
+/// 已废弃：完成态不得靠扫正文词表。保留空实现以免旧调用方编译失败；请改用 turn_receipt_status；面向用户的正文不要再附核实行。
 pub(crate) fn unsupported_completion(
     _data: &Path,
     _job_id: &str,

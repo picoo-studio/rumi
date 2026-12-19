@@ -1944,8 +1944,8 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         || matches!(task.status.as_str(), "failed" | "cancelled" | "stopped");
     let has_delivery = !task.delivery_result.trim().is_empty();
     let has_result = !task.result.trim().is_empty();
-
     // 2. 首屏主内容按状态倒排：已完成/失败先给结论，进行中先给一两行当前进展。
+    // 给人看的是结论；同一篇交付不显示两遍；完整回执不占满首屏。
     if is_terminal || has_delivery || has_result {
         if task.await_owner {
             push_text(
@@ -1957,25 +1957,42 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 width,
             );
         }
-        if has_delivery {
-            push_section(&mut rows, "交付结果", ui);
-            push_markdown(ui, &mut rows, task.delivery_result.trim(), width);
-        }
-        if has_result && (!has_delivery || task.result.trim() != task.delivery_result.trim()) {
-            let heading = if is_failed { "失败原因" } else { "执行结果" };
-            push_section(&mut rows, heading, ui);
-            if is_failed {
+        if is_failed && has_result {
+            push_section(&mut rows, "失败原因", ui);
+            push_text(
+                &mut rows,
+                task.result.trim(),
+                Style::default().fg(ui.palette.err),
+                width,
+            );
+        } else if has_delivery || has_result {
+            // 近重复时仍只取一份正文做结论，避免两栏各铺一遍。
+            let _near_dup = has_delivery
+                && has_result
+                && crate::ledger::task::result_near_duplicate(&task.result, &task.delivery_result);
+            let body = if has_delivery {
+                task.delivery_result.trim()
+            } else {
+                task.result.trim()
+            };
+            let conclusion = crate::ledger::task::task_conclusion_text(body, 320);
+            push_section(&mut rows, "结论", ui);
+            if conclusion.is_empty() {
+                push_text(&mut rows, "暂无结论", dim_style(ui), width);
+            } else {
+                push_markdown(ui, &mut rows, &conclusion, width);
+            }
+            let full_chars = body.chars().count();
+            let conclusion_chars = conclusion.chars().count();
+            if full_chars > conclusion_chars.saturating_add(20) {
                 push_text(
                     &mut rows,
-                    task.result.trim(),
-                    Style::default().fg(ui.palette.err),
+                    &format!("完整回执共 {full_chars} 字，未在首屏展开"),
+                    dim_style(ui),
                     width,
                 );
-            } else {
-                push_markdown(ui, &mut rows, task.result.trim(), width);
             }
-        }
-        if !has_delivery && !has_result {
+        } else {
             push_section(&mut rows, "回执", ui);
             push_text(&mut rows, "暂无回执", dim_style(ui), width);
         }

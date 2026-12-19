@@ -1554,7 +1554,7 @@ fn session_update_is_private_and_preserves_the_final_reply() {
     let log = &inner.dms[&pair("smc", RUMI)];
     assert_eq!(log.len(), 2);
     assert!(
-        matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text.starts_with("已核对完毕。") && text.contains("〔核实〕"))
+        matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text == "已核对完毕。")
     );
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -1653,7 +1653,7 @@ async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
     assert!(!inner.jobs.contains_key(&id));
     assert!(inner.room.iter().any(|item| {
         matches!(item, Hist::Prog { job_id, phase: Phase::Done, text, .. }
-            if job_id == &id && text.starts_with("你好。") && text.contains("〔核实〕"))
+            if job_id == &id && text == "你好。")
     }));
     assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
     assert!(inner.jobs[card_id].life == Life::Queued);
@@ -4358,7 +4358,7 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
             assert!(inner
                 .transcript(Scope::Room, "smc", RUMI)
                 .iter()
-                .any(|line| line.text.starts_with(with_receipts) && line.text.contains("〔核实〕")));
+                .any(|line| line.text == with_receipts));
             let (_, Some(ServerMsg::Job { transcript, .. })) =
                 inner.job_request(&id).unwrap().unwrap()
             else {
@@ -4390,7 +4390,7 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
         };
         assert_eq!(*actual, Phase::Done);
         assert!(text.starts_with(answer), "{text}");
-        assert!(text.contains("〔核实〕"), "{text}");
+        assert!(!text.contains("〔核实〕"), "{text}");
         assert_eq!(tool_actions.len(), receipt_count);
         assert!(turn.is_some());
         if receipt_count > 0 {
@@ -4407,8 +4407,10 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
     let turns = crate::agent::rig_memory::load_turns(&hist, "room", "smc", "", "rumi");
     let lines = inner.transcript(Scope::Room, "smc", "rumi");
     for answer in [with_receipts, snapshot, explanation] {
-        assert_eq!(turns.iter().filter(|turn| turn.text.starts_with(answer) && turn.text.contains("〔核实〕")).count(), 1);
-        assert!(lines.iter().any(|line| line.text.starts_with(answer) && line.text.contains("〔核实〕")));
+        assert_eq!(turns.iter().filter(|turn| turn.text == *answer).count(), 1);
+        assert!(lines.iter().any(|line| line.text == *answer));
+        assert!(turns.iter().all(|turn| !turn.text.contains("〔核实〕")));
+        assert!(lines.iter().all(|line| !line.text.contains("〔核实〕")));
     }
     assert!(turns.iter().all(|turn| !turn.text.contains("本轮工具回执")));
     assert!(lines.iter().all(|line| !line.text.contains("本轮工具回执")));
@@ -4533,11 +4535,9 @@ fn chat_task_claim_publishes_only_current_receipts() {
         assert_eq!(*phase, Phase::Done);
         let report = expected.unwrap_or(answer);
         assert!(text.starts_with(report), "{text}");
-        assert!(text.contains("〔核实〕"), "{text}");
+        assert!(!text.contains("〔核实〕"), "{text}");
         let lines = inner.transcript(Scope::Room, "smc", RUMI);
-        assert!(lines
-            .iter()
-            .any(|line| line.text.starts_with(report) && line.text.contains("〔核实〕")));
+        assert!(lines.iter().any(|line| line.text.starts_with(report)));
     }
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -4591,7 +4591,7 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
         };
         assert_eq!(*phase, Phase::Done);
         assert!(text.starts_with(&expected), "{text}");
-        assert!(text.contains("〔核实〕"), "{text}");
+        assert!(!text.contains("〔核实〕"), "{text}");
     }
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -4620,11 +4620,8 @@ async fn chat_completion_attaches_unverified_receipt_status_without_tools() {
         panic!("missing chat result");
     };
     assert_eq!(*phase, Phase::Done);
-    assert!(text.starts_with("已写入笔记。"), "{text}");
-    assert!(
-        text.contains("〔核实〕未核实：本轮无成功工具回执"),
-        "{text}"
-    );
+    assert_eq!(text.as_str(), "已写入笔记。");
+    assert!(!text.contains("〔核实〕"), "{text}");
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
