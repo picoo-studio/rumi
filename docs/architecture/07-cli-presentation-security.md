@@ -72,10 +72,10 @@
 - 关键类型/函数/常量：`ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "rumi-note", "rumi-task", "aide"]`（L135）；`LinkKind`（L7，Url/Note/Task/External/Cmd/ExecutorActionConfirm/Other）、`DictLink`（L30）、`LinkRule`（L37，serde `match`+pattern+url_template）、`MatchKind`（L46，Prefix/Regex）、`CompiledRule`（L51，bare/exact 两条锚定正则）、`LinkResolver`（L58）与全局 `RESOLVER: OnceLock`（L60）、`install()`（L62，cli 启动时调用一次）、`add()`（L67，模板必须以白名单 scheme 开头，http/https/aide 须 `scheme://`，模式不得匹配空文本）、`resolve()`（L99，`rev()` 后声明优先；捕获组 expand 进模板）、`dest()`/`rule_at()`（L113/L120）、`link_from_rule_url()`（L144，产物禁控制字符/空白；http(s)/aide 经 `url::Url` 校验 host 非空且无用户名密码）、`dict_link_from_frontmatter()`（L177，只认 note/task/url）、`parse_link()`（L194，`kind:target`，可带 `link:` 前缀）、`dict_link_from_dest()`（L219，Markdown 目的地入口）、`builtin_dest()`（L230，`%20` 还原空格）、`task_id_at()`（L264，首段 ≥6 位小写 hex 且含字母 + `-` + 1–6 位 hex，两侧非词字符，`2026-12-04` 不误认）、`note_name_at()`（L309，前缀 `R-/P-/A-/Archive-`，可带 `.md`）、`url_at()`（L334，到空白/非 ASCII 止，剪尾部标点 `.,;:!?)]}`）、`bare_link_at()`/`rule_link_at()`/`rule_code_link()`/`builtin_bare_at()`（L369–398）。测试（L401 起）覆盖规则优先、scheme 负对照（javascript:/data:/file: 等一律不产链接）、`SES_(\d+)` → `aide://session/$1` 运行时规则、后声明覆盖。
 - 上下游：依赖 `regex`、`url`、`serde`；`install` 由 `cli/mod.rs` 用 `crate::executor::load_link_resolver` 注入；被 `client/tui/`（notes/tasks/transcript/markdown/input/state）、`agent/llm.rs`、`agent/rig_rmcp.rs`、`executor.rs`、`glossary.rs` 使用。
 
-### `src/presentation/markdown.rs`（88 行）
-- 读取深度：全文读取（1–88 行）。
+### `src/presentation/markdown.rs`（254 行）
+- 读取深度：全文读取（1–254 行）。
 - 职责：显示用 Markdown 预处理：把 AVG 式双链 `[[笔记名]]` 归一成 `[名](<rumi-note:名>)` 再交 pulldown-cmark 解析（启用 TABLES/STRIKETHROUGH/TASKLISTS，TextMergeStream 合并文本事件）；围栏代码块内原样保留。
-- 关键类型/函数/常量：`DisplayMarkdown<'a>(Cow<'a, str>)`（L5）、`new()`（L8）、`events()`（L12）、`normalize_note_links()`（L22，```/~~~ 围栏开关；名字为空或含 `[]\n\r` 不当链接；尖括号包住目标防空格截断）。无数值常量。测试（L66 起）验证双链解析与围栏内字面保留。
+- 关键类型/函数/常量：`DisplayMarkdown<'a>(Cow<'a, str>)`（L5）、`new()`（L8）、`events()`（L12）、`normalize_note_links()`（L22，```/~~~ 围栏开关；名字为空或含 `[]\n\r` 不当链接；尖括号包住目标防空格截断）、`strip_emoji`（TUI 与详情渲染共用的 emoji 过滤）、`short_url_label`（长 URL 缩短显示）、`heading_matches_note_name`（标题是否命中笔记名）。测试（L66 起）验证双链解析与围栏内字面保留。
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
 ### `src/presentation/reply.rs`（86 行）

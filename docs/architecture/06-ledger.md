@@ -87,14 +87,14 @@
   - 时间与相位：`phase_name`（L61）、`is_unfinished_task_phase`（L79，另认 legacy continue/handoff；旧 `is_live_phase` 已移除）、`format_ts`（L458）/`format_at`（L982）、`local_day`（L978）、`Tm` + `extern "C" fn localtime_r`（L1008/L1041，直接 FFI 取本地时区）。
 - 上下游：依赖 `crate::agent::archive`（JobLine/read_job_lines/append_job_submission）、`rumi_core::protocol::{Hist, Phase, Task, Scope}`、`super::{cache, task}`、serde。对外经 mod.rs 导出 `persist_meta/query/JobQuery/JobRecord` 等；调用方含 `src/hub/{jobs,scheduler,dispatch,history,clear,prune}.rs`、`src/agent/{tools/task_read,task_thread}.rs`、`src/cli/mod.rs`、`src/client/tui/mod.rs`、`src/ledger/{cache,control}.rs`。
 
-### `src/ledger/step_summary.rs`（335 行）
-- 读取深度：全文读取（1–335 行）。
+### `src/ledger/step_summary.rs`（278 行）
+- 读取深度：全文读取（1–278 行）。
 - 职责：任务步骤摘要的共享幂等归一化，供落盘、CLI 与 TUI 共用。只归一化可识别的工具动作行（读取/修改/执行/测试/检索/调用），模型叙述性文字逐字节保留；同名动作合并计时、终态步骤丢弃「进行中」行；超限摘要保头留尾。
 - 关键类型/函数/常量：
   - 常量：`STEP_SUMMARY_MAX_CHARS: usize = 2000`（L256，单步摘要字符上限）。
   - 解析：`Action`（L7，name/result/seconds）、`timer`（L13，`bash/rg/grep/glob/view/read_file/apply_patch/edit_file + Ns` 计时行）、`transient`（L26，等模型/授权/整理结果/rumi_plan 等瞬态行）、`action_name`（L37，动词别名归一 + 对象提取；含中文标点或叙述特征则不归一）、`parse`（L110，`[#N · ]动作 · 结果[ · Ns]`，结果只认 过/失败/未确认/进行中）。
-  - 出口：`is_action`（L140）、`progress_text`（L145，瞬态→空串，其余识别则归一否则原样）、`normalize`（L154，逐行合并同名/泛化动作、继承计时与结果，终态丢进行中行）、`normalize_steps`（L258，对全部步骤 normalize + clip）、`clip_summary`（L265，超限保留首行 + 「…（早期进度见事件）」+ 最近尾巴）、`with_progress`（L285，去重追加当前进度行再归一）、`outcome`（L300，` · 过/失败/已跳过/无需改动`；本次改动新增 `StepStatus::NoChange`→「 · 无需改动」L305，与 Skipped 同列视同已了结）、`elide`（L311，按显示宽度截断，优先保住「 · 结果」尾巴；ASCII 标识符不可分、CJK 是边界）。
-- 上下游：依赖 `super::task::{StepStatus, TaskStep}`、外部 crate `unicode_width`。调用方：`src/ledger/task/{rules,store,lifecycle}.rs`、`src/client/tui/{task_view,net_apply,tasks,progress}.rs`。
+  - 出口：`progress_text`、`normalize`、`normalize_steps`、`clip_summary`（仅服务已删进展抽屉的 `is_action`/`with_progress`/`outcome`/`elide` 已删除）。
+- 上下游：依赖 `super::task::{StepStatus, TaskStep}`。调用方：`src/ledger/task/{rules,store,lifecycle}.rs`、`src/client/tui/net_apply.rs`。
 
 ### `src/ledger/task_fold.rs`（392 行）
 - 读取深度：全文读取（1–392 行）。

@@ -504,20 +504,7 @@ pub(super) fn clear_cache(ui: &mut UiState) {
 }
 
 fn say(ui: &mut UiState, text: String) {
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text,
-        details: None,
-        status: String::new(),
-        phase: Phase::Done,
-        ts: rumi_core::protocol::now_ms(),
-        tag: String::new(),
-        task_id: String::new(),
-    });
+    ui.bubbles.push(super::reconnect::sys_bubble(text));
 }
 
 #[cfg(test)]

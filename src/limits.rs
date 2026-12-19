@@ -1,7 +1,7 @@
 //! 执行位上限的唯一解析处：hub 调度、池视图、客户端本地队列共用这一份。
 //! 可选 `{data}/runtime/config/execution-nodes.json`：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`。
 //! 生效值按「本机节点名 > default > BACKGROUND_SLOTS」取；0 或非法配置返回错误，不派发。
-//! 对话 lane 不单列配额：缺省跟任务 lane 同容量（`session` 只在要单独收紧时写）。
+//! 对话 lane 不设容量上限（不等执行位），`session` 只为兼容旧配置保留解析与校验。
 //! 配置文件只在这里读：别的模块别再自己解析一遍。
 
 use std::collections::HashMap;
@@ -67,11 +67,6 @@ impl NodeLimits {
         self.cron.unwrap_or(CRON_SLOTS)
     }
 
-    /// 对话 lane 容量：没写 `session` 就跟任务 lane 同容量，不再固定一条。
-    pub(crate) fn session(&self, node: &str) -> usize {
-        self.session.unwrap_or_else(|| self.background(node))
-    }
-
     pub(crate) fn nodes(&self) -> &HashMap<String, usize> {
         &self.nodes
     }
@@ -80,11 +75,6 @@ impl NodeLimits {
 /// hub 侧现读现用：派发门禁要立刻反映配置，配错就报错不派发。
 pub(crate) fn background_limit(data: &Path, node: &str) -> Result<usize, String> {
     Ok(NodeLimits::load(data)?.background(node))
-}
-
-/// 对话 lane 的现读现用入口，同样配错就报错不派发。
-pub(crate) fn session_limit(data: &Path, node: &str) -> Result<usize, String> {
-    Ok(NodeLimits::load(data)?.session(node))
 }
 
 /// 客户端侧快照：开机（或 `/reload` 重启 TUI）读一次盘，之后只按内存里的节点名查表。

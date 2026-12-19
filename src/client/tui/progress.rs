@@ -1,32 +1,17 @@
 //! Task progress stays outside the transcript; snapshots remain the source of truth.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use rumi_core::protocol::{now_ms, Phase, Scope, Task};
+use rumi_core::protocol::{Phase, Scope, Task};
 
-use super::{paint, Bubble, Kind, UiState};
-
-const PROGRESS_PANEL_ENABLED: bool = false;
+use super::{Bubble, Kind, UiState};
 
 #[derive(Default)]
 pub(super) struct State {
     pub(super) submission: Option<super::activity::Submission>,
     jobs: std::collections::HashSet<String>,
-    pub(super) hits: Vec<(Rect, String)>,
-    selected: Option<String>,
-    scroll: usize,
-    max_scroll: usize,
-}
-
-impl State {
-    pub(super) fn clear_frame_marks(&mut self) {
-        self.hits.clear();
-    }
 }
 
 /// 每帧建一次的任务查表。
@@ -128,275 +113,15 @@ pub(super) fn quiet(ui: &UiState, index: &TaskIndex, bubble: &Bubble) -> bool {
         )
 }
 
-fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
-    ui.bubbles.iter().rev().find(|bubble| {
-        bubble.kind == Kind::Llm
-            && bubble.job_id.as_deref() == Some(task.job_id.as_str())
-            && bubble.scope == task.scope
-            && bubble.peer == task.peer
-    })
-}
-
-fn label(ui: &UiState, task: &Task) -> String {
-    if task.await_owner {
-        return "等你拍板".into();
-    }
-    match task.status.as_str() {
-        "done" | "accepted" => "做完了".into(),
-        "todo" => "在做".into(),
-        _ => {
-            let bubble = current(ui, task);
-            let status = bubble
-                .and_then(|b| b.status.lines().next())
-                .unwrap_or("执行中")
-                .trim_start_matches("当前：");
-            let elapsed = now_ms().saturating_sub(bubble.map_or(task.updated_ms, |b| b.ts)) / 1000;
-            format!("{} {elapsed}s", paint::fit(status, 24))
-        }
-    }
-}
-
 pub(super) fn enabled(ui: &UiState) -> bool {
     ui.task_records.iter().any(|task| task.scope == Scope::Room)
 }
 
-fn status_task(ui: &UiState) -> Option<&Task> {
-    let active = super::activity::pool_bubble(ui);
-    ui.task_records
-        .iter()
-        .enumerate()
-        .filter(|(_, task)| task.scope == Scope::Room)
-        .max_by_key(|(index, task)| {
-            let bubble = current(ui, task);
-            (
-                active.is_some_and(|bubble| bubble.job_id.as_deref() == Some(task.job_id.as_str())),
-                bubble.is_some(),
-                bubble.map_or(task.updated_ms, |bubble| bubble.ts),
-                std::cmp::Reverse(*index),
-            )
-        })
-        .map(|(_, task)| task)
-}
-
 pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    ui.progress.clear_frame_marks();
     let area = area.intersection(frame.area());
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (line, hits) = status(ui, area);
-    ui.progress.hits = hits;
-    frame.render_widget(Paragraph::new(line), area);
-}
-
-fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>) {
     let line = super::activity::pool_line(ui, area.width);
-    let mut hits = Vec::new();
-    if PROGRESS_PANEL_ENABLED {
-        let task = status_task(ui);
-        if let Some(task) = task {
-            hits.push((
-                Rect::new(area.x, area.y, line.width() as u16, 1),
-                task.id.clone(),
-            ));
-        }
-    }
-    (line, hits)
-}
-
-pub(super) fn draw_hint(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    if !PROGRESS_PANEL_ENABLED {
-        return;
-    }
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    let line = super::status::hint(ui, area.width as usize);
     frame.render_widget(Paragraph::new(line), area);
-}
-
-pub(super) fn open(ui: &UiState) -> bool {
-    PROGRESS_PANEL_ENABLED && ui.progress.selected.is_some()
-}
-
-pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
-    if !PROGRESS_PANEL_ENABLED {
-        return false;
-    }
-    if open(ui) {
-        return true;
-    }
-    let Some((_, id)) = ui.progress.hits.iter().find(|(rect, id)| {
-        rect.contains((x, y).into())
-            && ui
-                .task_records
-                .iter()
-                .any(|task| task.id == *id && task.scope == Scope::Room)
-    }) else {
-        return false;
-    };
-    ui.progress.selected = Some(id.clone());
-    ui.progress.scroll = 0;
-    true
-}
-
-pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
-    if !PROGRESS_PANEL_ENABLED {
-        return false;
-    }
-    if open(ui) {
-        match key.code {
-            KeyCode::Esc => ui.progress.selected = None,
-            KeyCode::Up => ui.progress.scroll = ui.progress.scroll.saturating_sub(1),
-            KeyCode::Down => {
-                ui.progress.scroll = (ui.progress.scroll + 1).min(ui.progress.max_scroll)
-            }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                let ids: Vec<_> = ui
-                    .task_records
-                    .iter()
-                    .filter(|task| task.scope == Scope::Room)
-                    .map(|task| task.id.clone())
-                    .collect();
-                if !ids.is_empty() {
-                    let at = ids
-                        .iter()
-                        .position(|id| Some(id) == ui.progress.selected.as_ref())
-                        .unwrap_or(0);
-                    let back = matches!(key.code, KeyCode::BackTab | KeyCode::Left)
-                        || key.modifiers.contains(KeyModifiers::SHIFT);
-                    let at = if back {
-                        (at + ids.len() - 1) % ids.len()
-                    } else {
-                        (at + 1) % ids.len()
-                    };
-                    ui.progress.selected = Some(ids[at].clone());
-                    ui.progress.scroll = 0;
-                }
-            }
-            _ => {}
-        }
-        return true;
-    }
-    false
-}
-
-pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
-    if !PROGRESS_PANEL_ENABLED {
-        return;
-    }
-    let Some(id) = ui.progress.selected.as_deref() else {
-        return;
-    };
-    let task = ui
-        .task_records
-        .iter()
-        .find(|task| task.id == id && task.scope == Scope::Room);
-    let mut rows = Vec::new();
-    let area = frame.area();
-    let height = (area.height / 3).max(1).min(area.height);
-    let drawer = Rect::new(
-        area.x,
-        area.y + area.height.saturating_sub(height),
-        area.width,
-        height,
-    );
-    let title = task.map_or_else(
-        || "任务已不可见".into(),
-        |task| format!("{} · {}", task.title, label(ui, task)),
-    );
-    let header = Line::from(Span::styled(
-        paint::fit(&format!("进展：{title}"), area.width as usize),
-        Style::default()
-            .fg(ui.palette.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
-    if let Some(task) = task {
-        let mut contents = Vec::new();
-        if let Some(bubble) = current(ui, task) {
-            if !bubble.status.is_empty()
-                && !task
-                    .steps
-                    .iter()
-                    .any(|step| step.status == rumi_core::protocol::StepStatus::Running)
-            {
-                contents.push((bubble.status.clone(), ui.palette.summary, false));
-            }
-            if !bubble.text.is_empty() {
-                contents.push((bubble.text.clone(), ui.palette.body, false));
-            }
-        }
-        for step in &task.steps {
-            contents.push((
-                format!(
-                    "{}. {}{}",
-                    step.n,
-                    step.title,
-                    crate::ledger::step_summary::outcome(step.status)
-                ),
-                ui.palette.dim,
-                true,
-            ));
-            let summary = crate::ledger::step_summary::with_progress(
-                &step.summary,
-                current(ui, task)
-                    .filter(|_| step.status == rumi_core::protocol::StepStatus::Running)
-                    .map(|bubble| bubble.status.as_str()),
-                step.status,
-            );
-            for line in summary.lines() {
-                if matches!(line.trim(), "过" | "失败") {
-                    continue;
-                }
-                let action = crate::ledger::step_summary::is_action(line);
-                contents.push((
-                    line.to_string(),
-                    if action {
-                        ui.palette.dim
-                    } else {
-                        ui.palette.summary
-                    },
-                    action,
-                ));
-            }
-        }
-        if !task.result.is_empty() && !contents.iter().any(|(text, _, _)| text == &task.result) {
-            contents.push((task.result.clone(), ui.palette.body, false));
-        }
-        for (text, color, single_line) in contents {
-            for line in text.lines() {
-                let line = if single_line {
-                    crate::ledger::step_summary::elide(line, area.width as usize)
-                } else {
-                    line.to_string()
-                };
-                rows.extend(
-                    paint::wrap_spans(
-                        vec![Span::styled(line, Style::default().fg(color))],
-                        area.width as usize,
-                    )
-                    .into_iter()
-                    .map(Line::from),
-                );
-            }
-        }
-    }
-    let body_height = height.saturating_sub(2) as usize;
-    ui.progress.max_scroll = rows.len().saturating_sub(body_height);
-    ui.progress.scroll = ui.progress.scroll.min(ui.progress.max_scroll);
-    frame.render_widget(Clear, drawer);
-    let mut lines = vec![header];
-    lines.extend(rows.into_iter().skip(ui.progress.scroll).take(body_height));
-    frame.render_widget(Paragraph::new(lines), drawer);
-    if height >= 2 {
-        frame.render_widget(
-            Paragraph::new(super::status::shortcuts(
-                ui,
-                area.width as usize,
-                &[],
-                &[("tab", "切换"), ("↑↓", "滚动"), ("esc", "关闭")],
-            )),
-            Rect::new(drawer.x, drawer.bottom() - 1, drawer.width, 1),
-        );
-    }
 }

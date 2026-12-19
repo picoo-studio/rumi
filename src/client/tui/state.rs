@@ -87,8 +87,6 @@ pub(super) struct UiState {
     pub(super) pending_send: VecDeque<PendingSend>,
     pub(super) chat_epoch: String,
     pub(super) accept_dm: bool,
-    #[allow(dead_code)] // 只从启动参数写入，任务侧目前固定开工具
-    pub(super) allow_tools: bool,
     pub(super) queued: usize,
     /// 交互 lane 正在排队的条目（逐条列出，不再只给计数）。
     pub(super) queued_items: Vec<String>,
@@ -183,7 +181,6 @@ pub(super) fn bare(name: &str) -> UiState {
         pending_send: Default::default(),
         chat_epoch: String::new(),
         accept_dm: Default::default(),
-        allow_tools: Default::default(),
         queued: Default::default(),
         queued_items: Default::default(),
         login: Default::default(),

@@ -100,15 +100,15 @@
   - **测试**（约 2178–2951）：夹具常量 `CARD/TITLE/TEXT/TS`，覆盖私信回放、`/hub` 渲染、本轮详情折叠、cron/追问/自派单折叠、执行器动作确认点击只发 confirmation_id、缺失卡/笔记标记等。
 - **上下游**：依赖 `super::paint`（fit/pad_spans/push_side/span_width/wrap_spans/PROMPT）、`super::progress::TaskIndex`、`super::activity`、`super::task_view`、`super::attachments`、`super::terminal`、`super::markdown`、`super::notes::link_cells`、`super::{visible,Bubble,Kind,UiState}`；`crate::client::theme::Palette`、`crate::presentation::links::{task_id_at,DictLink,LinkKind}`、`crate::ledger::phase_name`、`crate::task_ops`/`crate::data_dir`、`crate::agent::llm::one_line`、`rumi_core::protocol`。被 `frame.rs`（`transcript::layout`，158 行）驱动；缓存挂 `UiState.transcript_cache`（state.rs 152），展开态 `UiState.notice_open`（141）、行内链接开关 `UiState.note_links`（148）；热区经 frame/input 换算成屏幕命中。
 
-### `src/client/tui/term_links.rs`（193 行）
+### `src/client/tui/term_links.rs`（84 行）
 
-- **读取深度：全文读取（1–193 行）**。
-- **职责**：终端外部链接层——网址交给系统默认浏览器、本地命令在新终端窗口打开，并收集本帧屏幕上的可点外链。文件头注释明确「待决词条/说明抽屉已随确认链路删除，这里只留外部打开与屏幕链接收集」。旧版的待决词条/说明抽屉/二次确认作答机制（`Confirmation`/`TermKind`/`TermTarget`/`TermMark`/`TermHit`/`TermCard`/`DrawerPage`/`PendingList`/`State`、`FULLWIDTH_OPEN`/`OPTION_SEP`/`DRAWER_DEPTH`/`ACTIVE_QUESTIONS`/`CONFIRM_WAIT` 常量、`is_term_question`/`osc8_uri`/`banner_line`/`confirmation_*`/`append_cards`/`paint_card`/`wrap_terms`/`open_uri`/`activate`/`validate_target`/`submit_option`/`open_drawer`/`draw_pending_list`/`draw_drawer`/`key`/`cycle_focus` 等）已整体删除。
+- **读取深度：全文读取（1–84 行）**。
+- **职责**：终端外部链接层——网址交给系统默认浏览器、本地命令在新终端窗口打开。旧版的待决词条/说明抽屉/二次确认作答机制（`Confirmation`/`TermKind`/`TermTarget`/`TermMark`/`TermHit`/`TermCard`/`DrawerPage`/`PendingList`/`State`、`FULLWIDTH_OPEN`/`OPTION_SEP`/`DRAWER_DEPTH`/`ACTIVE_QUESTIONS`/`CONFIRM_WAIT` 常量、`is_term_question`/`osc8_uri`/`banner_line`/`confirmation_*`/`append_cards`/`paint_card`/`wrap_terms`/`open_uri`/`activate`/`validate_target`/`submit_option`/`open_drawer`/`draw_pending_list`/`draw_drawer`/`key`/`cycle_focus` 等）已整体删除。
 - **关键类型/函数/常量**：
   - **注入点**：`ExternalLinkOps`（L11，`open_command_in_terminal` 函数指针）、`EXTERNAL_LINK_OPS`（L15，便于测试替换）。
   - **外部打开**：`is_external_url`（L19，http/https/ws/wss）、`open_in_browser`（L28，笔记正文网址交系统浏览器）、`open_registered_link`（L39，拦截 http/https/rumi-note/rumi-task/javascript/data/file/vbscript 及带凭据/空 host）、`open_system_link`（L53，拒控制字符）、`open_system_link_platform`（L61 Windows ShellExecuteW / L84 macOS `open`、其余 `xdg-open`）、`open_task_external`/`_with`（L100/L104，外部 URL 提示 Cmd/Ctrl+点击、本地命令走新终端）、`spawn_command`（L126，Linux/Windows）、`open_command_new_terminal`（L140 macOS osascript 等 Apple event 结果 / L165 Linux 候选终端 / L181 Windows cmd / L188 其他不支持）。
-  - **屏幕链接**：`screen_links`（L191，委托 `tasks::screen_links`，只剩任务卡外部链接 PR/分支等，词条链接已删）。
-- **上下游**：依赖 `super::UiState`、`super::tasks::screen_links`、`ratatui::layout::Rect`、`url::Url`、`std::process::Command`、`windows_sys`（Windows）。被 `tasks.rs`（`open_task_external`/`open_in_browser`/`open_registered_link`）、`terminal.rs`（`screen_links` 供 OSC8 下发）调用。旧 `UiState.term_links` 状态字段已移除。
+  - **屏幕链接**：恒空的 `screen_links` 收集已随 OSC 8 下发链删除。
+- **上下游**：依赖 `url::Url`、`std::process::Command`、`windows_sys`（Windows）。被 `tasks.rs`（`open_task_external`/`open_in_browser`/`open_registered_link`）调用。旧 `UiState.term_links` 状态字段已移除。
 
 ### `src/client/tui/notes.rs`（1636 行）
 
@@ -152,8 +152,8 @@
   - 测试（L1195–1486）：Mull 快捷键不吞字母、Tab 切页才刷任务、TasksPacked 协商、笔记聊天输入/提交/Esc、追问草稿粘贴与复制、选区复制优先等 12 个用例。
 - 上下游：`use super::*` 拿 UiState/Note/Inflight 等；依赖同目录 attachments、clipboard、completion、commands、mull、progress、task_followup、tasks、term_links、frame、outbound、activity、mentions、net_apply、transcript，及 `rumi_core::protocol/wire`、arboard、crossterm。被 `mod.rs` 主循环调用（spawn_keys/handle_key/历史读写/exit_confirm），tasks.rs、task_followup.rs、transcript.rs、attachments.rs 复用其编辑与粘贴原语。
 
-### `src/client/tui/markdown.rs`（1450 行）
-- 读取深度：全文读取（1–1450 行，分页读完：1–450、451–900、901–1450）。
+### `src/client/tui/markdown.rs`（1378 行）
+- 读取深度：全文读取（1–1378 行）。
 - 职责：TUI Markdown 渲染管线：用 pulldown-cmark 事件流（经 `DisplayMarkdown` 预处理）生成带样式、悬挂缩进与平行链接数组的 `MdLine` 序列；支持列表/引用/表格/行内样式，叠加词条、@提及、笔记/任务/网址链接，并过滤 emoji。
 - 关键类型/函数/常量：
   - 行模型：`MdLine`（L20，spans + hang 悬挂缩进 + 与 spans 平行的 `links: Vec<Option<DictLink>>`，本层只带出链接不动作）；`dim_missing_notes`（L61，把缺失笔记名跨 span 染暗）。
@@ -325,17 +325,17 @@
 - 关键类型/函数/常量：`PROMPT="❯ "`（L10）、`SCROLLBAR_RESERVE=2`（L12）、`SCROLLBAR_COLS=1`（L14）、`DETAIL_PAD_LEFT=10`（L16）、`DETAIL_PAD_RIGHT=9`（L18）、`DETAIL_MIN_CONTENT=20`（L20）、`NOTES_CHAT_PAD_LEFT=3`（L22）、`NOTES_CHAT_PAD_RIGHT=3`（L24）、`NOTES_CHAT_SCROLLBAR_RESERVE=4`（L26，=3+1）、`SUGGEST_MAX_WIDTH=72`（L28）；`detail_inner`（L36）/`detail_inner_with_pads`（L40，窄终端先减右再减左、保底 20 列、更窄退化只留滚动条 1 列不 panic）；`scrollbar`（L61，超视口才画）、`scrollbar_always`（L82，恒画、拇指变色）、`render_scrollbar`（L108）；`wrap_spans`（L137）、`wrap_spans_hanging`（L141）、`LinkedRow<T>`（L199）与 `wrap_spans_links_hanging`（L206，折行同步携带链接）；`trailing_word_start`（L302）、`word_break_at`（L320，整词搬下一行）；`span_width`（L332）、`pad_spans`（L339）、`push_side`（L346）、`align_right`（L359）、`fit`（L373，超宽加 …）、`clip_spans`（L391）。测试（L410 起）覆盖整词折行、全宽度扫描留白。
 - 上下游：依赖 ratatui、unicode-width、`crate::client::theme::Palette`；被 `frame`/`detail`/`transcript`/`composer`/`suggest`/`status`/`progress`/`task_followup` 等几乎所有绘制模块共用。
 
-### `src/client/tui/frame.rs`（400 行）
-- 读取深度：全文读取（1–400 行）。
+### `src/client/tui/frame.rs`（471 行）
+- 读取深度：全文读取（1–471 行）。
 - 职责：整帧拼装：上对话正文＋下通栏底栏（输入框＋提示行），按页别（Current/Tasks/Notes）决定布局；把 transcript 折行窗口渲染成 Paragraph，并把可点标记（ask/reply/name/notice/link）换算成屏幕坐标；维护鼠标选择高亮与选中文本提取。
-- 关键类型/函数/常量：`draw`（L13，主入口：清光标→dictionary refresh→`tasks::layout` 分派→底栏→`progress::draw_hint`→抽屉→mull 词云→追问聚焦时切换终端光标）；`draw_chat_body`（L65，底部留 pool 状态行）；`draw_detail_chat`（L80，笔记详情＋对话双栏，左留 3 列）；`draw_panel`（L130，核心：`transcript::layout` 折行→follow/scroll 窗口→五类 marks 坐标换算→selectable_lines→选择高亮→滚动条）；`in_transcript`（L242）、`selected_text`（L248，跨行按列切片）、`slice_by_columns`（L281）、`highlight_selection`（L298，accent 底色或 REVERSED）；详情面板复用同一套坐标选区：`selected_text_in`（按任意一块纯文本行切片，行数少于可见高度时末尾按空行处理）与 `highlight_selection_in`（换原点与宽度上高亮）。`footer`（L359，非 current 页只一行提示）、`composer_lead`（L373）、`composer_bar`（L382，补全列表＋分隔线/确认横幅＋composer 行）。
+- 关键类型/函数/常量：`draw`（L13，主入口：清光标→dictionary refresh→`tasks::layout` 分派→底栏→pool 状态行→mull 词云→追问聚焦时切换终端光标）；`draw_chat_body`（L65，底部留 pool 状态行）；`draw_detail_chat`（L80，笔记详情＋对话双栏，左留 3 列）；`draw_panel`（L130，核心：`transcript::layout` 折行→follow/scroll 窗口→五类 marks 坐标换算→selectable_lines→选择高亮→滚动条）；`in_transcript`（L242）、`selected_text`（L248，跨行按列切片）、`slice_by_columns`（L281）、`highlight_selection`（L298，accent 底色或 REVERSED）；详情面板复用同一套坐标选区：`selected_text_in`（按任意一块纯文本行切片，行数少于可见高度时末尾按空行处理）与 `highlight_selection_in`（换原点与宽度上高亮）。`footer`（L359，非 current 页只一行提示）、`composer_lead`（L373）、`composer_bar`（L382，补全列表＋分隔线/确认横幅＋composer 行）。
 - 上下游：依赖 `paint`/`composer`/`status`/`suggest`/`tasks`/`transcript`/`term_links`/`progress`/`mull`/`task_followup`/`dictionary`；被 `terminal::RawTerm::draw` 每帧调用；`highlight_selection` 亦被 `detail::Shell::paint` 复用。
 
-### `src/client/tui/progress.rs`（408 行）
-- 读取深度：全文读取（1–408 行）。
-- 职责：任务进度与 transcript 的汇合：判定哪些 LLM 气泡该从对话流里静默（归任务卡管理），提供每帧一次的任务查表索引；底部 pool 状态行；另含一套当前被 `PROGRESS_PANEL_ENABLED=false` 关闭的「进展抽屉」面板（点击/键盘/绘制代码保留）。
-- 关键类型/函数/常量：`PROGRESS_PANEL_ENABLED=false`（L14，总开关）；`State{submission,jobs,hits,pending_hit,selected,scroll,max_scroll}`（L17）；`TaskIndex<'a>`（L36，`by_job` 键=(scope,peer,job 标识)、`by_id` 卡号、`chat` lane 判定；`new` L48、`task_of` L87、`card` L95、`chat_live` L107）替代逐气泡线性扫任务表；`quiet`（L117，managed 且非聊天 lane 且 phase 为 Thinking/Note/Streaming/Replace 时折叠）；`label`（L140，done/accepted→完成、todo→待开始，其余取气泡状态首行（缺省「执行中」）＋`{elapsed}s`）；`enabled`（L156）、`status_task`（L165）、`draw_status`（L184，画 `activity::pool_line`）、`draw_hint`（L210）、`open`/`click`/`key`（L221/L225/L247，面板开关关闭时短路）、`draw_drawer`（L289，任务步骤＋结论抽屉，占屏高 1/3，用 `ledger::step_summary` 整理步骤行）。
-- 上下游：依赖 `activity`（提交与 pool 行）、`tasks`、`paint`、`status`、`term_links`、`crate::ledger::step_summary`、rumi-core 协议（Phase/Task/StepStatus）；被 `frame`（状态行/提示行/抽屉）、`transcript`（quiet 折叠与任务归属）、事件循环（点击/按键）调用。
+### `src/client/tui/progress.rs`（127 行）
+- 读取深度：全文读取（1–127 行）。
+- 职责：任务进度与 transcript 的汇合：判定哪些 LLM 气泡该从对话流里静默（归任务卡管理），提供每帧一次的任务查表索引；底部 pool 状态行。`PROGRESS_PANEL_ENABLED=false` 的进展抽屉及点击/键盘绘制代码已删除。
+- 关键类型/函数/常量：`State{submission,jobs}`（L17）；`TaskIndex<'a>`（`by_job` 键=(scope,peer,job 标识)、`by_id` 卡号、`chat` lane 判定；`new`、`task_of`、`card`、`chat_live`）替代逐气泡线性扫任务表；`quiet`（managed 且非聊天 lane 且 phase 为 Thinking/Note/Streaming/Replace 时折叠）；`enabled`、`draw_status`（画 `activity::pool_line`）。
+- 上下游：依赖 `activity`（提交与 pool 行）、`tasks`、rumi-core 协议（Phase/Task/StepStatus）；被 `frame`（状态行）、`transcript`（quiet 折叠与任务归属）调用。
 
 ### `src/client/tui/jobs_queue.rs`（408 行）
 - 读取深度：全文读取（1–408 行）。
@@ -355,17 +355,17 @@
 - 关键类型/函数/常量：`INPUT_MAX_ROWS=6`（L10）；`LAST_CURSOR` thread-local（L14）；`cursor_offset`（L17）、`followup_cursor_offset`（L23）；占位常量 `FOLLOWUP_HOLD="这张卡不能追问 · 换一张卡"`（L33）、`FOLLOWUP_FOCUSED_HOLD="回车提交追问 · Esc 退出输入"`（L35）；`lines`（L37，输入行＋图片标签行）、`input_lines`（L60，未起名占位 `/name`，经 `attachments::display` 换图片标签）；`followup_lines`（L76）、`followup_rows`（L95）、`followup_idle`（L111，未聚焦 dim 预览＋「i 继续」）、`followup_hold`（L124）；核心 `draw_lines`（L132，唯一折行实现：宽字符计宽、换行、光标块、ghost、超 6 行滚动窗口、首行 `❯`/续行 `↑` 标记）；`ghost_suffix`（L256，补全选中项未打完的后缀）。
 - 上下游：依赖 `paint::PROMPT`、`attachments`（显示映射）、`selected`（补全选中）；被 `frame`（composer_bar/光标）、`task_followup`（draw/input_rows）调用。
 
-### `src/client/tui/state.rs`（271 行）
-- 读取深度：全文读取（1–271 行）。
+### `src/client/tui/state.rs`（292 行）
+- 读取深度：全文读取（1–292 行）。
 - 职责：TUI 全部共享状态定义：气泡、待确认发送帧、在跑任务句柄、事件枚举 Note，以及聚合根 `UiState`（连接、输入、任务页、绘制标记、词典、hub 候选链等）；另提供单测空状态与行内链接环境开关。
 - 关键类型/函数/常量：`enum Kind{Human,Llm,Sys}`（L6）；`Bubble`（L13，含 tag 机器标记：空/`executor`/`dispatch`，及 task_id 卡号）；`PendingSend`（L30，留存原文＋来源清单 segments＋mention 边界，供重放校验）；`Inflight`（L42，cancel watch、JobReq、gen、共享 RunLog）；`enum Note`（L50，事件：Key/Keyboard/TermOpen/Clipboard/Boot/Srv/Down/JobIdle/SideIdle/VoiceIdle/Update/Notes）；`UiState`（L64，约 70 字段：name/session、pending_send/chat_epoch、conn_error 常驻断线原因、hub_chain/hub_connected_index/hub_explicit/hub_switch/hub_peek、limits 本机执行位快照、五类点击 marks、selection、dictionary/mull/tasks/term_links/progress/transcript_cache 子状态、exit_confirm 空闲 Ctrl-C 待确认）；`bare(name)`（L157，#[cfg(test)] 空状态不读盘）；命中结构 `AskHit/ReplyHit/NameHit/NoticeHit/LinkHit`（L228/L235/L242/L249/L258）；`note_inline_links()`（L266，`RUMI_NOTE_INLINE_LINKS=0/false/off` 关闭，默认开）。
 - 上下游：依赖 rumi-core 协议、`crate::client::device`（HubCandidate/Device）、`crate::limits`、theme、各子模块 State；被本组所有模块及整个 tui 引用，是事实上的中枢数据结构。
 
-### `src/client/tui/status.rs`（227 行）
-- 读取深度：全文读取（1–227 行）。
-- 职责：底栏提示行：按页别与状态（toast、排队条目、连接中/未连上、补全/图片持有、删除二次确认）拼快捷键提示；另含暂未启用的在线人数行。
-- 关键类型/函数/常量：`selected_toggle_label`（L12，␣ 键语义：暂停/继续/启动/不可用，委托 `task_view::toggle_action`）；`online`（L26，#[allow(dead_code)] 在线行未画）；`hint`（L36，核心分支：toast 提示；detail_chat 补全/图片/常规键位；tasks 页导航＋␣ toggle＋事件面板 v 回详情＋alt 全键位；未起名 /name；末尾恒有 Ctrl+R 词云）；`shortcuts`（L146，按列宽贪心拼接「键 描述 · …」，dd 删除确认时第二个 d 高亮）。旧 `pending_tasks`（房间卡待确认迭代器）与「待决 N」g 快捷键已随确认机制移除。测试（L213 起）钉住房间提示文案。
-- 上下游：依赖 `paint::{align_right,fit}`、`tasks`/`task_view`（页别与动作）、`hits`（补全）、`agents::online_label`；被 `frame::footer`、`progress::draw_hint`、`progress::draw_drawer`（抽屉底部键位）调用。
+### `src/client/tui/status.rs`（312 行）
+- 读取深度：全文读取（1–312 行）。
+- 职责：底栏提示行：按页别与状态（toast、排队条目、连接中/未连上、补全/图片持有、删除二次确认）拼快捷键提示。
+- 关键类型/函数/常量：`selected_toggle_label`（L12，␣ 键语义：暂停/继续/启动/不可用，委托 `task_view::toggle_action`）；`hint_with_hits`（L36，核心分支：toast 提示；detail_chat 补全/图片/常规键位；tasks 页导航＋␣ toggle＋事件面板 v 回详情＋alt 全键位；未起名 /name；末尾恒有 Ctrl+R 词云）；`shortcuts`（L146，按列宽贪心拼接「键 描述 · …」，dd 删除确认时第二个 d 高亮）。旧 `pending_tasks`（房间卡待确认迭代器）与「待决 N」g 快捷键已随确认机制移除。测试（L213 起）钉住房间提示文案。
+- 上下游：依赖 `paint::{align_right,fit}`、`tasks`/`task_view`（页别与动作）、`hits`（补全）；被 `frame::footer` 调用。
 
 ### `src/client/tui/jobs_run.rs`（259 行）
 - 读取深度：全文读取（1–259 行）。
@@ -387,11 +387,11 @@
 - 选择与复制（当前实现，选区存在 `State::selection_anchor/selection_end`，与对话区 `UiState::selection_*` 各自独立、互不跨越）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
-### `src/client/tui/terminal.rs`（234 行）
-- 读取深度：全文读取（1–234 行；含 main@94d8963d 的 draw 借用修复，修复后全文重读核对）。
-- 职责：终端进入/恢复与每帧输出的底座：raw mode、备用屏、键盘增强（后台探测，Apple Terminal 跳过；iTerm2 特判）、鼠标捕获、括号粘贴的模式管理（Drop 兜底恢复）；每帧画完后用 OSC 8 给链接区域补超链接，并把隐藏光标移回输入位置以稳住输入法候选框。
-- 关键类型/函数/常量：`mouse_enabled()`（L17，`RUMI_NO_MOUSE=1` 时全部鼠标事件留给模拟器）；`command_down()`（L21，macOS 非 SSH 时经 CoreGraphics `CGEventSourceFlagsState` 查 Cmd 按下，SGR 鼠标报不带 Cmd）；`RawTerm{terminal,iterm_key_releases,links,_modes}`（L37）、`enter`（L139，不等键盘增强探测，先进模式与首帧）、`spawn_keyboard_probe`（L44，后台线程探测，结果经 `Note::Keyboard` 回主循环；已知不支持的 Apple Terminal 直接回 None）、`enable_keyboard_enhancement`（探测通过后推 flags）、`draw`（L168，先取 Copy 的 `completed.area` 解除缓冲借用冲突（94d8963d 修复），diff 后重发上一帧链接区域清除旧 OSC 8、`term_links::screen_links` 新链接、光标回输入位）；`keyboard_flags`（L44）、`iterm_key_releases`（L55，仅本地 iTerm.app 且键盘增强开）；`TerminalModes`（L66，六项模式布尔，`enter` L76/`restore` L99 逐项恢复取首错，`Drop` L125 兜底）；`link_cells`（L203，宽字符左边界对齐取格子）、`emit_links`（L221，SavePosition→OSC 8 开/关包着重画→RestorePosition）。
-- 上下游：依赖 crossterm/ratatui、`frame::draw`、`term_links::screen_links`；被 TUI 主循环持有（唯一的终端句柄），键盘增强判定影响事件循环的按键处理。
+### `src/client/tui/terminal.rs`（183 行）
+- 读取深度：全文读取（1–183 行）。
+- 职责：终端进入/恢复与每帧输出的底座：raw mode、备用屏、键盘增强（后台探测，Apple Terminal 跳过；iTerm2 特判）、鼠标捕获、括号粘贴的模式管理（Drop 兜底恢复）；每帧画完后把隐藏光标移回输入位置以稳住输入法候选框。
+- 关键类型/函数/常量：`mouse_enabled()`（L17，`RUMI_NO_MOUSE=1` 时全部鼠标事件留给模拟器）；`command_down()`（L21，macOS 非 SSH 时经 CoreGraphics `CGEventSourceFlagsState` 查 Cmd 按下，SGR 鼠标报不带 Cmd）；`RawTerm{terminal,iterm_key_releases,_modes}`、`enter`（不等键盘增强探测，先进模式与首帧）、`spawn_keyboard_probe`（后台线程探测，结果经 `Note::Keyboard` 回主循环；已知不支持的 Apple Terminal 直接回 None）、`enable_keyboard_enhancement`（探测通过后推 flags）、`draw`（diff 后画帧并把光标移回输入位）；`keyboard_flags`、`iterm_key_releases`（仅本地 iTerm.app 且键盘增强开）；`TerminalModes`（六项模式布尔，`enter`/`restore` 逐项恢复取首错，`Drop` 兜底）。OSC 8 下发链（`links`/`LinkRun`/`link_cells`/`emit_links`）已删。
+- 上下游：依赖 crossterm/ratatui、`frame::draw`；被 TUI 主循环持有（唯一的终端句柄），键盘增强判定影响事件循环的按键处理。
 
 ### `src/client/tui/attachments.rs`（195 行）
 - 读取深度：全文读取（1–195 行）。
@@ -405,11 +405,11 @@
 - 关键类型/函数/常量：`lines`（L10，窗口起点=comp_i-4 收敛、`SUGGEST_MAX_WIDTH=72` 限 # 槽、命令槽超 5 条加「命令 i/N · ↑↓ 浏览」行）；`device_target_label`（L84，`owner/device/agent` 三段目标查 `ui.devices` 补席位信息）；`aligned_hit`（L111，show 列对齐＋2 空格接 hint）；`mention_spans`（L119，忽略大小写找查询子串、REVERSED 反显、`clip_spans` 裁切）。
 - 上下游：依赖 `paint`（PROMPT/fit/clip_spans/SUGGEST_MAX_WIDTH）、`hits`/`slot`（候选与当前槽）、rumi-core 设备目标协议；被 `frame::composer_bar`/`composer_lead` 调用。
 
-### `src/client/tui/agents.rs`（97 行）
-- 读取深度：全文读取（1–97 行）。
-- 职责：本机名与在线席位的文案辅助：取本机机器名并清洗为合法昵称、列出已配置执行器、生成在线人数与席位详情提示（部署版本/sha/更新状态）。
-- 关键类型/函数/常量：`machine_name`（L5，`scutil --get ComputerName`→`hostname -s`→"rumi" 回退）；`cmd_trim`（L12，子进程输出 trim）；`sanitize_name`（L26，去空白与 `/`、截 24 字符，不合法回退 "local"）；`configured_executors`（L39，`executor::list_active_names`）；`online_label`（L45，dead_code：设备数>昵称数时按「N 端在线」）；`presence_hint`（L53，席位的 presence_label＋roles＋deployment.summary/sha＋更新状态/失败，自己加「自己 ·」前缀）。
-- 上下游：依赖 `crate::executor`、`crate::client::device::presence_label`、`valid_name`；被启动流程（默认名）、`status::online`、@提及补全与席位提示使用。
+### `src/client/tui/agents.rs`（46 行）
+- 读取深度：全文读取（1–46 行）。
+- 职责：本机名与在线席位的文案辅助：取本机机器名并清洗为合法昵称、列出已配置执行器、生成席位详情提示（部署版本/sha/更新状态）。
+- 关键类型/函数/常量：`machine_name`（`scutil --get ComputerName`→`hostname -s`→"rumi" 回退）；`cmd_trim`（子进程输出 trim）；`sanitize_name`（去空白与 `/`、截 24 字符，不合法回退 "local"）；`configured_executors`（`executor::list_active_names`）；`presence_hint`（席位的 presence_label＋roles＋deployment.summary/sha＋更新状态/失败，自己加「自己 ·」前缀）。已删 `online_label`。
+- 上下游：依赖 `crate::executor`、`crate::client::device::presence_label`、`valid_name`；被启动流程（默认名）、@提及补全与席位提示使用。
 
 ### `src/client/tui/mentions.rs`（53 行）
 - 读取深度：全文读取（1–53 行）。
@@ -428,6 +428,6 @@
 - **斜杠命令分发**：`commands.rs` 用注册表 `COMMANDS`（含中文别名）解析 10 个命令；未知 `/xxx` 在未起名时视为起名请求，图片路径开头（`attachments::starts_with_image`）不当命令；自由文本不经关键词推断，走 `mentions::agent_route` 的 @提及结构化路由，默认发给 rumi。停止请求三来源（Esc/Ctrl-C//stop）统一 `request_stop`：优先停活动提交→任务页选中可停卡→本地 inflight；提交未分配时挂 pending stop 等 job id 到位再发。
 - **出站防注入**：`outbound.rs` 是发送链的关卡——消息体必须等于「渠道＋步骤」来源清单的拼接，且清单等于提交时的意图；重连重放仅同 chat_epoch、同 owner、30 秒内且过 `replay_check` 的留存帧才重发，任何不符都出中文回执、原文退回输入框，不静默改写。
 - **绘制管线**：`terminal::RawTerm::draw`（模式管理＋OSC 8 链接＋输入法光标回位）→ `frame::draw`（整帧拼装：tasks::layout 分派页面、transcript 折行窗口、五类点击 marks 坐标、选择高亮、通栏底栏）→ `paint.rs` 共用原语（详情留白 10/9＋滚动条 1 列、保底 20 列逐级退化；ASCII 整词折行；链接随行折行）。详情页三页共用 `detail::Shell`（头部不滚＋正文滚＋5 行底留白＋footer 控件）。`composer::draw_lines` 是对话输入与追问行唯一的光标/折行实现（最多 6 行向上撑开）。
-- **队列与执行面板**：`jobs_queue`（纯队列逻辑：reissue 断线重放标记、cron 排队超 grace 跳过、admit 前台/侧线/排队决策）＋ `jobs_run`（起跑适配：主槽/侧线/后台/语音，TUI 身份注入，held_job_ids 每 30s 心跳防 hub 180s 失联误杀）。`progress.rs` 用 TaskIndex 把任务归属从线性扫改成查表，quiet 折叠任务管理的中间气泡；进展抽屉面板整体被 `PROGRESS_PANEL_ENABLED=false` 关闭但代码保留。
+- **队列与执行面板**：`jobs_queue`（纯队列逻辑：reissue 断线重放标记、cron 排队超 grace 跳过、admit 前台/侧线/排队决策）＋ `jobs_run`（起跑适配：主槽/侧线/后台/语音，TUI 身份注入，held_job_ids 每 30s 心跳防 hub 180s 失联误杀）。`progress.rs` 用 TaskIndex 把任务归属从线性扫改成查表，quiet 折叠任务管理的中间气泡；进展抽屉面板与恒假开关已删除。
 - **追问与重连**：`task_followup` 卡在跑直投 `continue_task`，没跑则 3 秒 debounce 合并成一次带输入重启，不新建卡；`reconnect` 按候选链拨号（仅瞬态失败降级、明确拒绝即停），200ms 起指数退避、6 次收口、连稳 8s 清零，重连成功后 pending_send 校验重放＋队列 reissue 泵回。
 - **状态栏与辅助**：`status::hint` 按页别/连接态拼快捷键（␣ 暂停继续、Ctrl+R 词云恒在），断线原因 `conn_error` 常驻底栏不只靠 toast；`dictionary` 双来源词条＋全量篇名索引（1s 节流、签名缓存、fingerprint 驱动正文缓存失效）；`suggest` 渲染 ≤5 条补全；`agents`/`clipboard`/`attachments` 提供机器名、剪贴板图片、图片路径标签等小能力。

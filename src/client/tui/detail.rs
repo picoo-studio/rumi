@@ -1194,7 +1194,7 @@ fn build_top_bar(
         }
     }
 
-    let shown_title = truncate_to_width(title, title_budget);
+    let shown_title = paint::fit(title, title_budget);
     let title_w = UnicodeWidthStr::width(shown_title.as_str());
     spans.push(Span::styled(shown_title, title_style(ui)));
     left_used += title_w;
@@ -1234,7 +1234,7 @@ fn build_footer_bar(ui: &UiState, width: usize) -> Line<'static> {
         ui.palette.gold
     };
     Line::from(Span::styled(
-        truncate_to_width(&text, width),
+        paint::fit(&text, width),
         Style::default().fg(color),
     ))
 }
@@ -1367,7 +1367,7 @@ fn push_toc_block(rows: &mut Vec<BodyRow>, toc: &[TocEntry], ui: &UiState, width
                 2 => "  · ",
                 _ => "    · ",
             };
-            let label = truncate_to_width(&format!("{indent}{}", entry.title), width);
+            let label = paint::fit(&format!("{indent}{}", entry.title), width);
             rows.push(BodyRow::with_action(
                 RenderedLine::from_spans(vec![Span::styled(label, dim_style(ui))]),
                 ActionKind::JumpLine(entry.line + toc_offset),
@@ -1418,7 +1418,7 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
         Some(Ok(text)) => {
             let doc = detail_doc::render_note_doc(ui, name, text, width);
             let summary = doc.frontmatter.summary_text().map(|s| {
-                Line::from(Span::styled(truncate_to_width(&s, width), dim_style(ui)))
+                Line::from(Span::styled(paint::fit(&s, width), dim_style(ui)))
             });
             let toc = doc.toc;
             push_toc_block(&mut rows, &toc, ui, width);
@@ -1540,7 +1540,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let summary = Some(Line::from(vec![
         Span::styled(status.clone(), Style::default().fg(status_color)),
         Span::styled(
-            truncate_to_width(
+            paint::fit(
                 &tail,
                 width.saturating_sub(UnicodeWidthStr::width(status.as_str())),
             ),
@@ -1928,7 +1928,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             Span::raw(String::new())
         } else {
             Span::styled(
-                truncate_to_width(
+                paint::fit(
                     &format!(" · {}", meta_parts.join(" · ")),
                     width.saturating_sub(UnicodeWidthStr::width(state_label.as_str())),
                 ),
@@ -2107,7 +2107,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 link.label.as_str()
             };
             let shown = if label.is_empty() {
-                detail_doc::short_url_label(&link.open)
+                crate::presentation::markdown::short_url_label(&link.open)
             } else {
                 format!("{label} ↗")
             };
@@ -2872,28 +2872,6 @@ fn highlight_search_line(
     }
     line.spans = out;
     line
-}
-
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_string();
-    }
-    let budget = max_width.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-        if used + w > budget {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 fn task_state(ui: &UiState, task: &Task) -> (String, Color) {

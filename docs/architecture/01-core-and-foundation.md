@@ -84,15 +84,15 @@
   - 优先级实测：新文件节 > 旧文件（prefer-hub.json / notify.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`hub.token` 明确不并入。
 - 上下游：依赖 serde_json、`crate::log_err_here`、`crate::agent::model_gateway::ChatConfig`；被 `src/cli/config.rs`（show/migrate）、hub/agent/notify/客户端配置读取方使用。
 
-### `src/limits.rs`（149 行）
-- 读取深度：全文读取（1–149 行，含测试）
+### `src/limits.rs`（139 行）
+- 读取深度：全文读取（1–139 行，含测试）
 - 职责：执行位上限的唯一解析处，hub 调度、池视图、客户端本地队列共用。读 `{data}/runtime/config/execution-nodes.json`（NotFound 回落旧位置 `{data}/execution-nodes.json`）：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`；生效顺序＝本机节点名 > default > `BACKGROUND_SLOTS`；0 或非法配置报错不派发。
 - 关键类型/函数/常量（全部限额数值）：
   - `CONFIG_FILE: &str = "execution-nodes.json"`（limits.rs:L13）
   - `CRON_SLOTS: usize = 1`（limits.rs:L16，cron 专用槽缺省固定 1，保证任务线永远有空槽）
   - 兜底 `rumi_core::protocol::BACKGROUND_SLOTS = 8`（protocol.rs:L1336）
-  - `NodeLimits{default,nodes,cron,session}`（`deny_unknown_fields`）：`load`（缺文件当没配；default/cron/session/nodes 任一为 0 → Err）、`background(node)`（nodes[node] > default > 8）、`cron()`（缺省 1）、`session(node)`（缺省与任务 lane 同容量，不单列）
-  - `background_limit(data,node)` / `session_limit(data,node)`：hub 现读现用，配错报错不派发
+  - `NodeLimits{default,nodes,cron,session}`（`deny_unknown_fields`）：`load`（缺文件当没配；default/cron/session/nodes 任一为 0 → Err）、`background(node)`（nodes[node] > default > 8）、`cron()`（缺省 1）；`session` 仅兼容解析与 0 值校验，对话 lane 不设容量上限，不再暴露限额读取
+  - `background_limit(data,node)`：hub 现读现用，配错报错不派发
   - `LocalLimits`：客户端开机/`/reload` 读一次盘的快照；`background(person)` 用 `protocol::device_agent_target(person, stable_device, "")` 查表；配置坏返回 0（本机不起后台任务），`error()` 供提示
 - 上下游：依赖 `rumi_core::protocol::{BACKGROUND_SLOTS, device_agent_target}`、`crate::client::device::stable_device`；被 hub 调度/池视图与客户端本地队列调用。
 

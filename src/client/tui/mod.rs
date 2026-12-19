@@ -137,7 +137,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         pending_send: VecDeque::new(),
         chat_epoch: String::new(),
         accept_dm: opts.accept_dm,
-        allow_tools: opts.allow_tools,
         queued: 0,
         queued_items: Vec::new(),
         login,

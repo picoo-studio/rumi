@@ -4,23 +4,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::paint::{align_right, fit};
-use super::{hits, online_label, StatusBadgeKind, UiState};
-
-#[allow(dead_code)] // 在线人数还没做，先不画。
-pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
-    align_right(
-        vec![
-            Span::styled("● ", Style::default().fg(ui.palette.online)),
-            Span::styled(online_label(ui), Style::default().fg(ui.palette.dim)),
-        ],
-        cols,
-    )
-}
-
-pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
-    hint_with_hits(ui, cols).0
-}
+use super::paint::fit;
+use super::{hits, StatusBadgeKind, UiState};
 
 pub(super) fn hint_with_hits(
     ui: &UiState,
@@ -256,7 +241,7 @@ mod tests {
         ui.notice_open.insert(1);
         ui.notice_focus = Some(1);
 
-        assert_eq!(hint(&ui, 80).to_string(), " / 命令");
+        assert_eq!(hint_with_hits(&ui, 80).0.to_string(), " / 命令");
     }
 
     #[test]
@@ -264,7 +249,7 @@ mod tests {
         let mut ui = super::super::state::bare("mac");
         super::super::detail::open_note(&mut ui, "P-决策板");
         assert!(ui.detail.is_open());
-        let rendered = hint(&ui, 120).to_string();
+        let rendered = hint_with_hits(&ui, 120).0.to_string();
         assert!(!rendered.contains("复制详情"), "{rendered}");
         assert!(!rendered.contains("^y"), "{rendered}");
     }

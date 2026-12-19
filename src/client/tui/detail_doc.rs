@@ -9,24 +9,22 @@
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use unicode_width::UnicodeWidthStr;
 
-use crate::presentation::glossary::{hash_term_start, marked_term_at};
-use crate::presentation::links::{
-    bare_link_at, cron_name_at, dict_link_from_dest, note_name_at, rule_code_link, task_id_at,
-    DictLink, LinkKind,
+use crate::presentation::links::{dict_link_from_dest, DictLink, LinkKind};
+use crate::presentation::markdown::{
+    heading_matches_note_name, short_url_label, strip_emoji, DisplayMarkdown,
 };
-use crate::presentation::markdown::DisplayMarkdown;
 
-use super::markdown::{line_plain, strip_emoji};
-use super::paint::{span_width, wrap_spans_links_hanging};
-use super::{lead_boundary, UiState};
+use super::markdown::{
+    align_cell, append_inline_code_mode, append_text_mode, border_line, current_hang,
+    current_style, ensure_blank_gap, ensure_line_start, ensure_newline, fit_columns, line_plain,
+    write_line_prefix, ListState, MdLine, TableBuild, TableRow,
+};
+use super::paint::wrap_spans_links_hanging;
+use super::UiState;
 
 /// 表格单列低于这个可读宽度时，整表降级为每行一张小卡片。
 const MIN_READABLE_COL: usize = 8;
-/// URL 显示宽度超过此值时折叠为短标签。
-const LONG_URL_WIDTH: usize = 42;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Frontmatter {
     pub(super) date: String,
@@ -138,29 +136,6 @@ fn unquote_yaml(s: &str) -> String {
     }
 }
 
-/// 把超长 URL 折叠为短标签（如 aide.maxiot.com ↗），保留原目标用于点击打开。
-pub(super) fn short_url_label(url: &str) -> String {
-    if UnicodeWidthStr::width(url) <= LONG_URL_WIDTH {
-        return url.to_string();
-    }
-    if let Some(after_scheme) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    {
-        let host_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        let host = after_scheme[..host_end]
-            .strip_prefix("www.")
-            .unwrap_or(&after_scheme[..host_end]);
-        if !host.is_empty() {
-            return format!("{host} ↗");
-        }
-    }
-    let prefix: String = url.chars().take(32).collect();
-    format!("{prefix}… ↗")
-}
-
 /// 渲染笔记全文：剥离 frontmatter、去重首 H1、分层标题、提取目录、窄栏表格降级卡片。
 pub(super) fn render_note_doc(
     ui: &UiState,
@@ -187,188 +162,6 @@ pub(super) fn render_markdown_lines(
     lines
 }
 
-fn heading_matches_note_name(heading: &str, note_name: &str) -> bool {
-    let h = heading.trim();
-    let n = note_name.trim().strip_suffix(".md").unwrap_or(note_name.trim());
-    if h.is_empty() || n.is_empty() {
-        return false;
-    }
-    if h == n {
-        return true;
-    }
-    fn strip_prefix(s: &str) -> &str {
-        s.strip_prefix("P-")
-            .or_else(|| s.strip_prefix("R-"))
-            .or_else(|| s.strip_prefix("A-"))
-            .unwrap_or(s)
-    }
-    let hs = strip_prefix(h);
-    let ns = strip_prefix(n);
-    hs == ns || n.ends_with(&format!("-{hs}"))
-}
-
-struct DraftLine {
-    spans: Vec<Span<'static>>,
-    links: Vec<Option<DictLink>>,
-    hang: usize,
-    heading_level: Option<u8>,
-}
-
-impl DraftLine {
-    fn new(hang: usize) -> Self {
-        Self {
-            spans: Vec::new(),
-            links: Vec::new(),
-            hang,
-            heading_level: None,
-        }
-    }
-
-    fn push_linked(&mut self, span: Span<'static>, link: Option<DictLink>) {
-        self.spans.push(span);
-        self.links.push(link);
-    }
-
-    fn extend_linked(
-        &mut self,
-        pieces: impl IntoIterator<Item = (Span<'static>, Option<DictLink>)>,
-    ) {
-        for (span, link) in pieces {
-            self.push_linked(span, link);
-        }
-    }
-
-    fn dim_missing_notes(&mut self, dim: Color, missing_note: &dyn Fn(&str) -> bool) {
-        let text = line_plain(&self.spans);
-        let mut ranges = text
-            .char_indices()
-            .filter_map(|(start, _)| {
-                let (end, name) = note_name_at(&text, start)?;
-                missing_note(name.strip_suffix(".md").unwrap_or(name)).then_some((start, end))
-            })
-            .peekable();
-        if ranges.peek().is_none() {
-            return;
-        }
-        let mut offset = 0;
-        let spans = std::mem::take(&mut self.spans);
-        let links = std::mem::take(&mut self.links);
-        for (span, link) in spans.into_iter().zip(links) {
-            let content = span.content.as_ref();
-            let end = offset + content.len();
-            let mut at = offset;
-            while let Some(&(start, stop)) = ranges.peek().filter(|(start, _)| *start < end) {
-                if at < start {
-                    self.push_linked(
-                        Span::styled(content[at - offset..start - offset].to_owned(), span.style),
-                        link.clone(),
-                    );
-                }
-                let from = at.max(start);
-                at = stop.min(end);
-                if from < at {
-                    self.push_linked(
-                        Span::styled(
-                            content[from - offset..at - offset].to_owned(),
-                            span.style.fg(dim),
-                        ),
-                        link.clone(),
-                    );
-                }
-                if stop > end {
-                    break;
-                }
-                ranges.next();
-            }
-            if at == offset {
-                self.push_linked(span, link);
-            } else if at < end {
-                self.push_linked(
-                    Span::styled(content[at - offset..].to_owned(), span.style),
-                    link,
-                );
-            }
-            offset = end;
-        }
-    }
-}
-
-struct ListState {
-    ordered: Option<u64>,
-    next: u64,
-    item_hang: usize,
-}
-
-#[derive(Default, Clone)]
-struct TableCell {
-    spans: Vec<Span<'static>>,
-    links: Vec<Option<DictLink>>,
-}
-
-impl TableCell {
-    fn push(&mut self, span: Span<'static>, link: Option<DictLink>) {
-        self.spans.push(span);
-        self.links.push(link);
-    }
-
-    fn extend_linked(
-        &mut self,
-        pieces: impl IntoIterator<Item = (Span<'static>, Option<DictLink>)>,
-    ) {
-        for (span, link) in pieces {
-            self.push(span, link);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.spans.clear();
-        self.links.clear();
-    }
-
-    fn width(&self) -> usize {
-        span_width(&self.spans)
-    }
-
-    fn plain(&self) -> String {
-        line_plain(&self.spans)
-    }
-}
-
-struct TableRow {
-    is_header: bool,
-    cells: Vec<TableCell>,
-}
-
-struct TableBuild {
-    alignments: Vec<Alignment>,
-    rows: Vec<TableRow>,
-    in_head: bool,
-    current_row: Vec<TableCell>,
-    current_cell: TableCell,
-}
-
-impl TableBuild {
-    fn new(alignments: Vec<Alignment>) -> Self {
-        Self {
-            alignments,
-            rows: Vec::new(),
-            in_head: false,
-            current_row: Vec::new(),
-            current_cell: TableCell::default(),
-        }
-    }
-
-    fn push_row(&mut self) {
-        if self.current_row.is_empty() {
-            return;
-        }
-        self.rows.push(TableRow {
-            is_header: self.in_head,
-            cells: std::mem::take(&mut self.current_row),
-        });
-    }
-}
-
 fn render_reader_markdown(
     ui: &UiState,
     text: &str,
@@ -383,7 +176,7 @@ fn render_reader_markdown(
 
     let mut out: Vec<RenderedLine> = Vec::new();
     let mut toc: Vec<TocEntry> = Vec::new();
-    let mut draft: Vec<DraftLine> = vec![DraftLine::new(0)];
+    let mut draft: Vec<MdLine> = vec![MdLine::new(0)];
     let mut styles = vec![base];
     let mut list_stack: Vec<ListState> = Vec::new();
     let mut quote_depth = 0usize;
@@ -669,7 +462,7 @@ fn render_reader_markdown(
                 {
                     cleaned = short_url_label(&cleaned);
                 }
-                append_text(
+                append_text_mode(
                     ui,
                     &mut draft,
                     table.as_mut(),
@@ -679,13 +472,13 @@ fn render_reader_markdown(
                     &mut at_line_start,
                     &cleaned,
                     style,
+                    false,
                     link,
-                    note_links,
-                );
+                    note_links, false, true);
             }
             Event::Code(code) => {
                 seen_body = true;
-                append_inline_code(
+                append_inline_code_mode(
                     ui,
                     &mut draft,
                     table.as_mut(),
@@ -695,8 +488,7 @@ fn render_reader_markdown(
                     &mut at_line_start,
                     code.as_ref(),
                     current_style(&styles),
-                    note_links,
-                );
+                    note_links, false);
             }
             Event::SoftBreak => {
                 if in_code_block {
@@ -706,7 +498,7 @@ fn render_reader_markdown(
                         t.current_cell.push(Span::raw("\n"), None);
                     }
                 } else {
-                    append_text(
+                    append_text_mode(
                         ui,
                         &mut draft,
                         table.as_mut(),
@@ -716,9 +508,9 @@ fn render_reader_markdown(
                         &mut at_line_start,
                         " ",
                         current_style(&styles),
-                        link_stack.last().cloned().flatten(),
                         false,
-                    );
+                        link_stack.last().cloned().flatten(),
+                        false, false, true);
                 }
             }
             Event::HardBreak => {
@@ -744,7 +536,7 @@ fn render_reader_markdown(
             Event::TaskListMarker(checked) => {
                 seen_body = true;
                 let mark = if checked { "[x] " } else { "[ ] " };
-                append_text(
+                append_text_mode(
                     ui,
                     &mut draft,
                     table.as_mut(),
@@ -754,13 +546,13 @@ fn render_reader_markdown(
                     &mut at_line_start,
                     mark,
                     current_style(&styles).fg(ui.palette.summary),
-                    link_stack.last().cloned().flatten(),
                     false,
-                );
+                    link_stack.last().cloned().flatten(),
+                    false, false, true);
             }
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 seen_body = true;
-                append_text(
+                append_text_mode(
                     ui,
                     &mut draft,
                     table.as_mut(),
@@ -770,9 +562,9 @@ fn render_reader_markdown(
                     &mut at_line_start,
                     raw.as_ref(),
                     current_style(&styles),
+                    false,
                     link_stack.last().cloned().flatten(),
-                    note_links,
-                );
+                    note_links, false, true);
             }
             _ => {}
         }
@@ -786,7 +578,7 @@ fn render_reader_markdown(
 }
 
 fn flush_draft(
-    draft: &mut Vec<DraftLine>,
+    draft: &mut Vec<MdLine>,
     out: &mut Vec<RenderedLine>,
     toc: &mut Vec<TocEntry>,
     width: usize,
@@ -794,7 +586,7 @@ fn flush_draft(
     is_missing: &dyn Fn(&str) -> bool,
 ) {
     let lines = std::mem::take(draft);
-    draft.push(DraftLine::new(0));
+    draft.push(MdLine::new(0));
     let mut trimmed = lines;
     while trimmed.last().is_some_and(|l| l.spans.is_empty()) {
         trimmed.pop();
@@ -806,7 +598,7 @@ fn flush_draft(
             }
             continue;
         }
-        line.dim_missing_notes(dim, is_missing);
+        line.dim_missing_notes(dim, &mut |name| is_missing(name));
         if let Some(level) = line.heading_level {
             if level <= 3 {
                 let raw = line_plain(&line.spans);
@@ -856,368 +648,6 @@ fn heading_style(ui: &UiState, level: u8) -> Style {
     }
 }
 
-fn current_style(styles: &[Style]) -> Style {
-    styles.last().copied().unwrap_or_default()
-}
-
-fn current_hang(list_stack: &[ListState]) -> usize {
-    list_stack.last().map(|l| l.item_hang).unwrap_or(0)
-}
-
-fn ensure_line_start(lines: &mut Vec<DraftLine>, at_line_start: &mut bool, hang: usize) {
-    if !*at_line_start {
-        lines.push(DraftLine::new(hang));
-        *at_line_start = true;
-    } else if let Some(line) = lines.last_mut() {
-        line.hang = hang;
-    }
-}
-
-fn ensure_newline(lines: &mut Vec<DraftLine>, at_line_start: &mut bool, hang: usize) {
-    if lines.last().is_some_and(|l| !l.spans.is_empty()) {
-        lines.push(DraftLine::new(hang));
-        *at_line_start = true;
-    }
-}
-
-fn ensure_blank_gap(lines: &mut Vec<DraftLine>) {
-    if !lines.iter().any(|l| !l.spans.is_empty()) {
-        return;
-    }
-    let trailing_empty = lines
-        .iter()
-        .rev()
-        .take_while(|l| l.spans.is_empty())
-        .count();
-    if trailing_empty < 2 {
-        lines.push(DraftLine::new(0));
-    }
-}
-
-fn write_line_prefix(
-    ui: &UiState,
-    lines: &mut Vec<DraftLine>,
-    quote_depth: usize,
-    list_stack: &mut [ListState],
-    item_depth: usize,
-    emit_marker: bool,
-) -> usize {
-    let Some(line) = lines.last_mut() else {
-        return 0;
-    };
-    if !line.spans.is_empty() {
-        return line.hang;
-    }
-    let mut hang = 0usize;
-    if quote_depth > 0 {
-        let text = "│ ".repeat(quote_depth);
-        hang += UnicodeWidthStr::width(text.as_str());
-        line.push_linked(Span::styled(text, Style::default().fg(ui.palette.dim)), None);
-    }
-    if emit_marker {
-        let depth = list_stack.len().saturating_sub(1);
-        if let Some(list) = list_stack.last_mut() {
-            if depth > 0 {
-                let indent = "  ".repeat(depth);
-                hang += indent.len();
-                line.push_linked(Span::raw(indent), None);
-            }
-            let marker = if list.ordered.is_some() {
-                let number = list.next;
-                list.next = list.next.saturating_add(1);
-                format!("{number}. ")
-            } else if depth % 2 == 1 {
-                "- ".to_string()
-            } else {
-                "• ".to_string()
-            };
-            hang += UnicodeWidthStr::width(marker.as_str());
-            line.push_linked(
-                Span::styled(marker, Style::default().fg(ui.palette.summary)),
-                None,
-            );
-            list.item_hang = hang;
-        }
-    } else if item_depth > 0 {
-        let target = list_stack.last().map(|l| l.item_hang).unwrap_or(hang);
-        if target > hang {
-            line.push_linked(Span::raw(" ".repeat(target - hang)), None);
-            hang = target;
-        }
-    }
-    line.hang = hang;
-    hang
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_text(
-    ui: &UiState,
-    lines: &mut Vec<DraftLine>,
-    table: Option<&mut TableBuild>,
-    list_stack: &mut [ListState],
-    quote_depth: usize,
-    item_depth: usize,
-    at_line_start: &mut bool,
-    text: &str,
-    style: Style,
-    link: Option<DictLink>,
-    note_links: bool,
-) {
-    if let Some(t) = table {
-        let pieces = paint_inline_reader(ui, text, style, true, note_links)
-            .into_iter()
-            .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
-        t.current_cell.extend_linked(pieces);
-        return;
-    }
-    if text.contains('\n') {
-        let ends_nl = text.ends_with('\n');
-        for (idx, part) in text.split('\n').enumerate() {
-            if idx > 0 {
-                ensure_newline(lines, at_line_start, current_hang(list_stack));
-            }
-            if part.is_empty() {
-                continue;
-            }
-            append_text_line(
-                ui,
-                lines,
-                list_stack,
-                quote_depth,
-                item_depth,
-                at_line_start,
-                part,
-                style,
-                link.clone(),
-                note_links,
-            );
-        }
-        if ends_nl {
-            ensure_newline(lines, at_line_start, current_hang(list_stack));
-        }
-        return;
-    }
-    append_text_line(
-        ui,
-        lines,
-        list_stack,
-        quote_depth,
-        item_depth,
-        at_line_start,
-        text,
-        style,
-        link,
-        note_links,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_text_line(
-    ui: &UiState,
-    lines: &mut Vec<DraftLine>,
-    list_stack: &mut [ListState],
-    quote_depth: usize,
-    item_depth: usize,
-    at_line_start: &mut bool,
-    text: &str,
-    style: Style,
-    link: Option<DictLink>,
-    note_links: bool,
-) {
-    if *at_line_start {
-        write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
-        *at_line_start = false;
-    }
-    if let Some(line) = lines.last_mut() {
-        let pieces = paint_inline_reader(ui, text, style, true, note_links)
-            .into_iter()
-            .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
-        line.extend_linked(pieces);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_inline_code(
-    ui: &UiState,
-    lines: &mut Vec<DraftLine>,
-    table: Option<&mut TableBuild>,
-    list_stack: &mut [ListState],
-    quote_depth: usize,
-    item_depth: usize,
-    at_line_start: &mut bool,
-    text: &str,
-    base: Style,
-    note_links: bool,
-) {
-    let text = strip_emoji(text, false);
-    let mut style = base.fg(ui.palette.summary);
-    let pad = !matches!(ui.palette.code_bg, Color::Reset);
-    if pad {
-        style = style.bg(ui.palette.code_bg);
-    }
-    let target = if note_links {
-        let trimmed = text.trim();
-        rule_code_link(trimmed)
-            .or_else(|| {
-                ui.note_named(&text).map(|name| DictLink {
-                    kind: LinkKind::Note,
-                    target: name,
-                })
-            })
-            .or_else(|| {
-                ui.cron_items
-                    .iter()
-                    .find(|item| item.name == trimmed || item.id == trimmed)
-                    .map(|item| DictLink {
-                        kind: LinkKind::Cron,
-                        target: if item.name.is_empty() {
-                            item.id.clone()
-                        } else {
-                            item.name.clone()
-                        },
-                    })
-            })
-            .or_else(|| {
-                task_id_at(trimmed, 0)
-                    .filter(|(end, _)| *end == trimmed.len())
-                    .map(|(_, id)| DictLink {
-                        kind: LinkKind::Task,
-                        target: id.to_string(),
-                    })
-            })
-    } else {
-        None
-    };
-    let mut spans = Vec::new();
-    if pad {
-        spans.push((Span::styled(" ", style), None));
-    }
-    spans.push((Span::styled(text, style), target));
-    if pad {
-        spans.push((Span::styled(" ", style), None));
-    }
-    if let Some(t) = table {
-        t.current_cell.extend_linked(spans);
-        return;
-    }
-    if *at_line_start {
-        write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
-        *at_line_start = false;
-    }
-    if let Some(line) = lines.last_mut() {
-        line.extend_linked(spans);
-    }
-}
-
-/// 阅读视图行内着色：识别词条、笔记名、定时任务名、任务号与裸 URL（超长 URL 自动折叠为短标签）。
-fn paint_inline_reader(
-    ui: &UiState,
-    text: &str,
-    base: Style,
-    autolink: bool,
-    note_links: bool,
-) -> Vec<(Span<'static>, Option<DictLink>)> {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    let mut plain = 0;
-    let term_style = base.add_modifier(Modifier::UNDERLINED);
-    let url_style = base.fg(ui.palette.mention).add_modifier(Modifier::UNDERLINED);
-    while i < text.len() {
-        let ch = text[i..].chars().next().unwrap();
-        if ch == '【' {
-            if let Some((end, name)) = marked_term_at(text, i) {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                let link = ui
-                    .dictionary
-                    .lookup(name)
-                    .and_then(|entry| entry.link.clone());
-                spans.push((Span::styled(name.to_string(), term_style), link));
-                i = end;
-                plain = i;
-                continue;
-            }
-        }
-        if ch == '#' && lead_boundary(text, i) {
-            if let Some((end, entry)) = hash_term_start(text, i)
-                .and_then(|start| ui.dictionary.match_at(text, start))
-            {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                spans.push((
-                    Span::styled(text[i..end].to_string(), term_style),
-                    entry.link.clone(),
-                ));
-                i = end;
-                plain = i;
-                continue;
-            }
-        }
-        if autolink && text[i..].starts_with("定时任务「") {
-            if let Some((end, name)) = cron_name_at(text, i)
-                .filter(|(_, name)| ui.cron_items.iter().any(|item| item.name == *name))
-            {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                let name_start = i + "定时任务「".len();
-                let name_end = name_start + name.len();
-                spans.push((Span::styled(text[i..name_start].to_string(), base), None));
-                spans.push((
-                    Span::styled(text[name_start..name_end].to_string(), term_style),
-                    Some(DictLink {
-                        kind: LinkKind::Cron,
-                        target: name.to_string(),
-                    }),
-                ));
-                spans.push((Span::styled(text[name_end..end].to_string(), base), None));
-                i = end;
-                plain = end;
-                continue;
-            }
-        }
-        if autolink && note_links {
-            if let Some((end, link)) = bare_link_at(text, i) {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                let raw = &text[i..end];
-                if link.kind == LinkKind::Url {
-                    spans.push((Span::styled(short_url_label(raw), url_style), Some(link)));
-                } else {
-                    spans.push((Span::styled(raw.to_string(), term_style), Some(link)));
-                }
-                i = end;
-                plain = end;
-                continue;
-            }
-        }
-        if autolink {
-            if let Some((end, entry)) = ui.dictionary.match_at(text, i) {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                spans.push((
-                    Span::styled(text[i..end].to_string(), term_style),
-                    entry.link.clone(),
-                ));
-                i = end;
-                plain = i;
-                continue;
-            }
-        }
-        i += ch.len_utf8();
-    }
-    if plain < text.len() {
-        spans.push((Span::styled(text[plain..].to_string(), base), None));
-    }
-    if spans.is_empty() {
-        spans.push((Span::styled(String::new(), base), None));
-    }
-    spans
-}
 
 fn render_table_adaptive(
     ui: &UiState,
@@ -1290,7 +720,7 @@ fn render_table_as_cards(
     let marker_style = Style::default().fg(ui.palette.accent);
 
     for (row_idx, row) in data_rows.iter().enumerate() {
-        let mut head_line = DraftLine::new(2);
+        let mut head_line = MdLine::new(2);
         head_line.push_linked(Span::styled("▪ ".to_string(), marker_style), None);
         if let Some(first_cell) = row.cells.first() {
             for (span, link) in first_cell.spans.iter().zip(first_cell.links.iter()) {
@@ -1302,7 +732,7 @@ fn render_table_as_cards(
                 head_line.push_linked(Span::styled(span.content.to_string(), s), link.clone());
             }
         }
-        head_line.dim_missing_notes(ui.palette.dim, is_missing);
+        head_line.dim_missing_notes(ui.palette.dim, &mut |name| is_missing(name));
         for wrapped in wrap_spans_links_hanging(head_line.spans, head_line.links, width, 2) {
             out.push(RenderedLine::from_spans_links(wrapped.spans, wrapped.links));
         }
@@ -1314,7 +744,7 @@ fn render_table_as_cards(
             if cell.plain().trim().is_empty() {
                 continue;
             }
-            let mut field_line = DraftLine::new(4);
+            let mut field_line = MdLine::new(4);
             let col_name = headers.get(col).map(String::as_str).unwrap_or("");
             let prefix = if col_name.is_empty() {
                 "  ".to_string()
@@ -1325,7 +755,7 @@ fn render_table_as_cards(
             for (span, link) in cell.spans.iter().zip(cell.links.iter()) {
                 field_line.push_linked(span.clone(), link.clone());
             }
-            field_line.dim_missing_notes(ui.palette.dim, is_missing);
+            field_line.dim_missing_notes(ui.palette.dim, &mut |name| is_missing(name));
             for wrapped in wrap_spans_links_hanging(field_line.spans, field_line.links, width, 4) {
                 out.push(RenderedLine::from_spans_links(wrapped.spans, wrapped.links));
             }
@@ -1366,13 +796,13 @@ fn render_table_boxed(
                 }
                 cell.links = vec![None; cell.spans.len()];
             } else {
-                let mut dl = DraftLine {
+                let mut dl = MdLine {
                     spans: cell.spans,
                     links: cell.links,
                     hang: 0,
                     heading_level: None,
                 };
-                dl.dim_missing_notes(ui.palette.dim, is_missing);
+                dl.dim_missing_notes(ui.palette.dim, &mut |name| is_missing(name));
                 cell.spans = dl.spans;
                 cell.links = dl.links;
             }
@@ -1435,84 +865,6 @@ fn render_table_boxed(
     }
 }
 
-fn fit_columns(desired: &[usize], columns: usize, total_width: usize) -> Vec<usize> {
-    let overhead = 3 * columns + 1;
-    let budget = total_width.saturating_sub(overhead).max(columns);
-    let mut widths: Vec<usize> = desired.iter().map(|w| (*w).max(1)).collect();
-    let mut sum: usize = widths.iter().sum();
-    while sum > budget {
-        if let Some((index, _)) = widths
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| **w > 1)
-            .max_by_key(|(_, w)| *w)
-        {
-            widths[index] -= 1;
-            sum -= 1;
-        } else {
-            break;
-        }
-    }
-    widths
-}
-
-fn border_line(
-    widths: &[usize],
-    left: char,
-    mid: char,
-    right: char,
-    fill: char,
-    style: Style,
-) -> Vec<Span<'static>> {
-    let mut text = String::new();
-    text.push(left);
-    for (index, width) in widths.iter().enumerate() {
-        if index > 0 {
-            text.push(mid);
-        }
-        for _ in 0..(*width + 2) {
-            text.push(fill);
-        }
-    }
-    text.push(right);
-    vec![Span::styled(text, style)]
-}
-
-fn align_cell(
-    mut spans: Vec<Span<'static>>,
-    mut links: Vec<Option<DictLink>>,
-    width: usize,
-    align: Alignment,
-) -> (Vec<Span<'static>>, Vec<Option<DictLink>>) {
-    let content_width = span_width(&spans);
-    let pad = width.saturating_sub(content_width);
-    if pad == 0 {
-        return (spans, links);
-    }
-    match align {
-        Alignment::Right => {
-            spans.insert(0, Span::raw(" ".repeat(pad)));
-            links.insert(0, None);
-        }
-        Alignment::Center => {
-            let left = pad / 2;
-            let right = pad - left;
-            if left > 0 {
-                spans.insert(0, Span::raw(" ".repeat(left)));
-                links.insert(0, None);
-            }
-            if right > 0 {
-                spans.push(Span::raw(" ".repeat(right)));
-                links.push(None);
-            }
-        }
-        Alignment::Left | Alignment::None => {
-            spans.push(Span::raw(" ".repeat(pad)));
-            links.push(None);
-        }
-    }
-    (spans, links)
-}
 
 #[cfg(test)]
 mod tests {

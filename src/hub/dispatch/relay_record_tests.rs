@@ -1918,6 +1918,42 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
 }
 
 #[test]
+fn room_chat_never_waits_for_background_slots_or_other_dialogues() {
+    let mut inner = scratch_inner("chat-lane-isolated");
+    let config = inner.data.join("runtime/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("execution-nodes.json"),
+        r#"{"default":1,"session":1}"#,
+    )
+    .unwrap();
+    let id = active_chat(&mut inner);
+    let mut background = inner.jobs[&id].clone();
+    background.id = "background-busy".into();
+    background.chat = false;
+    background.foreground = false;
+    background.task = true;
+    background.host = HUB_CHAT_HOST.into();
+    background.submission_id = "background-busy".into();
+    background.life = Life::Inflight;
+    inner.jobs.insert(background.id.clone(), background);
+    assert!(inner.node_task_count(HUB_CHAT_HOST) >= 1);
+
+    inner.on_client("another", room_ask("other-dialogue", "另一场对话"));
+    let other = inner
+        .jobs
+        .values()
+        .find(|job| job.chat && job.asker == "another")
+        .unwrap();
+    assert_eq!(
+        inner.waiting_reason(other),
+        None,
+        "对话 lane 不跟后台占地，也不按执行位限额排队"
+    );
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn session_stack_falls_back_once_and_does_not_cross_dialogues() {
     let mut inner = scratch_inner("stacked-session-fallback");
     let id = active_chat(&mut inner);

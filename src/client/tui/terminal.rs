@@ -10,9 +10,6 @@
 
 use super::*;
 use ratatui::backend::Backend;
-use ratatui::buffer::{Buffer, Cell};
-use ratatui::layout::Rect;
-use unicode_width::UnicodeWidthStr;
 
 pub(super) fn mouse_enabled() -> bool {
     std::env::var_os("RUMI_NO_MOUSE").as_deref() != Some(std::ffi::OsStr::new("1"))
@@ -36,7 +33,6 @@ pub(super) fn command_down() -> bool {
 
 pub(super) struct RawTerm {
     pub(super) terminal: Terminal<CrosstermBackend<Stdout>>,
-    links: Vec<Rect>,
     _modes: TerminalModes,
 }
 
@@ -153,7 +149,6 @@ impl RawTerm {
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,
-            links: Vec::new(),
             _modes: modes,
         })
     }
@@ -170,21 +165,7 @@ impl RawTerm {
 
     pub(super) fn draw(&mut self, ui: &mut UiState) -> io::Result<()> {
         let completed = self.terminal.draw(|frame| draw(frame, ui))?;
-        // area 是 Copy，先取出来；completed 借用缓冲，不能活到下面的 backend_mut。
         let area = completed.area;
-        let links = term_links::screen_links(ui, area);
-        let mut runs = self
-            .links
-            .iter()
-            .map(|rect| (None, link_cells(completed.buffer, *rect)))
-            .collect::<Vec<_>>();
-        runs.extend(
-            links
-                .iter()
-                .map(|(rect, uri)| (Some(uri.clone()), link_cells(completed.buffer, *rect))),
-        );
-        self.links = links.into_iter().map(|(rect, _)| rect).collect();
-        emit_links(self.terminal.backend_mut(), &runs)?;
         // 终端光标虽然隐藏，输入法仍按它的位置摆候选框和预编辑文字。
         // ratatui 画完后光标停在最后改动的格子上；进行中加载行每 80 毫秒重画，
         // 光标就落在加载行，输入法文字跟着跑到那里。这里把它放回输入光标处。
@@ -199,39 +180,4 @@ impl RawTerm {
         }
         Ok(())
     }
-}
-
-type LinkRun = (Option<String>, Vec<(u16, u16, Cell)>);
-
-fn link_cells(buffer: &Buffer, rect: Rect) -> Vec<(u16, u16, Cell)> {
-    let rect = rect.intersection(buffer.area);
-    let mut cells = Vec::new();
-    for y in rect.y..rect.bottom() {
-        let mut x = rect.x;
-        if x > buffer.area.x && UnicodeWidthStr::width(buffer[(x - 1, y)].symbol()) > 1 {
-            x -= 1;
-        }
-        while x < rect.right() {
-            let cell = &buffer[(x, y)];
-            let width = UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
-            cells.push((x, y, cell.clone()));
-            x = x.saturating_add(width);
-        }
-    }
-    cells
-}
-
-fn emit_links<B: Backend + Write>(backend: &mut B, runs: &[LinkRun]) -> io::Result<()> {
-    if runs.is_empty() {
-        return Ok(());
-    }
-    crossterm::queue!(backend, crossterm::cursor::SavePosition)?;
-    for (uri, cells) in runs {
-        // Repaint old regions without a hyperlink even if ratatui's diff is empty.
-        write!(backend, "\x1b]8;;{}\x1b\\", uri.as_deref().unwrap_or(""))?;
-        backend.draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
-        write!(backend, "\x1b]8;;\x1b\\")?;
-    }
-    crossterm::queue!(backend, crossterm::cursor::RestorePosition)?;
-    Write::flush(backend)
 }
