@@ -463,30 +463,10 @@ impl Inner {
                 return true;
             }
         }
-        // 任务线还在跑就不派：cron 只占空当，不跟用户任务抢队列位。
-        // 记 Skipped 而不是排队——排队会在本地攒成多条 cron 卡，把任务线挤在后面。
-        // defer_when_busy=true 的卡改成延后重试：返回 false 由调用方回滚 last_due 并记 deferred，
-        // 下个 tick 强制补跑，避免任务线被长任务占住时巡检整轮停摆。
-        if let Some(host) = self.runner_host(&runner) {
-            let busy = self.node_task_count(&host);
-            if busy > 0 && !def.defer_when_busy {
-                run.status = RunStatus::Skipped;
-                run.reason = format!("任务线还有 {busy} 个在跑，本轮跳过");
-                run.ended_at = now;
-                self.cron_record(def, run);
-                return true;
-            }
-            if busy > 0 {
-                // 只在第一次推迟时广播一次，避免每个 tick 刷屏。
-                if self.cron_deferred.get(&def.id) != Some(&due) {
-                    self.note_live(&format!(
-                        "⏰ 定时任务「{}」因任务线忙延后，空出后补跑",
-                        def.name
-                    ));
-                }
-                return false;
-            }
-        }
+        // cron 走独立执行槽（waiting_reason 的 job.cron 分支按 node_cron_limit 单独放行），
+        // 与任务线互不占位：任务线上有卡在跑也照常到点派发，不记 Skipped。
+        // 真正派不出去时（槽位满、执行器不可用）assign 返回 None，这里返回 false
+        // 由调用方回滚 last_due 并记 deferred，下个 tick 补跑。
         let mut text = crate::prompts::cron::render_run(def, &run, dry);
         if let Some(watch) = &def.watch {
             text.push_str(&crate::prompts::cron::watch_triggered_notice(

@@ -94,7 +94,7 @@ src/（rumi 应用）
 
 ### 4.3 cron
 
-定义留在集成层：`integrations/cron/`（表达式解析 expr.rs、编辑 edit.rs、进度 progress.rs），存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。到点由 `hub/cron.rs` 判定（`busy`/`decide` 只占空当）交 Hub 调度**普通任务**：`CRON_SLOTS = 1`（limits.rs:16），本地队列等候上限 `CRON_QUEUE_GRACE_MS = 30_000`（protocol.rs:1339），超时落 `QUEUE_SKIPPED = "排队超时已跳过"` → paused 而非 error。写入按创建人/主人门控（`may_manage_cron`），创建期先经 `cron_create_check` 静态干跑校验（定义/步骤合法、执行器可达——按在线设备上报与 Hub 本机目录），不合法当场拒绝不落盘；`runner` 裸名/限定名直接决定执行设备（无独立 `machine` 字段）。TUI cron 面板（`tui/detail.rs` 的 `Target::Cron`／`build_cron_view`，入口在 `tui/commands.rs`）与 `rumi channel cron`（cli/channel/cron.rs）只是命令入口。
+定义留在集成层：`integrations/cron/`（表达式解析 expr.rs、编辑 edit.rs、进度 progress.rs），存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。到点由 `hub/cron.rs` 判定（`decide` 纯规则，`busy` 只管同一 Cron 上一轮未完不叠跑）交 Hub 调度**普通任务**：`CRON_SLOTS = 1`（limits.rs:16），本地队列等候上限 `CRON_QUEUE_GRACE_MS = 30_000`（protocol.rs:1339），超时落 `QUEUE_SKIPPED = "排队超时已跳过"` → paused 而非 error。写入按创建人/主人门控（`may_manage_cron`），创建期先经 `cron_create_check` 静态干跑校验（定义/步骤合法、执行器可达——按在线设备上报与 Hub 本机目录），不合法当场拒绝不落盘；`runner` 裸名/限定名直接决定执行设备（无独立 `machine` 字段）。TUI cron 面板（`tui/detail.rs` 的 `Target::Cron`／`build_cron_view`，入口在 `tui/commands.rs`）与 `rumi channel cron`（cli/channel/cron.rs）只是命令入口。
 
 ### 4.4 本机工具调用
 

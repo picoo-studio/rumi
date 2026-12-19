@@ -2156,6 +2156,58 @@ fn cron_card_text_reaches_round_job_face() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 任务线压着在跑的卡不挡 cron：两条 10 分钟巡检同一 tick 照常到点派，
+/// 运行记录只落 Started，不出现 Skipped。
+#[test]
+fn cron_fires_on_due_while_task_lane_busy() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-task-lane-busy");
+    let now = now_ms() as i64;
+    let anchor = now - 20 * 60_000;
+    let log = inner.data.join("log");
+    for tag in ["patrol-a", "patrol-b"] {
+        let mut def = cron_for_test(&mut inner, tag);
+        def.schedule.expr = "@every 10m".into();
+        def.created_by.at = anchor;
+        def.last_due = anchor + 10 * 60_000;
+        def.next_run = now;
+        cron::save(&log, &def).unwrap();
+    }
+    // 任务线上压着一张在跑的普通任务卡（非对话、非 cron）。
+    let id = active_chat(&mut inner);
+    let mut task_lane = inner.jobs[&id].clone();
+    task_lane.id = "long-task-card".into();
+    task_lane.chat = false;
+    task_lane.foreground = false;
+    task_lane.task = true;
+    task_lane.host = HUB_CHAT_HOST.into();
+    task_lane.submission_id = "long-task-card".into();
+    task_lane.life = Life::Inflight;
+    inner.jobs.insert(task_lane.id.clone(), task_lane);
+    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 1);
+
+    inner.cron_tick(now);
+
+    for tag in ["patrol-a", "patrol-b"] {
+        let saved = cron::load(&log, tag).unwrap();
+        let run = saved.last().expect("到点必须落运行记录");
+        assert_eq!(run.status, RunStatus::Started, "{tag} 被任务线挡住了");
+        assert_eq!(run.due_at, now);
+        assert!(
+            saved.runs.iter().all(|run| run.status != RunStatus::Skipped),
+            "{tag} 不该留 Skipped：{:?}",
+            saved.runs
+        );
+        let job = inner.jobs.get(&run.job_id).expect("cron 轮次要派出 job");
+        assert!(job.cron);
+        // cron 走自己的槽，不被任务线上的卡判成等待。
+        assert_eq!(inner.waiting_reason(job), None, "{tag} 应可与任务线并行");
+    }
+    assert!(inner.jobs.contains_key("long-task-card"), "任务线不受影响");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[test]
 fn cron_paused_task_closes_run_and_next_due_fires() {
     use crate::integrations::cron::{self, CronRun, RunStatus};
