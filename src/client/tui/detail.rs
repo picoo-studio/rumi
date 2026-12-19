@@ -1720,10 +1720,12 @@ fn build_active_tasks_view(
     width: usize,
 ) -> DetailView {
     let mut anomalies: Vec<&Task> = Vec::new();
+    let mut pending: Vec<&Task> = Vec::new();
     let mut doing: Vec<&Task> = Vec::new();
     for task in &ui.task_records {
         match super::status::classify_background_task(task) {
             Some(super::StatusBadgeKind::Anomaly) => anomalies.push(task),
+            Some(super::StatusBadgeKind::Decision) => pending.push(task),
             Some(super::StatusBadgeKind::Doing) => doing.push(task),
             None => {}
         }
@@ -1731,26 +1733,33 @@ fn build_active_tasks_view(
 
     let title = match focus {
         super::StatusBadgeKind::Anomaly => "异常任务".to_string(),
+        super::StatusBadgeKind::Decision => "待拍板任务".to_string(),
         super::StatusBadgeKind::Doing => "在途任务".to_string(),
     };
 
     let mut summary_spans = Vec::new();
-    if !doing.is_empty() {
-        summary_spans.push(Span::styled(
-            format!("在做 {}", doing.len()),
-            Style::default().fg(ui.palette.summary),
-        ));
-    }
-    if !anomalies.is_empty() {
+    let mut push_summary = |text: String, style: Style| {
         if !summary_spans.is_empty() {
             summary_spans.push(Span::styled(" · ", dim_style(ui)));
         }
-        summary_spans.push(Span::styled(
+        summary_spans.push(Span::styled(text, style));
+    };
+    if !doing.is_empty() {
+        push_summary(
+            format!("在做 {}", doing.len()),
+            Style::default().fg(ui.palette.summary),
+        );
+    }
+    if !pending.is_empty() {
+        push_summary(format!("待拍板 {}", pending.len()), super::status::decision_style(ui));
+    }
+    if !anomalies.is_empty() {
+        push_summary(
             format!("异常 {}", anomalies.len()),
             Style::default()
                 .fg(ui.palette.err)
                 .add_modifier(Modifier::BOLD),
-        ));
+        );
     }
     if summary_spans.is_empty() {
         summary_spans.push(Span::styled("当前无在途任务", dim_style(ui)));
@@ -1820,32 +1829,25 @@ fn build_active_tasks_view(
         }
     };
 
-    match focus {
-        super::StatusBadgeKind::Anomaly => {
-            if anomalies.is_empty() {
-                push_text(&mut rows, "当前没有异常任务。", dim_style(ui), width);
-            } else {
-                push_section(&mut rows, "异常 / 待拍板", ui);
-                push_list(&mut rows, &anomalies);
-            }
-            if !doing.is_empty() {
-                push_section(&mut rows, "在做", ui);
-                push_list(&mut rows, &doing);
-            }
+    if pending.is_empty() && anomalies.is_empty() && doing.is_empty() {
+        let empty = match focus {
+            super::StatusBadgeKind::Anomaly => "当前没有异常任务。",
+            super::StatusBadgeKind::Decision => "当前没有待拍板任务。",
+            super::StatusBadgeKind::Doing => "当前没有在途任务。",
+        };
+        push_text(&mut rows, empty, dim_style(ui), width);
+    } else {
+        if !pending.is_empty() {
+            push_section(&mut rows, "待拍板", ui);
+            push_list(&mut rows, &pending);
         }
-        super::StatusBadgeKind::Doing => {
-            if anomalies.is_empty() && doing.is_empty() {
-                push_text(&mut rows, "当前没有在途任务。", dim_style(ui), width);
-            } else {
-                if !anomalies.is_empty() {
-                    push_section(&mut rows, "异常 / 待拍板", ui);
-                    push_list(&mut rows, &anomalies);
-                }
-                if !doing.is_empty() {
-                    push_section(&mut rows, "在做", ui);
-                    push_list(&mut rows, &doing);
-                }
-            }
+        if !anomalies.is_empty() {
+            push_section(&mut rows, "异常", ui);
+            push_list(&mut rows, &anomalies);
+        }
+        if !doing.is_empty() {
+            push_section(&mut rows, "在做", ui);
+            push_list(&mut rows, &doing);
         }
     }
 
@@ -1951,9 +1953,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             push_text(
                 &mut rows,
                 "当前等待你拍板确认",
-                Style::default()
-                    .fg(ui.palette.gold)
-                    .add_modifier(Modifier::BOLD),
+                super::status::decision_style(ui),
                 width,
             );
         }
@@ -1985,9 +1985,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             push_text(
                 &mut rows,
                 "等待你拍板确认",
-                Style::default()
-                    .fg(ui.palette.gold)
-                    .add_modifier(Modifier::BOLD),
+                super::status::decision_style(ui),
                 width,
             );
         }
@@ -4081,6 +4079,80 @@ mod tests {
             .collect();
         assert!(targets.contains(&"card-run-1"));
         assert!(targets.contains(&"card-err-1"));
+    }
+
+
+    #[test]
+    fn active_tasks_list_marks_awaiting_decision_in_gold() {
+        let mut ui = super::super::state::bare("tester");
+        let pending: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-wait-1",
+            "job_id": "job-wait-1",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等你定导出方案",
+            "status": "todo",
+            "await_owner": true,
+            "result": "两个方案需要拍板",
+            "source": "slash",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+        }))
+        .expect("卡");
+        ui.task_records = vec![pending];
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Decision);
+        let view = build_view(&ui, 72);
+        assert_eq!(view.title, "待拍板任务");
+        let summary = view.summary.as_ref().expect("summary");
+        let pending_span = summary
+            .spans
+            .iter()
+            .find(|span| span.content.contains("待拍板 1"))
+            .expect("待拍板计数");
+        assert_eq!(pending_span.style.fg, Some(ui.palette.gold));
+        assert!(pending_span.style.add_modifier.contains(Modifier::BOLD));
+        let text: String = view
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("待拍板"), "{text}");
+        assert!(text.contains("等你定导出方案"), "{text}");
+        assert!(text.contains("等你拍板"), "{text}");
+    }
+
+    #[test]
+    fn task_detail_marks_awaiting_decision_in_gold() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-wait-2",
+            "job_id": "job-wait-2",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等你确认交付",
+            "status": "running",
+            "await_owner": true,
+            "result": "需要你拍板",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+            "source": "slash",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-wait-2", None);
+        let view = build_view(&ui, 80);
+        let spans: Vec<_> = view.body.iter().flat_map(|r| r.rendered.spans.iter()).collect();
+        let pending = spans
+            .iter()
+            .find(|span| span.content.contains("当前等待你拍板确认"))
+            .expect("待拍板标识");
+        assert_eq!(pending.style.fg, Some(ui.palette.gold));
+        assert!(pending.style.add_modifier.contains(Modifier::BOLD));
     }
 
     fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {

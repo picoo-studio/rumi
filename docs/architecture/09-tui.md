@@ -26,14 +26,14 @@
   - **热区标记类型**：`AskMark`（327）、`ReplyMark`（335）、`NoticeMark`（343，带稳定 `key`）、`NameMark`（351）、`LinkMark`（360，携 `DictLink`）、`NameChip`（367）。常量 **`ASK = "⚠"`（373 行）**、**`REPLY = "↩"`（374 行）**。
   - **主布局入口**：`layout`（376，过滤可见/静默/过程气泡→按任务或连发分段→通知归组→待确认补录→空态）、`turn_details_key`（503）、`push_turn_details`（509，本轮工具详情折叠）、`record_key`（562）、`bubble_key`（574，参与渲染的每个量都入签名，停止标题取自任务快照单独计入）。
   - **分段与归类判据**：`task_topic`（611）、`same_turn`（618）、`is_record`（647）、`system_action`（654）、`presence_tail`（690）。常量 **`CLUSTER = 5 * 60 * 1000`（36 行，普通连发 5 分钟一段）**、**`AGENT_SEP = " · "`（37 行）**。
-  - **通知折叠**：`notice_group`（703，先卡号→job 反查→自成一条）、`notice_key`（721）、`notice_cache_key`（729）、`is_notice`（748）、`relayed`（794）、`task_result`（815）、`notice_tag`（831）、`notice_card`（840）、`notice_title`（851）、`notice_body`（857）、`strip_mention`（863）、`notice_device`（871）、`notice_mark`（881，`←/↳/<</→`）、`notice_label`（892）、`followup_notice`（902，追问不接展开）、`notice_brief`（907）、`notice_id`（927，>10 字符只留后 8 位）、`notice_row`/`notice_row_spans`（936/947）、`notice_mark_style`（961）、`notice_head_spans`（969）、`render_notice`（984，折叠一行/展开按时间追加）。
+  - **通知折叠**：`notice_group`（703，先卡号→job 反查→自成一条）、`notice_key`（721）、`notice_cache_key`（729）、`is_notice`（748）、`relayed`（794）、`task_result`（815）、`notice_tag`（831）、`notice_card`（840）、`notice_title`（851）、`notice_body`（857）、`strip_mention`（863）、`notice_device`（871）、`notice_mark`（881，`←/↳/<</→`）、`notice_label`（892）、`followup_notice`（902，追问不接展开）、`notice_brief`（907）、`notice_row`/`notice_row_spans`（936/947）、`notice_mark_style`（961）、`notice_prefix_items`（969，记号＋前缀分段并支持带链接的 span）、`render_notice`（984，折叠一行/展开按时间追加；通知行不出现裸卡号，标题挂 `rumi-task` 标题链接，卡 `await_owner` 时加黄色加粗 `· 待拍板` 标；`notice_cache_key` 混入卡 `await_owner`/`title`/`status` 保证状态变化刷新缓存，`notice_is_terminal_or_anomaly` 对待拍板卡默认冒泡）。
   - **系统记录**：`render_record`（1122，`✓/X/?` 前缀）、`stop_record`（1165）、`insert_at_before_live`（1171，历史插在整段执行前）。
   - **气泡渲染**：`bubble_cap`（1185，本人 `cols*2/3`）、`peer_cap`（1190，他人 `cols*8/10`）、`render_bubble`（1194，右对齐/左对齐两套、连接线拐角、尾部图标）、`speech_settled`（1504，仅 Done/Error 出正文）、`link_glyph`（1508）、`peer_lead`（1520）。局部常量 **`GAP = 2`（1347 行）**；表头钟点预留 `reserve = 8`（render_bubble 内）。
   - **尾部图标与热区登记**：`ask_button`（1538）、`TailIcon`（1550）、`tail_icons`（1557）、`icons_that_fit`（1580）、`icon_span`/`icon_width`（1597/1601）、`note_icon`（1605）、`remember`/`remember_reply`/`remember_links`/`remember_names`（1622/1634/1647/1666）、`name_chips`（1684，`名字 · assistant` 拆两个热区）。
   - **引用与报错转交**：`ask_for`（1725）、`reply_quote`（1732，`> ↩ 名字：…`）、`quote_name`（1767）、`technical_error`（1781）、`handoff_text`（1798）、`error_excerpt`（1807，自首条错误行起取 12 行、约 600 字上限）、`error_line`（1831，error/panic/traceback/npm ERR 等特征）。
   - **正文折行与词条核验**：`speaker_color`（1853）、`paint_body`（1860，仅测试）、`paint_body_with_check`（1869，折行带走链接、`↩ ` 引用行灰化）、`MissingKind`（1912）、`RefCheck`（1916，已知卡集 + 卡/笔记存在性缓存，笔记缺失只灰化不加后缀）、`annotate_missing_refs`（1995，查无此卡标红）。
   - **加载行**：`working_line`（2033）、`readable_line`（2054）、`quiet_progress`（2119，去轮次/工具英文名）、`with_zhengzai`（2165）。常量 **`READABLE_WIDTH = 48`（2049 行，约 24 个汉字）**。
-  - **测试**（约 2178–2951）：夹具常量 `CARD/TITLE/TEXT/TS`，覆盖私信回放、`/hub` 渲染、本轮详情折叠、cron/追问/自派单折叠、执行器动作确认点击只发 confirmation_id、缺失卡/笔记标记等。
+  - **测试**（约 2178–2951）：夹具常量 `CARD/TITLE/TEXT/TS`，覆盖私信回放、`/hub` 渲染、本轮详情折叠、cron/追问/自派单折叠、执行器动作确认点击只发 confirmation_id、缺失卡/笔记标记、待拍板通知的黄色标识与缓存刷新、已删卡链接保留可读标题且不出现裸卡号等。
 - **上下游**：依赖 `super::paint`（fit/pad_spans/push_side/span_width/wrap_spans/PROMPT）、`super::progress::TaskIndex`、`super::activity`、`super::task_view`、`super::attachments`、`super::terminal`、`super::markdown`、`super::notes::link_cells`、`super::{visible,Bubble,Kind,UiState}`；`crate::client::theme::Palette`、`crate::presentation::links::{task_id_at,DictLink,LinkKind}`、`crate::ledger::phase_name`、`crate::task_ops`/`crate::data_dir`、`crate::agent::llm::one_line`、`rumi_core::protocol`。被 `frame.rs`（`transcript::layout`，158 行）驱动；缓存挂 `UiState.transcript_cache`（state.rs 152），展开态 `UiState.notice_open`（141）、行内链接开关 `UiState.note_links`（148）；热区经 frame/input 换算成屏幕命中。
 
 ### `src/client/tui/term_links.rs`（84 行）
@@ -242,8 +242,8 @@
 
 ### `src/client/tui/status.rs`（312 行）
 - 读取深度：全文读取（1–312 行）。
-- 职责：底栏提示行：按页别与状态（toast、排队条目、连接中/未连上、补全/图片持有、删除二次确认）拼快捷键提示。
-- 关键类型/函数/常量：`selected_toggle_label`（L12，␣ 键语义：暂停/继续/启动/不可用，委托 `task_view::toggle_action`）；`hint_with_hits`（L36，核心分支：toast 提示；detail_chat 补全/图片/常规键位；tasks 页导航＋␣ toggle＋事件面板 v 回详情＋alt 全键位；未起名 /name；末尾恒有 Ctrl+R 词云）；`shortcuts`（L146，按列宽贪心拼接「键 描述 · …」，dd 删除确认时第二个 d 高亮）。旧 `pending_tasks`（房间卡待确认迭代器）与「待决 N」g 快捷键已随确认机制移除。测试（L213 起）钉住房间提示文案。
+- 职责：底栏提示行：按页别与状态（toast、排队条目、连接中/未连上、补全/图片持有、删除二次确认）拼快捷键提示；后台任务徽标与红色「异常」共用同一渲染路径，另出黄色加粗「待拍板 N」。
+- 关键类型/函数/常量：`selected_toggle_label`（L12，␣ 键语义：暂停/继续/启动/不可用，委托 `task_view::toggle_action`）；`hint_with_hits`（L36，核心分支：toast 提示；detail_chat 补全/图片/常规键位；tasks 页导航＋␣ toggle＋事件面板 v 回详情＋alt 全键位；未起名 /name；末尾恒有 Ctrl+R 词云）；`decision_style`（黄色＋加粗，待拍板专用）；`classify_background_task`（异常信号优先，其次 `await_owner` 归 `Decision`，最后 `Doing`）；`background_task_counts` 返回（在做、待拍板、异常）；`append_task_counts` 按 `StatusBadgeKind` 输出可在任务页点击的徽标；`shortcuts`（L146，按列宽贪心拼接「键 描述 · …」，dd 删除确认时第二个 d 高亮）。旧 `pending_tasks`（房间卡待确认迭代器）与「待决 N」g 快捷键已随确认机制移除。测试（L213 起）钉住房间提示文案与待拍板徽标样式/命中。
 - 上下游：依赖 `paint::{align_right,fit}`、`tasks`/`task_view`（页别与动作）、`hits`（补全）；被 `frame::footer` 调用。
 
 ### `src/client/tui/jobs_run.rs`（259 行）
@@ -264,6 +264,7 @@
 - 关键类型/函数/常量：`Shell{area,body,footer}`（L20）与 `open`（L45，`[Min(0),Length(1)]` 切 footer，套 `paint::detail_inner`）、`paint`（L65，折行→`row_of` 行号映射→补 `DETAIL_BOTTOM_PAD`=5 行留白（mod.rs L64）→reveal 行保证露出→写 selectable_lines/transcript_origin→选择高亮→滚动条，返回 `Painted`）；`Painted{body,start,row_of,content_length,max_scroll}`（L30）；`empty`（L152，空态清选择）、`section_header`（L163，加粗 mist）、`footer_controls`（L173，`  [名字]` 控件依次排、放不下整条丢、命中区进 `tasks.hits`）、`rule`（L209，分隔线宽度由调用方定）、`scroll_key`（L223，PgUp/PgDn 步长=视口-2 至少 1，Home/End 直达）。
 - 绘制：`draw`（L228，顶部留 1 空行、左侧留 4 列；正文宽 = inner.width - 5（4 列间隔 + 1 列滚动条），滚动条贴面板最右列，高度同 inner）。
 - 选择与复制（当前实现，选区存在 `State::selection_anchor/selection_end`，与对话区 `UiState::selection_*` 各自独立、互不跨越）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
+- 任务面与待拍板：`build_active_tasks_view` 把任务分为待拍板（`Decision`，标题「待拍板任务」）、异常（「异常任务」）与在做（「在途任务」）三段，抬头计数的金色待拍板与红色异常沿用 `status::decision_style` / 异常样式；任务卡正文的「当前等待你拍板确认」等金色分支同样复用 `status::decision_style`。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
 ### `src/client/tui/detail_doc.rs`（1027 行）

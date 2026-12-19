@@ -270,6 +270,7 @@ pub(super) struct LinkHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StatusBadgeKind {
     Doing,
+    Decision,
     Anomaly,
 }
 

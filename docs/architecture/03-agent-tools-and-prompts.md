@@ -177,7 +177,7 @@
 ### `src/prompts/duty.rs`（39 行）
 - 读取深度：全文读取（1–39 行）
 - 职责：执行器职责（duty）的装配 helper：内嵌 rumi 默认职责、外部执行器 duty 透传、职责前置拼接与执行器名归一。duty 正文本身是数据层（运行期可调），本文件只是装配逻辑。
-- 关键类型/函数/常量：`RUMI_DUTY_PATH = "src/prompts/duties/rumi/duty.md"`（L4，仅 unix）；`EMBEDDED_RUMI_DUTY = include_str!("duties/rumi/duty.md")`（L5）；`attach_duty`（L7）：非空 duty 前置「执行器职责：\n…」；`prompt_for`（L16）：显式 duty 优先，rumi 执行器用内嵌，其余空；`executor_name`（L30）：rumi→RUMI，否则 voice→设备目标 agent 段→runner。
+- 关键类型/函数/常量：`RUMI_DUTY_PATH = "src/prompts/duties/rumi/duty.md"`（L4，仅 unix）；`EMBEDDED_RUMI_DUTY = include_str!("duties/rumi/duty.md")`（L5）；duty 正文要求收尾回执带卡标题链接与结果，并明确「没干完但能独立成事的差距另建新卡独立跟进，主卡按已达成的部分收尾」；`attach_duty`（L7）：非空 duty 前置「执行器职责：\n…」；`prompt_for`（L16）：显式 duty 优先，rumi 执行器用内嵌，其余空；`executor_name`（L30）：rumi→RUMI，否则 voice→设备目标 agent 段→runner。
 - 上下游：use `rumi_core::protocol::{is_rumi, device_agent_parts, RUMI}`、`std::borrow::Cow`；被 prompts/system.rs（duty_body_in 兜底、executor_scope）与 Hub 执行侧调用。分层：装配属内核策略，duty.md 内容属数据。
 
 ### `src/prompts/runtime.rs`（65 行）

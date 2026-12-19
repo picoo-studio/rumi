@@ -4163,7 +4163,14 @@ mod tests {
     }
 }
 
-/// 卡收尾后唤起来源会话的那轮对话的正文：带卡号与结果，并声明不是用户新消息。
+/// 卡标题链接：对话里不出现裸卡号，链接文字用标题。
+fn card_link(record: &crate::ledger::task::TaskRecord) -> String {
+    let title = record.title.trim();
+    let label = if title.is_empty() { "任务卡" } else { title };
+    format!("[{label}](rumi-task:{})", record.id)
+}
+
+/// 卡收尾后唤起来源会话的那轮对话的正文：带标题链接与结果，并声明不是用户新消息。
 fn wake_text(record: &crate::ledger::task::TaskRecord) -> String {
     let result = record.result.trim();
     let total = result.chars().count();
@@ -4174,8 +4181,8 @@ fn wake_text(record: &crate::ledger::task::TaskRecord) -> String {
         String::new()
     };
     format!(
-        "〔卡收尾回执，不是用户新消息〕卡 {}《{}》已收尾。\n结果：\n{}{}\n\n请据此向用户交代结论与下一步。",
-        record.id, record.title, clip, tail
+        "〔卡收尾回执，不是用户新消息〕卡 {} 已收尾。\n结果：\n{}{}\n\n请据此向用户交代结论与下一步。",
+        card_link(record), clip, tail
     )
 }
 
@@ -4213,8 +4220,10 @@ fn task_progress_line(
             _ => break,
         }
     }
+    let title = record.title.trim();
+    let label = if title.is_empty() { "任务卡" } else { title };
     format!(
-        "进展：卡 {card} 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
+        "进展：[{label}](rumi-task:{card}) 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
     )
 }
 

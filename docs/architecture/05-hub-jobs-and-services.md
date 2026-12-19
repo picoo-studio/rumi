@@ -65,7 +65,7 @@
 - `reassign_task`/`apply_reassign`（2303/2337）：仅主人/发起人/rumi；在途须先停；换 runner、`begin_dispatch(nid())` 新批次、note 入 requirement_updates、`control:reassign` 日志、resume_prompt 续派；改派回执截 96/256 存卡。
 - `release_yielded_cards`（2733）：让位交接卡等老 job 真收口才放行（仅 Todo 卡），用 `tool_event_lines` 重算事实清单防重复写操作；每次调度扫一遍即重启自愈。
 
-**其他**：`retag_msg`/`tag_assign_for_job`（2587/2563）真建卡后把发起发言标 assign+卡号；`result_marker`（3543）任务终态标 TAG_RESULT；`publish`（3935）后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`（3965）；`terminal_report`（4026）Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要；`gateway_diag_archive_detail`（4141）网关诊断附进归档正文。文件内测试（L4048–4174）：MCP 快照缺失/为空回落 Hub 配置、启动 paused 投影只对可见卡生效；快照瘦身单测随投影下沉 task_publication。
+**其他**：`card_link` 把卡写成标题 Markdown 链接，`wake_text` 唤醒回执与 `task_progress_line` 进展行均带标题链接而非裸卡号；`retag_msg`/`tag_assign_for_job`（2587/2563）真建卡后把发起发言标 assign+卡号；`result_marker`（3543）任务终态标 TAG_RESULT；`publish`（3935）后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`（3965）；`terminal_report`（4026）Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要；`gateway_diag_archive_detail`（4141）网关诊断附进归档正文。文件内测试（L4048–4174）：MCP 快照缺失/为空回落 Hub 配置、启动 paused 投影只对可见卡生效；快照瘦身单测随投影下沉 task_publication。
 
 #### 上下游
 
@@ -182,7 +182,7 @@
 - 关键类型/函数/常量（按功能块）：
   - 常量/类型：`TRANSCRIPT_LINES: usize = 8`（L6）；`LegacyReviewReceipts = HashMap<String, Value>`（L5）；内存上限用 `mod.rs:35` 的 `HISTORY: usize = 80`；chat_receipts 保留窗 `elapsed < 120s`（L59）。
   - 收件与落盘：`accept_chat()`（L46，先 `persist_chat_item` 成功再插 `chat-v1-` 回执）；`persist_chat_item()`（L61，容量满先弹出队首，`try_save` 失败则回滚内存插入，成功后 `archive::keep` 追加 `log/chat`）；`reject_chat()`（L34，chat-v1 id 回 ChatRejected 否则 Err）。
-  - 发送底座：`send_task_notice()`（L9，仅 Done 发「任务 {id} 已完成」Sys 消息给发起人在线 Desktop 席位，其余状态不发）；`source_tag()`（L89，按注册执行器判 TAG_EXECUTOR，不按 agent 席位）；`send_person()`（L97）；`push_room()`/`push_dm()`（L108/L115，先 archive 后内存 trim+save）；`fanout()`/`send_to()`（L124/L141，投递失败按消息类型决定是否 drop_peer——Presence/DevicePing 失败不踢人，L389）。
+  - 发送底座：`send_task_notice()`（L9，仅 Done 发 Sys 消息给发起人在线 Desktop 席位，其余状态不发；正文用 `[卡标题](rumi-task:<卡号>) 已完成`，查不到卡时标题回落「任务卡」，不出现裸卡号）；`source_tag()`（L89，按注册执行器判 TAG_EXECUTOR，不按 agent 席位）；`send_person()`（L97）；`push_room()`/`push_dm()`（L108/L115，先 archive 后内存 trim+save）；`fanout()`/`send_to()`（L124/L141，投递失败按消息类型决定是否 drop_peer——Presence/DevicePing 失败不踢人，L389）。
   - 落盘与回放：`try_save()`（L158，序列化 `Disk{room,dms,contexts,reviews}` 写 `hist.json.tmp` 再 rename `hist.json`）；`transcript()`（L190，取最近 8 条已收口消息喂执行器）；`Disk`（L231，`legacy_review_receipts` serde rename 为 `reviews` 原样保留不重放）；`DmLog`（L245）；`load_for_startup()`（L264，先 `HistoryReplay::capture` 再收集 room+dms 全量进度——包括被欢迎历史裁掉的行）；`read_disk()`（L278，损坏时 `backups::Batch(Kind::CorruptHistory)` 备份到 `log/backups/history-corrupt` 后移走原件，备份失败则报错保留原文件）；`normalize_disk()`（L333，只留 settled、person_hint 归一、合并同 pair、trim）；`repair_assignment_tags()`（L358，TAG_ASSIGN 必须指向真卡：旧 job 号经归属索引换成卡号，无卡则去标记）。
   - 测试（L392–638）：clear 只清发起人私聊不回灌房间归档、任务通知只达发起人 Desktop、assign 标记修复、损坏历史逐事故备份不覆盖、备份失败原件保留。
 - 上下游：依赖 `crate::agent::archive`（keep/read_room_chat_tail）、`crate::ledger::HistoryReplay`、`crate::backups`、`crate::notify::TaskNotice`、`super::util::person_hint`。调用方：`mod.rs:216` 启动 `load_for_startup`；send_to/fanout/push_room 等被整个 hub 模块广泛使用；`jobs.rs`/`dispatch.rs` 的聊天收口经 accept_chat/persist_chat_item。
