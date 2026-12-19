@@ -1,6 +1,6 @@
 //! 右侧详情阅读面板：笔记、定时任务与任务卡共用四段阅读骨架
 //! （固定顶栏 + 副标题/摘要行 + 目录 + 正文阅读区），不改变对话流和输入框。
-//! 面板永远只占右侧一栏，不占满整屏；底栏只在搜索时出现，且只显示搜索状态。
+//! 面板永远只占右侧一栏，不占满整屏。
 
 use std::time::{Duration, Instant};
 
@@ -130,10 +130,6 @@ pub(super) struct State {
     action_marks: Vec<ActionHit>,
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
-    search_active: bool,
-    search_query: String,
-    search_hits: Vec<usize>,
-    search_cursor: usize,
     /// 目录默认展开：打开详情就能直接点锚点，不用先按 t。
     toc_open: bool,
     toc_entries: Vec<TocEntry>,
@@ -161,10 +157,6 @@ impl Default for State {
             action_marks: Vec::new(),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
-            search_active: false,
-            search_query: String::new(),
-            search_hits: Vec::new(),
-            search_cursor: 0,
             toc_open: true,
             toc_entries: Vec::new(),
             meta_open: false,
@@ -286,10 +278,6 @@ impl State {
         self.action_marks.clear();
         self.back_stack.clear();
         self.forward_stack.clear();
-        self.search_active = false;
-        self.search_query.clear();
-        self.search_hits.clear();
-        self.search_cursor = 0;
         self.toc_open = true;
         self.toc_entries.clear();
         self.meta_open = false;
@@ -299,38 +287,12 @@ impl State {
         self.note = None;
     }
 
-    fn clear_search(&mut self) {
-        self.search_active = false;
-        self.search_query.clear();
-        self.search_hits.clear();
-        self.search_cursor = 0;
-    }
-
     fn scroll_by(&mut self, n: usize, up: bool) {
         if up {
             self.scroll = self.scroll.saturating_sub(n);
         } else {
             self.scroll = self.scroll.saturating_add(n).min(self.max_scroll);
         }
-    }
-
-    fn jump_to_search_hit(&mut self) {
-        if let Some(&line) = self.search_hits.get(self.search_cursor) {
-            self.scroll = line.saturating_sub(2).min(self.max_scroll);
-        }
-    }
-
-    fn step_search(&mut self, forward: bool) {
-        if self.search_hits.is_empty() {
-            return;
-        }
-        let len = self.search_hits.len();
-        self.search_cursor = if forward {
-            (self.search_cursor + 1) % len
-        } else {
-            (self.search_cursor + len - 1) % len
-        };
-        self.jump_to_search_hit();
     }
 }
 
@@ -497,7 +459,6 @@ fn switch_target(ui: &mut UiState, target: Target, net: Option<&mpsc::Sender<Cli
     ui.detail.steps_open = false;
     ui.detail.prompt_open = false;
     ui.detail.receipt_open = false;
-    ui.detail.clear_search();
     ui.notice_focus = None;
 }
 
@@ -516,7 +477,6 @@ fn restore_entry(ui: &mut UiState, entry: HistoryEntry, net: Option<&mpsc::Sende
     ui.detail.steps_open = entry.steps_open;
     ui.detail.prompt_open = entry.prompt_open;
     ui.detail.receipt_open = entry.receipt_open;
-    ui.detail.clear_search();
     ui.notice_focus = None;
 }
 
@@ -558,10 +518,9 @@ pub(super) fn carry_note(ui: &UiState, text: &str) -> String {
 }
 
 /// 面板命中时的键盘响应：
-/// - 搜索态接管输入（字符 / Backspace / Enter / Esc）
-/// - Esc 分级返回：退出搜索 → 清除搜索高亮 → 后退上一篇 → 关闭面板
+/// - Esc 分级返回：取消选择 → 后退上一篇 → 关闭面板
 /// - PgUp / PgDn 滚动正文
-/// - 输入框为空时：/ 进入搜索，n/N 搜索跳转，[/] 后退前进，t 目录，i 工程字段
+/// - 输入框为空时：[/] 后退前进，t 目录，i 工程字段
 pub(super) fn key(
     ui: &mut UiState,
     key: &ratatui::crossterm::event::KeyEvent,
@@ -572,7 +531,7 @@ pub(super) fn key(
     if !ui.detail.is_open() || key.kind == KeyEventKind::Release {
         return false;
     }
-    // 选区快捷键先于搜索态：Ctrl+G 选中可见正文，Ctrl+Y 复制选区或全文，选区中 ↑↓ 调整。
+    // 选区快捷键先于其它面板按键：Ctrl+G 选中可见正文，Ctrl+Y 复制选区或全文，选区中 ↑↓ 调整。
     let selecting = has_select(ui);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::SUPER);
@@ -608,56 +567,12 @@ pub(super) fn key(
         _ => {}
     }
 
-    if ui.detail.search_active {
-        match key.code {
-            KeyCode::Esc => {
-                ui.detail.clear_search();
-                return true;
-            }
-            KeyCode::Enter => {
-                ui.detail.search_active = false;
-                ui.detail.jump_to_search_hit();
-                return true;
-            }
-            KeyCode::Backspace => {
-                ui.detail.search_query.pop();
-                ui.detail.search_cursor = 0;
-                return true;
-            }
-            KeyCode::PageUp => {
-                let step = ui.detail.view_h.max(1);
-                ui.detail.scroll_by(step, true);
-                return true;
-            }
-            KeyCode::PageDown => {
-                let step = ui.detail.view_h.max(1);
-                ui.detail.scroll_by(step, false);
-                return true;
-            }
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                ui.detail.search_query.push(c);
-                ui.detail.search_cursor = 0;
-                return true;
-            }
-            _ => return true,
-        }
-    }
-
-    if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        ui.detail.search_active = true;
-        ui.detail.search_query.clear();
-        ui.detail.search_cursor = 0;
-        return true;
-    }
-
     match key.code {
         KeyCode::Esc => {
             if selecting {
-                // 有选区时 Esc 先只取消选择，不动搜索高亮与跳转栈。
+                // 有选区时 Esc 先只取消选择，不动跳转栈。
                 drop_selection(ui);
                 ui.toast = "已取消选择".into();
-            } else if !ui.detail.search_query.is_empty() {
-                ui.detail.clear_search();
             } else if !go_back(ui, net) {
                 drop_selection(ui);
                 ui.detail.close();
@@ -672,31 +587,6 @@ pub(super) fn key(
         KeyCode::PageDown => {
             let step = ui.detail.view_h.max(1);
             ui.detail.scroll_by(step, false);
-            true
-        }
-        KeyCode::Char('/')
-            if ui.input.is_empty()
-                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            ui.detail.search_active = true;
-            ui.detail.search_query.clear();
-            ui.detail.search_cursor = 0;
-            true
-        }
-        KeyCode::Char('n')
-            if ui.input.is_empty()
-                && !ui.detail.search_query.is_empty()
-                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            ui.detail.step_search(true);
-            true
-        }
-        KeyCode::Char('N')
-            if ui.input.is_empty()
-                && !ui.detail.search_query.is_empty()
-                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            ui.detail.step_search(false);
             true
         }
         KeyCode::Char('[')
@@ -978,29 +868,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     let mut view = build_view(ui, text_width);
     ui.detail.toc_entries = view.toc;
 
-    // 搜索命中统计
-    if ui.detail.search_query.is_empty() {
-        ui.detail.search_hits.clear();
-        ui.detail.search_cursor = 0;
-    } else {
-        let needle = ui.detail.search_query.to_lowercase();
-        ui.detail.search_hits = view
-            .body
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.rendered.plain.to_lowercase().contains(&needle))
-            .map(|(idx, _)| idx)
-            .collect();
-        if ui.detail.search_hits.is_empty() {
-            ui.detail.search_cursor = 0;
-        } else {
-            ui.detail.search_cursor = ui
-                .detail
-                .search_cursor
-                .min(ui.detail.search_hits.len() - 1);
-        }
-    }
-
     ui.detail.action_marks.clear();
     ui.detail.link_marks.clear();
     ui.detail.selectable_lines.clear();
@@ -1009,7 +876,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     //   头部组：固定顶栏(1) + 副标题状态行(0/1) — 紧靠成组
     //   边界线：极淡横分割线(0/1) — 与正文拉开明确距离，绝不死贴
     //   正文区：剩余高度（末尾保留 1 行呼吸空隙）
-    //   搜索栏：仅搜索时出现，上方留 1 行分隔空隙
     let mut top_y = inner.y;
     let mut remain_h = inner.height;
 
@@ -1052,20 +918,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         remain_h = remain_h.saturating_sub(1);
     }
 
-    // 4. 底栏只在搜索时出现，不搜索时整行让给正文；搜索时在正文与搜索栏之间留 1 行分隔空隙。
-    let show_footer = (ui.detail.search_active || !ui.detail.search_query.is_empty())
-        && remain_h >= 2;
-    let footer_gap = show_footer && remain_h >= 3;
-    let body_h = if footer_gap {
-        remain_h.saturating_sub(2)
-    } else if show_footer {
-        remain_h.saturating_sub(1)
-    } else {
-        remain_h
-    };
-    // 非搜索态在正文末尾补 1 行呼吸留白，滚到底时表格底边或末行不顶在面板最底。
-    if !show_footer
-        && !view.body.is_empty()
+    // 4. 没有底栏：整行高度都留给正文。
+    let body_h = remain_h;
+    // 正文末尾补 1 行呼吸留白，滚到底时表格底边或末行不顶在面板最底。
+    if !view.body.is_empty()
         && !view.body.last().is_some_and(|r| r.rendered.plain.is_empty())
     {
         view.body.push(BodyRow::plain(RenderedLine::empty()));
@@ -1082,7 +938,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     let body_area = Rect::new(inner.x, top_y, text_w, body_h);
     ui.detail.body_area = body_area;
 
-    let current_hit_line = ui.detail.search_hits.get(ui.detail.search_cursor).copied();
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(height);
     for (vis_idx, row) in view.body.into_iter().enumerate().skip(start).take(height) {
         let screen_y = body_area.y.saturating_add((vis_idx - start) as u16);
@@ -1111,14 +966,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
             });
         }
         let mut line = Line::from(linked.spans);
-        if !ui.detail.search_query.is_empty() {
-            line = highlight_search_line(
-                line,
-                &ui.detail.search_query,
-                current_hit_line == Some(vis_idx),
-                &ui.palette,
-            );
-        }
         line = super::frame::highlight_selection_in(
             ui,
             ui.detail.selection_anchor.zip(ui.detail.selection_end),
@@ -1131,15 +978,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     }
     if !body_area.is_empty() {
         frame.render_widget(Paragraph::new(visible_lines), body_area);
-    }
-
-    if show_footer {
-        let foot_y = top_y
-            .saturating_add(body_h)
-            .saturating_add(if footer_gap { 1 } else { 0 });
-        let foot_rect = Rect::new(inner.x, foot_y, text_w, 1);
-        let foot_line = build_footer_bar(ui, text_width);
-        frame.render_widget(Paragraph::new(vec![foot_line]), foot_rect);
     }
 
     scrollbar_always(frame, inner, total, start, &ui.palette);
@@ -1228,26 +1066,6 @@ fn build_top_bar(
     }
 
     (Line::from(spans), actions)
-}
-
-/// 底栏：只在搜索时出现，只显示搜索状态（查询与命中计数），不带任何操作提示。
-fn build_footer_bar(ui: &UiState, width: usize) -> Line<'static> {
-    let total = ui.detail.search_hits.len();
-    let cur = if total == 0 { 0 } else { ui.detail.search_cursor + 1 };
-    let text = if ui.detail.search_active {
-        format!("/{}█  ({cur}/{total})", ui.detail.search_query)
-    } else {
-        format!("搜索 \"{}\" ({cur}/{total})", ui.detail.search_query)
-    };
-    let color = if ui.detail.search_active {
-        ui.palette.accent
-    } else {
-        ui.palette.gold
-    };
-    Line::from(Span::styled(
-        paint::fit(&text, width),
-        Style::default().fg(color),
-    ))
 }
 
 fn build_view(ui: &UiState, width: usize) -> DetailView {
@@ -2841,77 +2659,6 @@ fn cron_human_schedule(item: &CronItem) -> String {
     expr.to_string()
 }
 
-fn highlight_search_line(
-    mut line: Line<'static>,
-    query: &str,
-    is_current: bool,
-    palette: &crate::client::theme::Palette,
-) -> Line<'static> {
-    let needle_chars: Vec<char> = query.to_lowercase().chars().collect();
-    if needle_chars.is_empty() {
-        return line;
-    }
-    let mut chars: Vec<(char, Style)> = Vec::new();
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            chars.push((ch, span.style));
-        }
-    }
-    let lower: Vec<char> = chars
-        .iter()
-        .map(|(ch, _)| ch.to_lowercase().next().unwrap_or(*ch))
-        .collect();
-    let nlen = needle_chars.len();
-    if lower.len() < nlen {
-        return line;
-    }
-    let mut matched = vec![false; chars.len()];
-    let mut idx = 0;
-    while idx + nlen <= lower.len() {
-        if lower[idx..idx + nlen] == needle_chars[..] {
-            for flag in &mut matched[idx..idx + nlen] {
-                *flag = true;
-            }
-            idx += nlen;
-        } else {
-            idx += 1;
-        }
-    }
-    if !matched.iter().any(|&m| m) {
-        return line;
-    }
-    let hi_style = if palette.gold == Color::Reset {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else if is_current {
-        Style::default()
-            .fg(palette.ink)
-            .bg(palette.accent)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.ink).bg(palette.gold)
-    };
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let mut cur_style: Option<Style> = None;
-    for ((ch, base), is_hit) in chars.into_iter().zip(matched) {
-        let st = if is_hit { base.patch(hi_style) } else { base };
-        if cur_style == Some(st) {
-            buf.push(ch);
-        } else {
-            if !buf.is_empty() {
-                out.push(Span::styled(std::mem::take(&mut buf), cur_style.unwrap()));
-            }
-            buf.push(ch);
-            cur_style = Some(st);
-        }
-    }
-    if !buf.is_empty() {
-        out.push(Span::styled(buf, cur_style.unwrap()));
-    }
-    line.spans = out;
-    line
-}
-
 fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
     match TaskStatus::from_name(&task.status) {
         Some(status) => (
@@ -3100,7 +2847,7 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, Some(area)))
             .expect("draw");
         assert_eq!(ui.detail.area, area);
-        // 不搜索时底栏不占行：顶栏 1 行 + 分割线 1 行 + 正文 7 行。
+        // 没有底栏：顶栏 1 行 + 分割线 1 行 + 正文 7 行。
         assert_eq!(ui.detail.view_h, 7);
         assert!(ui.detail.max_scroll > 0);
         let before = buffer_text(&terminal);
@@ -3162,14 +2909,7 @@ mod tests {
         assert_eq!(ui.detail.note_name(), Some("P-二"));
         assert_eq!(ui.detail.scroll, 0);
 
-        // 搜索态下第一次 Esc 退出搜索，不退栈
-        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), None, |_, _, _| {}));
-        assert!(ui.detail.search_active);
-        assert!(key(&mut ui, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, |_, _, _| {}));
-        assert!(!ui.detail.search_active);
-        assert_eq!(ui.detail.note_name(), Some("P-二"));
-
-        // 下一次 Esc 回退到上一篇并恢复滚动位置
+        // 第一次 Esc 回退到上一篇并恢复滚动位置
         assert!(key(&mut ui, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, |_, _, _| {}));
         assert_eq!(ui.detail.note_name(), Some("P-一"));
         assert_eq!(ui.detail.scroll, 12);
@@ -3642,7 +3382,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_bottom_has_no_action_hints_and_only_shows_search_state() {
+    fn panel_bottom_has_no_action_hints_and_no_search_bar() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
@@ -3668,32 +3408,30 @@ mod tests {
         let mut ui = state::bare("tester");
         open_note(&mut ui, "P-决策板");
         ui.detail.seed_note("P-决策板", "第一行\n\n第二行");
-        // 不搜索：底栏整行让给正文，底部没有任何操作提示。
+        // 没有底栏也没有任何操作提示：面板最底一行是正文留白。
         let idle = bottom_line(&mut ui);
-        assert!(!idle.contains("Esc"), "{idle:?}");
-        assert!(!idle.contains("搜索"), "{idle:?}");
+        assert!(idle.is_empty(), "面板最底一行应留白：{idle:?}");
 
-        // 搜索中：底栏只显示查询与命中计数，不带按键提示。
-        assert!(key(
-            &mut ui,
-            &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-            None,
-            |_, _, _| {}
-        ));
-        assert!(key(
-            &mut ui,
-            &KeyEvent::new(KeyCode::Char('二'), KeyModifiers::NONE),
-            None,
-            |_, _, _| {}
-        ));
-        let searching = bottom_line(&mut ui);
-        // 宽字符在测试缓冲区里占两格，符号之间可能夹一个占位空格，按片段断言。
-        assert!(searching.starts_with("/二"), "{searching:?}");
-        assert!(searching.contains("█"), "{searching:?}");
-        assert!(searching.contains("(1/1)"), "{searching:?}");
-        for hint in ["Enter", "Esc", "n/N"] {
-            assert!(!searching.contains(hint), "{hint} 不该出现在底栏：{searching:?}");
+        // 详情页不再有搜索快捷指令：输入框空时 / 与 n/N 都不进搜索、不被面板接管。
+        for ch in ['/', 'n', 'N'] {
+            assert!(!key(
+                &mut ui,
+                &KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                None,
+                |_, _, _| {}
+            ), "{ch} 不该再被详情面板接管");
         }
+        assert!(
+            !key(
+                &mut ui,
+                &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                None,
+                |_, _, _| {}
+            ),
+            "Ctrl+F 也不再进详情搜索"
+        );
+        let after = bottom_line(&mut ui);
+        assert!(after.is_empty(), "面板最底一行仍应留白：{after:?}");
     }
 
     #[test]
