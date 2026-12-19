@@ -165,8 +165,13 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
     if text.len() > 16_000 {
         return Err("定时结论超过 16000 字节".into());
     }
-    let report: Report =
-        crate::parse_model_report(text).map_err(|error| format!("定时结论格式无效：{error}"))?;
+    let report: Report = match crate::parse_model_report(text) {
+        Ok(report) => report,
+        Err(error) => match crate::parse_truncated_model_report::<Report>(text) {
+            Some(report) => report,
+            None => return Err(format!("定时结论格式无效：{error}")),
+        },
+    };
     let meaningful = |s: &str| !s.trim().is_empty() && s.len() <= 4000;
     let next = report.next_step.as_deref().unwrap_or("").trim();
     if !meaningful(&report.reason)
@@ -244,6 +249,25 @@ mod tests {
         let settled = settle(Path::new("."), &run, &format!("```json\n{report}\n```")).unwrap();
         assert_eq!(settled.status, RunStatus::Checked);
         assert!(settled.reason.contains("两次都在同一步失败"));
+    }
+
+    #[test]
+    fn truncated_closing_brace_is_repaired_but_mid_string_truncation_is_rejected() {
+        let run = CronRun::default();
+        let full = json!({
+            "kind": "no_change",
+            "reason": "状态无变化",
+            "evidence": "会话仍在运行",
+            "next_step": "下一轮再核对"
+        })
+        .to_string();
+        let truncated = &full[..full.len() - 1];
+        let settled = settle(Path::new("."), &run, truncated).unwrap();
+        assert_eq!(settled.status, RunStatus::NoChange);
+        assert!(settled.reason.contains("会话仍在运行"));
+
+        let mid_string = r#"{"kind":"checked","reason":"结论","evidence":"写到一半"#;
+        assert!(settle(Path::new("."), &run, mid_string).is_err());
     }
 
     #[test]

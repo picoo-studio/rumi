@@ -131,19 +131,85 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+fn model_report_body(raw: &str) -> &str {
+    let text = raw.trim();
+    text.strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(text)
+}
+
 pub(crate) fn parse_model_report<T: serde::de::DeserializeOwned>(
     raw: &str,
 ) -> serde_json::Result<T> {
-    let text = raw.trim();
-    let body = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|body| body.strip_suffix("```"))
-        .unwrap_or(text);
+    let body = model_report_body(raw);
     match serde_json::from_str(body) {
         Ok(value) => Ok(value),
         Err(error) => serde_json::from_str(&escape_control_in_strings(body)).map_err(|_| error),
     }
+}
+
+/// 模型输出被截断、只剩未闭合的右括号时，补齐收尾结构后重试解析。
+/// 截断点落在字符串内部时不猜内容，直接放弃。
+pub(crate) fn parse_truncated_model_report<T: serde::de::DeserializeOwned>(
+    raw: &str,
+) -> Option<T> {
+    let body = escape_control_in_strings(model_report_body(raw));
+    let closed = close_truncated_json(&body)?;
+    serde_json::from_str(&closed).ok()
+}
+
+fn close_truncated_json(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len() + 8);
+    let mut closers = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '{' => {
+                closers.push('}');
+                out.push(ch);
+            }
+            '[' => {
+                closers.push(']');
+                out.push(ch);
+            }
+            '}' | ']' => {
+                if closers.pop() != Some(ch) {
+                    return None;
+                }
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    if in_string || closers.is_empty() {
+        return None;
+    }
+    // 截断点可能停在逗号之后，先去掉悬空分隔符再收口。
+    let trimmed = out
+        .trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+        .len();
+    out.truncate(trimmed);
+    while let Some(closer) = closers.pop() {
+        out.push(closer);
+    }
+    Some(out)
 }
 
 /// 模型常把多行正文直接写进 JSON 字符串，裸换行会让整条回执解析失败。

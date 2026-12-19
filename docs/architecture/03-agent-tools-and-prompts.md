@@ -168,7 +168,7 @@
 - 读取深度：全文读取（1–127 行）
 - 职责：cron 巡检轮的固定提示词：REPORT 结论 JSON 契约（协议层）＋运行卡渲染与交付约束拼装（内核策略层，卡内容本身是数据由集成层传入）。
 - 关键类型/函数/常量：
-  - `REPORT`（L3，协议层）：单 JSON 对象 `{"kind":"checked|no_change|progress|blocked","reason","evidence","next_step"}`；checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻；巡检/例行记账不算 progress；progress 和 blocked 必填 next_step。
+  - `REPORT`（L3，协议层）：单行完整闭合的 JSON 对象 `{"kind":"checked|no_change|progress|blocked","reason","evidence","next_step"}`（字段限长：reason≤80／evidence≤120／next_step≤100 字，防止输出被截断）；checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻；巡检/例行记账不算 progress；progress 和 blocked 必填 next_step。
   - `render_run`（L8）：渲染卡模板（标题/目标/正文/来源/类型/范围/禁区/已拍板/步骤，每步 check 渲染为「验收：…」）；固定口径「本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡」；dry-run 只做标 dry 的步骤、不改数据不建分支不开 PR。
   - `append_report`（L68）：progress 必须且只能提交一项交付——`task_id`（本轮实际新建的卡）或 `note`（限 run.output_versions 登记的输出笔记）；Dry 触发禁 progress；建卡成功须在 JSON 顶层填 task_id。
   - `watch_triggered_notice`（L64）：普通跟进环触发通知。
