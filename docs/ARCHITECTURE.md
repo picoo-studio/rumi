@@ -236,7 +236,6 @@ src/（rumi 应用）
 | `src/hub/history.rs` | 714 | 05-hub-jobs-and-services.md §`src/hub/history.rs` | 全文读取（1–638 行，分两页 1–595、596–638；含 L397–638 测试模块）。 |
 | `src/hub/jobs.rs` | 4069 | 05-hub-jobs-and-services.md §`src/hub/jobs.rs` | 全文读取（评审基线 1–5611 行，view 分页至 EOF，含文件尾部测试模块与 `gateway_diag_archive_detail`）；P1 发布投影下沉轮复核发布入口与调用点（现 4174 行） |
 | `src/hub/join.rs` | 738 | 05-hub-jobs-and-services.md §`src/hub/join.rs` | 全文读取（1–735 行，分两页 1–500、501–735）。 |
-| `src/hub/lane_yield.rs` | 202 | 04-hub-dispatch.md §`src/hub/lane_yield.rs` | 全文读取（1–202 行）。 |
 | `src/hub/link_mcp.rs` | 256 | 05-hub-jobs-and-services.md §`src/hub/link_mcp.rs` | 全文读取（1–245 行，含 L206–245 测试）。 |
 | `src/hub/mod.rs` | 490 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（评审基线 1–545 行）；P1 轮复核 `mod task_publication;` 声明（现 545 行）。 |
 | `src/hub/outbox.rs` | 346 | 04-hub-dispatch.md §`src/hub/outbox.rs` | 全文读取（1–336 行）。 |

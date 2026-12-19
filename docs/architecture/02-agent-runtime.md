@@ -120,11 +120,11 @@
   - 轮转：`TurnLogCap { active_max_bytes, archive_max_bytes }`（L39）；`enforce_turn_log_cap`（L587）：`log/t` 总字节超 active 线→按文件名序把最老文件（跳过 `keep_active` 本轮）gzip 进 `log/t-archive/<原名>.gz`（重名加 `.1/.2…`，`archive_turn_file` L615）；`log/t-archive` 超 archive 线→删最老。目录不存在直接 Ok 不建目录。`turn_log_dir`（L575）从 `…/log/t/<file>` 反推 data 目录，限额端与写入端同目录。**阈值默认值不在本文件**：`DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES = 50 * 1024 * 1024`（model_gateway.rs L190，50MiB）、`DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES = 200 * 1024 * 1024`（L191，200MiB），经 serde default（L313–319）进 `ChatConfig`，llm.rs L2042–2045 组装 `TurnLogCap` 后在网关收口时执行。
 - 上下游：use `rumi_core::protocol::{now_ms, Hist, Phase, Scope}`、flate2（gzip）、simdutf8。调用方：`src/hub/history.rs`（keep/聊天尾读）、`src/hub/jobs.rs` 与 `src/hub/dispatch.rs`、`src/hub/mod.rs`（jobs 快照读写）、`src/ledger/run.rs`、`src/client/execution.rs`（open_turn）、`src/agent/llm.rs`（Rec、限额结算）；`rig_memory::log_memory` 往 `Rec.event` 写 `rig.memory` 事件。测试（L913–1221）覆盖转义往返、旧列兼容、inflight 去重、spill、delta 过滤、限额保活。
 
-### `src/agent/followup.rs`（96 行）
-- 读取深度：全文读取（1–94 行）
-- 职责：追问收件箱——任务执行中 hub 按 job 投递追问，执行端取走插入同一轮：rig 循环在下一次模型调用前注入，headless 引擎（llm.rs `turn_session`）用 `session.send` 的 immediate 模式在工具→模型边界插话、见 `user.message` 回显才确认；只按 job id 归属，不跨任务、不进聊天。兼收旧 Hub 的「让位」信号：写入权转给交接卡，本轮在工具边界收口。
-- 关键类型/函数/常量：`INJECTED_ACTION = "followup_injected"`（L13，执行端回报「已插入」的动作名）；`YIELD_STOP_PREFIX = "__rumi_yield__:"`（L17，rig 循环见此前缀按「已让位」收尾不重试）；`TEXT_MAX_CHARS: usize = 6_000`（L89，只限注入模型上下文的追问长度，收件箱与续跑保留原文）。`Followup{id,text}`（L20）；静态 `INBOX: Inbox<Followup>`（L25）与 `YIELDS: HashMap<job,card>`（L28，收到让位即写直到进程退出）。`push`（L34）：空 job/空文本忽略；id 带 `YIELD_ID_PREFIX`（rumi_core）转 `request_yield`；按 id 去重。`drain`/`request_yield`/`write_lock`（工具层据此拒写）/`take_yield`（只生效一次）/`clear`（本轮结束丢弃残留，hub 另行续跑）。`write_denial`/`message_text` 委托 `prompts::runtime`。
-- 上下游：use `super::inbox::Inbox`、`rumi_core::protocol::YIELD_ID_PREFIX`。调用方：`rig_inbox.rs`（drain/take_yield）、`llm.rs`（headless drain/push/message_text）、`agent/tools/mod.rs`（write_lock/write_denial）、`hub/dispatch.rs` 与 TUI（push/request_yield）、`client/runner.rs`、`inbox.rs` 的 Guard（clear）。
+### `src/agent/followup.rs`（49 行）
+- 读取深度：全文读取（1–49 行）
+- 职责：追问收件箱——任务执行中 hub 按 job 投递追问，执行端取走插入同一轮：rig 循环在下一次模型调用前注入，headless 引擎（llm.rs `turn_session`）用 `session.send` 的 immediate 模式在工具→模型边界插话、见 `user.message` 回显才确认；只按 job id 归属，不跨任务、不进聊天。
+- 关键类型/函数/常量：`INJECTED_ACTION = "followup_injected"`（L9，执行端回报「已插入」的动作名）；`TEXT_MAX_CHARS: usize = 6_000`（L44，只限注入模型上下文的追问长度，收件箱与续跑保留原文）。`Followup{id,text}`（L12）；静态 `INBOX: Inbox<Followup>`（L17）。`push`（L20）：空 job/空文本忽略；按 id 去重。`drain`（L34）/`clear`（L39，本轮结束丢弃残留，hub 另行续跑）。`message_text`（L47）委托 `prompts::runtime`。
+- 上下游：use `super::inbox::Inbox`。调用方：`rig_inbox.rs`（drain/push/message_text）、`llm.rs`（headless drain/push/message_text）、`agent/rig_loop.rs`（push）、`hub/dispatch.rs`（push）、`client/runner.rs`、`inbox.rs` 的 Guard（clear）。
 
 ### `src/agent/inbox.rs`（73 行）
 - 读取深度：全文读取（1–73 行）
@@ -167,7 +167,7 @@
 - 读取深度：全文读取（1–688 行，分 1–360、361–688 两段读到 EOF）
 - 职责：开场提示从磁盘现读有效 `R-` 规则笔记，默认按执行器范围注入完整正文（Full 模式不受旧字数上限约束）；另保留 Summary/Outline 两种旧模式按预算逐条试放。
 - 关键类型/函数/常量：`HEADER`/`HINT` 取自 `prompts::system::RULE_NOTES_HEADER/HINT`（L8–9）；`SUMMARY_MAX_CHARS: usize = 80`（L10）。`Mode{Full, Summary, Outline}`（L12）；`RenderOpts{mode, lead_max_chars, scope}`（L18）。`preamble_block_with(notes, max_chars, opts)`（L27）：max_chars=0 直接空串；`collect_rules`（L55）只收 `note_name::is_rule` 的篇（note_name.rs L14：前缀 `R` 大小写不敏感＋`-`＋非空主题），滤 `is_retired_status`（L250：archived/archive/obsolete/void/voided/retired/deprecated/cancelled/canceled/作废/已作废/已归档/归档）。scope 判定（`scope_allows` L101/`note_scope` L108）：frontmatter `scope:`（逗号多值、小写去空白）覆盖文件名 `R-<执行器>-<概念>` 推导；显式 `global` 对所有执行器生效；无 scope 且文件名不含纯字母 tag 则不自动注入。排序 `sorted`（L441）：`priority:` 大→小（`priority_of` L273 缺省/坏值按 0），同值按名。`split_frontmatter`（L280）：兼容 BOM/CRLF，键小写、值去引号。Outline 只收「序号＋概念」式 `##` 章节（`is_index_section` L169：阿拉伯数字或一二三…十开头），首句 `lead_of`（L201）到句号、`clip_clause`（L230）按停顿标点回退不切半句。Summary/Outline 走 `fit_blocks`（L483）：一篇整进或整不进，被丢弃的篇名在结尾逐个点名（L466–478）。
-  - **R-/P-/A-/Archive- 命名规则与 5KB/32KB 限制不在本文件**：本文件只管 `R-` 注入。四类前缀校验在 `hub/lane_yield.rs` L113–117（`["Archive-", "R-", "P-", "A-"]`）与 `presentation/links.rs` L311；字节限制在 `agent/tools/note.rs`：`MAX_CONTENT_BYTES = 32 * 1024`（L46，硬拒）、`WARN_CONTENT_BYTES = 5 * 1024`（L48，软告警）、`WARN_RULE_BYTES = 5 * 1024`（L54）、`WARN_PROJECT_BYTES = 5 * 1024`（L56），另有 `MAX_NAME_BYTES = 120`（L44）、`MAX_READ_BYTES = 128 * 1024`（L49）、`MAX_LIST_ENTRIES = 200`（L50）、`MAX_NOTES = 500`（L52）、`WARN_DIR_BYTES = 4MiB`（L58）。工具描述口径见 `prompts/tools.rs` L2（5KB 拆篇、32KB 硬拒、P-/A-/Archive- 三行体）。
+  - **R-/P-/A-/Archive- 命名规则与 5KB/32KB 限制不在本文件**：本文件只管 `R-` 注入。四类前缀校验在 `presentation/links.rs` L305（`["R-", "P-", "A-", "Archive-"]`）；字节限制在 `agent/tools/note.rs`：`MAX_CONTENT_BYTES = 32 * 1024`（L46，硬拒）、`WARN_CONTENT_BYTES = 5 * 1024`（L48，软告警）、`WARN_RULE_BYTES = 5 * 1024`（L54）、`WARN_PROJECT_BYTES = 5 * 1024`（L56），另有 `MAX_NAME_BYTES = 120`（L44）、`MAX_READ_BYTES = 128 * 1024`（L49）、`MAX_LIST_ENTRIES = 200`（L50）、`MAX_NOTES = 500`（L52）、`WARN_DIR_BYTES = 4MiB`（L58）。工具描述口径见 `prompts/tools.rs` L2（5KB 拆篇、32KB 硬拒、P-/A-/Archive- 三行体）。
 - 上下游：use `crate::note_name`、`crate::prompts::system`。调用方：`prompts/system.rs` L119（compose_prompt 注入）、`model_gateway.rs` L286（`ChatConfig::rule_notes_opts`）、`agent/tools/note.rs` L1007/1032（复用 split_frontmatter/priority_of 排序）、`presentation/glossary.rs`（frontmatter 解析）。测试（L511–688）覆盖多值 scope、global、文件名/字段覆盖、Full 全文注入与旧模式预算。
 
 ### `src/agent/shell_timeout.rs`（49 行）
@@ -217,8 +217,8 @@
 - `SPILL_BYTES = 256 * 1024`（archive.rs L35）；`SPILL_KEEP = 2048`（L36）；事件每 32 条 flush（L167）；index/chat 摘要 80 字符（`one_line` L897）。
 - 轮转阈值默认：`DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES = 50 * 1024 * 1024`（50MiB，model_gateway.rs L190）、`DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES = 200 * 1024 * 1024`（200MiB，L191）；llm.rs L2042–2045 组装 `TurnLogCap` 执行；本轮文件不归档（`keep_active`）。
 - 记忆预算默认（model_gateway.rs）：窗口 128_000（L178）、预留 16_384（L179）、近期保留 20_000（L180）、首部保留 4_000（L183）、软触发线 1_000_000（L189，默认等于关闭）；`CHECKPOINT_VERSION = 2`（rig_memory.rs L30）；`IMAGE_TOKENS = 1_200`（L398）；宽字符 1 字 1 token、其余 4 字符 1 token（L406–426）。
-- 追问：`TEXT_MAX_CHARS = 6_000`（followup.rs L89）；`INJECTED_ACTION = "followup_injected"`（L13）；`YIELD_STOP_PREFIX = "__rumi_yield__:"`（L17）；里程碑截断 60 字符（rig_inbox.rs L112）。
+- 追问：`TEXT_MAX_CHARS = 6_000`（followup.rs L44）；`INJECTED_ACTION = "followup_injected"`（L9）；里程碑截断 60 字符（rig_inbox.rs L112）。
 - 任务线：`RESULT_CLIP = 6_000`（task_thread.rs L16）、`TOOL_BATCH = 12`（L18）、键前缀 `task-`/`bg-`（L14/L25）。
 - MCP：连接/列工具默认超时各 5000ms（rig_rmcp.rs L28–29）；mcp.json 上限 1MiB（L59）；提及调用超时 40s（L268）；工具名 ≤64 字符（sanitize_name L731，截断 L740）、冲突后缀 `_1.._999`（unique_name L765，循环 L772）。
-- 规则笔记：`SUMMARY_MAX_CHARS = 80`（rule_notes.rs L10）；Full 模式全文注入不受旧上限；5KB 软告警／32KB 硬拒在 agent/tools/note.rs L48/L46（R-、P- 软线同为 5KB，L54/L56），四类前缀校验在 hub/lane_yield.rs L113–117。
+- 规则笔记：`SUMMARY_MAX_CHARS = 80`（rule_notes.rs L10）；Full 模式全文注入不受旧上限；5KB 软告警／32KB 硬拒在 agent/tools/note.rs L48/L46（R-、P- 软线同为 5KB，L54/L56），四类前缀校验在 presentation/links.rs L305。
 - shell 超时：默认 60s、上限 600s（shell_timeout.rs L10–11）；0 或 max<default 回默认。
