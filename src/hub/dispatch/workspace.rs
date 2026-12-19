@@ -146,6 +146,15 @@ impl Inner {
                     "status": status
                 }))
             }
+            crate::agent::tools::task::TaskToolRequest::Continue { task_id, text, from } => {
+                // 与 TUI 追问同一条路：在跑投 Followup，未在跑先 merge_requirement 再重启。
+                let note = self.continue_task(&from, &task_id, &text)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "continue",
+                    "note": note,
+                }))
+            }
         }
     }
 

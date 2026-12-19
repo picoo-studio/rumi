@@ -77,6 +77,11 @@ pub(crate) enum TaskToolRequest {
         label: Option<String>,
         from: String,
     },
+    Continue {
+        task_id: String,
+        text: String,
+        from: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +101,7 @@ enum Action {
     Delete,
     Resume,
     Start,
+    Continue,
 }
 
 /// action 的单一入口：名字、描述标签与参数提示只在这张表里定义。
@@ -124,6 +130,8 @@ const ACTION_CATALOG: &[ActionSpec] = &[
     ActionSpec { action: Action::Delete, name: "delete", label: "删卡", usage: "task_id" },
     ActionSpec { action: Action::Resume, name: "resume", label: "恢复", usage: "task_id" },
     ActionSpec { action: Action::Start, name: "start", label: "启动", usage: "task_id" },
+    // 向已有卡追加要求：与 TUI 追问同走 Hub continue_task，不新建卡。
+    ActionSpec { action: Action::Continue, name: "continue", label: "追加要求", usage: "task_id/text（向已有卡追加要求）" },
 ];
 
 impl Action {
@@ -598,6 +606,34 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     text: args.text.clone(),
                     from,
                 },
+                TaskReply::Forward,
+            ))
+        }
+        Action::Continue => {
+            let task_id = require_task_id(&args)?;
+            let text = args
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or("continue 需要非空 text")?
+                .to_string();
+            let task_id = resolve_task_for_action(data, task_id)?;
+            // 收尾口径在工具层把住：Hub continue_task 对已结束任务线仍可续跑（语义不变），
+            // 但会话工具面只给未收尾的卡追加要求，已收尾的引导去 create 建新卡。
+            // 远程 hub-only 时本地没有账本，交由 Hub 按其原有语义处理。
+            if !remote_hub_only() {
+                if let Some(record) = crate::ledger::task::load(data, &task_id) {
+                    if record.status.is_closed() {
+                        return Err(format!(
+                            "任务 {task_id} 已收尾（done）：continue 只给在跑或排队的卡追加要求；新需求请用 create 建新卡"
+                        ));
+                    }
+                }
+            }
+            let from = resolve_from(data, &task_id, args.from)?;
+            Ok(PreparedTask::Mutate(
+                TaskToolRequest::Continue { task_id, text, from },
                 TaskReply::Forward,
             ))
         }
@@ -1303,7 +1339,8 @@ impl TaskToolRequest {
             TaskToolRequest::Create { from, .. }
             | TaskToolRequest::Reassign { from, .. }
             | TaskToolRequest::Update { from, .. }
-            | TaskToolRequest::Control { from, .. } => {
+            | TaskToolRequest::Control { from, .. }
+            | TaskToolRequest::Continue { from, .. } => {
                 if from.trim().is_empty() {
                     *from = owner;
                 }
@@ -1506,6 +1543,13 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 .map_err(|error| format!("挂链接写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "linked").await
         }
+        TaskToolRequest::Continue { task_id, text, from } => {
+            client
+                .send(continue_event(&task_id, &text, &from))
+                .await
+                .map_err(|error| format!("追加要求写出失败：{error}"))?;
+            wait_simple_sys(client, &task_id, "continue").await
+        }
         TaskToolRequest::Read { args } => {
             let id = rumi_core::protocol::nid();
             client
@@ -1534,6 +1578,17 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 }
             }
         }
+    }
+}
+
+/// 与 TUI 任务详情页追问同一条线：`ClientMsg::TaskEvent{action: task_continue}` → Hub continue_task。
+/// 静默连接上 Hub 原样透传 target（房间连接才改写为连接身份），用它带上操作者 from。
+fn continue_event(task_id: &str, text: &str, from: &str) -> ClientMsg {
+    ClientMsg::TaskEvent {
+        job_id: task_id.to_string(),
+        action: crate::task_ops::CONTINUE_ACTION.into(),
+        target: from.to_string(),
+        result: text.to_string(),
     }
 }
 
@@ -1898,6 +1953,158 @@ mod tests {
             };
             assert_eq!(reply.finish(receipt.clone()), receipt);
         }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn continue_builds_the_same_task_event_as_tui_followup() {
+        let data = temp_data("continue-event");
+        write_task(&data, "cont-1", "smc", "workerone");
+        let PreparedTask::Mutate(req, reply) = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"cont-1","text":" 补充：只看最近一周 "}),
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("continue 应走变更通道");
+        };
+        let TaskToolRequest::Continue { task_id, text, from } = req else {
+            panic!("continue 请求形态不对");
+        };
+        assert_eq!(task_id, "cont-1");
+        assert_eq!(text, "补充：只看最近一周");
+        // 缺省 from 沿用原提出人；显式 from 原样保留。
+        assert_eq!(from, "smc");
+        assert!(matches!(reply, TaskReply::Forward));
+        let PreparedTask::Mutate(TaskToolRequest::Continue { from, .. }, _) = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"cont-1","text":"x","from":"operator"}),
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("continue 应走变更通道");
+        };
+        assert_eq!(from, "operator");
+        // 与 TUI 追问同一条线：TaskEvent{action: task_continue}，target 带身份、result 带正文。
+        let ClientMsg::TaskEvent { job_id, action, target, result } =
+            continue_event("cont-1", "补充：只看最近一周", "smc")
+        else {
+            panic!("continue 应发 TaskEvent");
+        };
+        assert_eq!(job_id, "cont-1");
+        assert_eq!(action, "task_continue");
+        assert_eq!(action, crate::task_ops::CONTINUE_ACTION);
+        assert_eq!(target, "smc");
+        assert_eq!(result, "补充：只看最近一周");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn continue_requires_task_id_and_nonempty_text() {
+        let data = temp_data("continue-validation");
+        write_task(&data, "cont-1", "smc", "workerone");
+        let error = prepare(&data, &json!({"action":"continue","text":"x"}), None)
+            .err()
+            .unwrap();
+        assert!(error.contains("task_id 不能为空"), "{error}");
+        let error = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"  ","text":"x"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("task_id 不能为空"), "{error}");
+        for args in [
+            json!({"action":"continue","task_id":"cont-1"}),
+            json!({"action":"continue","task_id":"cont-1","text":"   "}),
+            json!({"action":"continue","task_id":"cont-1","text":null}),
+        ] {
+            let error = prepare(&data, &args, None).err().unwrap();
+            assert!(error.contains("continue 需要非空 text"), "{error}");
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn continue_rejects_a_done_card_and_points_to_create() {
+        let data = temp_data("continue-done");
+        write_task(&data, "cont-done", "smc", "workerone");
+        let mut record = crate::ledger::task::load(&data, "cont-done").unwrap();
+        record.status = crate::ledger::task::TaskStatus::Done;
+        crate::ledger::task::save(&data, &record).unwrap();
+        let error = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"cont-done","text":"再加一条"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("已收尾"), "{error}");
+        assert!(error.contains("create"), "{error}");
+        // 未收尾（todo/doing）放行；Hub 侧 continue_task 语义不在这里改。
+        for status in [
+            crate::ledger::task::TaskStatus::Todo,
+            crate::ledger::task::TaskStatus::Doing,
+        ] {
+            record.status = status;
+            crate::ledger::task::save(&data, &record).unwrap();
+            assert!(prepare(
+                &data,
+                &json!({"action":"continue","task_id":"cont-done","text":"再加一条"}),
+                None,
+            )
+            .is_ok());
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn continue_is_advertised_and_gated_by_the_same_allow_list() {
+        // 默认动作面广告 continue，解析与其他动作同口径（大小写/空白）。
+        assert_eq!(Action::parse(" Continue ").unwrap(), Action::Continue);
+        assert!(action_surface(None).allows(Action::Continue));
+        let schema = Task::parameters_for(None);
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "continue"));
+        assert!(schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("continue: task_id/text"));
+        // 名单只开 show 时拒；开了 rumi_task/continue 就放行到任务解析。
+        let data = temp_data("continue-gated");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task":{"allow":["rumi_task/show"]}}}"#,
+        )
+        .unwrap();
+        let error = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"x","text":"y"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("permissions.task.allow"), "{error}");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task":{"allow":["rumi_task/continue"]}}}"#,
+        )
+        .unwrap();
+        let schema = Task::parameters_for(Some(&data));
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert_eq!(actions, &[json!("continue")]);
+        write_task(&data, "cont-gate", "smc", "workerone");
+        assert!(matches!(
+            prepare(
+                &data,
+                &json!({"action":"continue","task_id":"cont-gate","text":"y"}),
+                None,
+            ),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Continue { .. }, _))
+        ));
         std::fs::remove_dir_all(&data).unwrap();
     }
 

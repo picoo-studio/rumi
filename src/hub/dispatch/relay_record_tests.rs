@@ -3227,6 +3227,71 @@ fn resuming_a_pinned_local_command_uses_the_same_executor_without_a_remote_seat(
 }
 
 #[test]
+fn tool_continue_reuses_the_tui_followup_path_without_new_cards() {
+    use crate::agent::tools::task::TaskToolRequest;
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut hub = scratch_inner("tool-continue");
+    let created = create(&mut hub, "追加要求样本", None);
+    let id = created["task_id"].as_str().unwrap().to_owned();
+    let cards_before = task::list(&hub.data).len();
+
+    // 未在跑：先 merge_requirement 再重启，不新建卡。
+    hub.jobs.clear();
+    let mut record = task::load(&hub.data, &id).unwrap();
+    record.status = TaskStatus::Todo;
+    task::save(&hub.data, &record).unwrap();
+    let receipt = hub
+        .task_tool_local(TaskToolRequest::Continue {
+            task_id: id.clone(),
+            text: "补充：只看最近一周".into(),
+            from: "smc".into(),
+        })
+        .unwrap();
+    assert_eq!(receipt["task_id"], json!(id));
+    assert_eq!(receipt["phase"], json!("continue"));
+    assert!(receipt["note"].as_str().unwrap().contains("未新建卡"));
+    let record = task::load(&hub.data, &id).unwrap();
+    assert!(record
+        .requirement_updates
+        .iter()
+        .any(|update| update.text == "补充：只看最近一周"));
+    let job_id = hub
+        .jobs
+        .values()
+        .find(|job| job.id == id || job.parent == id)
+        .expect("未在跑的卡应原地重启")
+        .id
+        .clone();
+    assert_eq!(task::list(&hub.data).len(), cards_before);
+
+    // 在跑：走 Followup 投递，不重启。
+    hub.jobs.get_mut(&job_id).unwrap().life = Life::Inflight;
+    let receipt = hub
+        .task_tool_local(TaskToolRequest::Continue {
+            task_id: id.clone(),
+            text: "再补一条".into(),
+            from: "smc".into(),
+        })
+        .unwrap();
+    assert!(receipt["note"].as_str().unwrap().contains("正在执行"));
+    assert_eq!(hub.followups[&job_id].len(), 1);
+    assert_eq!(hub.followups[&job_id][0].text, "再补一条");
+
+    // 权限沿用 continue_task：只有原提出人（或主人代理）能追加。
+    let error = hub
+        .task_tool_local(TaskToolRequest::Continue {
+            task_id: id.clone(),
+            text: "x".into(),
+            from: "someone-else".into(),
+        })
+        .err()
+        .unwrap();
+    assert!(error.contains("只能由原任务提出人继续"), "{error}");
+    let _ = std::fs::remove_dir_all(&hub.data);
+}
+
+#[test]
 fn registered_executors_share_the_same_dispatch_and_archive_rules() {
     use crate::{executor, ledger::task};
 
