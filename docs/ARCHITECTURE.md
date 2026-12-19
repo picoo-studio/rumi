@@ -135,7 +135,7 @@ src/（rumi 应用）
 | `crates/rumi-core/src/protocol.rs` | 2232 | 01-core-and-foundation.md §`crates/rumi-core/src/protocol.rs` | 全文读取（1–2160 行，分 5 页读完，含全部测试） |
 | `crates/rumi-core/src/tcp.rs` | 21 | 01-core-and-foundation.md §`crates/rumi-core/src/tcp.rs` | 全文读取（1–21 行） |
 | `crates/rumi-core/src/wire.rs` | 116 | 01-core-and-foundation.md §`crates/rumi-core/src/wire.rs` | 全文读取（1–116 行） |
-| `src/agent/archive.rs` | 1639 | 02-agent-runtime.md §`src/agent/archive.rs` | 全文读取（1–1221 行，分 1–400、401–800、801–1221 三段读到 EOF） |
+| `src/agent/archive.rs` | 1634 | 02-agent-runtime.md §`src/agent/archive.rs` | 全文读取（1–1221 行，分 1–400、401–800、801–1221 三段读到 EOF） |
 | `src/agent/followup.rs` | 96 | 02-agent-runtime.md §`src/agent/followup.rs` | 全文读取（1–94 行） |
 | `src/agent/inbox.rs` | 73 | 02-agent-runtime.md §`src/agent/inbox.rs` | 全文读取（1–73 行） |
 | `src/agent/llm.rs` | 4449 | 02-agent-runtime.md §`src/agent/llm.rs` | 全文读取（1–4315 行） |
@@ -145,7 +145,7 @@ src/（rumi 应用）
 | `src/agent/rig_inbox.rs` | 219 | 02-agent-runtime.md §`src/agent/rig_inbox.rs` | 全文读取（1–219 行） |
 | `src/agent/rig_loop.rs` | 1473 | 02-agent-runtime.md §`src/agent/rig_loop.rs` | 全文读取（1–1400 行，分三段：1–539、539–1000、1001–1400）。 |
 | `src/agent/rig_memory.rs` | 1261 | 02-agent-runtime.md §`src/agent/rig_memory.rs` | 全文读取（1–1202 行，分 1–420、421–840、841–1202 三段读到 EOF） |
-| `src/agent/rig_rmcp.rs` | 1306 | 02-agent-runtime.md §`src/agent/rig_rmcp.rs` | 全文读取（1–1170 行，分 1–420、421–800、801–1170 三段读到 EOF） |
+| `src/agent/rig_rmcp.rs` | 1310 | 02-agent-runtime.md §`src/agent/rig_rmcp.rs` | 全文读取（1–1170 行，分 1–420、421–800、801–1170 三段读到 EOF） |
 | `src/agent/rule_notes.rs` | 921 | 02-agent-runtime.md §`src/agent/rule_notes.rs` | 全文读取（1–688 行，分 1–360、361–688 两段读到 EOF） |
 | `src/agent/shell_timeout.rs` | 49 | 02-agent-runtime.md §`src/agent/shell_timeout.rs` | 全文读取（1–49 行） |
 | `src/agent/skills.rs` | 331 | 02-agent-runtime.md §`src/agent/skills.rs` | 全文读取（1–408 行） |
@@ -154,7 +154,7 @@ src/（rumi 应用）
 | `src/agent/tools/executor.rs` | 427 | 03-agent-tools-and-prompts.md §`src/agent/tools/executor.rs` | 全文读取（1–504 行） |
 | `src/agent/tools/hub_link.rs` | 35 | 03-agent-tools-and-prompts.md §`src/agent/tools/hub_link.rs` | 全文读取（1–35 行）。 |
 | `src/agent/tools/mod.rs` | 1330 | 03-agent-tools-and-prompts.md §`src/agent/tools/mod.rs` | 部分读取（注册表、广告面与描述预算段；其余沿用上一轮） |
-| `src/agent/tools/note.rs` | 1605 | 03-agent-tools-and-prompts.md §`src/agent/tools/note.rs` | 全文读取（1–2115 行） |
+| `src/agent/tools/note.rs` | 1616 | 03-agent-tools-and-prompts.md §`src/agent/tools/note.rs` | 全文读取（1–2115 行） |
 | `src/agent/tools/reach.rs` | 211 | 03-agent-tools-and-prompts.md §`src/agent/tools/reach.rs` | 全文读取（1–236 行） |
 | `src/agent/tools/search.rs` | 393 | 03-agent-tools-and-prompts.md §`src/agent/tools/search.rs` | 全文读取（1–377 行） |
 | `src/agent/tools/search/guard.rs` | 214 | 03-agent-tools-and-prompts.md §`src/agent/tools/search/guard.rs` | 全文读取（1–214 行）。 |
@@ -170,7 +170,7 @@ src/（rumi 应用）
 | `src/cli/mod.rs` | 1470 | 07-cli-presentation-security.md §`src/cli/mod.rs` | 全文读取（1–1470 行，分页 1–630、631–1104、1040–1470，重叠段核对无缺口）。 |
 | `src/cli/room_result.rs` | 74 | 07-cli-presentation-security.md §`src/cli/room_result.rs` | 全文读取（1–74 行）。 |
 | `src/cli/service.rs` | 567 | 07-cli-presentation-security.md §`src/cli/service.rs` | 全文读取（1–567 行）。 |
-| `src/client/artifact_receipt.rs` | 497 | 08-client-transport.md §`src/client/artifact_receipt.rs` | 全文读取（1–497 行，含 L303–497 的 4 个 unix 测试）。 |
+| `src/client/artifact_receipt.rs` | 508 | 08-client-transport.md §`src/client/artifact_receipt.rs` | 全文读取（1–508 行，含 L326–508 的 4 个 unix 测试）。 |
 | `src/client/device.rs` | 891 | 08-client-transport.md §`src/client/device.rs` | 全文读取（1–997 行，分两页，含 L746–997 测试）。 |
 | `src/client/device/hub_config.rs` | 264 | 08-client-transport.md §`src/client/device/hub_config.rs` | 全文读取（1–264 行）。 |
 | `src/client/execution.rs` | 998 | 08-client-transport.md §`src/client/execution.rs` | 全文读取（1–1010 行，分两页，含 L419–581 测试）。 |
@@ -186,7 +186,7 @@ src/（rumi 应用）
 | `src/client/tui/activity.rs` | 428 | 09-tui.md §`src/client/tui/activity.rs` | 全文读取（1–831 行）。 |
 | `src/client/tui/agents.rs` | 46 | 09-tui.md §`src/client/tui/agents.rs` | 全文读取（1–97 行）。 |
 | `src/client/tui/attachments.rs` | 195 | 09-tui.md §`src/client/tui/attachments.rs` | 全文读取（1–195 行）。 |
-| `src/client/tui/clipboard.rs` | 47 | 09-tui.md §`src/client/tui/clipboard.rs` | 全文读取（1–47 行）。 |
+| `src/client/tui/clipboard.rs` | 8 | 09-tui.md §`src/client/tui/clipboard.rs` | 全文读取（1–8 行）。 |
 | `src/client/tui/commands.rs` | 733 | 09-tui.md §`src/client/tui/commands.rs` | 全文读取（1–707 行，分 1–360、361–707 两段）。 |
 | `src/client/tui/commands/executor.rs` | 110 | 09-tui.md §`src/client/tui/commands/executor.rs` | 全文读取（1–110 行）。 |
 | `src/client/tui/completion.rs` | 790 | 09-tui.md §`src/client/tui/completion.rs` | 全文读取（1–778 行）。 |
@@ -196,7 +196,7 @@ src/（rumi 应用）
 | `src/client/tui/dictionary.rs` | 656 | 09-tui.md §`src/client/tui/dictionary.rs` | 全文读取（1–570 行，分 1–300、301–570 两段）。 |
 | `src/client/tui/frame.rs` | 471 | 09-tui.md §`src/client/tui/frame.rs` | 全文读取（1–400 行）。 |
 | `src/client/tui/hub.rs` | 878 | 09-tui.md §`src/client/tui/hub.rs` | 全文读取（1–889 行）。 |
-| `src/client/tui/input.rs` | 1577 | 09-tui.md §`src/client/tui/input.rs` | 全文读取（1–1424 行，分页读完：1–588、589–1090、1091–1424）。 |
+| `src/client/tui/input.rs` | 1568 | 09-tui.md §`src/client/tui/input.rs` | 全文读取（1–1424 行，分页读完：1–588、589–1090、1091–1424）。 |
 | `src/client/tui/jobs_queue.rs` | 382 | 09-tui.md §`src/client/tui/jobs_queue.rs` | 全文读取（1–408 行）。 |
 | `src/client/tui/jobs_run.rs` | 259 | 09-tui.md §`src/client/tui/jobs_run.rs` | 全文读取（1–259 行）。 |
 | `src/client/tui/markdown.rs` | 1378 | 09-tui.md §`src/client/tui/markdown.rs` | 全文读取（1–1450 行，分页读完：1–450、451–900、901–1450）。 |
@@ -278,7 +278,7 @@ src/（rumi 应用）
 | `src/ledger/task/spill.rs` | 260 | 06-ledger.md §`src/ledger/task/spill.rs` | 全文读取（1–259 行；P1 新建，自 store.rs/record.rs 搬移）。 |
 | `src/ledger/task/tests.rs` | 1422 | 06-ledger.md §`src/ledger/task/tests.rs` | 全文读取（重构前基线 1–1760 行）；P1 新增 3 测试与移位行号经 grep 复核。 |
 | `src/ledger/task_fold.rs` | 392 | 06-ledger.md §`src/ledger/task_fold.rs` | 全文读取（1–392 行）。 |
-| `src/lib.rs` | 319 | 01-core-and-foundation.md §`src/lib.rs` | 部分读取（模块声明段；其余沿用上一轮） |
+| `src/lib.rs` | 326 | 01-core-and-foundation.md §`src/lib.rs` | 部分读取（模块声明段；其余沿用上一轮） |
 | `src/limits.rs` | 139 | 01-core-and-foundation.md §`src/limits.rs` | 全文读取（1–149 行，含测试） |
 | `src/links.rs` | 59 | 01-core-and-foundation.md §`src/links.rs` | 全文读取（1–59 行） |
 | `src/main.rs` | 3 | 01-core-and-foundation.md §`src/main.rs` | 全文读取（1–3 行） |

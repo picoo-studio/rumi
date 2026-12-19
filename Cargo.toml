@@ -20,33 +20,31 @@ path = "src/main.rs"
 
 [dependencies]
 rumi-core = { path = "crates/rumi-core" }
-arboard = "3"
+arboard = { version = "3", default-features = false }
 bytes = "1"
-png = "0.17"
 ratatui = "0.29"
 crossterm = "0.28"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 regex = "1"
 ignore = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 flate2 = "1"
 memchr = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
-simdutf8 = "0.1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # hyper-util 0.1.21 要 rustc 1.85，Cargo.lock 钉在 0.1.20。
-axum = "0.7"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
 unicode-width = "0.2"
-pulldown-cmark = "0.13"
+pulldown-cmark = { version = "0.13", default-features = false }
 url = "2"
 rig-core = { version = "0.47.1", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "0.47.1", default-features = false }
 rig-memory = { version = "0.47.1", default-features = false }
 rig-tools = { version = "0.47.1", default-features = false }
 rig-rmcp = { version = "0.47.1", default-features = false }
-rmcp = { version = "3.11", default-features = false, features = ["transport-child-process", "which-command", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.11", default-features = false, features = ["transport-child-process", "transport-streamable-http-client-reqwest"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "0.38", features = ["fs", "process"] }

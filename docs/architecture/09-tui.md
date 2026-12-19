@@ -72,14 +72,14 @@
 
 本组覆盖 TUI 客户端的四个核心文件：`mod.rs` 是会话事件循环（键盘、网络、任务完成统一为 Note，主循环不 sync 等 LLM）；`input.rs` 是从事件循环拆出的输入职责（按键/鼠标/粘贴分发、输入编辑、历史与点击动作）；`markdown.rs` 把 Markdown 事件流渲染成带样式与可点链接的终端行；任务/笔记/cron 详情行序列由 `detail.rs` 与 `detail_doc.rs` 构建。绘制本身在同目录其他部位文件（frame/paint/tasks 等），本组不做绘制。
 
-### `src/client/tui/input.rs`（1577 行）
+### `src/client/tui/input.rs`（1568 行）
 - 读取深度：全文读取（1–1424 行，分页读完：1–588、589–1090、1091–1486）。
 - 职责：从事件循环拆出的输入层：把 crossterm 事件转成 Note、按当前 UI 焦点（Mull 抽屉、进展抽屉、任务页、聊天输入）分发按键与鼠标，管理输入框编辑、附件粘贴、历史持久化、复制与点击跳转，以及空闲 Ctrl-C 的二次确认退出。
 - 关键类型/函数/常量：
   - 常量：`INPUT_HISTORY_LIMIT = 200`（L6，历史条数上限）；`EXIT_CONFIRM_WAIT = 3s`（L8，Ctrl-C 二次确认窗口）。
   - 历史与按键去重：`InputHist`（L11，items/pos/one_shot）、`OneShotKeys`（L18，iTerm key-release 场景按 held 集合去重，press/release L71/L75）；`load_persisted_history`（L27）/`save_persisted_history`（L42）读写数据目录 `input-history.json`（路径函数 L23）。
-  - 事件入口：`is_paste_key`（L80，Ctrl/Cmd+V）、`input_note`（L88，粘贴键转 `Note::Clipboard`）、`spawn_keys`（L1090，独立线程 200ms poll crossterm，注入 SUPER 修饰、过滤非滚动/左键鼠标事件后送 Note 通道）。
-  - 粘贴与图片：`paste_text`（L108，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L145，按抽屉/追问/主输入分流，图片入 `ui.images` 并 `validate_images`）、`submit_images`（L177，图片随 Ask 发送：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。
+  - 事件入口：`is_paste_key`（L63，Ctrl/Cmd+V）、`input_note`（L71，粘贴键转 `Note::Clipboard`）、`spawn_keys`（L929，独立线程 200ms poll crossterm，注入 SUPER 修饰、过滤非滚动/左键鼠标事件后送 Note 通道）。
+  - 粘贴：`paste_text`（L91，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L124，仅接收剪贴板文本，错误写 `ui.toast`）、`submit_images`（L131，重放从 `pending_send` 恢复的含图 Ask：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。
   - 退出确认：`is_ctrl_c`（L238）、`exit_confirm_wait`（L247）/`expire_exit_confirm`（L253）供主循环取 deadline；`handle_key`（L264–422）是总分发：Ctrl-R 切 Mull、Ctrl-C 先 request_stop 再二次确认退出、复制键、鼠标选择/点击/滚轮、Paste 分流；任何非 Ctrl-C 输入都清掉待确认退出。
   - 复制：`is_copy_key`（L424）、`copy_chat`（L446，优先级：选中文案 > 追问草稿 > 主输入）、`selected_chat_text`（先对话区选区、后详情面板选区）、`copy_text`（arboard 写系统剪贴板）。鼠标左键按下时按落点定归属（对话区 / 详情正文），拖选终点收敛在归属区内，松开只复制归属区的选区；详情里按下与抬起命中同一个链接标记时按点击处理（跟随链接、不复制），指针在链接命中区内抖动也算点击。
   - 房间/任务页键位：`room_key_tracked`（L483–805）：任务页 Tab/BackTab 切页并刷新（Tasks/Crons/DeletedTasks 请求）、列表导航与 n/o/空格/d/r/e/t/v/g 等控制键、笔记聊天模式；主输入 Enter 提交（补全命中先应用、断线留稿）、Tab/Ctrl-Space 补全、Shift-Enter 换行、Backspace 移除图片/按附件整体删除、Ctrl-U/W/K/A/E 编辑、Up/Down 走补全或历史 `recall`（L1042）、Esc 请求停止。
@@ -302,11 +302,11 @@
 - 关键类型/函数/常量：`enum AgentRoute{Executor(String),Rumi,Bad(String)}`（L5）；`agent_route`（L11，`@名单` 群发须带正文→Rumi；`@rumi` 空正文报用法；含 `/` 的设备目标拒绝「须使用执行器名」；命中执行器且正文非空→Executor）；`executor_names`（L37，`ui.agents` 过滤 valid_runner 非 rumi、排序去重、RUMI 置顶）；`find_mention`（L48，名单加兼容名 "llm"、按名字长度降序交给 `locate_mention` 最长优先）。
 - 上下游：依赖 `crate::client::mention`（locate_mention/mention_body/room_mention_group）、rumi-core 协议校验；被 `commands::handle_cmd`/`send_chat`、outbound（提及段）、补全使用。
 
-### `src/client/tui/clipboard.rs`（47 行）
-- 读取深度：全文读取（1–47 行）。
-- 职责：系统剪贴板读取：优先取图片（RGBA 原始像素校验后编码 PNG 转协议 Image），无图片则取文本；错误统一为中文文案字符串。
-- 关键类型/函数/常量：`enum Content{Image(Image),Text(String)}`（L5）；`read()`（L10，arboard `get_image`→`ContentNotAvailable` 回退 `get_text`）；`encode_image`（L22，宽高非零、字节数=宽×高×4 校验，png::Encoder RGBA8 编码后 `Image::from_png`）。
-- 上下游：依赖 arboard、png、`rumi_core::protocol::Image`；被事件循环粘贴处理（`Note::Clipboard`）消费，结果进对话页 `ui.images` 或 `task_followup::paste`（追问拒图）。
+### `src/client/tui/clipboard.rs`（8 行）
+- 读取深度：全文读取（1–8 行）。
+- 职责：系统剪贴板文本读取；错误统一为中文文案字符串。
+- 关键类型/函数/常量：`read()`（L3，arboard `get_text`）。
+- 上下游：依赖 arboard（关闭默认 `image-data` feature）；被事件循环粘贴处理（`Note::Clipboard`）消费，仅粘贴文本。
 
 ## 本组要点 · 09e（供主文档）
 
@@ -315,4 +315,4 @@
 - **绘制管线**：`terminal::RawTerm::draw`（模式管理＋OSC 8 链接＋输入法光标回位）→ `frame::draw`（整帧拼装：tasks::layout 分派页面、transcript 折行窗口、五类点击 marks 坐标、选择高亮、通栏底栏）→ `paint.rs` 共用原语（详情留白 10/9＋滚动条 1 列、保底 20 列逐级退化；ASCII 整词折行；链接随行折行）。详情页三页共用 `detail::Shell`（头部不滚＋正文滚＋5 行底留白＋footer 控件）。`composer::draw_lines` 是对话输入与追问行唯一的光标/折行实现（最多 6 行向上撑开）。
 - **队列与执行面板**：`jobs_queue`（纯队列逻辑：reissue 断线重放标记、cron 排队超 grace 跳过、admit 前台/侧线/排队决策）＋ `jobs_run`（起跑适配：主槽/侧线/后台/语音，TUI 身份注入，held_job_ids 每 30s 心跳防 hub 180s 失联误杀）。`progress.rs` 用 TaskIndex 把任务归属从线性扫改成查表，quiet 折叠任务管理的中间气泡；进展抽屉面板与恒假开关已删除。
 - **追问与重连**：`task_followup` 卡在跑直投 `continue_task`，没跑则 3 秒 debounce 合并成一次带输入重启，不新建卡；`reconnect` 按候选链拨号（仅瞬态失败降级、明确拒绝即停），200ms 起指数退避、6 次收口、连稳 8s 清零，重连成功后 pending_send 校验重放＋队列 reissue 泵回。
-- **状态栏与辅助**：`status::hint` 按页别/连接态拼快捷键（␣ 暂停继续、Ctrl+R 词云恒在），断线原因 `conn_error` 常驻底栏不只靠 toast；`dictionary` 双来源词条＋全量篇名索引（1s 节流、签名缓存、fingerprint 驱动正文缓存失效）；`suggest` 渲染 ≤5 条补全；`agents`/`clipboard`/`attachments` 提供机器名、剪贴板图片、图片路径标签等小能力。
+- **状态栏与辅助**：`status::hint` 按页别/连接态拼快捷键（␣ 暂停继续、Ctrl+R 词云恒在），断线原因 `conn_error` 常驻底栏不只靠 toast；`dictionary` 双来源词条＋全量篇名索引（1s 节流、签名缓存、fingerprint 驱动正文缓存失效）；`suggest` 渲染 ≤5 条补全；`agents`/`clipboard`/`attachments` 提供机器名、剪贴板文本、图片路径标签等小能力。

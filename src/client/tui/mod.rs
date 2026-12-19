@@ -32,8 +32,8 @@ use crate::client::mention::*;
 use crate::client::run_log::*;
 use crate::client::theme::{self, Palette};
 use rumi_core::protocol::{
-    valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
-    ServerMsg, RUMI, STOPPED,
+    valid_name, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope, ServerMsg, RUMI,
+    STOPPED,
 };
 use rumi_core::wire::{read_msg, skippable_frame, write_msg};
 

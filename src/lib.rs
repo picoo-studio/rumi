@@ -121,7 +121,14 @@ pub(crate) fn heading_line(s: &str) -> String {
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(data))
+    use std::fmt::Write;
+
+    let digest = Sha256::digest(data);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 pub(crate) fn parse_model_report<T: serde::de::DeserializeOwned>(

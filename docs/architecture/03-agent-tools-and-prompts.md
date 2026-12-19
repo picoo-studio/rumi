@@ -53,7 +53,7 @@
 - 关键类型/函数/常量：`static CURRENT: Mutex<Option<HubCandidate>>`（L13）；`normalize_host`（L15，去空白与 `[]`，未指定地址归一为 `127.0.0.1`）；`configure(host, port, token)`（L24，写入当前端点）；`current()`（L36，锁内克隆，poison 时返回 None）。
 - 上下游：依赖 `crate::client::device::HubCandidate`、std Mutex；被 `agent/tools/{cron,note,task}.rs` 的写路径与测试夹具读写。
 
-### `src/agent/tools/note.rs`（1605 行）
+### `src/agent/tools/note.rs`（1616 行）
 - 读取深度：全文读取（1–2115 行）
 - 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list 七个 action。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → 当前连接 Hub（`ClientMsg::Note`；登录/candidate 回落/切链时重配，远端失败不回落本地）→ 仅无连接时本地直写。`list` 回执附带 `hint`/`entry`/`dictionary_entries` 供 TUI 词典与补全投影。
 - 关键类型/函数/常量（实测值+行号）：
