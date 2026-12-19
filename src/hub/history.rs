@@ -14,8 +14,12 @@ impl Inner {
             _ => return,
         };
         let owner = super::util::person_hint(&notice.owner);
+        let title = crate::ledger::task::load(&self.data, &notice.task_id)
+            .map(|record| record.title.trim().to_string())
+            .unwrap_or_default();
+        let label = if title.is_empty() { "任务卡" } else { title.as_str() };
         let message = ServerMsg::Sys {
-            text: format!("任务 {} {status}", notice.task_id),
+            text: format!("[{label}](rumi-task:{}) {status}", notice.task_id),
             ts: notice.created_ms,
             tag: rumi_core::protocol::TAG_TASK_STATUS.into(),
             task_id: notice.task_id,

@@ -80,6 +80,13 @@ pub(super) fn hint_with_hits(
     (line, badges)
 }
 
+/// 待拍板标识样式：与「异常」同一套徽标渲染路径，颜色用黄色并加粗。
+pub(super) fn decision_style(ui: &UiState) -> Style {
+    Style::default()
+        .fg(ui.palette.gold)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// 分类单个后台任务：供底栏计数与右侧「在途任务清单」共用同一口径。
 pub(super) fn classify_background_task(
     task: &rumi_core::protocol::Task,
@@ -90,8 +97,7 @@ pub(super) fn classify_background_task(
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return None;
     }
-    let is_anomaly = task.await_owner
-        || task.status == "error"
+    let is_anomaly = task.status == "error"
         || task.status == "failed"
         || task.result.contains("执行端失联")
         || task.result.contains("进程已不在")
@@ -99,6 +105,8 @@ pub(super) fn classify_background_task(
         || task.result.contains("未自动排队");
     if is_anomaly {
         Some(StatusBadgeKind::Anomaly)
+    } else if task.await_owner {
+        Some(StatusBadgeKind::Decision)
     } else if crate::ledger::task::TaskStatus::from_name(&task.status)
         == Some(crate::ledger::task::TaskStatus::Doing)
     {
@@ -108,19 +116,21 @@ pub(super) fn classify_background_task(
     }
 }
 
-/// 统计后台任务：返回 (在做 N, 异常/待拍板 M)。
+/// 统计后台任务：返回 (在做 N, 待拍板 M, 异常 K)。
 /// 在做只按账本状态 doing 计数；todo（含已停止回到待办的卡）与待回执不算在做。
-pub(super) fn background_task_counts(ui: &UiState) -> (usize, usize) {
+pub(super) fn background_task_counts(ui: &UiState) -> (usize, usize, usize) {
     let mut doing = 0usize;
+    let mut decision = 0usize;
     let mut anomaly = 0usize;
     for task in &ui.task_records {
         match classify_background_task(task) {
             Some(StatusBadgeKind::Doing) => doing += 1,
+            Some(StatusBadgeKind::Decision) => decision += 1,
             Some(StatusBadgeKind::Anomaly) => anomaly += 1,
             None => {}
         }
     }
-    (doing, anomaly)
+    (doing, decision, anomaly)
 }
 
 fn append_task_counts(
@@ -128,8 +138,8 @@ fn append_task_counts(
     cols: usize,
     line: &mut Line<'static>,
 ) -> Vec<(u16, u16, StatusBadgeKind)> {
-    let (doing, anomaly) = background_task_counts(ui);
-    if doing == 0 && anomaly == 0 {
+    let (doing, decision, anomaly) = background_task_counts(ui);
+    if doing == 0 && decision == 0 && anomaly == 0 {
         return Vec::new();
     }
     let mut badges = Vec::new();
@@ -160,6 +170,13 @@ fn append_task_counts(
             format!("在做 {doing}"),
             Style::default().fg(ui.palette.summary),
             StatusBadgeKind::Doing,
+        );
+    }
+    if decision > 0 {
+        push_badge(
+            format!("待拍板 {decision}"),
+            decision_style(ui),
+            StatusBadgeKind::Decision,
         );
     }
     if anomaly > 0 {
@@ -293,7 +310,7 @@ mod tests {
             make("t-err1", "slash", "todo", true, "执行端失联；未自动排队"),
         ];
         // t-run1 是执行中的卡，算在做；t-run2（queued→todo）、t-stop（todo 已停止）都不算在做。
-        assert_eq!(background_task_counts(&ui), (1, 1));
+        assert_eq!(background_task_counts(&ui), (1, 0, 1));
         let (line, hits) = hint_with_hits(&ui, 80);
         let rendered = line.to_string();
         assert!(rendered.contains("在做 1"), "{rendered}");
@@ -302,6 +319,43 @@ mod tests {
         assert_eq!(hits[0].2, StatusBadgeKind::Doing);
         assert_eq!(hits[1].2, StatusBadgeKind::Anomaly);
         assert!(hits[0].1 >= 4 && hits[1].1 >= 4);
+    }
+
+
+    #[test]
+    fn awaiting_decision_badge_is_gold_and_clickable() {
+        let mut ui = super::super::state::bare("mac");
+        let pending: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t-wait1",
+            "job_id": "t-wait1",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等你定方案",
+            "status": "todo",
+            "await_owner": true,
+            "result": "需要你确认两个方案",
+            "source": "slash",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+        }))
+        .expect("卡");
+        ui.task_records = vec![pending];
+        assert_eq!(classify_background_task(&ui.task_records[0]), Some(StatusBadgeKind::Decision));
+        assert_eq!(background_task_counts(&ui), (0, 1, 0));
+        let (line, hits) = hint_with_hits(&ui, 80);
+        let rendered = line.to_string();
+        assert!(rendered.contains("待拍板 1"), "{rendered}");
+        assert!(!rendered.contains("异常"), "{rendered}");
+        let span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("待拍板"))
+            .expect("待拍板徽标");
+        assert_eq!(span.style.fg, Some(ui.palette.gold));
+        assert!(span.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].2, StatusBadgeKind::Decision);
     }
 
     #[test]
@@ -345,6 +399,6 @@ mod tests {
             task("queued", "queued", "排队：等待调度派发"),
             task("running", "doing", ""),
         ];
-        assert_eq!(background_task_counts(&ui), (1, 0));
+        assert_eq!(background_task_counts(&ui), (1, 0, 0));
     }
 }

@@ -4282,8 +4282,10 @@ fn task_progress_line(
             _ => break,
         }
     }
+    let title = record.title.trim();
+    let label = if title.is_empty() { "任务卡" } else { title };
     format!(
-        "进展：卡 {card} 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
+        "进展：[{label}](rumi-task:{card}) 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
     )
 }
 

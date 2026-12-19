@@ -749,6 +749,7 @@ fn notice_cache_key(index: &TaskIndex<'_>, group: &[&Bubble], cols: usize, open:
         cols.hash(h);
         open.hash(h);
         group.len().hash(h);
+        let mut card_id = String::new();
         for b in group {
             b.tag.hash(h);
             b.task_id.hash(h);
@@ -756,7 +757,18 @@ fn notice_cache_key(index: &TaskIndex<'_>, group: &[&Bubble], cols: usize, open:
             b.ts.hash(h);
             b.from.hash(h);
             phase_name(b.phase).hash(h);
-            notice_card(index, b).hash(h);
+            let card = notice_card(index, b);
+            if card_id.is_empty() && !card.is_empty() {
+                card_id = card.clone();
+            }
+            card.hash(h);
+        }
+        if let Some(task) = index.card(&card_id) {
+            task.await_owner.hash(h);
+            task.title.hash(h);
+            task.status.hash(h);
+        } else {
+            false.hash(h);
         }
     })
 }
@@ -850,8 +862,14 @@ fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
     index.task_of(b).is_some()
 }
 
-/// 默认只冒泡任务交付结果或异常/失联/失败，静默中间派单与建卡过程。
+/// 默认只冒泡任务交付结果、待拍板或异常/失联/失败，静默中间派单与建卡过程。
 fn notice_is_terminal_or_anomaly(index: &TaskIndex<'_>, group: &[&Bubble]) -> bool {
+    if group.iter().any(|b| {
+        let card = notice_card(index, b);
+        !card.is_empty() && index.card(&card).is_some_and(|task| task.await_owner)
+    }) {
+        return true;
+    }
     group.iter().any(|b| {
         if b.phase == Phase::Error {
             return true;
@@ -964,15 +982,6 @@ fn notice_brief(text: &str, max: usize) -> String {
     out
 }
 
-/// 卡号太长时只留后 8 位：折叠行要短，认卡靠尾段。
-fn notice_id(id: &str) -> String {
-    let chars: Vec<char> = id.chars().collect();
-    if chars.len() <= 10 {
-        return id.to_string();
-    }
-    chars[chars.len() - 8..].iter().collect()
-}
-
 /// 通知行的统一出口：首行缩进由 `PROMPT` 定，续行保持同一缩进。
 fn notice_row(
     lines: &mut Vec<Line<'static>>,
@@ -998,10 +1007,10 @@ fn notice_row_spans(
     }
 }
 
-/// 把通知文本里命中的 cron 名挂成可点链接；其余文字照旧。
+/// 把通知文本里命中的 cron 名挂成可点链接；已带链接的 span 保持原链接。
 fn notice_with_cron_links(
     ui: &UiState,
-    spans: Vec<Span<'static>>,
+    items: Vec<(Span<'static>, Option<DictLink>)>,
 ) -> (Vec<Span<'static>>, Vec<Option<DictLink>>) {
     let mut names: Vec<&str> = ui
         .cron_items
@@ -1012,9 +1021,14 @@ fn notice_with_cron_links(
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
     let mut out_spans = Vec::new();
     let mut out_links = Vec::new();
-    for span in spans {
+    for (span, link) in items {
         let style = span.style;
         let text = span.content.into_owned();
+        if link.is_some() {
+            out_spans.push(Span::styled(text, style));
+            out_links.push(link);
+            continue;
+        }
         let mut i = 0;
         let mut plain = 0;
         let mut push = |slice: &str, style: Style, link: Option<DictLink>| {
@@ -1079,7 +1093,19 @@ fn notice_row_spans_linked(
     pad: usize,
     width: usize,
 ) {
-    let (spans, row_links) = notice_with_cron_links(ui, spans);
+    let items = spans.into_iter().map(|span| (span, None)).collect();
+    notice_row_items_linked(ui, lines, links, items, pad, width);
+}
+
+fn notice_row_items_linked(
+    ui: &UiState,
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<LinkMark>,
+    items: Vec<(Span<'static>, Option<DictLink>)>,
+    pad: usize,
+    width: usize,
+) {
+    let (spans, row_links) = notice_with_cron_links(ui, items);
     for row in wrap_spans_links_hanging(spans, row_links, width.max(1), 0) {
         let cells = link_cells(&row);
         let mut out = Vec::with_capacity(row.spans.len() + 1);
@@ -1098,20 +1124,18 @@ fn notice_mark_style(ui: &UiState, tag: &str) -> Style {
     }
 }
 
-/// 首行按记号切成两段：记号一段、其余一段，宽度口径与整串一致。
-fn notice_head_spans(
-    text: &str,
+/// 首行前两段：记号一段、其后前缀一段（前缀可为空）。
+fn notice_prefix_items(
     mark: &str,
+    prefix: &str,
     mark_style: Style,
     style: Style,
-) -> Vec<Span<'static>> {
-    match text.strip_prefix(mark) {
-        Some(rest) => vec![
-            Span::styled(mark.to_string(), mark_style),
-            Span::styled(rest.to_string(), style),
-        ],
-        None => vec![Span::styled(text.to_string(), style)],
+) -> Vec<(Span<'static>, Option<DictLink>)> {
+    let mut items = vec![(Span::styled(mark.to_string(), mark_style), None)];
+    if !prefix.is_empty() {
+        items.push((Span::styled(prefix.to_string(), style), None));
     }
+    items
 }
 
 fn render_notice(
@@ -1134,6 +1158,26 @@ fn render_notice(
     let title = notice_title(index, &card)
         .or_else(|| group.last().map(|b| notice_brief(notice_body(b), 80)))
         .unwrap_or_default();
+    let card_task = index.card(&card);
+    let pending = card_task.is_some_and(|task| task.await_owner);
+    // 标题挂卡链接；cron 名优先由既有 cron 链接路径处理，避免抢掉定时任务跳转。
+    let title_link = if card_task.is_some()
+        && !title.is_empty()
+        && !ui.cron_items.iter().any(|item| item.name == title)
+    {
+        Some(DictLink {
+            kind: LinkKind::Task,
+            target: card.clone(),
+        })
+    } else {
+        None
+    };
+    let title_style = if title_link.is_some() {
+        style.add_modifier(Modifier::UNDERLINED)
+    } else {
+        style
+    };
+    let decision_style = super::status::decision_style(ui);
     // 方向按最新一次事件算：先派出去，回来结论，一轮就这两头。
     let tag = group.last().map(|b| notice_tag(b)).unwrap_or("");
     let mark = notice_mark(tag);
@@ -1144,21 +1188,21 @@ fn render_notice(
         .map(|b| notice_device(b))
         .find(|name| !name.is_empty())
         .unwrap_or("");
-    // 追问回执形态是定案：`<< 追问 <卡名> · 卡 <卡号>`，不带钟点也不带次数。
+    // 追问回执形态是定案：`<< 追问 <卡名>`，不带钟点也不带次数。
     let followup = tag == rumi_core::protocol::TAG_FOLLOWUP;
     let mut lines = Vec::new();
     let mut links = Vec::new();
     // 折叠行只以箭头起首，图标已表意；类别词并进展开后的首行——追问是例外，
     // 它认的是「往里加了一条要求」这件事本身，两格箭头不足以表意，类别词留在头里。
-    let mut head = if followup {
-        format!("{mark} {label} ")
+    let prefix = if followup {
+        format!(" {label} ")
     } else {
-        format!("{mark} ")
+        " ".to_string()
     };
-    // 次数只在真重复时出现，一次就只说一次。
+    // 次数只在真重复时出现，一次就只说一次；裸卡号不再出现在通知行里。
     let mut tail = String::new();
-    if !card.is_empty() {
-        tail.push_str(&format!(" · 卡 {}", notice_id(&card)));
+    if pending {
+        tail.push_str(" · 待拍板");
     }
     if !followup {
         tail.push_str(&format!(" · {}", hhmmss(newest)));
@@ -1167,30 +1211,24 @@ fn render_notice(
         }
     }
     if open {
-        // 展开：标题与卡信息（类别、卡号、钟点、设备、次数）收在同一行，
-        // 不再为卡信息另起一行；正文按时间追在后面。
-        head.push_str(&title);
+        // 展开：标题与卡信息（类别、待拍板、钟点、设备、次数）收在同一行；
+        // 正文按时间追在后面。
+        let mut items = notice_prefix_items(mark, &prefix, mark_style, style);
+        items.push((Span::styled(title.clone(), title_style), title_link.clone()));
+        if pending {
+            items.push((Span::styled(" · 待拍板".to_string(), decision_style), None));
+        }
         if !followup {
-            head.push_str(&format!(" · {label}"));
+            items.push((Span::styled(format!(" · {label}"), style), None));
         }
-        if !card.is_empty() {
-            head.push_str(&format!(" · 卡 {card}"));
-        }
-        head.push_str(&format!(" · {}", hhmmss(newest)));
+        items.push((Span::styled(format!(" · {}", hhmmss(newest)), style), None));
         if !device.is_empty() {
-            head.push_str(&format!(" · {device}"));
+            items.push((Span::styled(format!(" · {device}"), style), None));
         }
         if count > 1 {
-            head.push_str(&format!(" · 共 {count} 次"));
+            items.push((Span::styled(format!(" · 共 {count} 次"), style), None));
         }
-        notice_row_spans_linked(
-            ui,
-            &mut lines,
-            &mut links,
-            notice_head_spans(&head, mark, mark_style, style),
-            indent,
-            wrap_w,
-        );
+        notice_row_items_linked(ui, &mut lines, &mut links, items, indent, wrap_w);
         let body_pad = indent + 2;
         let body_w = wrap_w.saturating_sub(2);
         for (at, bubble) in group.iter().enumerate() {
@@ -1240,19 +1278,31 @@ fn render_notice(
             }
         }
     } else {
-        // 折叠：标题 + 卡尾号 + 最近一次钟点 + 次数，收成一整行。
-        let used = UnicodeWidthStr::width(head.as_str()) + UnicodeWidthStr::width(tail.as_str());
+        // 折叠：标题 + 待拍板 + 最近一次钟点 + 次数，收成一整行。
+        let head_w = UnicodeWidthStr::width(mark) + UnicodeWidthStr::width(prefix.as_str());
+        let used = head_w + UnicodeWidthStr::width(tail.as_str());
         let budget = wrap_w.saturating_sub(used).max(8);
-        head.push_str(&notice_brief(&title, budget));
-        head.push_str(&tail);
-        notice_row_spans_linked(
-            ui,
-            &mut lines,
-            &mut links,
-            notice_head_spans(&head, mark, mark_style, style),
-            indent,
-            wrap_w,
-        );
+        let mut items = notice_prefix_items(mark, &prefix, mark_style, style);
+        items.push((
+            Span::styled(notice_brief(&title, budget), title_style),
+            title_link,
+        ));
+        if pending {
+            items.push((Span::styled(" · 待拍板".to_string(), decision_style), None));
+        }
+        if !followup {
+            items.push((
+                Span::styled(format!(" · {}", hhmmss(newest)), style),
+                None,
+            ));
+            if count > 1 {
+                items.push((
+                    Span::styled(format!(" · 已更新 {count} 次"), style),
+                    None,
+                ));
+            }
+        }
+        notice_row_items_linked(ui, &mut lines, &mut links, items, indent, wrap_w);
     }
     Block {
         lines,
@@ -2448,17 +2498,12 @@ mod tests {
             "行首是派发箭头：{out:?}"
         );
         assert!(out[0].contains(TITLE), "带上卡名：{out:?}");
-        assert!(
-            out[0].contains(&format!("· 卡 {}", notice_id(CARD))),
-            "带上卡号尾段：{out:?}"
-        );
-        // 展开后原「⏰ 定时任务…」正文逐字可见，类别词与卡信息并进首行。
+        assert!(!out[0].contains(CARD), "不出现裸卡号：{out:?}");
+        // 展开后原「⏰ 定时任务…」正文逐字可见，类别与卡信息并进首行。
         let open = rows(&render_notice(&ui, &index, &[b], 120, true));
         assert!(open[0].contains(TITLE), "{open:?}");
-        assert!(
-            open[0].contains(&format!("· 派发 · 卡 {CARD}")),
-            "类别与卡号收在首行：{open:?}"
-        );
+        assert!(open[0].contains("· 派发"), "类别收在首行：{open:?}");
+        assert!(!open[0].contains(CARD), "首行不出现裸卡号：{open:?}");
         assert!(
             open.iter().any(|row| row.contains(TEXT)),
             "正文要能展开：{open:?}"
@@ -2531,12 +2576,10 @@ mod tests {
         let out = rows(&block);
         assert_eq!(out.len(), 1, "折叠后只占一行：{out:?}");
         assert!(
-            out[0]
-                .trim_start()
-                .starts_with(&format!("<< 追问 {TITLE} · 卡 ")),
-            "形态是 `<< 追问 <卡名> · 卡 <卡号>`：{out:?}"
+            out[0].trim_start().starts_with(&format!("<< 追问 {TITLE}")),
+            "形态是 `<< 追问 <卡名>`：{out:?}"
         );
-        assert!(out[0].contains(&notice_id(CARD)), "带上卡号：{out:?}");
+        assert!(!out[0].contains(CARD), "不出现裸卡号：{out:?}");
         assert!(
             !out[0].contains("正在执行"),
             "折叠行只留通知，不留回执全文：{out:?}"
@@ -2611,10 +2654,7 @@ mod tests {
             "自己派发的方向是 `↳`：{out:?}"
         );
         assert!(out[0].contains(TITLE), "带上卡名：{out:?}");
-        assert!(
-            out[0].contains(&format!("· 卡 {}", notice_id(CARD))),
-            "带上卡号尾段：{out:?}"
-        );
+        assert!(!out[0].contains(CARD), "不出现裸卡号：{out:?}");
         // 结果回灌：同一张卡，键相同，落进同一个容器。
         let result = Bubble {
             job_id: Some("job-cron-1".to_string()),
@@ -2854,6 +2894,45 @@ mod tests {
         assert!(surfaced_text.contains(TITLE), "终态交付要冒泡：{surfaced_text}");
     }
 
+
+    #[test]
+    fn awaiting_decision_notice_is_gold_linked_and_never_bare_id() {
+        let mut ui = ui();
+        sys(&mut ui, rumi_core::protocol::TAG_DISPATCH, CARD);
+        let dispatch = ui.bubbles.last().expect("气泡").clone();
+        let before_index = TaskIndex::new(&ui);
+        let before_key = notice_cache_key(&before_index, &[&dispatch], 120, false);
+        ui.task_records[0].await_owner = true;
+        let index = TaskIndex::new(&ui);
+        let after_key = notice_cache_key(&index, &[&dispatch], 120, false);
+        assert_ne!(before_key, after_key, "待拍板状态变化要使通知缓存失效");
+        assert!(
+            notice_is_terminal_or_anomaly(&index, &[&dispatch]),
+            "待拍板通知默认要冒泡"
+        );
+
+        let folded = render_notice(&ui, &index, &[&dispatch], 120, false);
+        let out = rows(&folded);
+        assert_eq!(out.len(), 1, "折叠成一行：{out:?}");
+        assert!(out[0].contains(TITLE), "{out:?}");
+        assert!(out[0].contains("待拍板"), "{out:?}");
+        assert!(!out[0].contains(CARD), "不出现裸卡号：{out:?}");
+        let pending = folded
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("待拍板"))
+            .expect("待拍板标");
+        assert_eq!(pending.style.fg, Some(ui.palette.gold));
+        assert!(pending.style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            folded.links.iter().any(|link| {
+                link.link.kind == LinkKind::Task && link.link.target == CARD
+            }),
+            "标题要挂任务链接"
+        );
+    }
+
     #[test]
     fn normal_bubbles_omit_corner_glyphs_and_cap_wide_reading_width() {
         let ui = ui();
@@ -2913,6 +2992,54 @@ mod tests {
         assert!(!text.contains("（查无此卡）"), "存在任务不该报查无：{text}");
         // 防止未来改动把 CARD 从默认任务集中移走，留一个显式断言。
         assert!(ui.task_records.iter().any(|task| task.id == CARD));
+    }
+
+
+    #[test]
+    fn deleted_task_link_keeps_readable_label_without_bare_id() {
+        let mut ui = ui();
+        ui.task_records.retain(|task| task.id != CARD);
+        let rows = paint_body(
+            &ui,
+            "已完成 [旧项目收尾](rumi-task:1a25d522e35-2b61)，请验收。",
+            Style::default(),
+            200,
+        );
+        let text = body_text(&rows);
+        assert!(text.contains("旧项目收尾"), "链接文字仍要可读：{text}");
+        assert!(!text.contains("1a25d522e35-2b61"), "不显示裸卡号：{text}");
+        assert!(!text.contains("（查无此卡）"), "不报查无此卡：{text}");
+        assert!(
+            rows.iter().all(|row| row.links.iter().all(Option::is_none)),
+            "已删卡的链接不可点击"
+        );
+        let label_style = rows
+            .iter()
+            .flat_map(|row| row.spans.iter())
+            .find(|span| span.content.contains("旧项目收尾"))
+            .expect("标题文字")
+            .style;
+        assert_eq!(label_style.fg, Some(ui.palette.dim));
+    }
+
+    #[test]
+    fn existing_task_link_keeps_title_label_and_click_target() {
+        let ui = ui();
+        let rows = paint_body(
+            &ui,
+            &format!("已完成 [{TITLE}](rumi-task:{CARD})，请验收。"),
+            Style::default(),
+            200,
+        );
+        let text = body_text(&rows);
+        assert!(text.contains(TITLE), "显示标题：{text}");
+        assert!(!text.contains(CARD), "不显示裸卡号：{text}");
+        let link = rows
+            .iter()
+            .flat_map(|row| row.links.iter().flatten())
+            .find(|link| link.kind == LinkKind::Task)
+            .expect("任务链接");
+        assert_eq!(link.target, CARD);
     }
 
     fn paint_note_fixture(

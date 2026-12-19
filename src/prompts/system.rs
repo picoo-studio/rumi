@@ -293,6 +293,14 @@ mod tests {
     }
 
     #[test]
+    fn rumi_duty_splits_independent_gap_into_new_card() {
+        let duty = crate::prompts::duty::EMBEDDED_RUMI_DUTY;
+        assert!(duty.contains("另建一张新卡独立跟进"), "{duty}");
+        assert!(duty.contains("主卡按已达成的部分收尾"), "{duty}");
+        assert!(duty.contains("不把全部差距回炉重派"), "{duty}");
+    }
+
+    #[test]
     fn opening_injection_caps_static_rules_at_eight_kib() {
         let dir = std::env::temp_dir().join(format!("rumi-opening-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

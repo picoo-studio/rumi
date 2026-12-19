@@ -3170,6 +3170,45 @@ fn all_todos_checked_closes_without_judge_round() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 差距拆卡：独立差距走既有建卡路径另建新卡，主卡按已达成部分直接收尾，
+/// 不把差距回炉重派。拆出去的卡自己保留 Todo 状态，互不阻塞。
+#[test]
+fn independent_gap_splits_into_new_card_while_main_card_settles() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("split-gap");
+    let main = create(&mut inner, "主卡：完成主体改造", None);
+    let main_id = main["task_id"].as_str().unwrap().to_string();
+    let follower = create(&mut inner, "独立跟进：补齐导出说明文档", None);
+    let follower_id = follower["task_id"].as_str().unwrap().to_string();
+    assert_ne!(main_id, follower_id, "独立差距另建新卡，不并进主卡");
+
+    let mut rec = task::load(&inner.data, &main_id).unwrap();
+    rec.steps = vec![rumi_core::protocol::TaskStep {
+        n: 1,
+        title: "主体改造".into(),
+        status: rumi_core::protocol::StepStatus::Done,
+        ..Default::default()
+    }];
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&main_id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &main_id, Phase::Done, "主体改造已完成。".into(), None);
+
+    let main_rec = task::load(&inner.data, &main_id).unwrap();
+    assert_eq!(main_rec.status, TaskStatus::Done, "主卡按已达成的部分收尾");
+    assert!(main_rec.owner_decision.is_none());
+    assert!(!main_rec.steps.iter().any(|step| step.title.contains("导出说明")));
+    let follower_rec = task::load(&inner.data, &follower_id).unwrap();
+    assert_eq!(follower_rec.status, TaskStatus::Todo, "拆出的卡独立排队");
+    assert!(follower_rec.goal.contains("补齐导出说明文档"));
+    assert!(
+        inner.jobs.values().all(|job| card_owner(&inner.data, job).as_deref() != Some(main_id.as_str())),
+        "主卡结案后不再续派执行器"
+    );
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 fn worktree_fixture(
     inner: &mut Inner,
     tag: &str,
@@ -5841,7 +5880,12 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
     assert_eq!(wake.scope, Scope::Room);
     assert_eq!(wake.asker, "smc");
     assert_eq!(wake.runner, RUMI);
-    assert!(wake.text.contains(&id), "唤醒应带卡号：{}", wake.text);
+    assert!(
+        wake.text.contains(&format!("](rumi-task:{id})")),
+        "唤醒应带卡标题链接：{}",
+        wake.text
+    );
+    assert_eq!(wake.text.matches(&id).count(), 1, "卡号只出现在链接目标里：{}", wake.text);
     assert!(
         wake.text.contains("已改完并验证。"),
         "唤醒应带结果：{}",
