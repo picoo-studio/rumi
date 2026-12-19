@@ -269,7 +269,7 @@ mod tests {
         let lock = fs::File::create(lock_path(&data)).unwrap();
         lock.try_lock().unwrap();
         assert_eq!(status(&data).unwrap(), json!({"tunnel": "starting"}));
-        drop(lock);
+        lock.unlock().unwrap(); // A concurrent fork may briefly keep the descriptor open.
         assert_eq!(status(&data).unwrap(), json!({"tunnel": "stale"}));
         fs::remove_dir(dir).unwrap();
         fs::remove_file(lock_path(&data)).unwrap();
