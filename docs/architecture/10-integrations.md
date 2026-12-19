@@ -52,7 +52,7 @@
   - 观察侧：`append_report`（L12，转调 `crate::prompts::cron::append_report`）；`note_name`（L16，去 `.md` 后缀）；`validate`（L20，至少一个输入；上限 256 个任务、128 篇输入/输出笔记，L27–29；笔记名合法且不重复、任务号 `task::safe`）；`note_version`（L46，笔记内容 sha256，拒绝符号链接等非普通文件）；`watched_tasks`（L60，task_ids ∪ follow_latest_task 指向的最近一次 Progress 非 Dry 运行的卡）；`input_version`（L75，任务快照字段 + 输入笔记指纹 + card 模板整体 sha256）；`should_review`（L102，输入版本变了、或超过 recheck_minutes×60_000 ms 的全量巡检间隔才复查）；`output_versions`（L121，业务输出笔记的当前指纹，可缺省 None）。
   - 收口侧：`Kind`（L139，Checked/NoChange/Progress/Blocked）；`Report`（L148，deny_unknown_fields：kind/reason/evidence/next_step/task_id/note）；`Settlement`（L157，status/reason/task_id）；`settle`（L163，结论 ≤16_000 字节（L169）、reason/evidence ≤4000 字符非空（L173）、Progress/Blocked 必须给 next_step；Dry 试跑不许记 Progress；Progress+task_id 必须核验本轮 job 的成功建卡回执与新卡快照（created_ms ≥ fired_at、未删除），缺 task_id 时仅当本轮恰有唯一成功建卡才补全；Progress+note 必须核验笔记内容变化且存在本轮写入回执；其余组合拒绝）。
   - 测试（L240–302）：fenced JSON 结论、缺 task_id 时的唯一建卡回执补全与各种拒绝路径。
-- 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle，L463–611）。
+- 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle，L463–611）；`settle` 先按 `parse_model_report` 解析，失败时用 `parse_truncated_model_report` 容忍仅缺收尾括号的截断（字符串内截断仍报格式无效）。
 
 ### `src/integrations/tailscale.rs`（726 行）
 - 读取深度：部分读取（SSH 执行段；其余沿用上一轮）。

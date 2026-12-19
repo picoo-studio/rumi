@@ -433,6 +433,41 @@ pub(crate) async fn execute_async(
     execute_async_with_origin(data, args, task_ctx, None).await
 }
 
+/// 交互线单轮预算耗尽时把剩余工作自动转交后台任务线：按当前会话轮建卡。
+/// 成功返回卡号；失败返回原因，由调用方回落给用户的自然文案。
+pub(crate) async fn session_handoff_create(
+    text: &str,
+    from: &str,
+    origin: &crate::ledger::task::TaskOrigin,
+) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("自动转后台缺少任务内容".into());
+    }
+    let config_dir = crate::data_dir();
+    if !action_surface(config_dir).allows(Action::Create) {
+        return Err("permissions.task.allow 未开放 rumi_task/create".into());
+    }
+    let req = TaskToolRequest::Create {
+        text: text.to_string(),
+        runner: String::new(),
+        to: None,
+        priority: crate::ledger::task::AUTO_PRIORITY,
+        resources: Vec::new(),
+        depends_on: Vec::new(),
+        from: from.trim().to_string(),
+        dispatch: None,
+        origin: origin.clone(),
+    };
+    let data = config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::data_dir_or_default);
+    let value = request_mutating_async(&data, req).await?;
+    created_task_id(&value)
+        .map(str::to_owned)
+        .ok_or_else(|| "自动转后台未返回卡号".into())
+}
+
 async fn execute_async_with_origin(
     data: &Path,
     args: &Value,
