@@ -3,7 +3,6 @@ use std::{borrow::Cow, path::Path};
 use crate::agent::llm::Opts;
 use crate::agent::model_gateway::ChatConfig;
 use crate::agent::tools::note;
-use crate::executor;
 use crate::presentation::REPLY_STYLE;
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi。";

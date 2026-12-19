@@ -1554,7 +1554,7 @@ fn session_update_is_private_and_preserves_the_final_reply() {
     let log = &inner.dms[&pair("smc", RUMI)];
     assert_eq!(log.len(), 2);
     assert!(
-        matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text == "已核对完毕。")
+        matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text.starts_with("已核对完毕。") && text.contains("〔核实〕"))
     );
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -1653,7 +1653,7 @@ async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
     assert!(!inner.jobs.contains_key(&id));
     assert!(inner.room.iter().any(|item| {
         matches!(item, Hist::Prog { job_id, phase: Phase::Done, text, .. }
-            if job_id == &id && text == "你好。")
+            if job_id == &id && text.starts_with("你好。") && text.contains("〔核实〕"))
     }));
     assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
     assert!(inner.jobs[card_id].life == Life::Queued);
@@ -2486,7 +2486,7 @@ fn cron_only_runs_write_results_in_cron_without_task_cards() {
             CronAction::Run,
             Phase::Done,
             "已创建任务卡",
-            RunStatus::Failed,
+            RunStatus::Checked,
         ),
     ] {
         inner.cron_control("smc", &def.id, action).unwrap();
@@ -4358,7 +4358,7 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
             assert!(inner
                 .transcript(Scope::Room, "smc", RUMI)
                 .iter()
-                .any(|line| line.text == with_receipts));
+                .any(|line| line.text.starts_with(with_receipts) && line.text.contains("〔核实〕")));
             let (_, Some(ServerMsg::Job { transcript, .. })) =
                 inner.job_request(&id).unwrap().unwrap()
             else {
@@ -4532,9 +4532,12 @@ fn chat_task_claim_publishes_only_current_receipts() {
         };
         assert_eq!(*phase, Phase::Done);
         let report = expected.unwrap_or(answer);
-        assert_eq!(*text, report);
+        assert!(text.starts_with(report), "{text}");
+        assert!(text.contains("〔核实〕"), "{text}");
         let lines = inner.transcript(Scope::Room, "smc", RUMI);
-        assert!(lines.iter().any(|line| line.text == report));
+        assert!(lines
+            .iter()
+            .any(|line| line.text.starts_with(report) && line.text.contains("〔核实〕")));
     }
     std::fs::remove_dir_all(&inner.data).unwrap();
 }

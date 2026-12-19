@@ -451,6 +451,63 @@ pub(crate) fn attach_receipt_status(data: &Path, job_id: &str, text: &str) -> St
     }
 }
 
+/// 会话转后台的统一口径：不露卡号与建卡仪式，结论回到对话里。
+pub(crate) fn session_handoff_reply() -> String {
+    "已接手，完成后把结果交到这里。".into()
+}
+
+pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
+    // 先按账本里的结构化来源关联找本轮建出的卡（source.anchor_job = 本轮回合）。
+    let mut created = std::collections::BTreeMap::new();
+    for card in matching(data, |record| {
+        !record.deleted && !job_id.trim().is_empty() && record.source.anchor_job == job_id
+    }) {
+        created.insert(card.id.clone(), card);
+    }
+    // 兼容没有来源标识的旧卡：退回本轮工具回执里记下的建卡记录。
+    if created.is_empty() {
+        let events = read_tool_events(data, job_id);
+        for event in events
+            .iter()
+            .filter(|event| event.succeeded() && event.action == "管理任务")
+        {
+            let Some((action, id)) = event.target.split_once(' ') else {
+                continue;
+            };
+            if action == "create" {
+                if let Some(card) = load(data, id) {
+                    created.insert(card.id.clone(), card);
+                }
+            }
+        }
+    }
+    // 本轮已真实建卡：若已有同步交付则直出交付；
+    // 否则保留模型本轮原本回复（不强覆盖「已接手」，避免盖掉同轮已完成的工作）。
+    if !created.is_empty() {
+        let mut deliveries = Vec::new();
+        for card in created.values() {
+            let result = card.current_delivery_result();
+            if !result.is_empty() {
+                let preview = crate::clip_head(result, 1_000);
+                let mut block = preview.clone();
+                if preview != result {
+                    block.push_str("\n（预览；全文可续读。）");
+                }
+                deliveries.push(block);
+            }
+        }
+        if !deliveries.is_empty() {
+            return Some(deliveries.join("\n\n"));
+        }
+        if text.trim().is_empty() {
+            return Some(session_handoff_reply());
+        }
+        return None;
+    }
+
+    None
+}
+
 /// 已废弃：完成态不得靠扫正文词表。保留空实现以免旧调用方编译失败；请改用 turn_receipt_status / attach_receipt_status。
 pub(crate) fn unsupported_completion(
     _data: &Path,

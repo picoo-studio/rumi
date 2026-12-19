@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::presentation::links::{LinkResolver, LinkRule};
 
-pub(crate) use duty::{executor_prompt, prompt_for, read_duty, sync_duties};
+pub(crate) use duty::{executor_prompt, prompt_for, sync_duties};
 pub(crate) use process::Process;
 
 pub(crate) const HEADLESS_TRANSPORT_ARGS: [&str; 2] = ["--headless", "--stdio"];
