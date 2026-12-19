@@ -11,7 +11,7 @@
   - re-export（L23–30）：`pub(crate) use cache::{enable as enable_cache, enable_with_history, HistoryReplay, TuiJobsCache}`；`plan::{load_plan, save_plan}`；`run::{find, format_ts, is_unfinished_task_phase, job_results, job_root_sender, local_day, pending_tasks, phase_name, root, task_list, Found}`；`pub use run::{persist_meta, persist_progress, query, JobQuery, JobRecord}`。
 - 上下游：聚合本目录全部子模块；被 `crate::ledger::*` 的所有调用方使用（hub、cli、client/tui、agent/tools 等）。
 
-### `src/ledger/archive_clean.rs`（493 行）
+### `src/ledger/archive_clean.rs`（490 行）
 - 读取深度：全文读取（1–493 行，含 L452–493 测试）。
 - 职责：内置定时任务「每日归档清理+分析+PR」的数据部分：选清单 → 归档（复制 + sha256 索引 + 回读校验）→ 校验通过才移除。只选未删除的 Done 卡（todo/doing 进行中不选）；共享日志（`log/jobs`、`log/chat`）只摘录不改，移除只删任务自己的 `t/`、`out/`、`task/` 文件并把记录标 `deleted + archived`。
 - 关键类型/函数/常量：
@@ -33,7 +33,7 @@
   - 增量引擎：`refresh_jobs`（L398）、`refresh_history`（L425，rank==0 的 hist 事件整组重建）、`rebuild_jobs_full`（L448）、`stream_jobs`（L470，BufReader.take(limit) 流式读，保留未闭合 carry 与 tail）、`parse_chunk`（L506）/`parse_carry_line`（L535）/`parse_line`（L542，无效 UTF-8 lossy、去 \r）、`can_incremental`（L553，len 增大且 tail 指纹一致才增量）、`read_range`（L578）/`read_tail`（L589）。
 - 上下游：依赖 `super::run`（Ev/fold/push_ev/line_ev/hist_events/snapshot_root）、`super::task`、`super::plan::load_plan_disk`、`super::context::measured_bytes`、`crate::agent::archive`（job_log_utf8/parse_job_line）、tokio、rumi_core::protocol。调用方：`enable_cache`/`enable_with_history`/`HistoryReplay` 由 `src/hub/mod.rs`（L284）等启用；`TuiJobsCache` 由 `src/client/tui/mod.rs`；`saved/fresh_record/linked` 由 `src/ledger/task/store.rs`；`persisted` 由 `run::persist_meta`；`planned` 由 `plan::save_plan`。
 
-### `src/ledger/context.rs`（252 行）
+### `src/ledger/context.rs`（233 行）
 - 读取深度：全文读取（1–252 行，含 L211 起测试）。
 - 职责：把任务卡渲染成注入执行器/Agent 的上下文 JSON（`task_state`），并静态度量该上下文的文本字节数（`measured_bytes`，供 TUI 显示 KB/MB 徽标）；`assemble` 把交付与回执落盘指引（`task_acceptance_assemble`）与交接输入正文拼进执行 prompt。度量口径与注入字段严格一致，排除 id/cursor 等展示元数据，尺寸不会把自身算进去。
 - 关键类型/函数/常量：
@@ -41,9 +41,9 @@
   - 事件窗口：`event_limit`（L13，env 解析失败回默认并告警）、`event_limit_for`（L31，`max(配置, 5 + steps.len())`）、`recent_events`（L35，倒取非空 summary 事件）、`events_hint`（L47，提示用 `rumi_task show detail=events` 看其余）。
   - 字段构造：`context_goal`（L57，goal→original_request→title 兜底，全文不退化为指针）、`progress_state`（L70，done/total/next_n/next_title，区分「没开工/已收工」）、`context_requirement_updates`（L88，去重：已并入 goal 标「（已并入 goal）」，重复标「（与原任务重复，已省略）」）、`context_fields`（L151，goal/original_request/requirement_updates/pending/scope/no_go/resources/depends_on/steps/events/events_hint/progress/dispatch/delivery_state/result/refs 全部注入字段）。
   - 出口：`badge`（L122）/`label`（L135）、`measured_bytes`（L139，只累计 JSON 字符串字节）、`task_state`（L176，context_fields + id + cursor 兼容字段）、`assemble`（L184，有派单（`delivery_state.dispatch_id` 为字符串）时调 `crate::prompts::task::task_acceptance_assemble` 拼交付与回执指引）、`with_input_body`（L203，附 dispatch.input.reference 实际正文）。
-- 上下游：依赖 `super::task::TaskRecord`、`rumi_core::protocol::{StepStatus, TaskStep}`、serde_json、`crate::prompts::task`。调用方：`cache::context_bytes`、`src/ledger/task/{rules,projection}.rs`、`src/client/execution.rs`（用 STATE_FROM 注入/识别上下文消息，L87/L434）、`src/client/tui/tasks.rs`、`src/hub/{jobs,external_executor}.rs`。
+- 上下游：依赖 `super::task::TaskRecord`、`rumi_core::protocol::{StepStatus, TaskStep}`、serde_json、`crate::prompts::task`。调用方：`cache::context_bytes`、`src/ledger/task/{rules,projection}.rs`、`src/client/execution.rs`（用 STATE_FROM 注入/识别上下文消息，L87/L434）、`src/hub/{jobs,external_executor}.rs`。
 
-### `src/ledger/control.rs`（157 行）
+### `src/ledger/control.rs`（146 行）
 
 > **对账状态（task 1a2843f6fee-1f0）**：已全量对账到当前代码。确认链路（`pending_confirmation`/`check_answer`/`open_confirmation`/`validate_answer_payload`/`reconcile_blocked_pending`/`answer`/`settle_answered_confirmation`/`confirm_owner_closure`）与 `append_return_reference` 已随 `d228bbc8`「任务卡机制极简化」整体移除；三态（todo/doing/done）下 stop＝结案入口见 `record`。
 
@@ -74,7 +74,7 @@
   - `load_plan_disk`（L29，pub(super)）：NotFound 返回空；解析失败 `crate::log_err` 后返回空。
 - 上下游：依赖 `rumi_core::protocol::Todo`、`super::cache`、serde_json。经 mod.rs re-export 后由 `src/hub/dispatch.rs`、`src/hub/jobs.rs` 调用；`load_plan_disk` 被 `cache.rs` 启用/刷新时使用。
 
-### `src/ledger/run.rs`（1042 行）
+### `src/ledger/run.rs`（1117 行）
 - 读取深度：全文读取（1–1042 行；含 L761–969 测试模块与 L978 起的本地时间 FFI）。
 - 职责：执行批次（job）记录的写入、恢复与查询，是 `log/jobs` 的读侧引擎；`persist_progress` 为执行中进度写只带 ts/id/phase 的轻量行（任务原文仍由 queued/终态行保留，折叠语义不变）。把归档行（rank=1）与 `hist.json` 会话镜像（rank=0）统一为事件流 `Ev`，按 (ts, rank) 折叠成 `JobRecord`；`log/jobs` 的完整终态覆盖较早 hist 镜像，缺失/不完整/更新的旧历史仍参与恢复。另提供任务链根查找、任务列表投影、待处理任务恢复和 id 前缀查找。
 - 关键类型/函数/常量（按功能块）：
@@ -137,7 +137,7 @@
   - `is_dependency_wait_note`（L26）：识别 result 是否为「等待依赖 {id}（{状态}）」格式的等待说明，供 inflight 时清除旧等待文案。
 - 上下游：依赖 `super::{inspect, TaskStatus}`（store/record）。被 `projection.rs` 的 `queued_dependency_projection`（读侧叠加）与 `lifecycle.rs` 的 `on_job`（清等待说明）调用。
 
-### `src/ledger/task/events.rs`（881 行）
+### `src/ledger/task/events.rs`（786 行）
 
 - 读取深度：全文读取（1–881 行）。
 - 职责：工具证据（ToolEvent）的记录/读取/迁移，以及基于真实回执的完成声明门禁——模型说「已建卡/已写入」时核对是否有对应成功工具事件，聊天任务回执按账本实况生成。是「话术不是协议」原则的证据侧实现。
@@ -149,7 +149,7 @@
   - **完成声明门禁**：`walk_completion_clauses`（L418）按句/子句扫描，跳过代码围栏、引用行、引号内文本（`without_quoted_text` L761）、表格「示例/举例/关键词示例」列（`without_example_cells` L714，用 pulldown_cmark 解析表格）、明确来自快照的历史转述（`historical_statement` L701）；`unsupported_completion`（L617）把「已建卡/已写笔记/已设定时/已写入/已回读」声明映射到所需成功工具事件，缺证据返回声明类别（旧「已通过验收的卡豁免」已随验收链路移除）。`chat_task_report`（L470）按本轮 create/show/wait 事件生成「任务回执：本轮建卡 …（账本状态）」，附执行器回执预览（`clip_head` 1000 字）；`session_handoff_reply`（L461）。
 - 上下游：依赖 `pulldown_cmark`（表格解析）、`rumi_core::protocol::now_ms`、`super::*`（store 的 save/load/owner/append_log、record、lifecycle 的 append_step_note/settle_running_events）、`crate::ledger::control`、`crate::{clip_head, log_err}`。被 `hub/jobs.rs`、`hub/dispatch`、`agent/tools/*`、`task_ops.rs`、本模块 rules/lifecycle/record 调用。
 
-### `src/ledger/task/perf_bench.rs`（358 行）
+### `src/ledger/task/perf_bench.rs`（539 行）
 
 - 读取深度：全文读取（1–358 行）。
 - 职责：最短路径性能基准（`#[cfg(test)]`，环境变量 `RUMI_PERF_SHORTEST_PATH=1` 门控，正常测试不运行）。临时数据目录（`std::env::temp_dir`），不写 `~/.rumi`；归档基准只读复制真实日志。口径与《P-Rumi-架构改进评审》单卡投影基线一致：rows=4000、rounds=20。运行：`RUMI_PERF_SHORTEST_PATH=1 cargo test --locked --lib ledger::task::perf_bench -- --nocapture --test-threads=1`。
@@ -157,7 +157,7 @@
   - `fixture`（L25）/`seed`（L33）：4000 张卡 + 每卡一条 job 行 + 目标卡一条 follow-up error 行；每 10 张卡一张待派（todo）且依赖前卡，覆盖依赖投影路径，其余是用户暂停回 todo 的卡。`seed` 供 hub 往返基准复用。
   - `timed`（L83）：rounds 轮计时取总耗时。
   - 基准测试：`matching_paths_at_scale`（L94，匹配路径）、`single_card_chains_at_scale`（L130，单卡链）、`archive_replay_at_real_scale`（L185，归档回放）、`last_job_phase_ab_at_real_scale`（L283，末 job phase A/B）；`fixture_rows`（L273）/`perf_enabled`（L277）供外部基准复用门控与行数。
-- 上下游：依赖 `super::*`、`crate::ledger`。仅测试编译；旧 `ledger_receipt.rs`（跨卡账本验收）已随验收链路整体删除，本文件为 task/ 目录新增的性能基准模块。
+- 上下游：依赖 `super::*`、`crate::ledger`。仅测试编译；旧跨卡账本验收模块已随验收链路整体删除，本文件为 task/ 目录新增的性能基准模块。
 
 ### `src/ledger/task/finalize.rs`（567 行，含测试）
 
@@ -172,7 +172,7 @@
 - 上下游：依赖 `super::record::{OwnerDecision,TaskRecord,TaskStatus}`、`super::delivery_declares_no_change`、`rumi_core::protocol::{StepStatus,TaskStep,now_ms}`。被 `hub/jobs.rs`（finish_finalize）调用。
 - 测试：done 结案/gaps 转 TODO/第 4 次强制收尾/空 gaps 兜底/解析围栏与缺 done；`no_change_loop_converges_to_owner_pending`（无事可做回环收敛 todo，并断言 `owner_decision.default=="close"`/gaps/reason/raised_ms）、`work_loop_without_no_change_still_force_closes`（普通回环仍强制 done）、`done_verdict_clears_owner_decision`（判 done 清标记）、`build_input_carries_no_change_and_self_check`。
 
-### `src/ledger/task/lifecycle.rs`（535 行）
+### `src/ledger/task/lifecycle.rs`（515 行）
 
 - 读取深度：全文读取（1–535 行）。
 - 职责：把执行事件（job phase/结果）与计划上报写进任务卡——建卡或续卡、折叠工具事件、记录交付回执与提交/自验、写侧状态投影归一，是任务卡状态机的写入口；并给出收尾判断的触发前置谓词。
@@ -186,7 +186,7 @@
   - **失联文案与孤儿**：`ORPHAN_NOTE = "hub 重启后停在 doing，可重派或人工处理"`（L500）、`DISCONNECT_NOTE = "客户端断线，停在 doing，可重派"`（L502）、`EXECUTION_LOST_NOTE = "执行端重启/断线，进程已不在，停在 doing"`（L504）；`pause_orphan`（L508）hub 内存已无的任务视图标注释。旧 `mark_paused_with_reason` 已移除，失联去向统一走 `hub/jobs.rs::settle_lost_task`。
 - 上下游：依赖 `super::*`（store/record/events/rules/dependency）、`crate::ledger`（query/root/control/task_fold/step_summary/is_unfinished_task_phase）、`rumi_core::protocol::{now_ms,STOPPED}`。被 `hub/jobs.rs`（archive_card/on_job/maybe_finalize）、`hub/dispatch`、`client/execution.rs`（计划上报）、`ledger/run.rs` 调用。
 
-### `src/ledger/task/projection.rs`（876 行）
+### `src/ledger/task/projection.rs`（991 行）
 
 - 读取深度：全文读取（1–876 行；含 L226–530 内嵌测试模块）。
 - 职责：任务板与详情的读侧视图——一律回读快照（写侧投影），叠加依赖等待，补上无记录的旧对话行；列表压缩长文本，单卡读取按盘上时间戳即时回读。
@@ -199,7 +199,7 @@
   - **内嵌测试**（L226–530，6 个）：派单快照不被过期 job 行推翻、列表/单卡读快照不按 job 行重算折写、列表截断旧事件文本（120/240）、单卡投影只建目标卡且取最新 job、旧 Paused 快照读成 todo 且忽略 error 行、跨卡 job 不影响本卡状态。
 - 上下游：依赖 `super::*`（store 的 snapshots/matching/all/load_current/owner、record、dependency）、`crate::ledger`（query/task_list/root/context/cache/control）、`rumi_core::protocol::{Task, Scope, STOPPED}`。被 `task_ops.rs`、`agent/tools/task_read*`、`client/tui/tasks.rs`、`hub`（列表推送/恢复）调用。
 
-### `src/ledger/task/record.rs`（732 行）
+### `src/ledger/task/record.rs`（763 行）
 
 - 读取深度：全文读取（1–732 行）。
 - 职责：任务卡的持久化模型与不变量——`TaskStatus` 三态状态机（执行结束 vs 任务结案）、`TaskRecord` 全部字段、交付/自验/收口的派生判定、提交与自验回执解析、旧数据幂等迁移。
@@ -224,7 +224,7 @@
   - **相似与计划**：`similar_request`（L164）整词/单字单元＋子串＋编辑距离＋双字覆盖率；`STEP_OVERLAP_THRESHOLD = 0.5`（L245）、`step_overlap`（L252）；`step_status`（L271）TodoStatus→StepStatus（含 NoChange→NoChange）；`settle_previous_running_steps`（L282）；`steps_from_plan`（L313）按序号/标题对齐旧步骤、保留起止时间与已了结（Done|NoChange，除非 redo）、无摘要的 done 降级 Pending、**NoChange 依据不足（`is_substantiated` 假）降级 Pending**、沿用有效 no_change 登记，返回 (steps, cursor, kept)；**`apply_receipt_todos`（L449，收工回执写回）按 n（给了 n 只按 n）/title 匹配已有步骤，只更新状态/摘要/no_change，不新建不删除、已了结不回退（除非 redo），completed/skipped 须带摘要、no_change 须依据充分（可沿用已登记的），依据不足保持原状交裁判判 gap**；`validate_plan_items`（L525）≤32 步、ID 唯一、标题/摘要长度、同时只允许一步 InProgress。
 - 上下游：依赖 `super::*`、`crate::ledger`（context）、`rumi_core::protocol`（PlanMeta/Todo/TodoStatus/StepStatus/NoChangeNote）。被 `lifecycle.rs`（on_plan_update）、`agent/tools/task.rs`（create）、`hub/dispatch`、`task_ops.rs` 调用。
 
-### `src/ledger/task/spill.rs`（259 行）
+### `src/ledger/task/spill.rs`（260 行）
 
 - 读取深度：全文读取（1–259 行；P1 抽离新建文件，内容自 store.rs/record.rs 原样搬移＋调用点改写）。
 - 职责：侧车压缩/裁剪与链接维护策略的单一实现处（P1 自 store.rs 抽离）——事件侧车裁剪、外链归一＋去重合并、笔记链接重写；存储原语（锁/原子读写）留在 store.rs，本模块调用它们完成落盘。纯结构重构：账本格式、侧车布局与回放行为不变。
@@ -235,7 +235,7 @@
   - **笔记链接重写**：`note_stem`（L205，剥 `.md` 后缀）；`rewrite_note_links`（L214）笔记改名/合并后逐卡持锁改 `kind=note` 链接（保留 .md 写法、label 同步替换；先无锁扫候选，一次只持一把卡锁，读不到/写不进跳过不打断改名）。
 - 上下游：依赖 `super::store`（dir/safe/snapshot_lock/save_locked/load_current/all_disk）、`super::*`（TaskRecord/TaskStep/StepStatus/Serialize）、`rumi_core::protocol::{TaskExternalLink, now_ms}`、`crate::log_err`。被 `store.rs`（spill_events/merge_external_links）、`record.rs`（maybe_push_external_link，经 mod re-export）、`hub/prune.rs`（sidecar_dir/migrate_legacy_sidecar）、`hub/dispatch.rs`/`task_ops.rs`（add_external_link）、`agent/tools/note.rs`（rewrite_note_links）、`client/tui/tasks.rs`（archived_events）调用。
 
-### `src/ledger/task/store.rs`（568 行）
+### `src/ledger/task/store.rs`（615 行）
 
 - 读取深度：全文读取（1–568 行）。
 - 职责：任务快照与索引的持久化——每卡 flock、落盘不变量校验、原子写（tmp+rename）、缓存/通知联动、job 归属索引与卡变更 watch。侧车压缩/裁剪与链接维护策略已移入 `spill.rs`（P1），本文件只保留存储原语，落盘前回调 `spill::spill_events`/`spill::merge_external_links`。
@@ -247,7 +247,7 @@
   - **变更订阅**：`WAITERS`（全局 OnceLock<Mutex<注册表>>，L442）＋`TaskChanges`（L444；`subscribe` L451 引用计数、`changed` L469 tokio watch await、Drop L477 减计数清理）；`notify_watchers`（L492）。
 - 上下游：依赖 `tokio::sync::watch`、`super::*`、`super::spill`（spill_events/merge_external_links）、`crate::ledger`（cache/filing/step_summary）、`crate::notify`、`crate::agent::archive`（job_log 解析）、`rumi_core::protocol::{TaskReceiptRef, now_ms}`。被本模块全部文件与 `ledger::{cache,control,run,archive_clean}`、`hub`、`task_ops`（TaskChanges 等卡变更）使用；存储原语（dir/safe/snapshot_lock/save_locked/load_current/all_disk）供 `spill.rs` 调用。旧 `note_receipt_review`（回执评审写 Paused 卡）已随验收链路移除。
 
-### `src/ledger/task/tests.rs`（1385 行）
+### `src/ledger/task/tests.rs`（1422 行）
 
 - 读取深度：全文读取（1–1385 行）；40 个 `#[test]`，行号经 grep 复核。
 - 职责：任务账本回归测试，全部用临时数据目录（`std::env::temp_dir`），不碰真实 `~/.rumi`。按测试行为分组概述：

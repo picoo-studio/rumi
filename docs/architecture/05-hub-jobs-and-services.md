@@ -3,7 +3,7 @@
 本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面全部 15 个文件：入会/在场/历史回放/cron 到点判定/清理裁剪/外部执行器接入/房间结果分页。
 
 > **对账状态（task 1a2843f6fee-1f0）**：本册已全量对账到当前代码。jobs.rs 现 4138 行、scheduler.rs 现 1202 行、task_publication.rs 现 417 行；收尾裁判口径（`maybe_finalize` 3345 / `finish_finalize` 3416 / `redispatch_for_gaps` 3461 / `note_finalize_unavailable` 3395 / `card_concluded` 503）、失联三态去向、写侧收口与升卡入口均按现行代码改写。旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已随 d228bbc8 移除，文中仅保留「已移除」注记。
-### `src/hub/jobs.rs`（4174 行）
+### `src/hub/jobs.rs`（4069 行）
 
 - 读取深度：全文读取（1–4174 行，含文件尾部测试模块 L4048–4174 与 `gateway_diag_archive_detail`）；行号已对账到当前代码
 - 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与一次独立收尾判断（finalize）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
@@ -77,7 +77,7 @@
 - **task_publication**（`src/hub/task_publication.rs`）：`send_tasks`/`publish_tasks` 调 `queue_task_publication`/`publish_now`；`task_publication` 构造 `TaskPublication`/`TaskJobView` 并用 `queued_waiting_from_status`。投影只读 Hub 状态，调度权不动。
 - **调用点**：`mod.rs:284`（周期活性核对）、`mod.rs:360`（启动 `project_paused_task_jobs`）、`join.rs:246`（设备断线核对）；回归测试在 `dispatch/relay_record_tests.rs`。
 
-### `src/hub/task_publication.rs`（417 行）
+### `src/hub/task_publication.rs`（465 行）
 
 - 读取深度：全文读取（1–417 行，含 L226–417 测试模块）。
 - 职责：任务发布投影——把 Hub 的排队/执行状态投影成整表任务快照，合并节流后推给订阅客户端。调度权仍在 Hub（jobs/scheduler）：本模块只读状态做投影与发布，不改队列与任务账本；快照构造所需的排队位置、依赖阻塞与等待原因由 jobs.rs 调度侧（`Inner::task_publication`）提供。P1 重构自 jobs.rs 下沉，任务卡协议字段、账本格式与 log/jobs 语义不变。
@@ -115,7 +115,7 @@
 
 本组覆盖 `src/hub/` 中围绕连接与生命周期的 13 个服务面模块：入会与席位身份（join/presence/devices/editors）、对话历史的落盘与回放（history/clear/room_result）、后台定时与 Loop 意图存储（cron/loop_intents）、数据目录清理（prune），以及执行侧的三块胶水（external_executor/execution_report/link_mcp）。它们都是 `Inner` 的 `impl` 扩展或纯函数模块，经 `super::*` 共享 Hub 状态，由 `dispatch.rs`（客户端消息）、`jobs.rs`（执行收口）、`mod.rs`（启动与定时器）驱动。共同原则与全仓一致：先落盘后回执、失败可见不静默、清理只收无引用数据且留证据。
 
-### `src/hub/cron.rs`（963 行）
+### `src/hub/cron.rs`（919 行）
 
 - 读取深度：全文读取（1–963 行）。
 - 职责：Hub 内的定时任务调度器。每 30 秒扫一遍 `log/cron/*.json`，到点把定义渲染成提示词走现有执行队列（不建任务卡，运行与结果只记在 Cron 定义里）；同一应运行时刻先原子写 `last_due` 再触发，跨重启只触发一次；顺带驱动每日数据清理（`run_data_prune`）。
@@ -128,7 +128,7 @@
   - 投影：`send_crons()`/`publish_crons()`（L645/L652，推给 `cron_subscribers`）；`item()`（L919，定义→`CronItem` 协议行）；`verb()`（L901）。
 - 上下游：依赖 `crate::integrations::cron`（expr/progress/edit、CronDef/CronRun/OnMiss/OnOverlap/RunStatus/Trigger）、`crate::ledger::task`（TaskStatus、`CRON_SUBMISSION="cron:"`）、`crate::prompts::cron`、`rumi_core::protocol::CronAction`、`super::prune`、`super::execution_report`。调用方：`mod.rs:296` spawn `run_ticks`；`dispatch/workspace.rs:288/293`（CronControl/CronSave）；`jobs.rs:3336/3709` 收口；`mod.rs:417` 工具入口。
 
-### `src/hub/devices.rs`（375 行）
+### `src/hub/devices.rs`（407 行）
 
 - 读取深度：全文读取（1–375 行）。
 - 职责：设备目录、端到端连通性探测（Ping/Pong）与精确 agent 路由。把在线席位展开成 `owner/device/agent` 三段 target，供设备列表、点名派发与 `*/device/agent` 通配解析使用。
@@ -138,7 +138,7 @@
   - 请求与探测：`devices_tool_local()`（L71，工具通道 List/Ping/Assign，Ping 只查在线即 ack）；`devices_request()`（L242，客户端通道：id 长度 ≤128（L251），探测总量 ≥256（L268）或单人 ≥8（L274）拒绝；Assign 校验 target/text/from 后 `assign` 入队，`flags.managed=true`）；`device_pong()`（L326，核对 host 与席位 generation 才认回执）；`expire_device_probes()`（L349，超时/换代/请求者离线统一回错误）。
 - 上下游：依赖 `rumi_core::protocol::{device_agent_target, device_agent_parts, DeviceAction}`、`super::*`（seats/clients/assign）、`presence::local_turn_alias`。调用方：`dispatch.rs:729/739`（Devices/DevicePong 消息）、`dispatch.rs:2179/2214`（派单校验）、`mod.rs:371`（工具）、`mod.rs:481`（定时过期探测）、`jobs.rs:3145`（qualified_voice）、`presence.rs:277`（qualified_host）。
 
-### `src/hub/clear.rs`（218 行）
+### `src/hub/clear.rs`（230 行）
 
 - 读取深度：全文读取（1–218 行）。
 - 职责：`/clear` 的清理责任：清空房间或指定私聊的内存历史与上下文、归档对应 rig checkpoint、丢弃非托管在跑 job；不改 `log/chat` 归档。另承担断线时按 host/runner 取消在途 job 的两个入口。
@@ -163,7 +163,7 @@
 - 关键类型/函数/常量：`guard_reason()`（L5，JSON `kind=="guard"` 提取 reason，空则用固定文案「已忽略守卫结果（kind=guard）」）。not_executed_report（未执行回执校验）已随验收链路移除。
 - 上下游：依赖 `crate::parse_model_report`、serde_json。调用方：`cron.rs:608`（settle_cron_job）、`jobs.rs:965/3659/3792`（guard）。
 
-### `src/hub/external_executor.rs`（149 行）
+### `src/hub/external_executor.rs`（163 行）
 
 - 读取深度：全文读取（1–149 行）。
 - 职责：外部执行器的进程内拉起与线协议桥接：把 `ServerMsg::Job` 转成子进程输入，读帧式回执转成 `LocalJobEvent`，是 rumi-executor-python 适配器契约的 Hub 侧实现。
@@ -174,7 +174,7 @@
   - `ProcessGroup`（L143，Drop 时 `crate::agent::llm::kill_pid` 杀整组）。
 - 上下游：依赖 `crate::executor::{Process, PythonAdapter}`、`rumi_core::wire`/`protocol::{Phase, ServerMsg}`、`crate::ledger::context::STATE_FROM`、`crate::task_ops::CONTINUE_FROM`、同目录 `external_executor.py`（include_str 内嵌）。调用方：`jobs.rs:3093`（本地执行槽 tokio::spawn）。
 
-### `src/hub/history.rs`（638 行）
+### `src/hub/history.rs`（714 行）
 
 - 读取深度：全文读取（1–638 行；含 L392–638 测试模块）。
 - 职责：对话历史的内存队列、`hist.json` 落盘与启动回放，以及 Hub 的通用发消息底座（send_to/send_person/fanout）。聊天先落盘成功才发收件回执；损坏的 hist.json 按事故备份后从空历史启动。
@@ -186,7 +186,7 @@
   - 测试（L392–638）：clear 只清发起人私聊不回灌房间归档、任务通知只达发起人 Desktop、assign 标记修复、损坏历史逐事故备份不覆盖、备份失败原件保留。
 - 上下游：依赖 `crate::agent::archive`（keep/read_room_chat_tail）、`crate::ledger::HistoryReplay`、`crate::backups`、`crate::notify::TaskNotice`、`super::util::person_hint`。调用方：`mod.rs:216` 启动 `load_for_startup`；send_to/fanout/push_room 等被整个 hub 模块广泛使用；`jobs.rs`/`dispatch.rs` 的聊天收口经 accept_chat/persist_chat_item。
 
-### `src/hub/join.rs`（735 行）
+### `src/hub/join.rs`（738 行）
 
 - 读取深度：全文读取（1–735 行，分两页 1–500、501–735）。
 - 职责：入会、席位身份与改名/合并。名字键是派发地址：同人第二设备/会话挂 `/name/device[/session]` 分支键，同键重连走 takeover 换 socket；silent 派发连接不占身份。断线清理保证不留幽灵 inflight。
@@ -198,7 +198,7 @@
   - 改名与合并：`rename()`（L434，占用校验；双方都有设备标签时走合并）；`can_merge_people()`（L535，双方席位都带非空 device 才可合并）；`merge_people()`（L553，逐席位搬 socket 换新键（冲突用 `merged-{gen}`），迁移订阅/draining、job 的 runner/host/asker/to/watch 与设备 target 重写、rekey_dms、save_queue，广播「已合并」）；`rekey_seat()`（L670）；`rekey_dms()`（L682，contexts 与 dms 的 pair 键重排合并）；`rename_device_target()`（L726，三段 target 的 owner/agent 换名）。
 - 上下游：依赖 `crate::client::device::{normalize_device, normalize_session}`、`crate::client::runner::SESSION`（经 presence）、`rumi_core::protocol::device_agent_parts/target`、`editors::save_editors`、`clear::{cancel_host, cancel_runner}`、`runner_seats::requeue_runner_host`。调用方：`mod.rs:456`（连接首消息 join）、`mod.rs:511`（断线 leave）、`dispatch.rs:1135`（Rename）；person_of/keys_of 等被 presence/dispatch 广泛使用。
 
-### `src/hub/link_mcp.rs`（245 行）
+### `src/hub/link_mcp.rs`（256 行）
 
 - 读取深度：全文读取（1–245 行，含 L206–245 测试）。
 - 职责：链接→MCP 路由：按数据目录里的 `link-mcp-routes.json` 规则从消息文本的 URL 提取节点 ID 与能力要求，找出支持该能力的已链接设备，或给执行器生成提示句。内核不固化任何具体产品域名，全部来自配置。
@@ -208,17 +208,7 @@
   - 内部：`load_routes()`（L105，域名/能力归一排序去重，规则缺域名或缺 ID 规则报错）；`extract_id()`（L149，path_marker 后一段或 query 参数，ID 只许 ASCII 字母数字与 `-_.:`）；`normalize_capability()`（L180，保留尾部 `*` 通配）；`supports()`（L192，前缀通配或全等）。
 - 上下游：依赖 `crate::links`、`crate::client::device::{load_linked_devices, device_mcp_servers, normalize_mcp_server}`、`crate::prompts::runtime`、reqwest::Url。调用方：`dispatch.rs:2032–2033`（聊天链接路由）、`jobs.rs:3173`（执行器提示句）。
 
-### `src/hub/loop_intents.rs`（144 行）
-
-- 读取深度：全文读取（1–144 行，含 L117–144 测试）。
-- 职责：Loop 意图的落盘与审批：读取待审批列表、批准进 active／拒绝进 rejected，只推给意图主人；不再在对话结束后自动分析或建卡。
-- 关键类型/函数/常量：
-  - 常量：`MAX_ACTIVE: usize = 40`（L8）。
-  - 存储：`Intents{pending,active,rejected}`（L11）；路径 `ruminations/loop-intents/{sha256(owner)}.json`（L24–30，`mulling::storage_dir` 固定 `ruminations`）；`save()`（L40，tmp+rename）；`review()`（L50，批准进 active 记 approved_ms，拒绝进 rejected 归档）。
-  - 订阅：`send_loop_intents()`（L73）、`review_loop_intent()`（L82）、`publish_loop_intents()`（L101，只推 owner 本人的 loop_subscribers 席位）。
-- 上下游：依赖 `crate::mulling::storage_dir`、`rumi_core::protocol::LoopIntent`。调用方：`dispatch.rs:885/889`（LoopIntents/ReviewLoopIntent 消息）。
-
-### `src/hub/presence.rs`（327 行）
+### `src/hub/presence.rs`（585 行）
 
 - 读取深度：全文读取（1–327 行）。
 - 职责：在场视图与执行位置解析：peers/agents/devices/backends 四类名单的口径，以及「指派给谁合法」「runner 实际在哪台 host 跑」的判定（含 `*/device/agent` 本地别名与 `HUB_CHAT_HOST` 进程内回落）。
@@ -229,7 +219,7 @@
   - 执行位置：`runner_host()`（L275，限定 target 走 qualified_host；归档拒；在线席位经 `execution_host` 归一；rumi/注册执行器兜底 `HUB_CHAT_HOST`（`types.rs:68`，`"__hub_chat__"`））；`runner_host_unselected()`（L293，rumi 找主人的 editor 席位空闲 host，其他找 agent_socket 或名字键）；`presence()`（L319，组装 `ServerMsg::Presence`）。
 - 上下游：依赖 `crate::executor`（is_registered_active/is_archived_name/list_active_names/has_local_turn_manifest）、`crate::client::device::load_linked_devices`、`crate::security::perm`、`crate::agent::rig_rmcp`、`devices.rs`（qualified_host/device_backends）。调用方：join.rs greet/deliver_ok/drop_peer 的 presence fanout；scheduler/dispatch/jobs 的 runner_host 与指派校验；cron.rs:510 任务线忙判定。
 
-### `src/hub/prune.rs`（1352 行）
+### `src/hub/prune.rs`（1403 行）
 
 - 读取深度：全文读取（1–1352 行；含 L844–1352 测试）。
 - 职责：数据目录的周期性清理（由 cron_tick 每日驱动）：死进程注册、过期 stderr/outbox、日志轮转、`log/chat` 截尾、`log/jobs` 与任务产物按留存卡集裁剪、工具事件按引用核对回收（留证据回执）、后台 lane checkpoint 按天回收、旧布局迁移、`log/` 总量上限回收。原则：只收无引用数据，回收必留可回读证据；需保留数据永不按总量回收。

@@ -19,7 +19,7 @@
   - 路径安检：`workspace_target`（L137，≤96 字符、禁 `~`/`:`/`\`/控制字符/`.git`、只认 Normal/CurDir 分量）；`private_temp_target`（L162，仅 temp 下「目录/文件」两级，目录 uid=euid 且 mode&0o077==0，事件目标记为 `TMPDIR/{relative}`）；`private_temp_file`（L208，普通文件＋own uid＋nlink==1）；`verify_private_temp_file`（L224）；`open_workspace`（L252）/`fingerprint`（L263）：rustix `openat` 全程 `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` 防符号链接逃逸，超 16 MiB 报错（`MAX_BYTES` L8）。非 unix 桩函数全部拒绝（L236 起）。
 - 上下游：依赖 rustix、sha2、`rumi_core::protocol::ClientMsg`、`crate::ledger::task::tool_event_succeeded`；仅被 `execution.rs`（`start_artifact_receipt` L886、`send_artifact_receipt` L893、`run_manual_continue`）调用。
 
-### `src/client/device.rs`（997 行）
+### `src/client/device.rs`（891 行）
 - 读取深度：全文读取（1–997 行，分两页，含 L746–997 测试）。
 - 职责：多设备在场的设备标签与座位语义（模块文档 L1–32：name+device+session 决定一个座位，重连替换旧 socket；空 session 沿用旧规则；静默入会不进在场）；同时承载设备侧本地状态：运行版本快照、Rumi 进程扫描、linked-devices.json（设备/职责/MCP 服务器映射）与 mcp.json 配置管理，并 re-export hub_config 的全部接口（L41–44）。
 - 关键类型/函数/常量（按功能块）：
@@ -41,7 +41,7 @@
   - `load_preferred_hub`（L151）：合并配置 `rumi.config.json` 的 `prefer_hub` 节优先，无节才读 `prefer-hub.json`（NotFound＝默认空）；`validate_preferred_hub`（L186，host 须合法、port≠0）；`local_hub_token`（L202，先 `{data}/hub.token` 再 `{data}/token`）；`valid_hub_host`（L214，IP 或主机名：总长 ≤253、每段 ≤63、字母数字与 `-`、不以 `-` 开头结尾）；`save_preferred_hub`（L232，只换 host/port/token、fallback 原样保留、tmp+rename、0o600）。
 - 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/cli/channel/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
 
-### `src/client/execution.rs`（1010 行）
+### `src/client/execution.rs`（998 行）
 - 读取深度：全文读取（1–1010 行，分两页，含 L419–581 测试）。
 - 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备工作目录（任务 worktree）、执行上下文（卡快照拼 prompt、外部执行器命令）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。
 - 关键类型/函数/常量（按功能块）：

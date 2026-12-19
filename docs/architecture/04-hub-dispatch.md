@@ -5,7 +5,7 @@
 > **对账状态（task 1a2843f6fee-1f0）**：本册已按现行代码全量对账——dispatch.rs/scheduler.rs/mention.rs 等行号、relay_record_tests 测试清单（现 5130 行 86 测试）均已同步。终态收口后由 `jobs::maybe_finalize`/`finalize_ready` 发起一次独立收尾判断（done 结案 / gaps 续派 / 收敛待提出人拍板）。旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环/结案确认已随祖先提交 d228bbc8「任务卡机制极简化」整体移除，文中以「已移除」注记保留；现行收尾机制权威见 06-ledger 的 finalize.rs/lifecycle.rs 分册与 05「收尾判断」节。
 本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、lane 让位交接卡（lane_yield）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、会话命令退役（session_route）与纯工具函数（util）。所有文件均以 view 分页真实读到 EOF，行数与任务清单一致（wc -l 实测合计 7513 行）。
 
-### `src/hub/mod.rs`（545 行）
+### `src/hub/mod.rs`（490 行）
 - 读取深度：全文读取（1–545 行）。
 - 职责：Hub 会话事件循环与生命周期：绑定 TCP、逐连接读帧派发、维护全部共享状态 `Inner`（clients/seats/jobs/room/dms 等）、启动 cron tick 与保活、装载队列与账本恢复、向本进程工具（device_rpc / task / note / cron）安装 `install_hub_dispatch` 直投闭包。是 `hub` 模块的根，所有子模块经 `use ...::*` 共享 `Inner`。
 - 关键类型/函数/常量：
@@ -20,7 +20,7 @@
   - 尾部子模块声明（L517–546）：clear/cron/devices/dispatch/external_executor/execution_report/editors/history/jobs/loop_intents/join/lane_yield/link_mcp/outbox/presence/prune/room_result/scheduler/session_route/task_pool/task_publication/types/util。
 - 上下游：依赖 `rumi_core::protocol`/`wire`/`tcp`、tokio、bytes、serde，crate 内 `ledger`、`executor`、`notify`、`device_rpc`、`device_state`、`agent::{archive,llm,rig_rmcp,tools}`、`client::{http,device}`。被 `cli`（启动 Hub）与各 hub 子模块（共享 `Inner`、常量）使用；`pub(crate) use session_route::{retired_command, RETIRED_COMMAND}` 对外转发。
 
-### `src/hub/dispatch.rs`（2256 行）
+### `src/hub/dispatch.rs`（2107 行）
 - 读取深度：全文读取（1–2256 行）。
 - 职责：Hub 消息路由中枢：`on_client` 处理房间连接全部 ClientMsg（Say/Dm/Task/Plan/TaskEvent/Retry/Mull/订阅等），`on_dispatch` 处理静默连接（只许派单/建卡/工作区 RPC），`dispatch` 是 `rumi send`/Assign 的派单入口；同时承载追问注入、runner 心跳、全文分片回放、执行器选择（@mention/设备/身份能力提示与回落）与断线重放。
 - 关键类型/函数/常量（按功能块）：
@@ -36,7 +36,7 @@
   - `build_mismatch_warning`（L2222，客户端与 Hub 构建版本不一致提示）。测试：restart_action 映射（L2242）；`mod relay_record_tests`（L2256，见 04b）。
 - 上下游：依赖 `super::*`（Inner/types/util）、`crate::client::mention`、`crate::{ledger,task_ops,prompts,mulling,security}`、`crate::agent::{llm,followup,archive}`、`crate::client::device`、`crate::integrations`（经 ledger）；子模块 mention、workspace。被 `mod.rs::handle`（on_client）、`join.rs`/`presence.rs`（on_dispatch）、jobs/scheduler（resolve_runner 等）、`client::http`（经 dispatch）调用。
 
-### `src/hub/dispatch/mention.rs`（864 行）
+### `src/hub/dispatch/mention.rs`（885 行）
 - 读取深度：全文读取（1–864 行，分 1–432 / 433–864 两段）。
 - 职责：房间 @执行器 点名的收口与执行器动作两阶段确认。注册执行器的点名已改走正常 chat 循环（dispatch.rs 分流，`flags.mention`）；本模块的一次性语义路由（`resolve_room_mention` reply/task/read/write 决策）现仅服务**会话 MCP 名目标与确认码**：构造上下文（近期房间线+上一轮问答）交 LLM 决策，异步经 `LocalJobEvent::RoomMention` 回 Hub 收口；write 决策走外部执行器动作 prepare→主人确认→commit 的适配器契约。另提供 `prepare_executor_action_from_session`：点名会话里 `rumi_executor` 的 prepare_action 经 `LocalJobEvent::ExecutorActionPrepare` 交回此处，复用同一草稿发布/确认码流程。
 - 关键类型/函数/常量：
@@ -49,11 +49,17 @@
   - `room_mention_outcome`（L744）；适配器契约测试（L775，对照 `agent/fixtures/adapter-contract.json` 互跑 prepare/commit 载荷）。
 - 上下游：依赖 `crate::agent::llm::{resolve_room_mention, RoomMentionRoute, SessionCompletion}`、`crate::agent::rig_rmcp::MentionTools`、`crate::client::mention`、`crate::executor`（duty/usage/executor_actions）、`crate::security::{perm,log_redaction}`、`hub::room_result`、`hub::history`。被 `dispatch.rs`（route_room_mention/mention_context/confirm_executor_action）、`mod.rs`/`jobs.rs`（LocalJobEvent::RoomMention→finish_room_mention）使用；`PendingAction`/`RoomMention` 类型被 `Inner` 字段引用。
 
-### `src/hub/dispatch/workspace.rs`（317 行）
+### `src/hub/dispatch/workspace.rs`（413 行）
 - 读取深度：全文读取（1–317 行）。
 - 职责：房间客户端、静默 RPC 与本进程工具三路共用的工作区操作：`handle_workspace_request` 统一处理 RoomResult/Note/TaskRead/TaskToolRead/TaskUpdate/JobCancel/TaskControl/TaskReassign/CronControl/CronSave/CronRead/CronPatch；`task_tool_local`/`note_tool_local` 是 install_hub_dispatch 的本机工具入口；`create_task_from_silent` 让任务执行中的 rumi_task 工具建卡（提出人记工作区主人）。
 - 关键类型/函数/常量：无数值常量。`sys_reply`（L8）；`request_actor`（L17，房间用已认证身份、静默 RPC 才认 --from）；`task_tool_local`（L24，Create→resolve_delegated_runner+start_independent，Created 回执注明「建卡成功不代表接单」，Reused 回 duplicate_of；Reassign/Update/Control 各分支）；`note_tool_local`（L124，直转 `agent::tools::note::execute_request_in`）；`reused_create_receipt`（L131）；`resolve_delegated_runner`（L142，create 必须显式 assignee）；`create_task_from_silent`（L156，无主人拒绝；normalize_resources+身份预检）；`handle_workspace_request`（L204，返回 bool 表示是否已处理；TaskControl/TaskReassign 失败时房间连接补发 send_tasks 刷新）。验收回执 verify_receipt 与回答提交 submit_task_answer 已随验收/待决链路移除。
 - 上下游：依赖 `crate::hub::{jobs::StartIndependentOutcome, scheduler::normalize_resources, types::HUB_CHAT_HOST, Inner}`、`crate::agent::tools::{task,note}`、`crate::ledger::control`、rumi_core protocol。被 `dispatch.rs`（on_client/on_dispatch 兜底分支）、`mod.rs::start_hub`（task/note 工具直投闭包）调用；实际业务落在 scheduler（update）与 jobs（start_independent/control_task/reassign_task）。
+
+### `src/hub/dispatch/task_queries.rs`（942 行）
+- 读取深度：部分读取（1–60 行＋全文件符号清单）。
+- 职责：Hub 侧任务读面：看板裁剪（`board`）、单卡分页（`show`）与执行器任务分页（`tasks`）都只在这里读账本；写路径不在本文件。
+- 关键类型/函数/常量：`enum Action{Board,Show,Tasks}`（L14，`deny_unknown_fields`；状态名按核心账本三态归一再筛）；`first_page()`（L41）/`default_list_size()`（L45）；`execute_rpc_with`（L49，解析参数并按 `Access` 注入执行器任务提供者）；`read_board`（L102）；`execute_read`（L182）；`resolve_task`（L198）；`list_tasks`（L202）/`list_headline`（L277）；`show_record`（L293）/`show_task`（L305）；`show_summary`（L320）；`step_preview`（L385）；`show_field`（L421）/`show_detail`（L435，按 `ShowDetail` 与 `offset` 分页）；`board_tasks`（L456）；测试自 L464 起。
+- 上下游：依赖 `crate::ledger::task`（`TaskRecord`/`TaskStatus`）、`agent::tools::task::ShowDetail`、`agent::tools::task_read`（`Access`/`ExecutorTask`/`resolve_task_record`）；被 `hub/dispatch/workspace.rs` 的本地工具读请求调用。
 
 ### `src/hub/scheduler.rs`（1162 行）
 - 读取深度：全文读取（1–1202 行）。
@@ -71,7 +77,7 @@
   - 测试（L1078–1202，6 个）：排序决胜、缺失/删除依赖放行、未成终态依赖阻塞投影、三态依赖等到 Done、等待卡可清依赖。
 - 上下游：依赖 `crate::limits`、`crate::ledger::{task,control,task_fold}`、`crate::integrations::cron`（经 load_queue）、`super::jobs::LaunchResult`、`super::lane_yield`。被 `mod.rs::start_hub`（load_queue）、dispatch/workspace（update/normalize_resources）、jobs（schedule/eligible/waiting_reason/身份族）、task_pool/runner_seats（槽位计数）广泛调用。
 
-### `src/hub/types.rs`（282 行）
+### `src/hub/types.rs`（279 行）
 - 读取深度：全文读取（1–282 行）。
 - 职责：Hub 各职责模块共享的数据类型：job 快照与生命周期、派单旗标、进程内事件、席位与上下文，以及「这条 job 算不算有卡/走哪条 lane」的判定函数——是队列分池与单账本口径的类型基础。
 - 关键类型/函数/常量：
@@ -84,7 +90,7 @@
   - `Seat`（L260）：一条活连接（person/device/kind/sha/update_state/deployment/agent/editor/gen/session）；`Context`（L277）：会话摘要与覆盖集。
 - 上下游：`use super::*` 取协议类型；依赖 `crate::ledger::task`（owner/inspect/AUTO_PRIORITY）、`crate::agent::llm`。被全部 hub 子模块使用（Job/AskFlags/Life/interactive 是调度与派单的公共词汇）。
 
-### `src/hub/util.rs`（221 行）
+### `src/hub/util.rs`（227 行）
 - 读取深度：全文读取（1–221 行）。
 - 职责：Hub 纯函数工具箱：进度行裁剪、runner 展示与设备钉扎、历史行投影、消息 id 验收等，无状态、无 IO（除 nid 生成）。
 - 关键类型/函数/常量：无数值常量（内联裁剪长度：progress_line 状态 24 字/需求 12 字，L33–40）。`image_caption`（L5）；`job_matches_clear`（L12）；`pair`（L23，`\0` 连接的有序对键）；`progress_line`（L31）+`requirement_line`（L47，剥「原任务：/原始需求：/任务需求：」前缀取首行）；`room_line`（L60）；`shown_runner`（L68，rumi 且非设备目标显示 RUMI）；`pinned_runner`/`pinned_runner_parts`（L77/L81，续跑/resume 钉住原执行设备为 `*/device/agent`，避免同名 agent 重新选设备）；`job_host`（L105，host 空则 runner 即宿主）；`person_hint`（L113，`/人/设备` 取人名）；`settled_hist`（L128，Note/Pulse 不算落定）；`hist_line`/`HistoryLine`/`hist_line_ref`（L138/L142/L161，Msg 与非空 Done/Error 才可入上下文，assistant 加 `·assistant` 后缀）；`accept_line_id`（L189，1–64 位字母数字连字符才保留客户端 id 作回放键，否则 nid）；`stored_msg`（L198）。
@@ -114,7 +120,7 @@
 - 关键类型/函数/常量：无数值常量；用 `crate::client::runner::SESSION`（runner.rs L22 实测 `"headless-runner"`）作首选会话标记。`execution_job_host`（L7：chat→HUB_CHAT_HOST；foreground 直取 runner_host；toolless_seats 按 gen 排除无工具连接后在同设备同人席位里选 `(session!=SESSION, gen)` 最小者）；`reject_toolless_job`（L42，记 toolless gen、job 钉设备回 Queued、写 routing 日志 `EXECUTION_TOOLS_REQUIRED`、promote）；`idle_runner_host`（L69，候选按 (是否满槽, 在跑数, gen) 排序取最小）；`has_runner_pair`（L97，同设备是否有 headless-runner 连接）；`execution_host`（L112，同设备同能力取最早 gen）；`requeue_runner_host`（L131，断线：对其全部 Inflight job 发 Cancel、清 host/execution_device/answer/execution、状态「执行端断线，已回到任务池」、archive+save_queue）。
 - 上下游：`use super::*` 与 `crate::client::runner::SESSION`；调用 scheduler 的 node_background_limit/count、util 的 pinned_runner。被 scheduler（runner_host_for_job/execution_job_host）、jobs（launch 选宿主、断线处理）、dispatch（sender_device_fallback_reason 经 idle_runner_host）使用。
 
-### `src/hub/outbox.rs`（336 行）
+### `src/hub/outbox.rs`（346 行）
 - 读取深度：全文读取（1–336 行）。
 - 职责：每客户端有界出站队列：慢客户端只丢可丢帧不踢人；进度按 job 合并、Presence/DevicePing 单槽只留最新；整表任务快照（bulk）单槽去重且排在对话/进度之后写出；超大 Tasks 快照只裁线缆帧不动持久记录；写失败有限重试，BrokenPipe/Reset 才判断线。
 - 关键类型/函数/常量：
@@ -137,7 +143,7 @@
 
 ---
 
-### `src/hub/dispatch/relay_record_tests.rs`（5405 行）
+### `src/hub/dispatch/relay_record_tests.rs`（5293 行）
 
 - **读取深度：全文读取（1–5405 行）**，分页读到 EOF。测试函数总数 **86**（`grep -cE '^#\[(tokio::)?test\]'` 实测：63 个 `#[test]` + 23 个 `#[tokio::test]`），其中 3 个标 `#[ignore]`（`stress_executor_adapters_keep_handoffs_and_failures_isolated` 需 python3 子进程；`measure_structured_dependency_dispatch`、`measure_fanout_dispatch_with_subscriber` 为性能基准）。
 - **职责**：这是 `hub::dispatch` 的回归测试集（`cargo test --locked --lib hub::dispatch::` 的目标），以 `super::*` 直接驱动 Hub 内部结构 `Inner`，覆盖派单、收尾判断、回执、点名路由、工作区操作、Cron 调度与重启恢复。旧验收/回执复核/补验/结案确认测试组已随 d228bbc8 极简化整体移除。

@@ -3339,14 +3339,14 @@ fn dispatch_recognizes_linked_devices_without_seats() {
         inner.resolve_runner(Some("*/host/rumi")).unwrap(),
         "*/host.example/rumi"
     );
-    let target = "smc/host.example/rumi";
     let result = create(&mut inner, "检查固定设备上的样本", None);
     let id = result["task_id"].as_str().unwrap();
     inner
-        .continue_task("smc", id, &format!("/reassign {target}"))
+        .continue_task("smc", id, "/reassign smc/host.example/rumi")
         .unwrap();
     let job = inner.jobs.values().next().unwrap();
-    assert_eq!(job.runner, target);
+    // 限定目标统一归一成通配 owner，避免同一台设备因 owner 写法不同分裂成两个 runner 身份。
+    assert_eq!(job.runner, "*/host.example/rumi");
     assert!(job.life == Life::Queued);
     assert!(inner.job_request(&job.id).unwrap().is_none());
     let error = inner.resolve_runner(Some("*/missing/rumi")).unwrap_err();
