@@ -241,9 +241,6 @@ pub struct CronDef {
     pub on_miss: OnMiss,
     pub on_overlap: OnOverlap,
     pub on_fail: OnFail,
-    /// 任务线忙时延后重试（下个 tick 补跑），而不是记一条 skipped 丢掉这一轮。
-    /// 默认 false：保持「cron 只占空当」的旧行为。
-    pub defer_when_busy: bool,
     pub enabled: bool,
     pub dry_run: bool,
     pub created_by: CreatedBy,
@@ -274,7 +271,6 @@ impl Default for CronDef {
             on_miss: OnMiss::default(),
             on_overlap: OnOverlap::default(),
             on_fail: OnFail::default(),
-            defer_when_busy: false,
             enabled: true,
             dry_run: false,
             created_by: CreatedBy::default(),
@@ -472,5 +468,25 @@ mod tests {
         other.record(run("p0", RunStatus::Progress));
         assert_eq!(other.fail_streak, 0);
         assert!(other.enabled);
+    }
+
+    /// 盘上旧定义还带着已退役的 defer_when_busy：照旧能读，不当坏文件。
+    #[test]
+    fn legacy_defer_when_busy_field_is_ignored_on_load() {
+        let log = std::env::temp_dir().join(format!("rumi-cron-legacy-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&log);
+        let dir = dir(&log);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("c-legacy.json"),
+            r#"{"id":"c-legacy","name":"旧定义","schedule":{"expr":"@every 10m"},"defer_when_busy":true,"enabled":true}"#,
+        )
+        .unwrap();
+        let def = load(&log, "c-legacy").expect("退役字段不能把老定义读成坏文件");
+        assert_eq!(def.name, "旧定义");
+        assert!(def.enabled);
+        let saved = serde_json::to_string(&def).unwrap();
+        assert!(!saved.contains("defer_when_busy"), "{saved}");
+        std::fs::remove_dir_all(&log).unwrap();
     }
 }

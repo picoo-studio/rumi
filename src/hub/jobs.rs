@@ -3476,6 +3476,11 @@ impl Inner {
             return;
         }
         crate::ledger::task::append_log(&self.data, &rec.id, "finalize:done", None, "", &rec.result);
+        crate::repo_policy::reclaim_done_worktree(
+            self.worktree_repo.as_deref(),
+            &self.data,
+            &rec.id,
+        );
         self.publish_tasks();
     }
 

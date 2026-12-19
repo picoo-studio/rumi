@@ -694,6 +694,113 @@ fn registered_worktree_output_from(
     output.starts_with(&record.path).then_some(output)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReclaimOutcome {
+    Reclaimed,
+    Skipped,
+    Retained(String),
+}
+
+/// 卡收尾落成 done 后自动回收任务 worktree 与本地分支。
+/// 只做内部日志记录：不阻塞收尾，也不发房间消息、不进巡检或回执正文。
+pub(crate) fn reclaim_done_worktree(repo_hint: Option<&Path>, data: &Path, task_id: &str) {
+    match reclaim_task_worktree_inner(repo_hint, data, task_id) {
+        Ok(ReclaimOutcome::Reclaimed | ReclaimOutcome::Skipped) => {}
+        Ok(ReclaimOutcome::Retained(message)) => {
+            let _ = crate::log_err(data, &message);
+        }
+        Err(error) => {
+            let _ = crate::log_err(data, &format!("worktree 自动回收失败 {task_id}：{error}"));
+        }
+    }
+}
+
+fn reclaim_task_worktree_inner(
+    repo_hint: Option<&Path>,
+    data: &Path,
+    task_id: &str,
+) -> Result<ReclaimOutcome, String> {
+    let resolved = match repo_hint {
+        Some(repo) => repo.to_path_buf(),
+        None => {
+            let Ok(cwd) = std::env::current_dir() else {
+                return Ok(ReclaimOutcome::Skipped);
+            };
+            match resolve_repo_root(&cwd) {
+                Ok(repo) => repo,
+                Err(_) => return Ok(ReclaimOutcome::Skipped),
+            }
+        }
+    };
+    let common = common_dir(&resolved)?;
+    let Some(repo) = common.parent() else {
+        return Ok(ReclaimOutcome::Skipped);
+    };
+    let repo = std::fs::canonicalize(repo).map_err(|error| error.to_string())?;
+    let record_path = common
+        .join("rumi-worktrees")
+        .join(format!("{task_id}.json"));
+    let raw = match std::fs::read(&record_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReclaimOutcome::Skipped);
+        }
+        Err(error) => return Err(format!("登记不可读：{error}")),
+    };
+    let record: ManagedWorktree =
+        serde_json::from_slice(&raw).map_err(|error| format!("登记损坏：{error}"))?;
+    let data = std::fs::canonicalize(data).map_err(|error| error.to_string())?;
+    let owned = record.task == task_id
+        && same_path(&record.repo, &repo)
+        && same_path(&record.data, &data)
+        && task_worktree_path(&repo, task_id).is_ok_and(|path| same_path(&path, &record.path))
+        && !same_path(&repo, &record.path);
+    if !owned {
+        return Err("登记路径或仓库归属不符".into());
+    }
+    if !record.path.exists() {
+        return Err(format!("worktree 目录不存在：{}", record.path.display()));
+    }
+    preflight(&record.path, task_id)?;
+    if !git(
+        &record.path,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )?
+    .is_empty()
+    {
+        return Ok(ReclaimOutcome::Retained(format!(
+            "worktree 自动回收保留 {task_id}：有未提交或未跟踪文件"
+        )));
+    }
+    let _guard = WorktreeGuard::acquire_at(
+        &common.join("rumi-worktree-lock"),
+        Duration::ZERO,
+        Duration::ZERO,
+    )?;
+    let path = record.path.to_str().ok_or("路径不是 UTF-8")?;
+    git(&repo, &["worktree", "remove", path])?;
+    if let Err(error) = std::fs::remove_file(&record_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("登记删除失败：{error}"));
+        }
+    }
+    let branch = task_branch(task_id);
+    if git(
+        &repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok()
+    {
+        git(&repo, &["branch", "-D", &branch])?;
+    }
+    Ok(ReclaimOutcome::Reclaimed)
+}
+
 #[cfg(test)]
 mod repo_root_tests {
     use super::*;

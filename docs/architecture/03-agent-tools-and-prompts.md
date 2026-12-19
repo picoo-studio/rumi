@@ -180,11 +180,11 @@
 - 关键类型/函数/常量：`RUMI_DUTY_PATH = "src/prompts/duties/rumi/duty.md"`（L4，仅 unix）；`EMBEDDED_RUMI_DUTY = include_str!("duties/rumi/duty.md")`（L5）；`attach_duty`（L7）：非空 duty 前置「执行器职责：\n…」；`prompt_for`（L16）：显式 duty 优先，rumi 执行器用内嵌，其余空；`executor_name`（L30）：rumi→RUMI，否则 voice→设备目标 agent 段→runner。
 - 上下游：use `rumi_core::protocol::{is_rumi, device_agent_parts, RUMI}`、`std::borrow::Cow`；被 prompts/system.rs（duty_body_in 兜底、executor_scope）与 Hub 执行侧调用。分层：装配属内核策略，duty.md 内容属数据。
 
-### `src/prompts/runtime.rs`（69 行）
-- 读取深度：全文读取（1–71 行）
-- 职责：运行期会话反馈的固定文案：会话进展播报口径、MCP 链接读取提示、任务结果历史行、让位写拒、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
-- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L7）；`task_result_history_line`（L16，标题截 40、首行截 80）；`write_denial`（L29）：「写入权已转任务 X（这一轮让位后只读）」；`followup_message_text`（L33）；`tool_activated_feedback`（L40）/`renamed_tool_feedback`（L45，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L49，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L59）/`missing_tool_feedback`（L65）/`unavailable_tool_feedback`（L69）。
-- 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用；`write_denial` 与 mod.rs 写锁拒绝配套。
+### `src/prompts/runtime.rs`（65 行）
+- 读取深度：全文读取（1–65 行）
+- 职责：运行期会话反馈的固定文案：会话进展播报口径、MCP 链接读取提示、任务结果历史行、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
+- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L5）；`task_result_history_line`（L14，标题截 40、首行截 80）；`followup_message_text`（L27）；`tool_activated_feedback`（L34）/`renamed_tool_feedback`（L39，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L43，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L53）/`missing_tool_feedback`（L59）/`unavailable_tool_feedback`（L63）。
+- 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
 ### `src/prompts/system.rs`（272 行）
 - 读取深度：全文读取（1–239 行）

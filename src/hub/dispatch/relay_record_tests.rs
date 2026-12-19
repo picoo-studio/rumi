@@ -42,6 +42,7 @@ fn scratch_inner(tag: &str) -> Inner {
         local_job_cancels: HashMap::new(),
         followups: HashMap::new(),
         data: dir,
+        worktree_repo: None,
         seq: 1,
         machine: Vec::new(),
         last_prune_ms: 0,
@@ -2156,6 +2157,58 @@ fn cron_card_text_reaches_round_job_face() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 任务线压着在跑的卡不挡 cron：两条 10 分钟巡检同一 tick 照常到点派，
+/// 运行记录只落 Started，不出现 Skipped。
+#[test]
+fn cron_fires_on_due_while_task_lane_busy() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-task-lane-busy");
+    let now = now_ms() as i64;
+    let anchor = now - 20 * 60_000;
+    let log = inner.data.join("log");
+    for tag in ["patrol-a", "patrol-b"] {
+        let mut def = cron_for_test(&mut inner, tag);
+        def.schedule.expr = "@every 10m".into();
+        def.created_by.at = anchor;
+        def.last_due = anchor + 10 * 60_000;
+        def.next_run = now;
+        cron::save(&log, &def).unwrap();
+    }
+    // 任务线上压着一张在跑的普通任务卡（非对话、非 cron）。
+    let id = active_chat(&mut inner);
+    let mut task_lane = inner.jobs[&id].clone();
+    task_lane.id = "long-task-card".into();
+    task_lane.chat = false;
+    task_lane.foreground = false;
+    task_lane.task = true;
+    task_lane.host = HUB_CHAT_HOST.into();
+    task_lane.submission_id = "long-task-card".into();
+    task_lane.life = Life::Inflight;
+    inner.jobs.insert(task_lane.id.clone(), task_lane);
+    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 1);
+
+    inner.cron_tick(now);
+
+    for tag in ["patrol-a", "patrol-b"] {
+        let saved = cron::load(&log, tag).unwrap();
+        let run = saved.last().expect("到点必须落运行记录");
+        assert_eq!(run.status, RunStatus::Started, "{tag} 被任务线挡住了");
+        assert_eq!(run.due_at, now);
+        assert!(
+            saved.runs.iter().all(|run| run.status != RunStatus::Skipped),
+            "{tag} 不该留 Skipped：{:?}",
+            saved.runs
+        );
+        let job = inner.jobs.get(&run.job_id).expect("cron 轮次要派出 job");
+        assert!(job.cron);
+        // cron 走自己的槽，不被任务线上的卡判成等待。
+        assert_eq!(inner.waiting_reason(job), None, "{tag} 应可与任务线并行");
+    }
+    assert!(inner.jobs.contains_key("long-task-card"), "任务线不受影响");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[test]
 fn cron_paused_task_closes_run_and_next_due_fires() {
     use crate::integrations::cron::{self, CronRun, RunStatus};
@@ -3114,6 +3167,154 @@ fn all_todos_checked_closes_without_judge_round() {
     let log =
         std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
     assert!(log.contains("finalize:done"), "{log}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+fn worktree_fixture(
+    inner: &mut Inner,
+    tag: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    use crate::ledger::task;
+    use rumi_core::protocol::{StepStatus, TaskStep};
+
+    let repo = inner.data.join(format!("repo-{tag}"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("--no-pager")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} 失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    git(&["init", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    let created = create(inner, "自动回收 worktree", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.steps = vec![TaskStep {
+        n: 1,
+        title: "完成".into(),
+        status: StepStatus::Done,
+        ..Default::default()
+    }];
+    task::save(&inner.data, &rec).unwrap();
+    let tree = crate::repo_policy::prepare_local_task_worktree(&repo, &id, &inner.data).unwrap();
+    inner.worktree_repo = Some(repo.clone());
+    (repo, tree, id)
+}
+
+fn branch_exists(repo: &std::path::Path, branch: &str) -> bool {
+    !std::process::Command::new("git")
+        .args(["branch", "--list", branch])
+        .current_dir(repo)
+        .output()
+        .unwrap()
+        .stdout
+        .is_empty()
+}
+
+#[test]
+fn done_reclaims_clean_task_worktree_and_branch() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("done-reclaim-clean");
+    let (repo, tree, id) = worktree_fixture(&mut inner, "clean");
+    let branch = format!("task/{id}");
+    assert!(tree.exists());
+    assert!(branch_exists(&repo, &branch));
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().status,
+        TaskStatus::Done
+    );
+    assert!(!tree.exists(), "干净 worktree 应在 done 收尾时删除");
+    assert!(!branch_exists(&repo, &branch), "本地任务分支应一并删除");
+    assert!(
+        !repo
+            .join(".git/rumi-worktrees")
+            .join(format!("{id}.json"))
+            .exists(),
+        "worktree 登记应随回收移除"
+    );
+    let logged =
+        std::fs::read_to_string(inner.data.join("log/service/error.log")).unwrap_or_default();
+    assert!(!logged.contains("worktree 自动回收失败"), "{logged}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn done_keeps_dirty_task_worktree_and_still_closes_card() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("done-reclaim-dirty");
+    let (repo, tree, id) = worktree_fixture(&mut inner, "dirty");
+    let branch = format!("task/{id}");
+    std::fs::write(tree.join("dirty.txt"), "未提交改动").unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().status,
+        TaskStatus::Done
+    );
+    assert!(tree.exists(), "有未提交改动时 worktree 必须保留");
+    assert!(branch_exists(&repo, &branch), "保留 worktree 时分支不删");
+    let logged =
+        std::fs::read_to_string(inner.data.join("log/service/error.log")).unwrap_or_default();
+    let lines: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("worktree 自动回收保留"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(lines[0].contains(&id), "{logged}");
+    assert!(!logged.contains("worktree 自动回收失败"), "{logged}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn reclaim_failure_does_not_block_done_persistence() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("done-reclaim-failure");
+    let (_repo, tree, id) = worktree_fixture(&mut inner, "failure");
+    let branch = format!("task/{id}");
+    // 目录已不在，回收自身必然失败；收尾仍须正常落成 done。
+    std::fs::remove_dir_all(&tree).unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().status,
+        TaskStatus::Done
+    );
+    let logged =
+        std::fs::read_to_string(inner.data.join("log/service/error.log")).unwrap_or_default();
+    assert!(logged.contains("worktree 自动回收失败"), "{logged}");
+    assert!(logged.contains(&id), "{logged}");
+    assert!(branch_exists(&_repo, &branch));
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 

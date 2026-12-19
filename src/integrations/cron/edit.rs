@@ -107,7 +107,7 @@ const RUNTIME_KEYS: [&str; 7] = [
 ];
 
 /// 定义里允许 patch 的顶层字段（card 单独处理，见 `normalize_patch`）。
-const SAVE_KEYS: [&str; 11] = [
+const SAVE_KEYS: [&str; 10] = [
     "name",
     "schedule",
     "tz",
@@ -115,7 +115,6 @@ const SAVE_KEYS: [&str; 11] = [
     "on_miss",
     "on_overlap",
     "on_fail",
-    "defer_when_busy",
     "enabled",
     "dry_run",
     "watch",
@@ -131,6 +130,9 @@ fn normalize_patch(patch: Value) -> Result<Value, String> {
     for (key, value) in fields {
         if key == "self_heal" {
             return Err(SELF_HEAL_RETIRED.into());
+        }
+        if key == "defer_when_busy" {
+            return Err("defer_when_busy 已退役：定时任务走独立执行槽，到点即派，不因任务线忙跳过，无需再设".into());
         }
         if CARD_ALIASES.contains(&key.as_str()) {
             if card.insert(key.clone(), value).is_some() {
@@ -512,6 +514,9 @@ mod tests {
         assert!(runtime.contains("运行期字段"), "{runtime}");
         let unknown = update_def(&log, "c-probe", json!({"whatever":1})).unwrap_err();
         assert_eq!(unknown, "不可更新字段 whatever");
+        // 旧的延后开关已退役：写它要么报错说清楚，不能被默默吃掉。
+        let retired = update_def(&log, "c-probe", json!({"defer_when_busy":true})).unwrap_err();
+        assert!(retired.contains("defer_when_busy 已退役"), "{retired}");
     }
 
     #[test]

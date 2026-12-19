@@ -1,9 +1,9 @@
 # 04 · Hub 派发与调度（dispatch / scheduler / 队列）
 
-本册覆盖 Hub 派发与调度全部 13 个文件：消息路由 dispatch*、队列调度 scheduler、执行位/让位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
+本册覆盖 Hub 派发与调度全部 13 个文件：消息路由 dispatch*、队列调度 scheduler、执行位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
 
 > **对账状态（task 1a2843f6fee-1f0）**：本册已按现行代码全量对账——dispatch.rs/scheduler.rs/mention.rs 等行号、relay_record_tests 测试清单（现 5130 行 86 测试）均已同步。终态收口后由 `jobs::maybe_finalize`/`finalize_ready` 发起一次独立收尾判断（done 结案 / gaps 续派 / 收敛待提出人拍板）。旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环/结案确认已随祖先提交 d228bbc8「任务卡机制极简化」整体移除，文中以「已移除」注记保留；现行收尾机制权威见 06-ledger 的 finalize.rs/lifecycle.rs 分册与 05「收尾判断」节。
-本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、lane 让位交接卡（lane_yield）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、会话命令退役（session_route）与纯工具函数（util）。所有文件均以 view 分页真实读到 EOF，行数与任务清单一致（wc -l 实测合计 7513 行）。
+本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、会话命令退役（session_route）与纯工具函数（util）。所有文件均以 view 分页真实读到 EOF，行数与任务清单一致（wc -l 实测合计 7513 行）。
 
 ### `src/hub/mod.rs`（490 行）
 - 读取深度：全文读取（1–545 行）。
@@ -17,7 +17,7 @@
   - `spawn_session_keepalive`（L187）：每 10s 向所有 client 发 DevicePing。
   - `start_hub`（L207）：history 装载→executor::sync_duties→scheduler::load_queue→事件目录迁移→ledger::enable_with_history（L283）→reconcile_running_task_liveness（L284）/ run_data_prune（L285）→`prune::enforce_log_total_cap` 启动即总量回收（L287，不等每日清理；旧 retire_offline_confirmations / settle_answered_confirmations 已随确认链路移除）→cron tick→本机 device_state 每 30s 刷新（L311）→主 select 循环（shutdown/local_job/task_notice/accept）→阻塞线程做 `jobs::project_paused_task_jobs`→安装四个工具直投闭包（各带 2s try_lock 截止 + 2ms 重试，L364–425）。
   - `handle`（L434）：单连接循环，读帧→join/on_client，坏帧 `skippable_frame` 丢掉不断线，写端死亡经 watch 通知，退出时 leave。
-  - 尾部子模块声明（L517–546）：clear/cron/devices/dispatch/external_executor/execution_report/editors/history/jobs/loop_intents/join/lane_yield/link_mcp/outbox/presence/prune/room_result/scheduler/session_route/task_pool/task_publication/types/util。
+  - 尾部子模块声明（L469–488）：clear/cron/devices/dispatch/external_executor/execution_report/editors/history/jobs/join/link_mcp/outbox/presence/prune/room_result/scheduler/session_route/task_pool/task_publication/types/util。
 - 上下游：依赖 `rumi_core::protocol`/`wire`/`tcp`、tokio、bytes、serde，crate 内 `ledger`、`executor`、`notify`、`device_rpc`、`device_state`、`agent::{archive,llm,rig_rmcp,tools}`、`client::{http,device}`。被 `cli`（启动 Hub）与各 hub 子模块（共享 `Inner`、常量）使用；`pub(crate) use session_route::{retired_command, RETIRED_COMMAND}` 对外转发。
 
 ### `src/hub/dispatch.rs`（2107 行）
@@ -72,10 +72,10 @@
   - 续派与待开始：`activate_pending`（L308，消费卡上 pending 待办：撤回/已归档/已排队去重，pinned_runner 钉设备，assign 成功才移除待办）；`queue_planned_tasks`（L416，Todo 无活 job、上一轮未收口且有历史链→resume_prompt 入队；已执行收口的卡不自动重派，须显式 start/resume 或改派）。已答待决恢复 settle_answered_confirmations 已随确认机制移除。
   - 排序与更新：`sorted_queue`/`rank_queue`（L521/L529，优先级降序+seq FIFO+id 决胜）；`queue_positions`（L538）；`update_task`（L554，权限=提出人（空 from 放行）；同步改在队 job 的 priority/resources/depends_on，保存失败回滚）。
   - 身份族：`is_workspace_owner_identity(_with)`（L656/L660，人名/设备短名/本机 OS 用户名等价）、`acts_for_owner`（L682）、`is_workspace_owner`（L687）、`session_mcp_granted`（L696，主人或 editors.json 授权编辑者）、`same_identity`（L700）；`local_os_user`（L1068，USER/LOGNAME）。验收权限族（verify_task/apply_task_verification/ensure_independent_verify_allowed/may_write_acceptance/is_designated_receipt_reviewer/close_task_by_owner/is_task_assignee）已随验收链路移除。
-  - 调度判定：`task_job`（L710，唯一在跑优先，全 held 取最早，多待执行报错）；`conflicts`（L738，同根卡/merge_sources/资源交集）；`runner_host_for_job`（L754，排除 draining）；`eligible`（L759）；`waiting_reason(_with_dependency)`（L774/L780）——依次判 held、lane-yield 老 job 未收口、合并来源未结、依赖、席位缺失（区分已登记/无工具/assignee 缺失）、外部执行器同名单飞、交互 lane 同会话收口（不设容量上限）、cron 专用槽、任务链/资源冲突、后台槽满。
-  - `schedule`（L978）：scheduling 防重入→reconcile_running_task_liveness→release_yielded_cards（先放行再派发）→trace_stale_dependencies→activate_pending→queue_planned_tasks→循环 launch_eligible（seq 变化重排序；队列写失败只继续 interactive）→刷新等待状态→publish_tasks。`queued_dispatch_order`（L1053）。
+  - 调度判定：`task_job`（L710，唯一在跑优先，全 held 取最早，多待执行报错）；`conflicts`（L738，同根卡/merge_sources/资源交集）；`runner_host_for_job`（L754，排除 draining）；`eligible`（L759）；`waiting_reason(_with_dependency)`（L774/L780）——依次判 held、合并来源未结、依赖、席位缺失（区分已登记/无工具/assignee 缺失）、外部执行器同名单飞、交互 lane 同会话收口（不设容量上限）、cron 专用槽、任务链/资源冲突、后台槽满。
+  - `schedule`（L978）：scheduling 防重入→reconcile_running_task_liveness→trace_stale_dependencies→activate_pending→queue_planned_tasks→循环 launch_eligible（seq 变化重排序；队列写失败只继续 interactive）→刷新等待状态→publish_tasks。`queued_dispatch_order`（L1053）。
   - 测试（L1078–1202，6 个）：排序决胜、缺失/删除依赖放行、未成终态依赖阻塞投影、三态依赖等到 Done、等待卡可清依赖。
-- 上下游：依赖 `crate::limits`、`crate::ledger::{task,control,task_fold}`、`crate::integrations::cron`（经 load_queue）、`super::jobs::LaunchResult`、`super::lane_yield`。被 `mod.rs::start_hub`（load_queue）、dispatch/workspace（update/normalize_resources）、jobs（schedule/eligible/waiting_reason/身份族）、task_pool/runner_seats（槽位计数）广泛调用。
+- 上下游：依赖 `crate::limits`、`crate::ledger::{task,control,task_fold}`、`crate::integrations::cron`（经 load_queue）、`super::jobs::LaunchResult`。被 `mod.rs::start_hub`（load_queue）、dispatch/workspace（update/normalize_resources）、jobs（schedule/eligible/waiting_reason/身份族）、task_pool/runner_seats（槽位计数）广泛调用。
 
 ### `src/hub/types.rs`（279 行）
 - 读取深度：全文读取（1–282 行）。
@@ -101,12 +101,6 @@
 - 职责：两件事：判定并拒绝已退役的 `!rumi` 会话命令（管理执行器改走终端 `rumi executor`）；按访问权限与频道过滤，列出各执行器当前在跑任务（ExecutorTasks RPC 的数据源）。
 - 关键类型/函数/常量：`RETIRED_COMMAND: &str = "!rumi 会话命令已移除；管理执行器请在终端运行 rumi executor。"`（L7）；`retired_command`（L10，剥回放包装与前导 @mention 及标点后首词==`!rumi`）；`visible_executor_tasks`（L23，`task_read::Access::for_session` 门禁，Inflight 按 seq 倒序，`llm` 别名归一为 RUMI，`owner/device/agent` 频道按实际席位归属匹配，`*` 通配 owner，按 task_id 去重）。
 - 上下游：依赖 `crate::agent::tools::task_read`、`crate::client::mention`、rumi_core protocol。`retired_command`/`RETIRED_COMMAND` 经 `mod.rs` pub(crate) 转发，被 dispatch（Say/Dm/Ask 拒绝、retry_job）使用；`visible_executor_tasks` 被 jobs.rs 的 ExecutorTasks 事件处理调用。
-
-### `src/hub/lane_yield.rs`（202 行）
-- 读取深度：全文读取（1–202 行）。
-- 职责：对话让位交接卡的读取与释放辅助：对话 job 建卡让位时生成带 `lane-yield:` 提交号的交接卡，本模块负责识别被让位的老 job、从工具事件提炼「带落点」的已完成事实、释放时重写卡正文的事实段。
-- 关键类型/函数/常量：`SUBMISSION_PREFIX: &str = "lane-yield:"`（L6）；`yielded_job_of`（L9）；`FACTS_HEAD = "\n\n已完成事实（带落点，可核对）：\n"`（L15）；`NEXT_HEAD = "\n下一步：\n"`（L16）；`MAX_FACTS: usize = 12`（L19）；`landed_facts`（L26，每行裁 200 字、去重、上限 12）；`has_landing`（L43，括号前 token 判落点）；`is_path`（L83，含 `/` 且有字母数字、排除 URL）；`is_commit`（L91，7–40 位十六进制且至少一位数字）；`is_card_id`（L102，≥10 位十六进制头 + 1–8 位字母数字尾，兼容 1 位尾的历史卡号）；`is_note_name`（L116，R-/P-/A-/Archive- 前缀，≤120 字符）；`facts_block`（L132）；`refresh_facts`（L153，只重写 FACTS_HEAD…NEXT_HEAD 段，找不到原样返回）。测试：卡号尾段 1/2/4/5 位与反例（L174/L188）。
-- 上下游：仅依赖 `crate::clip_head`，无 Hub 状态。被 `scheduler.rs`（waiting_reason 判老 job 未收口不放行）、`jobs.rs`（release_yielded_cards/refresh_facts）使用；`is_card_id` 亦供落点判定复用。
 
 ### `src/hub/task_pool.rs`（250 行）
 - 读取深度：全文读取（1–250 行）。
@@ -135,7 +129,6 @@
 
 - **派单→执行→收尾链路**：入口有三——房间/CLI `Assign`→`dispatch.rs::dispatch`（L1749，managed job）、@mention 语义路由判 Task→`assign_checked`（mention.rs L657 Task 分支→672）、工具/静默 RPC 建卡→`workspace.rs::create_task_from_silent`/`task_tool_local`→`jobs::start_independent`。全部落为 `Job`（types.rs L119，Life::Queued）进 `Inner.jobs`；`scheduler::schedule`（L978）按优先级降序+seq FIFO（`AUTO_PRIORITY = i32::MIN`，record.rs L95）逐个 `waiting_reason` 过滤后交 `jobs::launch_eligible` 发 Say/派单帧给执行端；执行端经 `TaskEvent`（dispatch.rs::on_task_event L47）回工具事件——有卡进任务事件目录折叠、无卡进轮次目录（单账本）；终态由 jobs 收口写 `log/jobs` 并投影到卡（`on_job`），随后 `maybe_finalize` 按 `finalize_ready`（TODO 全了结 **或** 回执结构化声明无事可做）发起一次独立收尾判断：done 结案释放下游依赖再 schedule、gaps 转新 TODO 续派、执行器连续声明无事可做收敛到待提出人拍板（详见 05/06 分册）。队列只持久化待派单（`log/queue.json`，load_queue 跳过已收口/已交付/退役批次），重启在途无队列项的卡保持 doing 等人工核对（EXECUTION_LOST_NOTE）。
 - **队列与执行位（按节点分池，非抢占）**：执行节点=席位 `owner/device`（scheduler::execution_node L187）。后台任务槽按节点限额：`execution-nodes.json` 节点名>default>`BACKGROUND_SLOTS: usize = 8`（rumi-core protocol.rs L1336）；配 0/非法直接报错不派发。对话 lane（`interactive`）不占执行位、不设容量上限，只做同会话串行；后台结果只投递进对话。定时任务走专用 cron 槽（node_cron_limit）；「琢磨」占 Hub 后台槽（node_mull_count）。冲突判定=同根卡/merge_sources/资源交集（conflicts L738）。lane 归属看有没有卡而非渠道：`interactive = (chat||foreground) && !carded`（types.rs L254），建了卡的对话必须去后台槽。
-- **lane 让位**：对话 job 建卡让位生成交接卡，提交号 `lane-yield:{老job id}`（lane_yield.rs L6）；scheduler 在 waiting_reason 里拦住交接卡直到老 job 收口（工具边界停一步，防同一件事跑两遍），schedule 先 `release_yielded_cards` 再派发；释放时 `refresh_facts` 按最新工具事件重写「已完成事实」段——落点只认路径/提交号（7–40 位 hex）/卡号（≥10 位 hex 头+1–8 位尾）/笔记名（R-/P-/A-/Archive-），上限 `MAX_FACTS=12`（L19），每行裁 200 字。
 - **静默派发与房间 @mention**：静默连接（silent 集合）只许 TaskEvent/Assign/TaskCreate/工作区 RPC（on_dispatch L1870）；TaskCreate 提出人记工作区主人，无主人拒绝。房间 @执行器 分流：**注册执行器**的点名是正常对话的增强——`assign` 对话 job（`flags.mention`）走 `launch_local_chat` rig 循环，注入被点名者 duty/usage，沿用全量会话工具与持久历史；写动作由会话内 `rumi_executor` 的 prepare_action 交回 `prepare_executor_action_from_session` 准备草稿。**会话 MCP 名目标与确认码**仍走一次性语义路由 `route_room_mention`（mention.rs）异步 LLM 决策（上下文 `TRANSCRIPT_LINES=8` 行、每行裁 1500 字），Reply/ReadResult 归档 room_result（内联上限 24 KiB）后 fanout；Task 决策 `require_new_card+defer_schedule` 建卡（MCP 名非注册执行器，建卡被拒收口为错误）；Write 决策走执行器动作 prepare（preview≤8192B）→主人 `confirm-{36位}`（TTL 300s、`MAX_PENDING_ACTIONS=32`）→commit（外部命令 env_clear、1 MiB 进出限、190s 超时），失败统一「先核对外部状态，勿重试」。执行器选择优先级：@显式 > 链接设备 > 身份能力（MCP server）设备 > 发送者本机（离线/满槽回落并留理由）> 负载最小 agent；`*/device/agent` 目标校验设备存在与唯一性。
 - **工作区 RPC 与权限**：`handle_workspace_request`（workspace.rs L204）三路共用（房间已认证身份 / 静默 --from / 本进程工具直投）；本进程工具经 start_hub 安装的闭包 try_lock 2s 截止+2ms 重试进 Hub 锁。收尾判断由 Hub 独立推理（执行者只交回执、不自验）；主人身份等价人名/设备短名/本机 OS 用户名（USER/LOGNAME）。（旧逐项验收门禁与 `/close` 绕过已随 d228bbc8 极简化移除，见 06 分册。）
 - **出站与慢客户端**：Outbox 有界——进度按 job 合并 `PROG_KEEP=4`、可丢帧软上限 `OUT_SOFT=48`、写重试 `WRITE_TRIES=3`（20/40/60ms）、保活 `SESSION_KEEPALIVE=10s`；整表任务快照单槽只留最新、同指纹不重发、bulk 让对话先走，超限只裁线缆帧折半丢旧记录，持久账本不动。

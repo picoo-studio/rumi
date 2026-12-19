@@ -48,6 +48,10 @@ const SESSION_FOLLOWUP: &str = "## 会话追问\n\
 未收尾的卡要补要求用 continue，不另建卡。\n\
 普通应答、选方向、只记下问题，不等于授权开工。";
 
+pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n\
+可自查的事不许推回给人。收到待决先自查 PRD、设计稿、接口契约、说明文档、笔记与账本、同仓库既有实现；\
+查到就按查到的办并写出出处；确实查不到才问，问时必须列清「查过哪些、缺哪项」。";
+
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     let duty = opts.duty.trim();
     if !duty.is_empty() {
@@ -183,6 +187,7 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         if executor == rumi_core::protocol::RUMI {
             tail.push(SESSION_FOLLOWUP.to_string());
         }
+        tail.push(SELF_CHECK_RULE.to_string());
         if opts.allow_tools {
             tail.push(TOOL_ROUTING.to_string());
         }
@@ -232,13 +237,14 @@ mod tests {
             let prompt = system_prompt(&config, &opts);
             assert!(prompt.ends_with(REPLY_STYLE) && prompt.contains(PROCESS_EVIDENCE));
             assert_eq!(prompt.contains(SESSION_FOLLOWUP), runner == "rumi");
+            assert!(prompt.contains(SELF_CHECK_RULE) && prompt.contains("查过哪些") && prompt.contains("缺哪项"));
         }
         opts.kind = "chat";
         opts.runner = "rumi".into();
         opts.allow_tools = true;
         let prompt = system_prompt(&config, &opts);
         let positions: Vec<usize> = [
-            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, TOOL_ROUTING, "## 进程证据", "## 回复口径",
+            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, SELF_CHECK_RULE, TOOL_ROUTING, "## 进程证据", "## 回复口径",
         ]
         .iter()
         .filter(|part| !part.is_empty())

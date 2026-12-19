@@ -75,7 +75,7 @@ src/（rumi 应用）
 | `hub.json`、`prefer-hub.json` | Hub 启动元数据；客户端首选 Hub（回落链见 client/device/hub_config.rs，`DEFAULT_HUB_PORT = 8787`，L29） | cli/mod.rs:1163；client/device.rs |
 | `log/backups/`、`log/service/error.log` | 配置迁移/历史损坏备份；服务错误日志 | backups.rs；lib.rs `log_err` |
 
-仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`），登记与锁在 git 公共目录 `rumi-worktrees/`、`rumi-worktree-lock/`（repo_policy.rs）。
+仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`），登记与锁在 git 公共目录 `rumi-worktrees/`、`rumi-worktree-lock/`（repo_policy.rs）。卡落成 done 时由收尾路径自动回收：无未提交改动即删目录与本地分支；有未提交改动或删除失败只保留并记内部日志，不阻塞结案、不进对话。`rumi worktree prune` 仅作运维盘点/清理入口。
 
 ## 4. 四条主链路
 
@@ -94,7 +94,7 @@ src/（rumi 应用）
 
 ### 4.3 cron
 
-定义留在集成层：`integrations/cron/`（表达式解析 expr.rs、编辑 edit.rs、进度 progress.rs），存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。到点由 `hub/cron.rs` 判定（`busy`/`decide` 只占空当）交 Hub 调度**普通任务**：`CRON_SLOTS = 1`（limits.rs:16），本地队列等候上限 `CRON_QUEUE_GRACE_MS = 30_000`（protocol.rs:1339），超时落 `QUEUE_SKIPPED = "排队超时已跳过"` → paused 而非 error。写入按创建人/主人门控（`may_manage_cron`），创建期先经 `cron_create_check` 静态干跑校验（定义/步骤合法、执行器可达——按在线设备上报与 Hub 本机目录），不合法当场拒绝不落盘；`runner` 裸名/限定名直接决定执行设备（无独立 `machine` 字段）。TUI cron 面板（`tui/detail.rs` 的 `Target::Cron`／`build_cron_view`，入口在 `tui/commands.rs`）与 `rumi channel cron`（cli/channel/cron.rs）只是命令入口。
+定义留在集成层：`integrations/cron/`（表达式解析 expr.rs、编辑 edit.rs、进度 progress.rs），存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。到点由 `hub/cron.rs` 判定（`decide` 纯规则，`busy` 只管同一 Cron 上一轮未完不叠跑）交 Hub 调度**普通任务**：`CRON_SLOTS = 1`（limits.rs:16），本地队列等候上限 `CRON_QUEUE_GRACE_MS = 30_000`（protocol.rs:1339），超时落 `QUEUE_SKIPPED = "排队超时已跳过"` → paused 而非 error。写入按创建人/主人门控（`may_manage_cron`），创建期先经 `cron_create_check` 静态干跑校验（定义/步骤合法、执行器可达——按在线设备上报与 Hub 本机目录），不合法当场拒绝不落盘；`runner` 裸名/限定名直接决定执行设备（无独立 `machine` 字段）。TUI cron 面板（`tui/detail.rs` 的 `Target::Cron`／`build_cron_view`，入口在 `tui/commands.rs`）与 `rumi channel cron`（cli/channel/cron.rs）只是命令入口。
 
 ### 4.4 本机工具调用
 
@@ -236,7 +236,6 @@ src/（rumi 应用）
 | `src/hub/history.rs` | 714 | 05-hub-jobs-and-services.md §`src/hub/history.rs` | 全文读取（1–638 行，分两页 1–595、596–638；含 L397–638 测试模块）。 |
 | `src/hub/jobs.rs` | 4069 | 05-hub-jobs-and-services.md §`src/hub/jobs.rs` | 全文读取（评审基线 1–5611 行，view 分页至 EOF，含文件尾部测试模块与 `gateway_diag_archive_detail`）；P1 发布投影下沉轮复核发布入口与调用点（现 4174 行） |
 | `src/hub/join.rs` | 738 | 05-hub-jobs-and-services.md §`src/hub/join.rs` | 全文读取（1–735 行，分两页 1–500、501–735）。 |
-| `src/hub/lane_yield.rs` | 202 | 04-hub-dispatch.md §`src/hub/lane_yield.rs` | 全文读取（1–202 行）。 |
 | `src/hub/link_mcp.rs` | 256 | 05-hub-jobs-and-services.md §`src/hub/link_mcp.rs` | 全文读取（1–245 行，含 L206–245 测试）。 |
 | `src/hub/mod.rs` | 490 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（评审基线 1–545 行）；P1 轮复核 `mod task_publication;` 声明（现 545 行）。 |
 | `src/hub/outbox.rs` | 346 | 04-hub-dispatch.md §`src/hub/outbox.rs` | 全文读取（1–336 行）。 |
@@ -301,7 +300,7 @@ src/（rumi 应用）
 | `src/prompts/task_history.rs` | 49 | 03-agent-tools-and-prompts.md §`src/prompts/task_history.rs` | 全文读取（1–49 行） |
 | `src/prompts/tools.rs` | 74 | 03-agent-tools-and-prompts.md §`src/prompts/tools.rs` | 全文读取（1–74 行） |
 | `src/reach.rs` | 30 | 01-core-and-foundation.md §`src/reach.rs` | 全文读取（1–30 行） |
-| `src/repo_policy.rs` | 1449 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（1–1453 行） |
+| `src/repo_policy.rs` | 1556 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（1–1556 行） |
 | `src/result_page.rs` | 19 | 01-core-and-foundation.md §`src/result_page.rs` | 全文读取（1–19 行） |
 | `src/security/log_redaction.rs` | 253 | 07-cli-presentation-security.md §`src/security/log_redaction.rs` | 全文读取（1–253 行）。 |
 | `src/security/mod.rs` | 2 | 07-cli-presentation-security.md §`src/security/mod.rs` | 全文读取（1–2 行）。 |

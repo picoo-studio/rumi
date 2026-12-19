@@ -157,7 +157,7 @@
 
 ---
 
-本组覆盖 Rumi 内核中「执行器是谁、怎么跑」与围绕部署运维的六个支撑模块。执行器身份与配置由 `src/executor.rs` 及其三个子模块（`configuration.rs` 运行方式切换、`duty.rs` 职责文件、`process.rs` 受控进程通道）管理：每个执行器是数据目录 `executors/<id>/` 下的一份 `executor.json` 清单，后端分为本机回合（turn）、本机 headless 子进程、process 白名单命令、Python 适配器（外部注入契约）与 external 席位五类，Hub 决定实际运行位置。`src/update.rs` 实现源码自更新：fetch 与预编译并行、ff-only 快进、双 sha 校验后原子替换二进制并重启过期 runner/hub；`src/repo_policy.rs` 管任务 worktree 的建立、登记、交付物定位、落地（land）与清理（prune），并提供 `~/.rumi/runtime/cargo-target/<hash>` 共享编译目录及 7 天过期产物清理。`src/notify.rs` 是持久化 webhook 外发队列（确认/任务状态两类事件，指数退避、崩溃后不盲重放）；「琢磨」联想（mull）已整体退役，读写代码已删。`src/device_state.rs` 采集部署状态（源码 HEAD、release 二进制、进程注册表）并周期上报；`src/hub_tunnel.rs` 用 SSH 控制主连接建本机端口转发隧道；`src/task_ops.rs` 是任务卡读侧投影与「手动继续」请求编码的共享层。
+本组覆盖 Rumi 内核中「执行器是谁、怎么跑」与围绕部署运维的六个支撑模块。执行器身份与配置由 `src/executor.rs` 及其三个子模块（`configuration.rs` 运行方式切换、`duty.rs` 职责文件、`process.rs` 受控进程通道）管理：每个执行器是数据目录 `executors/<id>/` 下的一份 `executor.json` 清单，后端分为本机回合（turn）、本机 headless 子进程、process 白名单命令、Python 适配器（外部注入契约）与 external 席位五类，Hub 决定实际运行位置。`src/update.rs` 实现源码自更新：fetch 与预编译并行、ff-only 快进、双 sha 校验后原子替换二进制并重启过期 runner/hub；`src/repo_policy.rs` 管任务 worktree 的建立、登记、交付物定位、落地（land）、done 收尾自动回收与运维清理（prune），并提供 `~/.rumi/runtime/cargo-target/<hash>` 共享编译目录及 7 天过期产物清理。`src/notify.rs` 是持久化 webhook 外发队列（确认/任务状态两类事件，指数退避、崩溃后不盲重放）；「琢磨」联想（mull）已整体退役，读写代码已删。`src/device_state.rs` 采集部署状态（源码 HEAD、release 二进制、进程注册表）并周期上报；`src/hub_tunnel.rs` 用 SSH 控制主连接建本机端口转发隧道；`src/task_ops.rs` 是任务卡读侧投影与「手动继续」请求编码的共享层。
 
 ### `src/device_state.rs`（546 行）
 - 读取深度：全文读取（1–546 行）
@@ -210,20 +210,21 @@
   - `reload()`（L630）：`/reload` 只支持 loopback hub；`cleanup_legacy_update_state()`（L157）清 `update-activate.json`/`activation.lock`/`rumi-update.json`、git 公共目录里的 `rumi-update.{json,lock}` 与 `runtime/*.update-ready`；`path_binary()`（L648）PATH 找原生 rumi，非原生（脚本包装）回落当前 exe。
 - 上下游：依赖 `device_state`（HEAD/脏度/版本采集）、`repo_policy`（prune_build_caches/absolute_common_dir）、`crate::cli`（data_dir/reload_hub_force/HubMeta/restart_outdated_runners）、`crate::client::device`（update_repo_candidate/primary_repo_and_common_dir/collect_runtime_processes）；被 CLI update/reload 命令与 TUI 调用。
 
-### `src/repo_policy.rs`（1449 行）
-- 读取深度：全文读取（1–1453 行）
-- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、以及只清「登记且终态干净已推」的 worktree prune。
+### `src/repo_policy.rs`（1556 行）
+- 读取深度：全文读取（1–1556 行）
+- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、卡 done 收尾时的 worktree 自动回收、以及只清「登记且终态干净已推」的运维 worktree prune。
 - 关键类型/函数/常量：
   - `task_branch()`（L5）= `task/<task_id>`；**`task_worktree_path()`（L9）= `<repo_root>/.worktrees/<task_id>`**（id 只允许字母数字-`_`）；旧布局 `../<name>-worktrees/<task>`（L22）仅用于 prune 认旧登记。
   - `preflight()`（L215）：仓库卡必须在 linked worktree 的 `task/<id>` 分支上执行；`prepare_task_worktree()`（L229）要求主仓在 main（主仓只 pull+build），fetch --prune 后从 `origin/task/<id>`（存在时）或 `origin/main` 建 worktree，新分支 `push -u origin`；`prepare_local_task_worktree()`（L234）允许已在 worktree 内直接复用。
   - **共享编译目录 `cargo_target_dir()`（L354）= `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir)>`**；`llm_cargo_target()`（L359）仅在 linked worktree 且 `task/` 分支时启用（`CARGO_TARGET_DIR` 环境变量优先），`shared_cargo_target()`（L378）不要求分支，主仓与全部任务 worktree 共用同一哈希目录。`engine_cargo_target()`（L409）供 voice 引擎进程启动时用：进程按仓库复用、环境变量首次启动钉死，故同仓全部 linked worktree（不限 `task/` 分支）都解析到共享目录。`voice_engine_anchor()`（L387）返回（进程启动目录，池键身份）：仓库内锚定主 checkout（`git worktree list` 首条，bare 回落原目录），池键用规范化 common dir。
   - **`prune_build_caches()`（L475）：`MAX_AGE = 7*24*60*60 秒（7 天，L476）`**，对本地 target（env 或 `repo/target`）与共享目录各跑 `prune_stale_build_artifacts()`（L422）：只动 `debug|release` 下 `deps/build/.fingerprint/incremental` 四类子目录，按条目内最新写入时间判过期（`newest_write` L453，符号链接不跟随），返回释放字节数；最终二进制不碰。
   - `WorktreeGuard`：`<git-common-dir>/rumi-worktree-lock` 目录锁，**等待上限 60s、重试间隔 250ms**，撞锁重试、非撞锁立即失败。取锁即在锁内登记 `holder.json`（持锁 PID，登记失败即释放报错）；撞锁时每 5s 探活一次（`ps`/`tasklist`，查不到按活处理）：持锁进程已死的残留锁立即接管（重启/被杀不再卡死任务），活锁绝不自动移除；无元数据的遗留锁按目录年龄兜底（30s 宽限，防误删正在登记的活锁）。
-  - 登记 `register_worktree()`（L620）：`<git-common-dir>/rumi-worktrees/<task>.json` 存 `ManagedWorktree{task,repo,path,data}`（全 canonicalize），归属冲突保留目录报错。
-  - 交付物读侧：`registered_worktree_output()`（L650，内部 `registered_worktree_output_from` L662）严格校验登记归属+preflight+canonicalize 后路径不逃逸，任一校验不过返回 None；旧 `registered_worktree_output_lenient` 宽松回落已移除。
-  - `land()`（L1053）：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
-  - `worktree_entry()`（L1085）CLI：`rumi worktree land` / `rumi worktree prune [--repo 主仓] [--apply]`；prune 默认 dry-run 不联网，`--apply` 才 fetch --all --prune 并二次核 `prune_reason()`（L973：归属匹配、任务快照 `log/task/<id>.json` 状态为 done/cancelled/failed、`lsof -d cwd` 无活跃工作目录、`status --porcelain --untracked-files=all` 干净（不带 --ignored）、HEAD 已被某远端分支包含）后 `git worktree remove` 并删登记；未登记 worktree 一律保留。
-- 上下游：依赖 `crate::cli::data_dir`、`crate::sha256_hex`、外部 git/lsof；被 hub 派发（建 worktree）、执行端（preflight/llm_cargo_target）、交付读侧（registered_worktree_output）、`update.rs`（prune_build_caches）与 CLI worktree 命令调用。
+  - 登记 `register_worktree()`（L616）：`<git-common-dir>/rumi-worktrees/<task>.json` 存 `ManagedWorktree{task,repo,path,data}`（全 canonicalize），归属冲突保留目录报错。
+  - 交付物读侧：`registered_worktree_output()`（L646，内部 `registered_worktree_output_from` L658）严格校验登记归属+preflight+canonicalize 后路径不逃逸，任一校验不过返回 None；旧 `registered_worktree_output_lenient` 宽松回落已移除。
+  - **done 自动回收 `reclaim_done_worktree()`（L706）**：由 `hub/jobs.rs::maybe_finalize` 与 `ledger/control.rs::record`（stop 结案）在卡落成 done 后调用。按登记反查仓库与 worktree，校验归属+preflight；`status --porcelain --untracked-files=all` 非空则保留目录与分支，只记一条内部日志；干净则非阻塞取 worktree 锁后 `git worktree remove`、删登记、`git branch -D task/<id>`。任何失败只记 `log/service/error.log`，不阻塞 done 落盘、不发房间消息、不进巡检或回执正文。
+  - `land()`（L1156）：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
+  - `worktree_entry()`（L1188）CLI：`rumi worktree land` / `rumi worktree prune [--repo 主仓] [--apply]`；prune 是运维盘点/清理入口，日常回收已由 done 收尾自动完成。prune 默认 dry-run 不联网，`--apply` 才 fetch --all --prune 并二次核 `prune_reason()`（L1076：归属匹配、任务快照 `log/task/<id>.json` 状态为 done/cancelled/failed、`lsof -d cwd` 无活跃工作目录、`status --porcelain --untracked-files=all` 干净（不带 --ignored）、HEAD 已被某远端分支包含）后 `git worktree remove` 并删登记；未登记 worktree 一律保留。
+- 上下游：依赖 `crate::cli::data_dir`、`crate::sha256_hex`、`crate::log_err`、外部 git/lsof；被 hub 派发（建 worktree）、hub 收尾与 ledger control（done 自动回收）、执行端（preflight/llm_cargo_target）、交付读侧（registered_worktree_output）、`update.rs`（prune_build_caches）与 CLI worktree 命令调用。
 
 ### `src/task_ops.rs`（331 行）
 - 读取深度：全文读取（1–341 行）
@@ -295,7 +296,7 @@
 - `runtime/notify/outbox/<sha256(key)>.json(.lock)`：通知外发队列（旧 `notify/outbox` 兼容）；目录 0o700、文件 0o600。
 - `ruminations/<sha256(云名)>.json`：词云；联结正文存 `notes/思考云-<subject>-<key[..24]>.md`。
 - `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir绝对路径)>`：主仓与全部任务 worktree 共享编译目录。
-- 仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`；旧布局 `../<name>-worktrees/` 仅 prune 识别）；登记与锁在 git 公共目录 `rumi-worktrees/<task>.json`、`rumi-worktree-lock/`。
+- 仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`；旧布局 `../<name>-worktrees/` 仅 prune 识别）；登记与锁在 git 公共目录 `rumi-worktrees/<task>.json`、`rumi-worktree-lock/`。卡 done 收尾自动回收干净 worktree 与本地分支；脏目录/删除失败保留并只记内部日志。
 
 **执行器外部注入契约要点**
 - 后端五类（Identity.backend 实测字符串）：`turn` / `headless` / `process` / `adapter`（Python）/ `external`，另有 `session`（session_only，禁派单）。内置 RUMI 固定本机回合类，不可归档。
