@@ -3452,7 +3452,7 @@ impl Inner {
     /// 独立收尾裁判轮次已砍掉——执行器交付回执与交付前自验就是实证底线，
     /// Hub 不再另起一次推理复判 done/gaps，也不再有补差续派回环。
     fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) {
-        use crate::ledger::task::{finalize_ready, FinalizeVerdict, TaskStatus};
+        use crate::ledger::task::{finalize_ready, settle_done, TaskStatus};
         if record.deleted
             || record.pause_req
             || record.status != TaskStatus::Doing
@@ -3469,10 +3469,7 @@ impl Inner {
         if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing || !finalize_ready(&rec) {
             return;
         }
-        crate::ledger::task::apply_verdict(
-            &mut rec,
-            FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] },
-        );
+        settle_done(&mut rec, "收尾：已完成。");
         rec.updated_ms = now_ms();
         if let Err(error) = crate::ledger::task::save(&self.data, &rec) {
             crate::log_err(&self.data, &format!("收尾保存失败 {}: {error}", rec.id));
