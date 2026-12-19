@@ -499,17 +499,17 @@ pub(crate) async fn run(
                     let _ = tx.send(Ev::Replace(text.clone())).await;
                     return Ok(text);
                 }
-                let receipt = match local_session_stop(&error) {
-                    Some(SessionStop::Handoff) => handoff_batch.as_ref().and_then(|batch| {
+                let handed_off = match local_session_stop(&error) {
+                    Some(SessionStop::Handoff) => handoff_batch.as_ref().is_some_and(|batch| {
                         let batch = batch.lock().unwrap();
-                        (!batch.ids.is_empty())
-                            .then(crate::ledger::task::session_handoff_reply)
+                        !batch.ids.is_empty()
                     }),
-                    None => None,
+                    None => false,
                 };
-                if let Some(receipt) = receipt {
-                    let _ = tx.send(Ev::Replace(receipt.clone())).await;
-                    return Ok(receipt);
+                if handed_off {
+                    // 已转到后台，这轮不再往对话里发「已接手，完成后把结果交到这里。」
+                    let _ = tx.send(Ev::Replace(String::new())).await;
+                    return Ok(String::new());
                 }
                 let raw_error = error.to_string();
                 let overflow_error = is_context_overflow(&raw_error);
