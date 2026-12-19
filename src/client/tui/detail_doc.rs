@@ -189,6 +189,10 @@ fn render_reader_markdown(
     let mut seen_body = false;
     let mut active_heading: Option<u8> = None;
     let mut pending_h1_buf: Option<String> = None;
+    let mut after_heading = false;
+    let mut item_loose: Vec<bool> = Vec::new();
+    let mut list_loose: Vec<bool> = Vec::new();
+    let mut pending_paragraph_gap = false;
 
     for event in markdown.events() {
         if let Some(buf) = pending_h1_buf.as_mut() {
@@ -205,6 +209,7 @@ fn render_reader_markdown(
                     let title = pending_h1_buf.take().unwrap_or_default();
                     let skip = skip_matching_h1
                         .is_some_and(|name| heading_matches_note_name(&title, name));
+                    after_heading = false;
                     if !skip && !title.trim().is_empty() {
                         seen_body = true;
                         let style = Style::default()
@@ -224,7 +229,7 @@ fn render_reader_markdown(
                         ) {
                             out.push(RenderedLine::from_spans_links(row.spans, row.links));
                         }
-                        out.push(RenderedLine::empty());
+                        after_heading = true;
                     }
                     continue;
                 }
@@ -263,6 +268,8 @@ fn render_reader_markdown(
                         continue;
                     }
                     seen_body = true;
+                    after_heading = false;
+                    pending_paragraph_gap = false;
                     flush_draft(&mut draft, &mut out, &mut toc, width, ui.palette.dim, &is_missing);
                     at_line_start = true;
                     if !out.is_empty() && !out.last().is_some_and(|l| l.plain.is_empty()) {
@@ -301,8 +308,20 @@ fn render_reader_markdown(
                     }
                     styles.push(style);
                 }
+                Tag::Paragraph => {
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut draft);
+                    }
+                    pending_paragraph_gap = false;
+                }
                 Tag::BlockQuote(_) => {
                     seen_body = true;
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut draft);
+                    }
+                    pending_paragraph_gap = false;
                     ensure_line_start(&mut draft, &mut at_line_start, current_hang(&list_stack));
                     quote_depth = quote_depth.saturating_add(1);
                 }
@@ -310,10 +329,13 @@ fn render_reader_markdown(
                     seen_body = true;
                     if list_stack.is_empty() {
                         ensure_line_start(&mut draft, &mut at_line_start, 0);
-                        if draft.iter().any(|l| !l.spans.is_empty()) || !out.is_empty() {
+                        if !after_heading && (draft.iter().any(|l| !l.spans.is_empty()) || !out.is_empty()) {
                             ensure_blank_gap(&mut draft);
                         }
                     }
+                    after_heading = false;
+                    pending_paragraph_gap = false;
+                    list_loose.push(false);
                     list_stack.push(ListState {
                         ordered: start,
                         next: start.unwrap_or(1),
@@ -323,8 +345,14 @@ fn render_reader_markdown(
                 }
                 Tag::Item => {
                     seen_body = true;
+                    after_heading = false;
                     ensure_line_start(&mut draft, &mut at_line_start, 0);
+                    if list_loose.last().copied().unwrap_or(false) {
+                        ensure_blank_gap(&mut draft);
+                    }
+                    pending_paragraph_gap = false;
                     item_depth = item_depth.saturating_add(1);
+                    item_loose.push(false);
                     write_line_prefix(
                         ui,
                         &mut draft,
@@ -337,6 +365,11 @@ fn render_reader_markdown(
                 }
                 Tag::CodeBlock(_) => {
                     seen_body = true;
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut draft);
+                    }
+                    pending_paragraph_gap = false;
                     if table.is_none() {
                         ensure_line_start(&mut draft, &mut at_line_start, 0);
                     }
@@ -345,6 +378,11 @@ fn render_reader_markdown(
                 }
                 Tag::Table(alignments) => {
                     seen_body = true;
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut draft);
+                    }
+                    pending_paragraph_gap = false;
                     flush_draft(&mut draft, &mut out, &mut toc, width, ui.palette.dim, &is_missing);
                     at_line_start = true;
                     table = Some(TableBuild::new(alignments));
@@ -382,6 +420,9 @@ fn render_reader_markdown(
                         in_code_block = false;
                         if table.is_none() {
                             ensure_newline(&mut draft, &mut at_line_start, 0);
+                            if list_stack.is_empty() {
+                                ensure_blank_gap(&mut draft);
+                            }
                         }
                     }
                 }
@@ -392,26 +433,40 @@ fn render_reader_markdown(
                     active_heading = None;
                     flush_draft(&mut draft, &mut out, &mut toc, width, ui.palette.dim, &is_missing);
                     at_line_start = true;
-                    out.push(RenderedLine::empty());
+                    after_heading = true;
                 }
                 TagEnd::Paragraph => {
                     if table.is_none() {
                         ensure_newline(&mut draft, &mut at_line_start, current_hang(&list_stack));
-                        if list_stack.is_empty() && quote_depth == 0 {
+                        if list_stack.is_empty() {
                             ensure_blank_gap(&mut draft);
+                        } else {
+                            if let Some(loose) = item_loose.last_mut() {
+                                *loose = true;
+                            }
+                            pending_paragraph_gap = true;
                         }
                     }
                 }
                 TagEnd::BlockQuote(_) => {
                     quote_depth = quote_depth.saturating_sub(1);
                     ensure_newline(&mut draft, &mut at_line_start, current_hang(&list_stack));
+                    if list_stack.is_empty() {
+                        ensure_blank_gap(&mut draft);
+                    }
                 }
                 TagEnd::Item => {
                     item_depth = item_depth.saturating_sub(1);
                     ensure_newline(&mut draft, &mut at_line_start, current_hang(&list_stack));
+                    let was_loose = item_loose.pop().unwrap_or(false);
+                    if let Some(flag) = list_loose.last_mut() {
+                        *flag |= was_loose;
+                    }
+                    pending_paragraph_gap = false;
                 }
                 TagEnd::List(_) => {
                     list_stack.pop();
+                    list_loose.pop();
                     ensure_newline(&mut draft, &mut at_line_start, current_hang(&list_stack));
                     if list_stack.is_empty() {
                         ensure_blank_gap(&mut draft);
@@ -438,13 +493,17 @@ fn render_reader_markdown(
                 TagEnd::Table => {
                     if let Some(mut built) = table.take() {
                         built.push_row();
-                        if !out.is_empty() && !out.last().is_some_and(|l| l.plain.is_empty()) {
+                        if !after_heading
+                            && !out.is_empty()
+                            && !out.last().is_some_and(|l| l.plain.is_empty())
+                        {
                             out.push(RenderedLine::empty());
                         }
                         render_table_adaptive(ui, built, width, &is_missing, &mut out);
                         if !out.last().is_some_and(|l| l.plain.is_empty()) {
                             out.push(RenderedLine::empty());
                         }
+                        after_heading = false;
                     }
                 }
                 _ => {}
@@ -491,26 +550,16 @@ fn render_reader_markdown(
                     note_links, false);
             }
             Event::SoftBreak => {
-                if in_code_block {
-                    if table.is_none() {
-                        ensure_newline(&mut draft, &mut at_line_start, 0);
-                    } else if let Some(t) = table.as_mut() {
-                        t.current_cell.push(Span::raw("\n"), None);
-                    }
+                if let Some(t) = table.as_mut() {
+                    t.current_cell.push(Span::raw("\n"), None);
+                } else if in_code_block {
+                    ensure_newline(&mut draft, &mut at_line_start, 0);
                 } else {
-                    append_text_mode(
-                        ui,
+                    ensure_newline(
                         &mut draft,
-                        table.as_mut(),
-                        &mut list_stack,
-                        quote_depth,
-                        item_depth,
                         &mut at_line_start,
-                        " ",
-                        current_style(&styles),
-                        false,
-                        link_stack.last().cloned().flatten(),
-                        false, false, true);
+                        current_hang(&list_stack),
+                    );
                 }
             }
             Event::HardBreak => {
@@ -958,5 +1007,21 @@ mod tests {
             .filter(|l| l.plain.starts_with('├'))
             .count();
         assert_eq!(multi_seps, 2, "多行表在数据行之间应插入淡分隔线");
+    }
+
+    #[test]
+    fn renders_blocks_with_single_blank_lines_and_preserved_indentation() {
+        let ui = super::super::state::bare("tester");
+        let sample = "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n\n- 紧排一\n- 紧排二\n  - 嵌套甲\n  - 嵌套乙\n- 紧排三\n\n分隔段。\n\n- 松散一\n\n- 松散二\n\n> 引用第一行\n> 引用第二行\n\n```rust\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n```\n\n## 标题\n标题后正文。\n\n| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n";
+        let rendered = render_markdown_lines(&ui, sample, 120);
+        let text = rendered
+            .iter()
+            .map(|line| line.plain.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n▍标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
+        );
     }
 }

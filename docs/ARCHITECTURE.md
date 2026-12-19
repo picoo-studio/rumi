@@ -192,14 +192,14 @@ src/（rumi 应用）
 | `src/client/tui/completion.rs` | 790 | 09-tui.md §`src/client/tui/completion.rs` | 全文读取（1–778 行）。 |
 | `src/client/tui/composer.rs` | 207 | 09-tui.md §`src/client/tui/composer.rs` | 全文读取（1–278 行）。 |
 | `src/client/tui/detail.rs` | 4098 | 09-tui.md §`src/client/tui/detail.rs` | 全文读取（1–233 行）。 |
-| `src/client/tui/detail_doc.rs` | 962 | 09-tui.md §`src/client/tui/detail_doc.rs` | 部分读取（1–160 行＋全文件符号清单）。 |
+| `src/client/tui/detail_doc.rs` | 1027 | 09-tui.md §`src/client/tui/detail_doc.rs` | 部分读取（1–160 行＋全文件符号清单）。 |
 | `src/client/tui/dictionary.rs` | 656 | 09-tui.md §`src/client/tui/dictionary.rs` | 全文读取（1–570 行，分 1–300、301–570 两段）。 |
 | `src/client/tui/frame.rs` | 471 | 09-tui.md §`src/client/tui/frame.rs` | 全文读取（1–400 行）。 |
 | `src/client/tui/hub.rs` | 878 | 09-tui.md §`src/client/tui/hub.rs` | 全文读取（1–889 行）。 |
 | `src/client/tui/input.rs` | 1568 | 09-tui.md §`src/client/tui/input.rs` | 全文读取（1–1424 行，分页读完：1–588、589–1090、1091–1424）。 |
 | `src/client/tui/jobs_queue.rs` | 382 | 09-tui.md §`src/client/tui/jobs_queue.rs` | 全文读取（1–408 行）。 |
 | `src/client/tui/jobs_run.rs` | 259 | 09-tui.md §`src/client/tui/jobs_run.rs` | 全文读取（1–259 行）。 |
-| `src/client/tui/markdown.rs` | 1378 | 09-tui.md §`src/client/tui/markdown.rs` | 全文读取（1–1450 行，分页读完：1–450、451–900、901–1450）。 |
+| `src/client/tui/markdown.rs` | 1468 | 09-tui.md §`src/client/tui/markdown.rs` | 全文读取（1–1468 行，分页读完：1–450、451–900、901–1468）。 |
 | `src/client/tui/mentions.rs` | 53 | 09-tui.md §`src/client/tui/mentions.rs` | 全文读取（1–53 行）。 |
 | `src/client/tui/mod.rs` | 1022 | 09-tui.md §`src/client/tui/mod.rs` | 全文读取（1–1034 行，分页读完：1–524、525–963、964–1034）。 |
 | `src/client/tui/net_apply.rs` | 718 | 09-tui.md §`src/client/tui/net_apply.rs` | 全文读取（1–699 行）。 |

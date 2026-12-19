@@ -88,17 +88,17 @@
   - 测试（L1195–1486）：Mull 快捷键不吞字母、Tab 切页才刷任务、TasksPacked 协商、笔记聊天输入/提交/Esc、追问草稿粘贴与复制、选区复制优先等 12 个用例。
 - 上下游：`use super::*` 拿 UiState/Note/Inflight 等；依赖同目录 attachments、clipboard、completion、commands、progress、term_links、frame、outbound、activity、mentions、net_apply、transcript，及 `rumi_core::protocol/wire`、arboard、crossterm。被 `mod.rs` 主循环调用（spawn_keys/handle_key/历史读写/exit_confirm），transcript.rs、attachments.rs 等复用其编辑与粘贴原语。
 
-### `src/client/tui/markdown.rs`（1378 行）
-- 读取深度：全文读取（1–1378 行）。
+### `src/client/tui/markdown.rs`（1468 行）
+- 读取深度：全文读取（1–1468 行）。
 - 职责：TUI Markdown 渲染管线：用 pulldown-cmark 事件流（经 `DisplayMarkdown` 预处理）生成带样式、悬挂缩进与平行链接数组的 `MdLine` 序列；支持列表/引用/表格/行内样式，叠加词条、@提及、笔记/任务/网址链接，并过滤 emoji。
 - 关键类型/函数/常量：
   - 行模型：`MdLine`（L20，spans + hang 悬挂缩进 + 与 spans 平行的 `links: Vec<Option<DictLink>>`，本层只带出链接不动作）；`dim_missing_notes`（L61，把缺失笔记名跨 span 染暗）。
-  - 入口：`paint_markdown`（L118）→ `paint_markdown_with`（L124，note_links 开关：笔记阅读页反引号精确命中笔记全名才挂 Note 链接）→ `paint_markdown_with_note_check`（L134–473，主状态机：styles 栈、list_stack、quote_depth、link_stack、TableBuild；Strong 在正文色上抬到 self_corner 纯白、Heading 只加粗+留白不加下划线、Rule 画 `"─".repeat(12)`（L406）、SoftBreak 折叠为空格、数学/HTML 按文本着色）。
-  - 行构建：`line_plain`（L475）、`ensure_line_start`/`ensure_newline`/`ensure_heading_gap`（L491/L500/L509，标题前后保证 2 空行）、`write_line_prefix`（L521，引用 `│ ` 前缀 + 列表缩进/序号/`•`/`-` 记号并累计 hang）、`append_text`（L576）/`append_text_line`（L640）。
+  - 入口：`paint_markdown`（L127）→ `paint_markdown_with`（L128，note_links 开关：笔记阅读页反引号精确命中笔记全名才挂 Note 链接）→ `paint_markdown_with_note_check`（L131–517，主状态机：styles 栈、list_stack、quote_depth、link_stack、TableBuild；Strong 在正文色上抬到 self_corner 纯白、Heading 只加粗不含下划线且标题前留一个空行、标题后紧跟正文不再额外留白、Rule 画 `"─".repeat(12)`（L445）；段落、列表、引用、代码块、表格之间统一单空行并压缩连续空行；SoftBreak 保留换行，段内单换行不合并，紧排列表项不留空行，源为 loose list 时项间保留空行，嵌套列表固定 2 空格缩进；代码块与表格内原有换行/缩进/空格原样保留；数学/HTML 按文本着色）。
+  - 行构建：`line_plain`（L519）、`ensure_line_start`/`ensure_newline`/`ensure_blank_gap`/`ensure_heading_gap`（L535/L544/L553/L571，块间保证恰好一个空行并压缩多余的尾部空行）、`write_line_prefix`（L575，引用 `│ ` 前缀 + 列表缩进/序号/`•`/`-` 记号并累计 hang）、`append_text_mode`（L651，逐行保留换行与空行）/`append_text_line_mode`（L714）。
   - 行内代码与链接：`append_inline_code`（L665，code_bg 底色 + 两侧 pad 空格；反引号内整名笔记/任务号/rule 码整段挂链接）、`inline_code_style`（L730）、`paint_mentions`（L739）、`linked_plain_spans`（L747，任务详情正文专用：只链笔记/任务/网址不高亮普通词条）、`paint_inline`（L800，@提及、`【词条】`、`#词条`、裸链接、词典自动匹配；词条只加下划线不改字色）、`mention_at`（L895，按已知名字最长匹配，否则校验 valid_name）。
   - 表格：`ListState`（L929）、`TableBuild`/`TableRow`/`TableCell`（L935/L943/L950，格内 spans 与 links 平行保存，表格里的 Markdown 链接不因排版丢失）、`flush_table`（L1017）、`render_table`（L1038，Unicode 边框 ┌┬┐/├┼┤/└┴┘、表头加粗、逐格 wrap_spans 多行对齐）、`fit_columns`（L1138，overhead = 3*列数+1，超宽逐次削最宽列）、`border_line`（L1159）、`align_cell`（L1182，左/右/居中对齐补空格）。
   - emoji 过滤：`strip_emoji`（L1210，可选折叠残留空格）、`consume_emoji`/`consume_emoji_tail`（L1228/L1252，keycap、区域指示符旗、ZWJ 序列、肤色/变体选择符/tag）、判定函数 `is_keycap_base` 等（L1279–1327；emoji 基码位含 0x1F000–0x1FAFF、0x2600–0x27BF 等区间）。
-  - 测试（L1330–1450）：表格格内 Markdown 链接保留、换行后链接仍跟随、纯文本格不带链接、笔记全名必须是完整 token（前缀/下划线续接/空名不认）。
+  - 测试（L1303–1468）：表格格内 Markdown 链接保留、换行后链接仍跟随、纯文本格不带链接、笔记全名必须是完整 token（前缀/下划线续接/空名不认），以及段落/标题/紧排与嵌套列表/loose list/引用/代码块/表格的精确空行与缩进断言。
 - 上下游：依赖 `pulldown_cmark`、ratatui Style/Span、unicode-width，`crate::presentation::{glossary, links, markdown::DisplayMarkdown}`，同目录 `paint::{span_width, wrap_spans, wrap_spans_links_hanging}`（后者 L206，换行时同步切分平行 links 数组） 与 UiState/dictionary/palette。被 transcript.rs（聊天气泡）、tasks.rs、notes.rs、cron.rs 调用生成可绘制行；产出的 links 由 frame/input 的点击层消费。
 
 ### `src/client/tui/mod.rs`（1022 行）
@@ -266,10 +266,10 @@
 - 选择与复制（当前实现，选区存在 `State::selection_anchor/selection_end`，与对话区 `UiState::selection_*` 各自独立、互不跨越）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
-### `src/client/tui/detail_doc.rs`（962 行）
+### `src/client/tui/detail_doc.rs`（1027 行）
 - 读取深度：部分读取（1–160 行＋全文件符号清单）。
 - 职责：详情阅读视图专用文档渲染层：剥离 YAML frontmatter 成结构化元信息（date/summary）、去掉与笔记名重复的首个 H1、拉开 H1/H2/H3 视觉层级并提取目录项（TOC）、裸露长 URL 与超长链接文字折叠为短标签而保留完整目标地址、窄栏宽表格自动降级为「每行一张小卡片（列名：值）」，并保留每行折行后的链接映射与纯文本供点击、搜索与选区复制。
-- 关键类型/函数/常量：`MIN_READABLE_COL = 8`（L27）；`Frontmatter`（L29）/`summary_text`（L38）；`TocEntry{level,title,line}`（L46）；`RenderedLine{spans,links,plain}`（L54）；`RenderedDoc{frontmatter,lines,toc}`（L88）；`strip_frontmatter`（L96）/`unquote_yaml`（L129）；`render_note_doc`（L140）；`render_markdown_lines`（L156）；`render_reader_markdown`（L165，主体渲染）；`flush_draft`（L580）；`heading_level_num`（L626）/`heading_style`（L637）；`render_table_adaptive`（L652）/`render_table_as_cards`（L691）/`render_table_boxed`（L770）；测试自 L869 起。
+- 关键类型/函数/常量：`MIN_READABLE_COL = 8`（L27）；`Frontmatter`（L29）/`summary_text`（L35）；`TocEntry{level,title,line}`（L46）；`RenderedLine{spans,links,plain}`（L54）；`RenderedDoc{frontmatter,lines,toc}`（L88）；`strip_frontmatter`（L96）/`unquote_yaml`（L129）；`render_note_doc`（L140）；`render_markdown_lines`（L156）；`render_reader_markdown`（L165，主体渲染，块间单空行、段内单换行保留、紧排/嵌套/loose 列表与代码块原样缩进规则同 `markdown.rs`）；`flush_draft`（L629）；`heading_level_num`（L675）/`heading_style`（L686）；`render_table_adaptive`（L701）/`render_table_as_cards`（L740）/`render_table_boxed`（L819）；测试自 L919 起。
 - 上下游：依赖 `presentation::links`（`DictLink`/`dict_link_from_dest`）、`presentation::markdown`（`DisplayMarkdown`/`heading_matches_note_name`/`short_url_label`/`strip_emoji`）、同目录 `markdown.rs` 的表格与行原语、`paint::wrap_spans_links_hanging`、`UiState`；被 `detail.rs` 调用（L1290 渲染 Markdown 行、L1419 渲染笔记正文）。
 
 ### `src/client/tui/terminal.rs`（183 行）

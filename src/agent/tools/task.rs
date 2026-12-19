@@ -1396,6 +1396,109 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 mod tests {
     use super::*;
 
+    #[test]
+    fn continue_prepare_trims_text_and_defaults_from_to_proposer() {
+        let data = temp_data("continue-prepare");
+        written_task(&data, "cont-1", "smc", "workerone");
+        let PreparedTask::Mutate(req, reply) = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"cont-1","text":" 补充：只看最近一周 "}),
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("continue 应走变更通道");
+        };
+        let TaskToolRequest::Continue { task_id, text, from } = req else {
+            panic!("continue 请求形态不对");
+        };
+        assert_eq!(task_id, "cont-1");
+        assert_eq!(text, "补充：只看最近一周");
+        // 缺省 from 沿用原提出人；显式 from 原样保留。
+        assert_eq!(from, "smc");
+        assert!(matches!(reply, TaskReply::Forward));
+        let PreparedTask::Mutate(TaskToolRequest::Continue { from, .. }, _) = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"cont-1","text":"x","from":"operator"}),
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("continue 应走变更通道");
+        };
+        assert_eq!(from, "operator");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn continue_requires_task_id_and_nonempty_text() {
+        let data = temp_data("continue-validation");
+        written_task(&data, "cont-1", "smc", "workerone");
+        let error = prepare(&data, &json!({"action":"continue","text":"x"}), None)
+            .err()
+            .unwrap();
+        assert!(error.contains("task_id 不能为空"), "{error}");
+        let error = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"  ","text":"x"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("task_id 不能为空"), "{error}");
+        for args in [
+            json!({"action":"continue","task_id":"cont-1"}),
+            json!({"action":"continue","task_id":"cont-1","text":"   "}),
+            json!({"action":"continue","task_id":"cont-1","text":null}),
+        ] {
+            let error = prepare(&data, &args, None).err().unwrap();
+            assert!(error.contains("continue 需要非空 text"), "{error}");
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn continue_is_advertised_and_gated_by_the_same_allow_list() {
+        // 默认动作面广告 continue，解析与其他动作同口径（大小写/空白）。
+        assert_eq!(Action::parse(" Continue ").unwrap(), Action::Continue);
+        assert!(action_surface(None).allows(Action::Continue));
+        let schema = Task::parameters_for(None);
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "continue"));
+        assert!(schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("continue: task_id+要补的要求"));
+        // 名单只开 show 时拒；开了 rumi_task/continue 就放行到任务解析。
+        let data = with_allow("continue-gated", r#"["rumi_task/show"]"#);
+        let error = prepare(
+            &data,
+            &json!({"action":"continue","task_id":"x","text":"y"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("permissions.task.allow"), "{error}");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task":{"allow":["rumi_task/continue"]}}}"#,
+        )
+        .unwrap();
+        let schema = Task::parameters_for(Some(&data));
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert_eq!(actions, &[json!("continue")]);
+        written_task(&data, "cont-gate", "smc", "workerone");
+        assert!(matches!(
+            prepare(
+                &data,
+                &json!({"action":"continue","task_id":"cont-gate","text":"y"}),
+                None,
+            ),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Continue { .. }, _))
+        ));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     fn temp_data(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-task-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
