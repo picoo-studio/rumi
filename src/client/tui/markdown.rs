@@ -148,6 +148,10 @@ pub(super) fn paint_markdown_with_note_check(
     let mut at_line_start = true;
     let mut table: Option<TableBuild> = None;
     let mut first_unstyled_line = 0;
+    let mut after_heading = false;
+    let mut item_loose: Vec<bool> = Vec::new();
+    let mut list_loose: Vec<bool> = Vec::new();
+    let mut pending_paragraph_gap = false;
     for event in markdown.events() {
         match event {
             Event::Start(tag) => match tag {
@@ -175,6 +179,8 @@ pub(super) fn paint_markdown_with_note_check(
                     );
                 }
                 Tag::Heading { .. } => {
+                    after_heading = false;
+                    pending_paragraph_gap = false;
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
                     if lines.iter().any(|line| !line.spans.is_empty()) {
                         ensure_heading_gap(&mut lines);
@@ -185,17 +191,32 @@ pub(super) fn paint_markdown_with_note_check(
                         .add_modifier(Modifier::BOLD);
                     styles.push(style);
                 }
+                Tag::Paragraph => {
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut lines);
+                    }
+                    pending_paragraph_gap = false;
+                }
                 Tag::BlockQuote(_) => {
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut lines);
+                    }
+                    pending_paragraph_gap = false;
                     ensure_line_start(&mut lines, &mut at_line_start, current_hang(&list_stack));
                     quote_depth = quote_depth.saturating_add(1);
                 }
                 Tag::List(start) => {
                     if list_stack.is_empty() {
                         ensure_line_start(&mut lines, &mut at_line_start, 0);
-                        if lines.iter().any(|line| !line.spans.is_empty()) {
+                        if !after_heading && lines.iter().any(|line| !line.spans.is_empty()) {
                             ensure_heading_gap(&mut lines);
                         }
                     }
+                    after_heading = false;
+                    pending_paragraph_gap = false;
+                    list_loose.push(false);
                     list_stack.push(ListState {
                         ordered: start,
                         next: start.unwrap_or(1),
@@ -204,8 +225,14 @@ pub(super) fn paint_markdown_with_note_check(
                     ensure_line_start(&mut lines, &mut at_line_start, current_hang(&list_stack));
                 }
                 Tag::Item => {
+                    after_heading = false;
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
+                    if list_loose.last().copied().unwrap_or(false) {
+                        ensure_blank_gap(&mut lines);
+                    }
+                    pending_paragraph_gap = false;
                     item_depth = item_depth.saturating_add(1);
+                    item_loose.push(false);
                     write_line_prefix(
                         ui,
                         &mut lines,
@@ -217,6 +244,11 @@ pub(super) fn paint_markdown_with_note_check(
                     at_line_start = false;
                 }
                 Tag::CodeBlock(_) => {
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut lines);
+                    }
+                    pending_paragraph_gap = false;
                     if table.is_none() {
                         ensure_line_start(&mut lines, &mut at_line_start, 0);
                     }
@@ -224,6 +256,11 @@ pub(super) fn paint_markdown_with_note_check(
                     styles.push(current_style(&styles).fg(ui.palette.summary));
                 }
                 Tag::Table(alignments) => {
+                    after_heading = false;
+                    if pending_paragraph_gap && !list_stack.is_empty() {
+                        ensure_blank_gap(&mut lines);
+                    }
+                    pending_paragraph_gap = false;
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
                     table = Some(TableBuild::new(alignments));
                 }
@@ -260,6 +297,9 @@ pub(super) fn paint_markdown_with_note_check(
                         in_code_block = false;
                         if table.is_none() {
                             ensure_newline(&mut lines, &mut at_line_start, 0);
+                            if list_stack.is_empty() {
+                                ensure_blank_gap(&mut lines);
+                            }
                         }
                     }
                 }
@@ -268,26 +308,43 @@ pub(super) fn paint_markdown_with_note_check(
                         styles.pop();
                     }
                     ensure_newline(&mut lines, &mut at_line_start, 0);
-                    ensure_heading_gap(&mut lines);
+                    after_heading = true;
                 }
                 TagEnd::Paragraph => {
                     if table.is_none() {
                         ensure_newline(&mut lines, &mut at_line_start, current_hang(&list_stack));
+                        if list_stack.is_empty() {
+                            ensure_blank_gap(&mut lines);
+                        } else {
+                            if let Some(loose) = item_loose.last_mut() {
+                                *loose = true;
+                            }
+                            pending_paragraph_gap = true;
+                        }
                     }
                 }
                 TagEnd::BlockQuote(_) => {
                     quote_depth = quote_depth.saturating_sub(1);
                     ensure_newline(&mut lines, &mut at_line_start, current_hang(&list_stack));
+                    if list_stack.is_empty() {
+                        ensure_blank_gap(&mut lines);
+                    }
                 }
                 TagEnd::Item => {
                     item_depth = item_depth.saturating_sub(1);
                     ensure_newline(&mut lines, &mut at_line_start, current_hang(&list_stack));
+                    let was_loose = item_loose.pop().unwrap_or(false);
+                    if let Some(flag) = list_loose.last_mut() {
+                        *flag |= was_loose;
+                    }
+                    pending_paragraph_gap = false;
                 }
                 TagEnd::List(_) => {
                     list_stack.pop();
+                    list_loose.pop();
                     ensure_newline(&mut lines, &mut at_line_start, current_hang(&list_stack));
                     if list_stack.is_empty() {
-                        ensure_heading_gap(&mut lines);
+                        ensure_blank_gap(&mut lines);
                     }
                 }
                 TagEnd::TableCell => {
@@ -325,6 +382,7 @@ pub(super) fn paint_markdown_with_note_check(
                             &mut at_line_start,
                             &mut missing_note,
                         );
+                        ensure_blank_gap(&mut lines);
                         first_unstyled_line = lines.len() - 1;
                     }
                 }
@@ -363,26 +421,15 @@ pub(super) fn paint_markdown_with_note_check(
                 );
             }
             Event::SoftBreak => {
-                if in_code_block {
-                    if table.is_none() {
-                        ensure_newline(&mut lines, &mut at_line_start, 0);
-                    } else if let Some(table) = table.as_mut() {
-                        table.current_cell.push(Span::raw("\n"), None);
-                    }
+                if let Some(table) = table.as_mut() {
+                    table.current_cell.push(Span::raw("\n"), None);
+                } else if in_code_block {
+                    ensure_newline(&mut lines, &mut at_line_start, 0);
                 } else {
-                    append_text(
-                        ui,
+                    ensure_newline(
                         &mut lines,
-                        table.as_mut(),
-                        &mut list_stack,
-                        quote_depth,
-                        item_depth,
                         &mut at_line_start,
-                        " ",
-                        current_style(&styles),
-                        false,
-                        link_stack.last().cloned().flatten(),
-                        note_links,
+                        current_hang(&list_stack),
                     );
                 }
             }
@@ -514,19 +561,15 @@ pub(super) fn ensure_blank_gap(lines: &mut Vec<MdLine>) {
         .count();
     if trailing_empty < 2 {
         lines.push(MdLine::new(0));
+    } else {
+        for _ in 2..trailing_empty {
+            lines.pop();
+        }
     }
 }
 
 fn ensure_heading_gap(lines: &mut Vec<MdLine>) {
-    while lines
-        .iter()
-        .rev()
-        .take_while(|line| line.spans.is_empty())
-        .count()
-        < 2
-    {
-        lines.push(MdLine::new(0));
-    }
+    ensure_blank_gap(lines);
 }
 
 pub(super) fn write_line_prefix(
@@ -632,30 +675,32 @@ pub(super) fn append_text_mode(
     }
     if text.contains('\n') {
         let ends_nl = text.ends_with('\n');
-        for (index, part) in text.split('\n').enumerate() {
-            if index > 0 {
-                ensure_newline(lines, at_line_start, current_hang(list_stack));
+        let hang = current_hang(list_stack);
+        let mut parts = text.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            if !part.is_empty() {
+                append_text_line_mode(
+                    ui,
+                    lines,
+                    list_stack,
+                    quote_depth,
+                    item_depth,
+                    at_line_start,
+                    part,
+                    style,
+                    link.clone(),
+                    note_links,
+                    mentions,
+                    short_urls,
+                );
             }
-            if part.is_empty() {
-                continue;
+            if parts.peek().is_some() {
+                lines.push(MdLine::new(hang));
+                *at_line_start = true;
             }
-            append_text_line_mode(
-                ui,
-                lines,
-                list_stack,
-                quote_depth,
-                item_depth,
-                at_line_start,
-                part,
-                style,
-                link.clone(),
-                note_links,
-                mentions,
-                short_urls,
-            );
         }
         if ends_nl {
-            ensure_newline(lines, at_line_start, current_hang(list_stack));
+            ensure_newline(lines, at_line_start, hang);
         }
         return;
     }
@@ -1362,6 +1407,51 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(plain.contains("苹果") && plain.contains("数量"), "{plain}");
+    }
+
+    #[test]
+    fn blocks_are_separated_by_single_blank_line_and_keep_line_breaks() {
+        let ui = table_ui();
+        let sample = "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n\n- 紧排一\n- 紧排二\n  - 嵌套甲\n  - 嵌套乙\n- 紧排三\n\n分隔段。\n\n- 松散一\n\n- 松散二\n\n> 引用第一行\n> 引用第二行\n\n```rust\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n```\n\n## 标题\n标题后正文。\n\n| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n";
+        let rendered = paint_markdown(&ui, sample, Style::default(), 120);
+        let text = rendered
+            .iter()
+            .map(|line| line_plain(&line.spans))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
+        );
+    }
+
+    #[test]
+    fn tight_and_loose_lists_differ_only_by_source_blank_lines() {
+        let ui = table_ui();
+        let source = "- 紧排一\n- 紧排二\n  - 子项甲\n  - 子项乙\n- 紧排三\n\n分隔段。\n\n- 松散一\n\n- 松散二\n";
+        let rendered = paint_markdown(&ui, source, Style::default(), 120);
+        let text = rendered
+            .iter()
+            .map(|line| line_plain(&line.spans))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "• 紧排一\n• 紧排二\n  - 子项甲\n  - 子项乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二"
+        );
+    }
+
+    #[test]
+    fn heading_gets_blank_line_before_and_body_follows_directly() {
+        let ui = table_ui();
+        let source = "引子。\n\n## 标题\n正文第一行\n正文第二行。\n";
+        let rendered = paint_markdown(&ui, source, Style::default(), 120);
+        let text = rendered
+            .iter()
+            .map(|line| line_plain(&line.spans))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text, "引子。\n\n标题\n正文第一行\n正文第二行。");
     }
 
     #[test]
