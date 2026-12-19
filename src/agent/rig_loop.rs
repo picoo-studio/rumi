@@ -70,9 +70,10 @@ async fn session_budget_reply(
     tx: &mpsc::Sender<Ev>,
     progress: Option<String>,
 ) -> Result<String, String> {
-    let text = session_budget_takeover(opts, allow_handoff, progress).await;
-    let _ = tx.send(Ev::Replace(text.clone())).await;
-    Ok(text)
+    // 转后台照做，但这轮收口不再往对话里发话。
+    let _ = session_budget_takeover(opts, allow_handoff, progress).await;
+    let _ = tx.send(Ev::Replace(String::new())).await;
+    Ok(String::new())
 }
 
 /// 超限收口时自动把当前请求转成后台任务，让任务线接着跑。

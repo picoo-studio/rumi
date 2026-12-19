@@ -550,8 +550,9 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         if !cards.is_empty() {
             return Some(task_chat_conclusions(&cards));
         }
+        // 本轮没有正文时不再补「已接手…」，免得收口不发话之后又冒出一句。
         if text.trim().is_empty() {
-            return Some(session_handoff_reply());
+            return None;
         }
         return None;
     }
