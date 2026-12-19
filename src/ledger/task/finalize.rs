@@ -4,8 +4,9 @@
 //! Hub 直接把卡结案，不再另起一次推理复判 done/gaps。这里只留纯逻辑：
 //! 把结案判定落回卡上。异步执行与回执由 Hub 负责。
 //!
-//! - done：写 result 并置 done。
-//! - 存量卡的待拍板标记（owner_decision）仍由 ledger/control.rs 的 stop/start 收口。
+//! - done：经 [`settle_done`] 统一落账（清未了结 TODO、清待拍板标记、写 result）。
+//! - 存量卡的待拍板标记（owner_decision）由 ledger/control.rs 的 stop 收口，
+//!   同样经 [`close_by_owner`] 走 [`settle_done`]，不另写 done。
 
 use rumi_core::protocol::{StepStatus, TaskStep};
 
@@ -27,10 +28,7 @@ pub struct FinalizeVerdict {
 /// 把判定落回卡上。返回 true 表示已收尾（done），false 表示带新 TODO 回到 doing。
 pub fn apply_verdict(rec: &mut TaskRecord, verdict: FinalizeVerdict) -> bool {
     if verdict.done {
-        rec.status = TaskStatus::Done;
-        rec.finalize_failures = 0;
-        rec.owner_decision = None;
-        append_result(rec, "收尾：已完成。");
+        settle_done(rec, "收尾：已完成。");
         return true;
     }
     rec.finalize_failures = rec.finalize_failures.saturating_add(1);
@@ -95,19 +93,47 @@ pub fn apply_verdict(rec: &mut TaskRecord, verdict: FinalizeVerdict) -> bool {
             append_result(rec, &note);
             return true;
         }
-        rec.status = TaskStatus::Done;
-        rec.owner_decision = None;
         let mut note = String::from("收尾：连续 4 次判未完成，强制收尾。剩余差距：");
         for gap in &gaps {
             note.push_str("\n- ");
             note.push_str(gap);
         }
-        append_result(rec, &note);
+        settle_done(rec, &note);
         return true;
     }
     push_gap_steps(rec, &gaps);
     rec.status = TaskStatus::Doing;
     false
+}
+
+/// 唯一 done 写入点：收尾判定与提出人拍板结案共用。未了结 TODO 落成 skipped，
+/// 保证 done 卡始终满足「TODO 全了结」不变量（见 store::check_invariants）。
+pub fn settle_done(rec: &mut TaskRecord, note: &str) {
+    let now = rumi_core::protocol::now_ms();
+    for step in &mut rec.steps {
+        if !matches!(
+            step.status,
+            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+        ) {
+            step.status = StepStatus::Skipped;
+            step.ended_ms = step.ended_ms.max(now);
+            if step.summary.trim().is_empty() {
+                step.summary = "收尾结案时关闭".to_string();
+            }
+        }
+    }
+    rec.cursor = 0;
+    rec.status = TaskStatus::Done;
+    rec.finalize_failures = 0;
+    rec.owner_decision = None;
+    rec.pending.clear();
+    rec.pause_req = false;
+    append_result(rec, note);
+}
+
+/// 提出人拍板结案（close）：走同一 [`settle_done`]，保留结案说明。
+pub fn close_by_owner(rec: &mut TaskRecord) {
+    settle_done(rec, "提出人拍板结案（close）");
 }
 
 /// gap 落成待跑 TODO，cursor 指到第一条未了结步骤（续派与待拍板共用）。
@@ -259,6 +285,26 @@ mod tests {
         assert_eq!(decision.gaps, vec!["仍差一点".to_string()]);
         assert!(!decision.reason.is_empty());
         assert!(decision.raised_ms > 0);
+    }
+
+    /// done 收尾统一关闭未了结 TODO，保证 done 卡满足「TODO 全了结」不变量。
+    #[test]
+    fn done_verdict_closes_unfinished_steps() {
+        let mut rec = record();
+        rec.steps.push(TaskStep {
+            n: 1,
+            title: "没做完的一步".into(),
+            status: StepStatus::Pending,
+            ..Default::default()
+        });
+        rec.cursor = 1;
+        assert!(apply_verdict(
+            &mut rec,
+            FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] }
+        ));
+        assert_eq!(rec.steps[0].status, StepStatus::Skipped);
+        assert_eq!(rec.cursor, 0);
+        assert!(super::super::todos_all_checked(&rec));
     }
 
     /// 收尾判 done 清除待拍板标记：已结案不再留 owner_decision。

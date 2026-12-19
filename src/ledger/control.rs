@@ -35,7 +35,9 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
             }
         }
         TaskAction::Start => {
-            if alive {
+            if state == Some(TaskStatus::Done) {
+                Err("任务已完成")
+            } else if alive {
                 Err(
                     "任务当前在执行或排队，不能 start；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
@@ -52,7 +54,9 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
             }
         }
         TaskAction::Resume => {
-            if alive {
+            if state == Some(TaskStatus::Done) {
+                Err("任务已完成")
+            } else if alive {
                 Err(
                     "任务当前在执行或排队，不能 resume；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
@@ -110,10 +114,7 @@ pub fn record(
                 rec.pending.clear();
                 if rec.owner_decision.is_some() {
                     // 待提出人拍板的卡：stop＝结案（close，默认动作）。
-                    rec.owner_decision = None;
-                    rec.status = TaskStatus::Done;
-                    rec.result =
-                        super::task_fold::with_note(&rec.result, "提出人拍板结案（close）");
+                    task::close_by_owner(rec);
                 } else {
                     rec.status = TaskStatus::Todo;
                 }

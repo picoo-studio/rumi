@@ -463,11 +463,6 @@ pub(crate) fn session_handoff_reply() -> String {
     "已接手，完成后把结果交到这里。".into()
 }
 
-/// 不再把内部校验硬覆盖成「任务回执：…」机械模板，直接保留会话自然回复。
-pub(crate) fn chat_task_report_without_events(_text: &str) -> Option<String> {
-    None
-}
-
 pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
     let events = read_tool_events(data, job_id);
     let mut created = std::collections::BTreeMap::new();

@@ -59,27 +59,37 @@ pub(super) fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::F
 pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, &rec.id)?;
     let mut rec = rec.clone();
-    if let Some(previous) =
-        ledger::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id))
-    {
+    let previous =
+        ledger::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id));
+    if let Some(previous) = previous.as_ref() {
         // A stale hub snapshot must not undo a CLI correction or completed model filing.
-        rec.filing = previous.filing;
-        rec.historical_fields = previous.historical_fields;
-        spill::merge_external_links(&mut rec, previous.external_links);
+        rec.filing = previous.filing.clone();
+        rec.historical_fields = previous.historical_fields.clone();
+        spill::merge_external_links(&mut rec, previous.external_links.clone());
     }
-    save_locked(data, rec)
+    save_with_previous(data, rec, previous)
 }
 
 /// `save()` 的持锁内核。调用方必须已持有该卡的快照锁、并在同一把锁下读过当前快照，
 /// 所以这里不再做旧快照合并。所有状态落盘都经这里校验不变量后写盘；
 /// 不得在持有缓存锁或其他卡锁时进入，锁序见 `snapshot_lock` 注释。
-pub(super) fn save_locked(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
+pub(super) fn save_locked(data: &Path, rec: TaskRecord) -> std::io::Result<()> {
+    let previous =
+        ledger::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id));
+    save_with_previous(data, rec, previous)
+}
+
+fn save_with_previous(
+    data: &Path,
+    mut rec: TaskRecord,
+    previous: Option<TaskRecord>,
+) -> std::io::Result<()> {
     if rec.created_ms == 0 {
         // 旧卡/夹具可能没带创建时间；落盘前补齐，保证盘上必有创建时间。
         rec.created_ms = rec.updated_ms.max(rumi_core::protocol::now_ms());
     }
-    check_invariants(data, &rec)?;
-    save_snapshot(data, rec)
+    check_invariants(&rec, previous.as_ref())?;
+    save_snapshot(data, rec, previous)
 }
 
 /// 落盘前不变量，任一不满足即拒绝写入：返回 `InvalidInput` 结构化错误
@@ -87,17 +97,38 @@ pub(super) fn save_locked(data: &Path, mut rec: TaskRecord) -> std::io::Result<(
 /// 1. 卡号合法（存储键即卡号）；
 /// 2. 创建时间非零（`save_locked` 已补齐，这里兜底）；
 /// 3. `no_change` 步骤必须带依据充分的登记（理由＋依据均非空），与计划/回执
-///    入口的降级口径一致，堵住绕过入口直接落盘的写路径。
+///    入口的降级口径一致，堵住绕过入口直接落盘的写路径；
+/// 4. 状态迁移合法：终态 done 不可回退（仅追加要求可显式重开），新进入 done
+///    必须 TODO 全了结或执行器结构化声明无事可做（`finalize_ready`）。
 /// 三态取值由 `TaskStatus` 枚举本身保证（serde 读盘拒绝未知状态）；
 /// 三态下 todo/doing/done 都可由已交付的 job 合法到达（失败回 todo、崩溃停 doing、
 /// 收尾判 done），不再存在「已交付却声称未执行/计划」的矛盾组合。
-fn check_invariants(_data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
+fn check_invariants(rec: &TaskRecord, previous: Option<&TaskRecord>) -> std::io::Result<()> {
     let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
     if !safe(&rec.id) {
         return Err(invalid(format!("任务卡缺少合法卡号：{:?}", rec.id)));
     }
     if rec.created_ms == 0 {
         return Err(invalid(format!("任务 {} 缺少创建时间", rec.id)));
+    }
+    if let Some(previous) = previous {
+        if previous.status == TaskStatus::Done && rec.status != TaskStatus::Done {
+            // 终态不可回退：只有追加新要求（requirement_updates 增长）才允许显式重开。
+            let reopened = rec.status == TaskStatus::Todo
+                && rec.requirement_updates.len() > previous.requirement_updates.len();
+            if !reopened {
+                return Err(invalid(format!(
+                    "任务 {} 已结案（done），拒绝回退到 {}；请追加要求重开",
+                    rec.id,
+                    rec.status.as_str()
+                )));
+            }
+        }
+        if previous.status != TaskStatus::Done && rec.status == TaskStatus::Done {
+            check_done_ready(rec, &invalid)?;
+        }
+    } else if rec.status == TaskStatus::Done {
+        check_done_ready(rec, &invalid)?;
     }
     for step in &rec.steps {
         if step.status == StepStatus::NoChange
@@ -111,6 +142,20 @@ fn check_invariants(_data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
                 rec.id, step.n
             )));
         }
+    }
+    Ok(())
+}
+
+/// 新进入 done 的前置：TODO 全了结，或执行器结构化声明本轮无事可做。
+fn check_done_ready(
+    rec: &TaskRecord,
+    invalid: &impl Fn(String) -> std::io::Error,
+) -> std::io::Result<()> {
+    if !finalize_ready(rec) {
+        return Err(invalid(format!(
+            "任务 {} 置 done 但仍有未了结 TODO，且未声明无事可做，拒绝写入",
+            rec.id
+        )));
     }
     Ok(())
 }
@@ -193,13 +238,15 @@ pub(crate) fn last_job_phase_scan(
     match_line(&carry)
 }
 
-fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
+fn save_snapshot(
+    data: &Path,
+    mut rec: TaskRecord,
+    previous: Option<TaskRecord>,
+) -> std::io::Result<()> {
     migrate_legacy(&mut rec);
-    let (prior_filing, prior_dispatch) = ledger::cache::fresh_record(data, &rec.id)
-        .unwrap_or_else(|| load_disk(data, &rec.id))
-        .map_or((None, None), |prior| {
-            (prior.filing, Some((prior.status, prior.dispatch_id)))
-        });
+    let (prior_filing, prior_dispatch) = previous.map_or((None, None), |prior| {
+        (prior.filing, Some((prior.status, prior.dispatch_id)))
+    });
     ledger::filing::prepare(data, &mut rec);
     if rec.filing != prior_filing {
         if let Some(filing) = &rec.filing {

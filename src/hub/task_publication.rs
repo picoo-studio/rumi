@@ -122,9 +122,7 @@ fn apply_missing_assignee(
         || task.result.starts_with("排队：")
         || task.result.trim().is_empty();
     task.result = if waiting {
-        if task.status == "queued" && !task.result.starts_with("排队：") {
-            format!("排队：{marker}")
-        } else if task.result.starts_with("排队：") {
+        if task.status == "queued" || task.result.starts_with("排队：") {
             format!("排队：{marker}")
         } else {
             marker.to_string()

@@ -1068,6 +1068,44 @@ fn save_accepts_all_three_states_alongside_delivered_job_rows() {
 }
 
 #[test]
+fn save_enforces_done_transition_invariants() {
+    let dir =
+        std::env::temp_dir().join(format!("rumi-save-transition-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut record = TaskRecord {
+        id: "transition-card".into(),
+        steps: vec![TaskStep {
+            n: 1,
+            title: "未完成的步骤".into(),
+            status: StepStatus::Pending,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    record.status = TaskStatus::Done;
+    let error = save(&dir, &record).unwrap_err();
+    assert!(error.to_string().contains("未了结 TODO"), "{error}");
+    record.steps[0].status = StepStatus::Done;
+    save(&dir, &record).unwrap();
+    // 终态不可回退：直接改 todo 或 doing 都被拒绝。
+    record.status = TaskStatus::Todo;
+    let error = save(&dir, &record).unwrap_err();
+    assert!(error.to_string().contains("拒绝回退"), "{error}");
+    record.status = TaskStatus::Doing;
+    assert!(save(&dir, &record).is_err());
+    // 追加新要求是显式重开通道。
+    record.status = TaskStatus::Todo;
+    record.requirement_updates.push(RequirementUpdate {
+        source: "owner".into(),
+        text: "补一项新要求".into(),
+    });
+    save(&dir, &record).unwrap();
+    assert_eq!(load(&dir, "transition-card").unwrap().status, TaskStatus::Todo);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn save_rejects_no_change_steps_without_substantiated_note() {
     let dir =
         std::env::temp_dir().join(format!("rumi-save-nochange-{}", rumi_core::protocol::nid()));
