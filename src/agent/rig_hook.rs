@@ -64,11 +64,61 @@ impl HandoffBatch {
     }
 }
 
+/// 收口文案引用本轮进展的字数上限。
+const TURN_PROGRESS_MAX_CHARS: usize = 60;
+
+/// 本轮已产出的进展：助手正文优先，其次最近一次成功工具的结构化结论。
+/// 只做单行化与截断，不额外调用模型；交互线超限时直接用来说明这一轮做完了什么。
+#[derive(Default)]
+pub(super) struct TurnProgress {
+    prose: Mutex<Option<String>>,
+    tool: Mutex<Option<String>>,
+}
+
+impl TurnProgress {
+    /// 记下本轮助手正文里的一句进展。
+    pub(super) fn record_prose(&self, text: &str) {
+        if let Some(line) = progress_line(text) {
+            *self.prose.lock().unwrap() = Some(line);
+        }
+    }
+
+    /// 记下一次成功工具的结构化结论；没有具体目标（如空参数）就不算进展。
+    pub(super) fn record_tool(&self, action: &str, target: &str) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        if let Some(line) = progress_line(&format!("已{action} {target}")) {
+            *self.tool.lock().unwrap() = Some(line);
+        }
+    }
+
+    /// 取本轮进展：正文优先，没有正文时退回最近一次工具结论。
+    pub(super) fn latest(&self) -> Option<String> {
+        self.prose
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| self.tool.lock().unwrap().clone())
+    }
+}
+
+fn progress_line(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = line.trim();
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return None;
+    }
+    Some(clip_chars(line, TURN_PROGRESS_MAX_CHARS))
+}
+
 pub(super) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
     session_progress: bool,
+    progress: Option<Arc<TurnProgress>>,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
     /// 流式思考进度节流：最近一次往会话吐「正在思考中」的时刻。
@@ -81,12 +131,14 @@ impl ObservabilityHook {
         rec: Option<Arc<Rec>>,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
         session_progress: bool,
+        progress: Option<Arc<TurnProgress>>,
     ) -> Self {
         Self {
             tx,
             rec,
             handoff,
             session_progress,
+            progress,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
             reasoning_emit: Mutex::new(None),
@@ -328,6 +380,11 @@ impl AgentHook for ObservabilityHook {
                 let target = created_target
                     .or_else(|| parsed.ok().map(|args| tool_event_target(&name, args)))
                     .unwrap_or_default();
+                if let Some(progress) = &self.progress {
+                    if !failed && !super::tools::task::is_task_tool(&name) {
+                        progress.record_tool(&action, &target);
+                    }
+                }
                 self.emit(Ev::ToolEvent {
                     action: action.clone(),
                     target,
@@ -362,11 +419,14 @@ impl AgentHook for ObservabilityHook {
                 let (success, http_status, error, usage, thinking_note) = match event.outcome {
                     Ok(answered) => {
                         let response = event.completion();
-                        if self.session_progress && turn > 1 {
-                            if let Some(text) =
-                                response.and_then(|response| session_progress(&response.choice))
-                            {
-                                self.emit(Ev::SessionProgress(text)).await;
+                        if let Some(text) =
+                            response.and_then(|response| session_progress(&response.choice))
+                        {
+                            if self.session_progress && turn > 1 {
+                                self.emit(Ev::SessionProgress(text.clone())).await;
+                            }
+                            if let Some(progress) = &self.progress {
+                                progress.record_prose(&text);
                             }
                         }
                         let usage = response.map(|response| {

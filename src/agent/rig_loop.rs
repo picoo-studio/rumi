@@ -37,10 +37,27 @@ const RIG_MAX_TURNS: usize = usize::MAX;
 /// 任务线（后台）不受影响。超限时把剩余工作自动转后台继续；转不出去再给用户自然兜底。
 const SESSION_MAX_TURNS: usize = 12;
 const SESSION_MAX_SECS: u64 = 180;
-const SESSION_BUDGET_HANDOFF: &str =
-    "这轮在对话里先推进到这里，剩下的已转到后台继续处理（任务 {id}），完成后把结果交到这里。";
 const SESSION_BUDGET_FALLBACK: &str =
     "这一轮先到这里；如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。";
+
+/// 超限收口文案：有本轮进展就先说这一轮做到哪里，再说后续去向；不出现任务号与内部术语。
+/// 没进展时退回自然短句，不用固定句式。
+fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
+    let progress = progress
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.')));
+    match (progress, handed_off) {
+        (Some(progress), true) => format!(
+            "这一轮先做到这里：{progress}。剩下的已转到后台继续处理，完成后把结果交到这里。"
+        ),
+        (Some(progress), false) => format!(
+            "这一轮先做到这里：{progress}。剩下的还没做完，如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。"
+        ),
+        (None, true) => "这一轮先到这里，剩下的事已经接过去了，完成后把结果交到这里。".into(),
+        (None, false) => SESSION_BUDGET_FALLBACK.into(),
+    }
+}
 
 /// 单轮预算只由交互线本身决定，不按具体渠道写死。
 fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
@@ -51,15 +68,20 @@ async fn session_budget_reply(
     opts: &Opts,
     allow_handoff: bool,
     tx: &mpsc::Sender<Ev>,
+    progress: Option<String>,
 ) -> Result<String, String> {
-    let text = session_budget_takeover(opts, allow_handoff).await;
+    let text = session_budget_takeover(opts, allow_handoff, progress).await;
     let _ = tx.send(Ev::Replace(text.clone())).await;
     Ok(text)
 }
 
 /// 超限收口时自动把当前请求转成后台任务，让任务线接着跑。
 /// 缺来源会话、未授权或建卡失败时回落自然文案，不向用户暴露内部术语。
-async fn session_budget_takeover(opts: &Opts, allow_handoff: bool) -> String {
+async fn session_budget_takeover(
+    opts: &Opts,
+    allow_handoff: bool,
+    progress: Option<String>,
+) -> String {
     if allow_handoff {
         if let Some(origin) = crate::agent::tools::session_task_origin(
             &opts.history_key,
@@ -72,14 +94,18 @@ async fn session_budget_takeover(opts: &Opts, allow_handoff: bool) -> String {
             )
             .await
             {
-                Ok(id) => return SESSION_BUDGET_HANDOFF.replace("{id}", &id),
+                Ok(id) => {
+                    // 进展原文里如果恰好出现这个任务号，就不引用它，只用兜底句。
+                    let progress = progress.filter(|text| !text.contains(&id));
+                    return session_budget_message(progress.as_deref(), true);
+                }
                 Err(error) => {
                     crate::log_err_here(&format!("交互线超限自动转后台失败：{error}"));
                 }
             }
         }
     }
-    SESSION_BUDGET_FALLBACK.to_string()
+    session_budget_message(progress.as_deref(), false)
 }
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
@@ -314,6 +340,7 @@ pub(crate) async fn run(
         crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
     let session_progress = opts.source_role == "hub" && opts.kind == "chat";
+    let turn_progress = Arc::new(super::rig_hook::TurnProgress::default());
 
     let mut overflowed = false;
     loop {
@@ -346,6 +373,7 @@ pub(crate) async fn run(
                 opts.rec.clone(),
                 handoff_batch.clone(),
                 session_progress,
+                Some(Arc::clone(&turn_progress)),
             ))
             .add_hook(crate::agent::rig_hook::ContextBudgetHook::new(
                 settings.compact_at_tokens,
@@ -432,7 +460,15 @@ pub(crate) async fn run(
                 result = tokio::time::timeout(Duration::from_secs(max_secs), drive) => {
                     match result {
                         Ok(result) => result,
-                        Err(_) => return session_budget_reply(opts, handoff_allowed, tx).await,
+                        Err(_) => {
+                            return session_budget_reply(
+                                opts,
+                                handoff_allowed,
+                                tx,
+                                turn_progress.latest(),
+                            )
+                            .await
+                        }
                     }
                 }
             }
@@ -455,7 +491,8 @@ pub(crate) async fn run(
             }
             Err(error) => {
                 if session_budget.is_some() && matches!(error, PromptError::MaxTurns { .. }) {
-                    return session_budget_reply(opts, handoff_allowed, tx).await;
+                    return session_budget_reply(opts, handoff_allowed, tx, turn_progress.latest())
+                        .await;
                 }
                 if let Some(text) = repeat_failure_receipt(&error, repeat_state.as_ref()) {
                     let _ = tx.send(Ev::Replace(text.clone())).await;
@@ -1137,6 +1174,29 @@ mod tests {
     }
 
     #[test]
+    fn session_budget_message_carries_actual_progress_and_no_internal_terms() {
+        let first = session_budget_message(Some("查清了轮次上限在 rig_loop.rs"), true);
+        let second = session_budget_message(Some("跑通了相关单测"), true);
+        assert_ne!(first, second);
+        assert!(first.contains("查清了轮次上限在 rig_loop.rs"), "{first}");
+        assert!(second.contains("跑通了相关单测"), "{second}");
+        for text in [&first, &second] {
+            for banned in ["rumi_task", "预算", "卡", "任务", "{id}"] {
+                assert!(!text.contains(banned), "{banned} in {text}");
+            }
+        }
+        // 无进展走自然兜底句，与旧模板不同款。
+        assert_eq!(session_budget_message(None, false), SESSION_BUDGET_FALLBACK);
+        let fallback = session_budget_message(None, true);
+        assert!(!fallback.contains("({id})") && !fallback.contains("任务"));
+        assert_ne!(fallback, SESSION_BUDGET_FALLBACK);
+        // 没转出去但已有进展时，也不暴露内部术语。
+        let local = session_budget_message(Some("定位到两个相关文件。"), false);
+        assert!(local.contains("定位到两个相关文件"), "{local}");
+        assert!(!local.contains("。.") && !local.contains("。。"), "{local}");
+    }
+
+    #[test]
     fn session_budget_is_decided_by_lane_not_channel() {
         assert_eq!(
             session_turn_budget("chat"),
@@ -1208,6 +1268,65 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, Ev::Replace(text) if text == SESSION_BUDGET_FALLBACK)));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 超限收口拿本轮助手正文里的进展，而不是固定句式。
+    #[tokio::test]
+    async fn chat_budget_closes_with_the_progress_this_turn_made() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-chat-budget-progress-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                let choice = answer_with_tool(
+                    "已查清轮次上限在 rig_loop.rs 里",
+                    "rumi_skill",
+                    json!({"skill": "demo"}),
+                );
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse_reply(&choice)))
+                    .unwrap()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
+        opts.prompt = "keep going until the session budget closes the turn".into();
+        opts.allow_tools = true;
+        opts.source_role = "hub".into();
+        let (tx, mut events) = mpsc::channel(256);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
+                .await
+                .expect("chat budget progress replay timed out");
+        server.abort();
+
+        let reply = outcome.as_deref().expect("budget close should still reply");
+        assert!(reply.contains("已查清轮次上限在 rig_loop.rs 里"), "{reply}");
+        assert_ne!(reply, SESSION_BUDGET_FALLBACK);
+        for banned in ["rumi_task", "预算", "卡", "任务"] {
+            assert!(!reply.contains(banned), "{banned} in {reply}");
+        }
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Ev::Replace(text) if text == reply)));
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1290,8 +1409,10 @@ mod tests {
         server.abort();
 
         let reply = outcome.as_deref().expect("handoff should succeed");
-        assert!(reply.contains("card-auto-1"), "{reply}");
+        assert!(!reply.contains("card-auto-1"), "{reply}");
         assert!(!reply.contains("预算") && !reply.contains("rumi_task"), "{reply}");
+        assert!(!reply.contains("任务") && !reply.contains("卡"), "{reply}");
+        assert_eq!(reply, session_budget_message(None, true));
         let captured = captured.lock().unwrap().clone().expect("create request");
         assert_eq!(captured, (prompt.to_string(), "u1".into(), "room".into(), "job-1".into()));
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
@@ -1376,6 +1497,12 @@ mod tests {
 
     fn tool_call(name: &str, args: serde_json::Value) -> serde_json::Value {
         json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+            {"id":"fixture-call","type":"function","function":{"name":name,"arguments":args.to_string()}}
+        ]}})
+    }
+
+    fn answer_with_tool(text: &str, name: &str, args: serde_json::Value) -> serde_json::Value {
+        json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":text,"tool_calls":[
             {"id":"fixture-call","type":"function","function":{"name":name,"arguments":args.to_string()}}
         ]}})
     }
@@ -1632,6 +1759,7 @@ mod tests {
                 None,
                 Some(batch.clone()),
                 false,
+                None,
             ))
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;
