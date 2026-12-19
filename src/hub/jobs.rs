@@ -3466,14 +3466,15 @@ impl Inner {
             true,
         );
         // 执行终态 done 且 TODO 全了结（或回执声明无事可做）即直接结案，不再独立收尾裁判。
+        let mut wake_reports = false;
         if phase == Phase::Done && !job.chat {
             if let Some(record) = record.as_ref() {
-                self.maybe_finalize(record);
+                wake_reports = self.maybe_finalize(record);
             }
         }
         let watch = job.watch.clone();
-        let lane = Some(hidden_report(job));
-        let (tag, task_id) = self.result_marker(job);
+        let mut lane = Some(hidden_report(job));
+        let (mut tag, task_id) = self.result_marker(job);
         // 回程给人看的是短结论，完整交付留在卡上；错误仍用原文。
         let report = if phase == Phase::Done
             && tag == rumi_core::protocol::TAG_RESULT
@@ -3486,6 +3487,17 @@ impl Inner {
         } else {
             self.terminal_report(job, phase, &text)
         };
+        // 卡收尾已由来源会话的唤醒轮接手汇报：系统直出的结论行不再进对话，
+        // 一张卡只留唤醒后 rumi 的那一条。唤醒没接手（来源轮仍在跑、没有来源会话、
+        // 唤醒没起来）时照旧直出，免得两头都看不到结论。失败/异常不在此列。
+        if wake_reports
+            && phase == Phase::Done
+            && tag == rumi_core::protocol::TAG_RESULT
+            && !task_id.is_empty()
+        {
+            lane = Some(true);
+            tag = rumi_core::protocol::TAG_RESULT_WAKE.to_string();
+        }
         // 回程按卡上的来源会话送回那段对话：结构化关联（result 标记 + 卡号）随行，
         // 续问在原会话里能直接接上原卡。
         let (scope, asker, to) = self
@@ -3546,7 +3558,8 @@ impl Inner {
     /// TODO 全了结、或回执结构化声明无事可做的 doing 卡：直接结案。
     /// 独立收尾裁判轮次已砍掉——执行器交付回执与交付前自验就是实证底线，
     /// Hub 不再另起一次推理复判 done/gaps，也不再有补差续派回环。
-    fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) {
+    /// 返回：这张卡的收尾是否已由来源会话的唤醒轮接手汇报（含已被先前的唤醒覆盖）。
+    fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) -> bool {
         use crate::ledger::task::{finalize_ready, settle_done, TaskStatus};
         if record.deleted
             || record.pause_req
@@ -3556,19 +3569,19 @@ impl Inner {
                 card_owner(&self.data, job).as_deref() == Some(record.id.as_str())
             })
         {
-            return;
+            return false;
         }
         let Some(mut rec) = crate::ledger::task::load(&self.data, &record.id) else {
-            return;
+            return false;
         };
         if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing || !finalize_ready(&rec) {
-            return;
+            return false;
         }
         settle_done(&mut rec, "收尾：已完成。");
         rec.updated_ms = now_ms();
         if let Err(error) = crate::ledger::task::save(&self.data, &rec) {
             crate::log_err(&self.data, &format!("收尾保存失败 {}: {error}", rec.id));
-            return;
+            return false;
         }
         crate::ledger::task::append_log(&self.data, &rec.id, "finalize:done", None, "", &rec.result);
         crate::repo_policy::reclaim_done_worktree(
@@ -3578,7 +3591,7 @@ impl Inner {
         );
         self.publish_tasks();
         // 卡收尾：结果行已在 emit_terminal_as 投递；这里再起一轮对话把来源会话唤醒。
-        self.wake_origin_session(&rec);
+        self.wake_origin_session(&rec)
     }
 
     /// 卡收尾后唤回来源会话：用短结论起一轮新对话，让 rumi 向用户交代。
@@ -3586,9 +3599,10 @@ impl Inner {
     /// 只在来源会话那一轮已经让位（anchor job 不在 inflight）时发：还在轮内说明这一轮
     /// 自己会看到结果（chat_task_report 直出），不另起一轮。
     /// 同来源、刚收尾的多张卡合流成一次汇报，避免一张卡一篇连续砸过来。
-    fn wake_origin_session(&mut self, record: &crate::ledger::task::TaskRecord) {
+    /// 返回：是否已有（或刚起了）一轮唤醒会向用户汇报这张卡。
+    fn wake_origin_session(&mut self, record: &crate::ledger::task::TaskRecord) -> bool {
         let Some((scope, asker, to)) = self.origin_route(Some(record)) else {
-            return;
+            return false;
         };
         let anchor = record.source.anchor_job.trim();
         if !anchor.is_empty()
@@ -3597,14 +3611,15 @@ impl Inner {
                 .values()
                 .any(|job| job.id == anchor && job.life == Life::Inflight)
         {
-            return;
+            return false;
         }
         if wake_submission_covers(&self.jobs, &record.id) {
-            return;
+            // 先前那轮唤醒已覆盖这张卡，由它汇报。
+            return true;
         }
         let cards = wake_batch_cards(&self.data, &self.jobs, record);
         if cards.is_empty() {
-            return;
+            return false;
         }
         let text = wake_text_for_cards(&cards);
         // 用当初那一轮对话的 runner 起新一轮；查不到帐时回落 rumi 本人。
@@ -3631,7 +3646,9 @@ impl Inner {
                 &self.data,
                 &format!("卡 {} 收尾唤醒来源会话失败：{message}", record.id),
             );
+            return false;
         }
+        true
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。

@@ -1720,6 +1720,9 @@ pub const TAG_RELAY: &str = "relay";
 /// 任务终态回灌：这类行由写入端标明是系统提示，不是人发言。
 /// 显示端只认这个标记，不再从正文特征反推；地址前缀只是路由，不参与判据。
 pub const TAG_RESULT: &str = "result";
+/// 卡收尾的系统结论行，但该卡已由来源会话的唤醒轮接手汇报：
+/// 不写进对话历史，客户端收到也不画。一张卡在对话里只留唤醒后 rumi 的那一条。
+pub const TAG_RESULT_WAKE: &str = "result-wake";
 /// 追问回执：卡收到追问后的那行回执（`任务 <卡号> 正在执行：追问会…`）。
 /// 写入端不改，显示端按正文特征认；折叠行的类别词是「追问」，与派发分开。
 pub const TAG_FOLLOWUP: &str = "followup";
