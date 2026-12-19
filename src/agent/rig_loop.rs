@@ -64,16 +64,29 @@ fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
     (Lane::for_turn(kind) == Lane::Session).then_some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
 }
 
+
+/// 转后台时对用户的回应：带上他这一轮说的问题，不用「已接手」那种交代。
+fn user_problem_ack(opts: &Opts) -> String {
+    let problem = crate::agent::llm::one_line(&opts.prompt);
+    let problem = problem.trim().trim_matches(['「', '」', '"', '“', '”']);
+    if problem.is_empty() {
+        "好，我看一下这个问题。".into()
+    } else {
+        format!("好，我看一下你说的「{problem}」。")
+    }
+}
+
 async fn session_budget_reply(
     opts: &Opts,
     allow_handoff: bool,
     tx: &mpsc::Sender<Ev>,
     progress: Option<String>,
 ) -> Result<String, String> {
-    // 转后台照做，但这轮收口不再往对话里发话。
+    // 转后台照做。收口不再讲进展和后台去向，改成带上用户问题的回应。
     let _ = session_budget_takeover(opts, allow_handoff, progress).await;
-    let _ = tx.send(Ev::Replace(String::new())).await;
-    Ok(String::new())
+    let text = user_problem_ack(opts);
+    let _ = tx.send(Ev::Replace(text.clone())).await;
+    Ok(text)
 }
 
 /// 超限收口时自动把当前请求转成后台任务，让任务线接着跑。
@@ -507,9 +520,9 @@ pub(crate) async fn run(
                     None => false,
                 };
                 if handed_off {
-                    // 已转到后台，这轮不再往对话里发「已接手，完成后把结果交到这里。」
-                    let _ = tx.send(Ev::Replace(String::new())).await;
-                    return Ok(String::new());
+                    let receipt = user_problem_ack(opts);
+                    let _ = tx.send(Ev::Replace(receipt.clone())).await;
+                    return Ok(receipt);
                 }
                 let raw_error = error.to_string();
                 let overflow_error = is_context_overflow(&raw_error);
