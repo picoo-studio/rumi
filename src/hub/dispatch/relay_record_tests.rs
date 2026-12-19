@@ -4176,7 +4176,9 @@ fn start_after_stop_rebinds_dispatch_to_new_job() {
         .unwrap();
     let job = inner.jobs.values().next().unwrap();
     assert!(!job.dispatch_id.is_empty(), "新派单应有自己的派单号");
-    assert_eq!(task::load(&inner.data, id).unwrap().dispatch_id, job.dispatch_id);
+    let record = task::load(&inner.data, id).unwrap();
+    assert_eq!(record.dispatch_id, job.dispatch_id);
+    assert!(record.result.is_empty(), "重跑清掉上一轮的已停止");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 

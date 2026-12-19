@@ -478,6 +478,72 @@ fn stop_clears_dispatch_and_receipt_marks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 重跑清掉残留：stop 后结果栏留着「已停止」，resume 重新进入运行后结果栏必须为空，
+/// 转 doing 时也不能把上一终止周期的文案挂回去。
+#[test]
+fn resume_after_stop_clears_stale_result() {
+    let dir = std::env::temp_dir().join(format!("rumi-resume-clear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let id = "1a283a1d9d7-c4";
+    save(
+        &dir,
+        &TaskRecord {
+            id: id.into(),
+            title: "停过的卡".into(),
+            goal: "重跑并回报".into(),
+            status: TaskStatus::Doing,
+            dispatch_id: "job-1".into(),
+            ..Default::default()
+        },
+    )
+    .expect("写卡");
+    // 执行终态落「已停止」：卡回 todo，结果栏留着已停止。
+    let stopped = on_job(
+        &dir,
+        &JobEvent {
+            id,
+            dispatch_id: "job-1",
+            phase: "error",
+            kind: "managed_task",
+            result: rumi_core::protocol::STOPPED,
+            ..JobEvent::default()
+        },
+    )
+    .expect("停止事件");
+    assert_eq!(stopped.status, TaskStatus::Todo);
+    assert!(stopped.result.contains(rumi_core::protocol::STOPPED));
+    // resume 重新进入运行：上一终止周期遗留的 result 清掉。
+    crate::ledger::control::record(
+        &dir,
+        id,
+        rumi_core::protocol::TaskAction::Resume,
+        "smc",
+        "job-1",
+        None,
+    )
+    .expect("resume");
+    let resumed = load(&dir, id).expect("读 resume 后卡");
+    assert_eq!(resumed.status, TaskStatus::Todo);
+    assert!(resumed.result.is_empty(), "重跑前清掉上一轮的已停止");
+    // 新派单进 inflight：转 doing，结果栏仍为空。
+    let running = on_job(
+        &dir,
+        &JobEvent {
+            id: "job-2",
+            parent: id,
+            dispatch_id: "job-2",
+            phase: "inflight",
+            kind: "managed_task",
+            ..JobEvent::default()
+        },
+    )
+    .expect("在跑事件");
+    assert_eq!(running.status, TaskStatus::Doing);
+    assert!(running.result.is_empty(), "doing 不挂上一轮的已停止");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 待提出人拍板的卡：start/resume＝继续（continue），清除标记、清零失败计数、回 todo。
 #[test]
 fn start_on_owner_decision_card_continues() {

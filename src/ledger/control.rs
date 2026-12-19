@@ -2,10 +2,13 @@
 //!
 //! 三态（todo/doing/done）下：
 //! - pause：取消当前 job，卡回 todo 并记 pause_req，cursor 不变，可续跑。
-//! - stop：取消当前 job，卡回 todo，清空续接待办，不自动续跑，可显式 start 重启；
+//! - stop：取消当前 job，卡回 todo，清掉在途派单与回执标记（`clear_inflight_marks`），清空续接待办，
+//!   不自动续跑，可显式 start 重启；
 //!   若卡带待提出人拍板标记（owner_decision），stop 即结案（close）：卡置 done。
 //! - start / resume：重新入队（todo），保留进度；resume 从 cursor 接着跑；
-//!   对待拍板卡即「继续」（continue），清除 owner_decision 并清零收尾失败计数。
+//!   对待拍板卡即「继续」（continue），清除 owner_decision 并清零收尾失败计数；
+//!   同时清掉上一终止周期遗留的 result（`clear_terminated_result`），
+//!   免得新一周期转 doing 后结果栏还显示上一轮的「已停止」。
 //! - delete：软删，仅限不在执行中的任务。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
@@ -82,6 +85,19 @@ pub fn verb(action: TaskAction) -> &'static str {
     }
 }
 
+/// 停止收尾：清掉在途派单与回执标记，卡不再留在「已派单待回执」。
+fn clear_inflight_marks(rec: &mut TaskRecord) {
+    rec.dispatch_id.clear();
+    rec.delivery_job.clear();
+    rec.delivery_result.clear();
+}
+
+/// 重跑收尾：start/resume 重新进入运行前，清掉上一终止周期遗留的 result（如「已停止」），
+/// 免得卡转 doing 后结果栏还挂着上一轮的终止文案。与 `clear_inflight_marks` 同一处口径。
+fn clear_terminated_result(rec: &mut TaskRecord) {
+    rec.result.clear();
+}
+
 /// 记一次控制动作：状态与原因落盘 + 过程记录。
 /// `note` 只在 stop 时有意义：结案理由写进 result 的说明段，保留原有清单；不传就保持原结果。
 pub fn record(
@@ -114,9 +130,7 @@ pub fn record(
                 rec.pause_req = false;
                 rec.pending.clear();
                 // 停止即退出在途：清掉派单与回执标记，不再留在「已派单待回执」。
-                rec.dispatch_id.clear();
-                rec.delivery_job.clear();
-                rec.delivery_result.clear();
+                clear_inflight_marks(rec);
                 if rec.owner_decision.is_some() {
                     // 待提出人拍板的卡：stop＝结案（close，默认动作）。
                     task::close_by_owner(rec);
@@ -132,6 +146,8 @@ pub fn record(
                 rec.finalize_failures = 0;
                 // 待提出人拍板的卡：start/resume＝继续（continue）。
                 rec.owner_decision = None;
+                // 重新进入运行：上一终止周期留在结果栏的文案（已停止等）不能带进新一轮。
+                clear_terminated_result(rec);
                 rec.status = TaskStatus::Todo;
             }
             TaskAction::Delete => {
