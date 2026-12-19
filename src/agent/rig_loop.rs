@@ -291,6 +291,7 @@ pub(crate) async fn run(
         if session_progress {
             preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
         }
+        preamble.push_str(&crate::agent::channels::preamble_block());
         preamble.push_str(&prepared_tools.deferred_block);
         let handoff_batch = (lane == Lane::Session).then(|| {
             Arc::new(std::sync::Mutex::new(
@@ -615,6 +616,10 @@ impl ToolFace {
         name: &str,
         allow_local: impl FnOnce(&str) -> bool,
     ) -> ToolCorrection {
+        // 通道被健康探测标注不可用：第一次点名就直返「不可用 + 替代通道」，不进重试。
+        if let Some(feedback) = crate::agent::channels::tool_feedback(name) {
+            return ToolCorrection::Feedback(feedback);
+        }
         use crate::prompts::runtime::{
             denied_tool_feedback, missing_tool_feedback, renamed_tool_feedback,
             tool_activated_feedback, unavailable_tool_feedback,

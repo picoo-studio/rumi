@@ -1,0 +1,398 @@
+{
+  "version": 1,
+  "about": "外部通道能力约定（单一事实来源）。Rust 侧闸门 src/agent/channels.rs 与探测入口 scripts/channel-probe.py 都读这份表：调用侧按本表在通道标注不可用时第一次就回「不可用 + 替代通道」，探测入口把实测结果写到 health_state_file。改声明必须同步实际行为；无法从现有代码确认的能力标「待探测」并在 pending_probe 列明探测方法，不猜。本表只描述不修改各通道自身实现。",
+  "health_state_file": "~/.rumi/channel-health.json",
+  "health_ttl_secs": 1800,
+  "probe_max_retries": 2,
+  "channels": [
+    {
+      "id": "aide",
+      "label": "AIDE 会话（MCP aide）",
+      "kind": "mcp",
+      "match": {
+        "mcp_servers": [
+          "aide"
+        ],
+        "tool_prefixes": [
+          "mcp_aide_"
+        ],
+        "bare_tools": [
+          "create",
+          "send",
+          "answer",
+          "list_sessions",
+          "get_session",
+          "session_history",
+          "list_workspaces",
+          "switch_workspace",
+          "add_workspace",
+          "rename_workspace",
+          "delete_workspace",
+          "download_file",
+          "recover_workspace"
+        ],
+        "executors": []
+      },
+      "returns": {
+        "granularity": "按会话/消息粒度返回 JSON：list_sessions 是会话行；get_session 是一个会话的尾部事件 + last_ai_message；session_history 是分页消息。",
+        "truncated": true,
+        "detail": "session_history 每条消息默认 line_max_chars=200（clipped=true，total/shown/omitted/truncated 标明）；get_session 只保留最近增量事件（实测 events=24 条 8103 字节、events_omitted=256，events_note 提示用 since/last_seq 续读），last_ai_message 实测 2009 字；download_file 不做字符截断，但 >1 MiB 回执判无效。"
+      },
+      "timeout": {
+        "single_ms": 32000,
+        "write_ms": 180000,
+        "detail": "transport(): timeout = 32 秒（非写）/ 180 秒（写）；download_file 与 recover 的 HTTPS 请求 60 秒；recover 自身轮询最长 180 秒；Rumi 的 MCP 客户端另有 40 秒单次硬超时（src/agent/rig_rmcp.rs）。任务口述的「30 秒」以代码实际的 32 秒为准。"
+      },
+      "error_classes": [
+        {
+          "class": "timeout",
+          "meaning": "AIDE 传输超时（32/180 秒）；写操作结果未确认时不重试"
+        },
+        {
+          "class": "credential_missing",
+          "meaning": "config.json 或 key_file 缺少/不可读/凭据不完整"
+        },
+        {
+          "class": "transport_exit",
+          "meaning": "transport 进程退出（状态码 N）或无法启动"
+        },
+        {
+          "class": "invalid_receipt",
+          "meaning": "回执非 JSON、ok=false 或结构不符"
+        },
+        {
+          "class": "param_invalid",
+          "meaning": "参数缺失/含未知字段，或请求超过 1 MiB"
+        },
+        {
+          "class": "http_error",
+          "meaning": "download/recover/工作区查询的 HTTP 非 200 或响应不可读"
+        }
+      ],
+      "auth": {
+        "needs_login": true,
+        "state": "待探测",
+        "detail": "凭据来自 config.json 的 key_file（AIDE 工作区 token/app_key），登录态有效性由 AIDE 服务端与外部环境决定，代码里看不出来；每次探测现测。"
+      },
+      "fallback": [
+        {
+          "channel": "max-bridge",
+          "how": "POST /mcp/aide 的 AIDE 工具：list_aide_sessions / get_aide_session / send_aide_message / answer_aide_question"
+        },
+        {
+          "channel": "browser",
+          "how": "AIDE 网页端（https://aide.maxiot.com）用专用 Profile 打开会话人工读取"
+        }
+      ],
+      "pending_probe": [
+        {
+          "field": "auth.state",
+          "method": "探测入口跑一次只读 transport {\"action\":\"list\",\"size\":1}：ok 即登录态有效；凭据文件缺失/不完整或回执报鉴权错记 credential_missing/login_invalid。"
+        }
+      ],
+      "probe": {
+        "kind": "aide_transport",
+        "timeout_ms": 33000
+      },
+      "evidence": [
+        "~/.rumi/executors/aide/executor.json：mcp tools 清单与 mcp.py 入口",
+        "~/.rumi/executors/aide/mcp.py transport()：timeout = 32 if action not in WRITES else 180",
+        "实测 2026-12-19：transport history → line_max_chars=200、clipped=true；get → events=24/events_omitted=256/events_bytes=8103、last_ai_message=2009",
+        "src/agent/rig_rmcp.rs：MCP 单次调用硬超时 40s、connect/list_tools 默认 5s"
+      ]
+    },
+    {
+      "id": "dingtalk",
+      "label": "钉钉（dws 执行器 / dws CLI）",
+      "kind": "executor",
+      "match": {
+        "mcp_servers": [],
+        "tool_prefixes": [],
+        "bare_tools": [],
+        "executors": [
+          "dws"
+        ]
+      },
+      "returns": {
+        "granularity": "dws 子命令各自定义，单条/列表文本或 JSON（加 --format json 可机读）；经 rumi_task 派给 dws 执行器时按任务卡交付摘要交付。",
+        "truncated": "待探测",
+        "detail": "dws 是外部二进制，未见字符级截断；各子命令是否自带条数/分页上限未逐一实测。"
+      },
+      "timeout": {
+        "single_ms": "待探测",
+        "detail": "dws 无全局超时开关（仅 doctor 的网络检查自带 --timeout，默认 10s）；单次调用时延未实测过。调用侧兜底：rumi 的 shell/MCP 等待超时。"
+      },
+      "error_classes": [
+        {
+          "class": "login_missing",
+          "meaning": "dws auth status reported authenticated=false（实测 reason=keychain_unavailable，无法读取 macOS Keychain 登录密钥）"
+        },
+        {
+          "class": "keychain_unavailable",
+          "meaning": "macOS 钥匙串缺失/未解锁导致读不到登录密钥"
+        },
+        {
+          "class": "not_logged_in",
+          "meaning": "未登录或登录过期，需要 dws auth login 扫码"
+        },
+        {
+          "class": "timeout",
+          "meaning": "调用超过调用方等待时间（待探测具体时延）"
+        },
+        {
+          "class": "upstream_http",
+          "meaning": "钉钉网关返回非 2xx 或网络不可达（具体错误码待探测）"
+        },
+        {
+          "class": "param_invalid",
+          "meaning": "子命令参数缺失或未知"
+        }
+      ],
+      "auth": {
+        "needs_login": true,
+        "state": "待探测",
+        "detail": "实测 2026-12-19 `dws auth status --format json` → authenticated=false, reason=keychain_unavailable；登录态由外部环境/人工扫码决定，每次探测现测。"
+      },
+      "fallback": [
+        {
+          "channel": "browser",
+          "how": "钉钉网页端（专用 Chrome Profile；SSO/扫码登录走人工 login.sh 接管）"
+        }
+      ],
+      "pending_probe": [
+        {
+          "field": "timeout.single_ms",
+          "method": "登录后对同一只读子命令（如 dws contact me）计时多次，取单次上界写入本表。"
+        },
+        {
+          "field": "returns.truncated",
+          "method": "对会出列表的只读子命令（如 dws contact ... 列表）看是否有 page/size 参数与条数上限，实测后落值。"
+        },
+        {
+          "field": "auth.state",
+          "method": "探测入口执行 `dws auth status --format json`，看 authenticated 与 reason。"
+        }
+      ],
+      "probe": {
+        "kind": "dws_auth_status",
+        "timeout_ms": 15000
+      },
+      "evidence": [
+        "~/.rumi/executors/dws/executor.json：process.program=/Users/briefguo/.local/bin/dws，process.probe=[version]",
+        "实测 2026-12-19：dws version v1.0.71；dws auth status --format json → authenticated=false / reason=keychain_unavailable",
+        "dws --help / dws auth --help / dws doctor --help"
+      ]
+    },
+    {
+      "id": "max-bridge",
+      "label": "max-bridge（MaxIOT/MaxIDE MCP 桥）",
+      "kind": "http-mcp",
+      "match": {
+        "mcp_servers": [
+          "max-bridge"
+        ],
+        "tool_prefixes": [
+          "mcp_max_bridge_"
+        ],
+        "bare_tools": [],
+        "executors": []
+      },
+      "returns": {
+        "granularity": "MCP Streamable HTTP：POST /mcp 返回 JSON-RPC tools/call 结果（tools/list 实测 82 个工具，/mcp/aide 是 AIDE 工具子集）。",
+        "truncated": false,
+        "detail": "正常回执不截断；服务端只把日志里的入参/报错截到 300 字符（src/mcp/server.ts:121-130），不影响回执内容。"
+      },
+      "timeout": {
+        "single_ms": null,
+        "detail": "服务端外呼 fetch 未设 AbortSignal/超时（src/max/request.ts），无显式单次超时；幂等读请求遇 502/503/504/网络错误在服务端内部最多重试 2 次（退避 0.5s、1.5s），不属于本约定的重试策略。调用方自设超时兜底（Rumi MCP 客户端 40s）。"
+      },
+      "error_classes": [
+        {
+          "class": "access_denied",
+          "meaning": "403：来源 IP 不在 ip-whitelist.json，或缺/错 x-auth-secret"
+        },
+        {
+          "class": "credential_missing",
+          "meaning": "tools/call 缺 token/tenant 等平台凭据（凭据按 工具入参 > 请求头 > 环境变量 三级回退）"
+        },
+        {
+          "class": "upstream_http",
+          "meaning": "MaxIDE 平台接口返回非 2xx（服务端回 502/503/504 或 JSON-RPC error）"
+        },
+        {
+          "class": "timeout",
+          "meaning": "调用方等待超时（服务端无显式超时）"
+        },
+        {
+          "class": "unreachable",
+          "meaning": "本机 9412 没起或连接被拒"
+        }
+      ],
+      "auth": {
+        "needs_login": true,
+        "state": "待探测",
+        "detail": "工具调用要开发者中心 token（SM_TK）等凭据；token 有效性由 MaxIDE 平台决定，/health 不校验凭据，每次探测只测服务存活，凭据态待 tools/call 只读工具现测。"
+      },
+      "fallback": [
+        {
+          "channel": "browser",
+          "how": "MaxIDE 网页端（专用 Chrome Profile）手工操作对应工程/节点"
+        }
+      ],
+      "pending_probe": [
+        {
+          "field": "auth.state",
+          "method": "带该会话的 token/tenant 请求头 POST /mcp 调一个只读工具（如 tools/list 后 check_token/只读查询），按 401/403 判凭据失效。"
+        }
+      ],
+      "probe": {
+        "kind": "http_health",
+        "url": "http://127.0.0.1:9412/health",
+        "timeout_ms": 5000
+      },
+      "evidence": [
+        "~/Public/max-bridge/README.md：路由表 GET /health、POST /mcp、POST /mcp/aide；凭据三级回退；ip-whitelist 403",
+        "~/Public/max-bridge/src/max/request.ts：fetch 无 AbortSignal；maxRead 最多重试 2 次（0.5s、1.5s）",
+        "~/Public/max-bridge/src/tools/aide.ts：list_aide_sessions / get_aide_session / send_aide_message 等 AIDE 工具",
+        "实测 2026-12-19 curl http://127.0.0.1:9412/health → 200 {ok:true,server:max-bridge,version:0.3.1-11-ge7b58b0,tools:82}"
+      ]
+    },
+    {
+      "id": "browser",
+      "label": "浏览器执行器（专用 Chrome Profile）",
+      "kind": "executor",
+      "match": {
+        "mcp_servers": [],
+        "tool_prefixes": [],
+        "bare_tools": [],
+        "executors": [
+          "browser"
+        ]
+      },
+      "returns": {
+        "granularity": "按任务卡交付摘要（文本）+ 最近 5 张截图绝对路径；不是逐次动作回执，中间快照不回主对话。",
+        "truncated": true,
+        "detail": "交付正文超过 60 KiB（DELIVERY_LIMIT = 60*1024 字节）时截为前 61240 个字符并附「…（正文过长已截断，详情见 shots/）」；截图只附最近 5 张（shots 里 mtime>=started 的末 5 个）。"
+      },
+      "timeout": {
+        "single_ms": 600000,
+        "detail": "adapter.py：timeout = config.timeout_seconds（config.json 实测 600），整个执行脑子进程一次算起；超时报「浏览器任务超时（600s）；页面可能仍在动作，先核对现状，勿盲目重发」。"
+      },
+      "error_classes": [
+        {
+          "class": "timeout",
+          "meaning": "执行脑超过 timeout_seconds（600s）"
+        },
+        {
+          "class": "config_missing",
+          "meaning": "BROWSER_CONFIG 未登记/不可读，或实例目录 bin/browser 缺失"
+        },
+        {
+          "class": "brain_failed",
+          "meaning": "copilot 执行脑非 0 退出或无交付正文"
+        },
+        {
+          "class": "login_required",
+          "meaning": "遇到 SSO/扫码/二次验证/权限不足：执行器停下交付阻塞说明，需人工 login.sh 接管"
+        }
+      ],
+      "auth": {
+        "needs_login": true,
+        "state": "待探测",
+        "detail": "专用 Profile 持久登录态；登录态由外部站点（SSO/扫码）决定，代码只能确认 profile 目录存在；是否已登录要真跑一次导航或看人工 login.sh 记录。"
+      },
+      "fallback": [
+        {
+          "channel": "chrome-script",
+          "how": "只读当前已打开的 Chrome 标签页标题/URL；不解 SSO，登录场景仍需人工 login.sh"
+        }
+      ],
+      "pending_probe": [
+        {
+          "field": "auth.state",
+          "method": "探测入口只核 config.json 可读、copilot_bin 与 bin/browser 存在、profile 目录存在；登录有效性用一次只读导航（open about:blank）或看 login.sh 之后的首个任务交付确认。"
+        }
+      ],
+      "probe": {
+        "kind": "browser_env",
+        "timeout_ms": 3000
+      },
+      "evidence": [
+        "~/.rumi/executors/browser/executor.json：adapter.py、env_files.BROWSER_CONFIG=config.json",
+        "~/.rumi/executors/browser/config.json：{\"copilot_bin\":\"/usr/local/bin/copilot\",\"timeout_seconds\":600}",
+        "~/.rumi/executors/browser/adapter.py：DELIVERY_LIMIT=60*1024、timeout 读取、shots[-5:]",
+        "~/.rumi/executors/browser/login.sh 与 duty.md：登录/接管口径"
+      ]
+    },
+    {
+      "id": "chrome-script",
+      "label": "Chrome 脚本（会话 MCP chrome-script）",
+      "kind": "mcp",
+      "match": {
+        "mcp_servers": [
+          "chrome-script"
+        ],
+        "tool_prefixes": [
+          "mcp_chrome_script_"
+        ],
+        "bare_tools": [
+          "active_tab"
+        ],
+        "executors": []
+      },
+      "returns": {
+        "granularity": "单次只读回执 JSON：{title, url}，读的是前台窗口活动标签页。",
+        "truncated": false,
+        "detail": "不截断内容；URL 固定去掉查询串与账号信息（urlsplit/urlunsplit 时 query 与 fragment 置空）；回执超过 512 KiB（LIMIT = 512*1024）直接报错不截断。"
+      },
+      "timeout": {
+        "single_ms": 180000,
+        "detail": "osascript subprocess TIMEOUT = 180 秒（~/.rumi/executors/_session_tools/mcp.py）；另受 Rumi MCP 客户端 40 秒单次硬超时约束（src/agent/rig_rmcp.rs）。"
+      },
+      "error_classes": [
+        {
+          "class": "timeout",
+          "meaning": "外部工具等待超时（180s）"
+        },
+        {
+          "class": "no_readable_tab",
+          "meaning": "Chrome 未运行/没有窗口/未授权 Chrome 自动化/当前标签页不是 HTTP(S) 页面"
+        },
+        {
+          "class": "oversize_output",
+          "meaning": "回执超过 512 KiB"
+        },
+        {
+          "class": "program_missing",
+          "meaning": "配置的 osascript 非绝对路径或启动失败、配置不可读"
+        }
+      ],
+      "auth": {
+        "needs_login": false,
+        "state": "运行态待探测",
+        "detail": "只读当前活动标签页，不做站内操作，不需要额外登录态；但要求 Chrome 在运行且本机已授权自动化（由系统设置决定）。"
+      },
+      "fallback": [
+        {
+          "channel": "browser",
+          "how": "用专用 Profile 打开同一 URL 读取正文（可处理登录页）"
+        }
+      ],
+      "pending_probe": [
+        {
+          "field": "auth.state",
+          "method": "探测入口直接跑 /usr/bin/osascript active-tab.applescript（只读）：退出码 0 且两行（URL+标题）记 up；否则按 stderr 区分 Chrome is not running / has no windows / 未授权自动化。"
+        }
+      ],
+      "probe": {
+        "kind": "chrome_script",
+        "timeout_ms": 10000
+      },
+      "evidence": [
+        "~/.rumi/executors/_session_tools/chrome-script.json → provider chrome-script, program /usr/bin/osascript",
+        "~/.rumi/executors/_session_tools/mcp.py：TIMEOUT=180、LIMIT=512*1024、工具名 active_tab",
+        "~/.rumi/executors/_session_tools/active-tab.applescript：只读脚本，Chrome 未运行/无窗口时报错"
+      ]
+    }
+  ]
+}

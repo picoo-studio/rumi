@@ -447,6 +447,11 @@ pub(crate) async fn load(
         if cfg.is_disabled() || !allowed {
             continue;
         }
+        if let Some(feedback) = crate::agent::channels::mcp_server_feedback(server) {
+            // 通道已被健康探测标注不可用：不建连接、不调工具，直接给出替代通道。
+            loaded.warnings.push(feedback);
+            continue;
+        }
         match catalog(cache, server, cfg, fetch_catalog).await {
             Ok(catalog) => {
                 loaded.warnings.extend(catalog.notes.iter().cloned());
