@@ -60,8 +60,8 @@
 - 关键类型/函数/常量：`OUT_CAP: usize = 32`（client.rs:L17，出向队列容量）；`Join{name,token,agent,editor,silent,device,client_kind,session}`，构造器 `Join::chat`（phone、不占 agent/工作区）与 `Join::silent`（名字固定 "send"，只可 assign）；`Client::connect/connect_chat/connect_silent/join/say/say_to/dm/assign/assign_task_with/rename/send/recv`；`pump`（L234 起：`tokio::select!{biased}` 出向优先，`read_msg` future 被 pin 住跨 select 保持帧边界；收到 `ServerMsg::DevicePing` 即回 `ClientMsg::DevicePong`；`skippable_frame` 错误继续读，硬错误上报后断）。`recv()` 返回 `None`＝读端已停。
 - 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）及外部适配器使用。
 
-### `src/lib.rs`（319 行）
-- 读取深度：全文读取（1–319 行，含内联测试）
+### `src/lib.rs`（326 行）
+- 读取深度：全文读取（1–326 行，含内联测试）
 - 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希/模型回执解析等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
 - 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`（L30）；`set_data`（L50）/`data_dir() -> Option<&'static Path>`（L52，必须已设置）/`data_dir_or_default() -> PathBuf`（L56，回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（L64，`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp()`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`parse_model_report<T>`（剥 ```json 围栏，失败再试 `escape_control_in_strings`：只转义字符串字面量内裸控制字符）；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
 - 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 `health.rs` 用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。

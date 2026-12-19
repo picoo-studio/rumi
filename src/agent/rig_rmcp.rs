@@ -8,8 +8,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use rig_core::message::ToolName;
 use rig_core::tool::DynamicTool;
 use rig_rmcp::rmcp::transport::{
-    which_command, ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport,
-    TokioChildProcess,
+    ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
 };
 use rig_rmcp::rmcp::{
     model::{ContentBlock, Tool},
@@ -717,7 +716,7 @@ async fn connect_stdio(
     env: &BTreeMap<String, String>,
     timeouts: &ServerTimeouts,
 ) -> Result<McpConnection, String> {
-    let cmd = which_command(command).unwrap_or_else(|_| tokio::process::Command::new(command));
+    let cmd = tokio::process::Command::new(command);
     // stderr 默认 inherit 会把子进程日志盖到 TUI 终端上；改接数据目录下的
     // 日志文件保留诊断输出。stdin/stdout 仍是 builder 默认的管道，不动。
     let stderr = mcp_stderr_stdio(server);

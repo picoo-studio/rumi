@@ -1374,6 +1374,17 @@ mod tests {
     use rumi_core::protocol::{ClientMsg, ServerMsg};
     use sha2::{Digest, Sha256};
 
+    fn hex_digest(data: &[u8]) -> String {
+        use std::fmt::Write;
+
+        let digest = Sha256::digest(data);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest.iter() {
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
     fn temp_notes(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-note-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1436,7 +1447,7 @@ mod tests {
     #[test]
     fn write_edit_list_get_roundtrip_and_receipts_keep_behavior() {
         for data in [&b""[..], "你好, rumi 👋".as_bytes(), &[0, 159, 146, 150, 255, 13, 10]] {
-            assert_eq!(crate::sha256_hex(data), format!("{:x}", Sha256::digest(data)));
+            assert_eq!(crate::sha256_hex(data), hex_digest(data));
         }
         let notes = temp_notes("roundtrip");
         act(&notes, json!({"action":"write","name":"P-共享笔记","content":"第一版

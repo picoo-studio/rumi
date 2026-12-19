@@ -70,7 +70,7 @@ pub(super) fn is_paste_key(key: &KeyEvent) -> bool {
 
 pub(super) fn input_note(
     ev: Event,
-    read_clipboard: impl FnOnce() -> Result<clipboard::Content, String>,
+    read_clipboard: impl FnOnce() -> Result<String, String>,
 ) -> Note {
     let clipboard_paste = match &ev {
         Event::Key(key) => is_paste_key(key),
@@ -121,18 +121,9 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     ui.comp_key.clear();
 }
 
-pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
+pub(super) fn apply_paste(ui: &mut UiState, content: Result<String, String>) {
     match content {
-        Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
-        Ok(clipboard::Content::Image(image)) => {
-            ui.images.push(image);
-            if let Err(e) = validate_images(&ui.images) {
-                ui.images.pop();
-                ui.toast = e;
-            } else {
-                ui.toast = format!("已粘贴图片，共 {} 张，Enter 发送", ui.images.len());
-            }
-        }
+        Ok(text) => paste_text(ui, &text),
         Err(e) => ui.toast = e,
     }
 }
@@ -1095,7 +1086,7 @@ mod tests {
         let mut ui = bare("tester");
         let mut history = InputHist::default();
         let mut inflight = None;
-        apply_paste(&mut ui, Ok(clipboard::Content::Text("first".into())));
+        apply_paste(&mut ui, Ok("first".into()));
         ui.cursor = 0;
         for event in [
             Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
