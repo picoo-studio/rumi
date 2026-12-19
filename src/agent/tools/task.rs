@@ -1557,8 +1557,8 @@ mod tests {
         let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
         assert_eq!((&receipt["status"], &receipt["last_observed_status"]), (&json!("unknown"), &json!("doing")));
         let mut card = load(&data, id).unwrap();
-        assert!(crate::ledger::task::apply_verdict(&mut card,
-            crate::ledger::task::FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] }));
+        assert!(crate::ledger::task::finalize_ready(&card));
+        crate::ledger::task::settle_done(&mut card, "收尾：已完成。");
         save(&data, &card).unwrap();
         let receipt = execute_async(&data, &json!({"action": "wait", "task_id": id}), None).await.unwrap();
         assert_eq!(receipt["status"], "done");
@@ -1712,5 +1712,40 @@ mod tests {
             TaskRoute::PreferredHub { data: PathBuf::from("/tmp/process-data"), owner: "mac".into() });
         assert_eq!(resolve_task_route(false, false, None, Some("mac".into()), || PathBuf::from("/tmp/fallback-data")),
             TaskRoute::PreferredHub { data: PathBuf::from("/tmp/fallback-data"), owner: "mac".into() });
+    }
+
+    #[test]
+    fn update_args_cannot_write_done() {
+        let data = temp_data("update-status-done");
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord { id: "order-card".into(), ..Default::default() },
+        )
+        .unwrap();
+
+        // status 是 list 只读筛选，不是 update 的写字段；只给 status 直接拒绝。
+        let error = prepare(
+            &data,
+            &json!({"action": "update", "task_id": "order-card", "status": "done"}),
+            None,
+        )
+        .err().unwrap();
+        assert!(error.contains("update 至少需要 priority/resources/depends_on"), "{error}");
+
+        // 即使带上合法 update 字段，status 也不进入请求通道，无从把卡写成 done。
+        let prepared = prepare(
+            &data,
+            &json!({"action": "update", "task_id": "order-card", "priority": 5, "status": "done", "from": "tester"}),
+            None,
+        )
+        .unwrap();
+        match prepared {
+            PreparedTask::Mutate(req, _) => match req {
+                TaskToolRequest::Update { priority, .. } => assert_eq!(priority, Some(5)),
+                _ => panic!("update 应走 Update 请求"),
+            },
+            _ => panic!("update 应走 Mutate 通道"),
+        }
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }
