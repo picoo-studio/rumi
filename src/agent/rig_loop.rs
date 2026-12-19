@@ -1559,8 +1559,8 @@ mod tests {
     #[test]
     fn preamble_puts_duty_first_and_narrows_rules_by_scope() {
         let notes = temp_notes("preamble");
-        write_rule(&notes, "R-Workerone-改代码.md", "worktrees 改代码");
-        write_rule(&notes, "R-Runner-回报.md", "回报格式");
+        write_rule(&notes, "Rule-Workerone-改代码.md", "worktrees 改代码");
+        write_rule(&notes, "Rule-Runner-回报.md", "回报格式");
         let config = ChatConfig::default();
         let text = compose_prompt(
             &notes,
@@ -1604,9 +1604,9 @@ mod tests {
     #[test]
     fn empty_scope_uses_executor_unless_runtime_overrides_it() {
         let notes = temp_notes("scope-empty");
-        write_rule(&notes, "R-Workerone-改代码.md", "worktrees 改代码");
-        write_rule(&notes, "R-Runner-回报.md", "回报格式");
-        write_rule(&notes, "R-未分类.md", "未分类正文");
+        write_rule(&notes, "Rule-Workerone-改代码.md", "worktrees 改代码");
+        write_rule(&notes, "Rule-Runner-回报.md", "回报格式");
+        write_rule(&notes, "Rule-未分类.md", "未分类正文");
         let executor = crate::prompts::system::executor_scope("*/test-device/workerone");
         let config = ChatConfig::default();
         let native = compose_prompt(&notes, &config, "duty 正文", "", &executor);

@@ -1,5 +1,5 @@
 //! 开场提示从磁盘现读规则笔记：注入哪些前缀、全文还是目录，由 `rumi.config.json`
-//! 的 `rules.inject` 决定；节缺失或非法时整表回退内建缺省（覆盖升级前的 `R-` 全文行为）。
+//! 的 `rules.inject` 决定；节缺失或非法时整表回退内建缺省（`Rule-` 全文，`A-` 目录）。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,11 +21,10 @@ enum Inject {
     Summary,
 }
 
-/// 内建缺省：`Rule-` 全文；`R-` 全文是升级前的旧前缀，保留回退，避免升级瞬间规则全空；
-/// `A-` 只进目录。`P-`、`Archive-` 不在表内，永不注入。
+/// 内建缺省：`Rule-` 全文；`A-` 只进目录。`R-`（Resources 参考资料）、`P-`、`Archive-`
+/// 不在表内，永不注入。
 const DEFAULT_INJECT: &[(&str, Inject)] = &[
     ("Rule-", Inject::Full),
-    ("R-", Inject::Full),
     ("A-", Inject::Summary),
 ];
 
@@ -212,12 +211,14 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
         if is_retired_status(fields.get("status").map(String::as_str)) {
             continue;
         }
-        if !scope_allows(stem, &fields, opts.scope.as_str()) {
+        // 常驻口径目录是全局索引（所有 `A-` 都列），不按执行器过滤；
+        // 全文/大纲态才按执行器范围收窄。
+        if kind != Inject::Summary && !scope_allows(stem, &fields, opts.scope.as_str()) {
             continue;
         }
         out.push(RuleNote {
             summary: if kind == Inject::Summary {
-                index_summary(&fields)
+                index_summary(&fields, body)
             } else {
                 rule_summary(&fields)
             },
@@ -239,7 +240,7 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
     Some(out)
 }
 
-/// 执行器范围：文件名 `R-<执行器>-<概念>` 给默认值，frontmatter `scope:` 覆盖它。
+/// 执行器范围：文件名 `<前缀><执行器>-<概念>` 给默认值，frontmatter `scope:` 覆盖它。
 /// 显式 `global` 对所有执行器生效；其余规则必须命中至少一个执行器。
 fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> bool {
     let own = note_scope(stem, fields);
@@ -248,7 +249,7 @@ fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> 
         .any(|one| one == "global" || wanted.contains(one))
 }
 
-/// `R-TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,workerone` 取多值。
+/// `<前缀>TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,workerone` 取多值。
 /// 都不是则返回空集（不自动注入）。前缀按注入表命中的那一段剥掉，`Rule-`／`A-` 同理。
 fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
     if let Some(scope) = fields.get("scope") {
@@ -503,13 +504,32 @@ fn rule_summary(fields: &BTreeMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-/// 目录条目的摘要：只取 frontmatter 手写的 `summary:`，整句照抄。
-/// 不截断、不从正文取首句——自动截断会截出半句话，目录里半句话比没有更坏。
-fn index_summary(fields: &BTreeMap<String, String>) -> String {
-    fields
-        .get("summary")
-        .map(|s| crate::one_line_ws(s.trim()))
-        .unwrap_or_default()
+/// 目录条目的摘要：优先取 frontmatter 手写的 `summary:`，整句照抄不截断；
+/// 没写 `summary:` 时退回正文首句（跳过标题/表格/代码块），按 `SUMMARY_MAX_CHARS` 截句，
+/// 保证每个 `A-` 都有条目，不漏篇。
+fn index_summary(fields: &BTreeMap<String, String>, body: &str) -> String {
+    if let Some(written) = fields.get("summary") {
+        let written = crate::one_line_ws(written.trim());
+        if !written.is_empty() {
+            return written;
+        }
+    }
+    body_summary(body)
+}
+
+fn body_summary(body: &str) -> String {
+    for line in body.lines() {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') || text.starts_with('|') || text.starts_with("```") {
+            continue;
+        }
+        let text = text.trim_start_matches(['-', '*', '>', '+', ' ']).trim();
+        if text.is_empty() {
+            continue;
+        }
+        return clip(text, SUMMARY_MAX_CHARS);
+    }
+    String::new()
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -802,10 +822,11 @@ mod tests {
         let dir = temp_notes();
         let body = "首段原文\n\n## 背景\n\n| 规则 | 原文 |\n| --- | --- |\n| A | B |\n\n末尾规则。";
         for (name, content) in [
-            ("R-A.md", "---\nscope: global\n---\n另一篇没有摘要，也没有标题。".into()),
-            ("R-Z.md", format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n")),
-            ("R-Runner-规则.md", "别的执行器正文。".into()),
-            ("R-废弃.md", "---\nstatus: retired\n---\n废弃正文。".into()),
+            ("Rule-A.md", "---\nscope: global\n---\n另一篇没有摘要，也没有标题。".into()),
+            ("Rule-Z.md", format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n")),
+            ("Rule-Runner-规则.md", "别的执行器正文。".into()),
+            ("Rule-废弃.md", "---\nstatus: retired\n---\n废弃正文。".into()),
+            ("R-参考.md", "---\nscope: global\n---\n参考正文不该注入。".into()),
             ("P-项目.md", "项目正文。".into()),
         ] {
             std::fs::write(dir.join(name), content).expect("写笔记");
@@ -813,23 +834,23 @@ mod tests {
         let config = ChatConfig { rule_notes_preamble_max_chars: 12, ..ChatConfig::default() };
         let prompt = crate::prompts::system::compose_prompt(&dir, &config, "职责", "", "rumi");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(prompt.contains(&format!("### R-Z\n{body}")));
-        assert!(prompt.contains("### R-A\n另一篇没有摘要，也没有标题。"));
-        assert!(prompt.find("### R-Z").unwrap() < prompt.find("### R-A").unwrap());
-        for absent in ["priority:", "别的执行器正文", "废弃正文", "项目正文"] {
+        assert!(prompt.contains(&format!("### Rule-Z\n{body}")));
+        assert!(prompt.contains("### Rule-A\n另一篇没有摘要，也没有标题。"));
+        assert!(prompt.find("### Rule-Z").unwrap() < prompt.find("### Rule-A").unwrap());
+        for absent in ["priority:", "别的执行器正文", "废弃正文", "参考正文不该注入", "项目正文"] {
             assert!(!prompt.contains(absent), "{absent}");
         }
         let dir = temp_notes();
         std::fs::write(
-            dir.join("R-通用-纪律.md"),
+            dir.join("Rule-通用-纪律.md"),
             "---\nsummary: 通用纪律\nscope: rumi,workerone\n---\n## 1 通用\n\n判据一句话。\n",
         )
         .expect("写笔记");
         let render = |scope: &str| preamble_block_with(&dir, 100_000, &opts(scope));
-        assert!(render("workerone").contains("R-通用-纪律"));
-        assert!(render("rumi").contains("R-通用-纪律"));
+        assert!(render("workerone").contains("Rule-通用-纪律"));
+        assert!(render("rumi").contains("Rule-通用-纪律"));
         assert!(render("").is_empty());
-        assert!(!render("workertwo").contains("R-通用-纪律"));
+        assert!(!render("workertwo").contains("Rule-通用-纪律"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -837,7 +858,7 @@ mod tests {
     fn explicit_legacy_modes_and_disable_switch_still_work() {
         let dir = temp_notes();
         std::fs::write(
-            dir.join("R-规则.md"),
+            dir.join("Rule-规则.md"),
             "---\nscope: global\nsummary: 摘要材料\n---\n## 1 章节要点\n\n完整正文",
         )
         .expect("写笔记");
@@ -885,7 +906,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
         assert!(text.contains("- A-常驻口径：常驻口径的一句话定位"), "{text}");
-        assert!(text.contains("目录仅用于定位，动手前用 rumi_note get 读全文"), "{text}");
+        assert!(text.contains("索引不是口径，动手前用 rumi_note get 读全文"), "{text}");
         for absent in ["旧前缀全文判据", "R-旧规矩", "口径正文不该进开场", "项目正文", "归档正文"] {
             assert!(!text.contains(absent), "{absent}：{text}");
         }
@@ -900,7 +921,7 @@ mod tests {
             let base = temp_data(config);
             let text = render_data(&base);
             let _ = std::fs::remove_dir_all(&base);
-            assert!(text.contains("旧前缀全文判据") && text.contains("硬规矩全文判据"), "{config:?} → {text}");
+            assert!(text.contains("硬规矩全文判据") && !text.contains("旧前缀全文判据"), "{config:?} → {text}");
             assert!(text.contains("- A-常驻口径："), "{config:?} → {text}");
             assert!(!text.contains("项目正文") && !text.contains("归档正文"), "{text}");
         }
@@ -912,10 +933,35 @@ mod tests {
         let notes = base.join("notes");
         std::fs::write(notes.join("A-长摘要.md"),
             format!("---\nscope: global\nsummary: {long}\n---\n正文首句不该被截来当摘要。\n")).unwrap();
-        std::fs::write(notes.join("A-无摘要.md"), "---\nscope: global\n---\n没有手写摘要就不出条目。\n").unwrap();
+        std::fs::write(notes.join("A-无摘要.md"), "---\nscope: global\n---\n没有手写摘要就退回正文首句。\n").unwrap();
+        std::fs::write(notes.join("A-餐饮模版-无范围.md"), "## 口径\n\n没写 scope 的 A- 也在目录里。\n").unwrap();
         let text = render_data(&base);
         let _ = std::fs::remove_dir_all(&base);
         assert!(text.contains(&format!("- A-长摘要：{long}")), "{text}");
-        assert!(!text.contains('…') && !text.contains("A-无摘要") && !text.contains("正文首句"), "{text}");
+        assert!(text.contains("- A-无摘要：没有手写摘要就退回正文首句。"), "{text}");
+        assert!(text.contains("- A-餐饮模版-无范围：没写 scope 的 A- 也在目录里。"), "{text}");
+        assert!(!text.contains('…') && !text.contains("正文首句不该被截来当摘要"), "{text}");
+    }
+
+    /// 所有 `A-` 都要进目录：缺 summary 、缺 scope、scope 标别家都不漏篇。
+    #[test]
+    fn index_lists_every_area_note_regardless_of_summary_and_scope() {
+        let dir = temp_notes();
+        for (name, body) in [
+            ("A-Rumi-有摘要.md", "---\nsummary: 手写定位\n---\n正文。\n"),
+            ("A-Rumi-没摘要.md", "# 标题\n\n首段就是定位。\n"),
+            ("A-餐饮模版-别家.md", "- 列表首条当定位。\n"),
+        ] {
+            std::fs::write(dir.join(name), body).expect("写笔记");
+        }
+        let text = preamble_block_with(&dir, 100_000, &opts("rumi"));
+        let _ = std::fs::remove_dir_all(&dir);
+        for line in [
+            "- A-Rumi-有摘要：手写定位",
+            "- A-Rumi-没摘要：首段就是定位。",
+            "- A-餐饮模版-别家：列表首条当定位。",
+        ] {
+            assert!(text.contains(line), "缺 {line}：{text}");
+        }
     }
 }

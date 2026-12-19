@@ -4148,9 +4148,9 @@ while True:
             ("", "UNSCOPED_RULE"),
         ] {
             let name = if scope.is_empty() {
-                "R-unscoped.md".to_string()
+                "Rule-unscoped.md".to_string()
             } else {
-                format!("R-{scope}-fixture.md")
+                format!("Rule-{scope}-fixture.md")
             };
             std::fs::write(
                 notes.join(name),

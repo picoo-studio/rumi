@@ -14,7 +14,13 @@ pub(crate) const RULE_NOTES_HINT: &str =
     "细节用 rumi_note 读全文。\n";
 /// 常驻口径（`A-`）只注入目录：标题与提示都只在这里定义。
 pub(crate) const RULE_INDEX_HEADER: &str = "## 常驻口径目录\n";
-pub(crate) const RULE_INDEX_HINT: &str = "目录仅用于定位，动手前用 rumi_note get 读全文。\n";
+pub(crate) const RULE_INDEX_HINT: &str = "索引不是口径，动手前用 rumi_note get 读全文。\n";
+/// 笔记前缀与 PARA 归类判据：固定进开场，不因规则库/目录为空而消失；
+/// 与 `A-Rumi-笔记命名`、`rumi_note` 工具说明同口径。
+pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
+- 五前缀：`Rule-`＝Rules 硬规矩，全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects 项目；`A-`＝Areas 长期口径，注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives 归档，不注入。\n\
+- 新建或改名前先 rumi_note list 对齐既有族；分类按「我现在和它的关系」不按学科主题。\n\
+- 命名 `<前缀>-<域>-<主题>`；同族合并，不无限增篇；新增域先问用户。";
 pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
 pub(crate) const SKILLS_HINT: &str = "命中技能先用 rumi_skill 读正文。\n";
 pub(crate) const PRECEDENCE: &str = "";
@@ -113,18 +119,46 @@ pub(crate) fn rule_notes_block(
     let render = rule_notes_render_opts(config, rules_scope, executor);
     let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
     let text = crate::agent::rule_notes::preamble_block_with(notes, cap, &render);
-    if text.len() <= OPENING_MAX_BYTES {
-        return text;
+    let block = join_note_para(&text);
+    if block.len() <= OPENING_MAX_BYTES {
+        return block;
     }
-    let truncated = crate::agent::rule_notes::preamble_block_within(
-        notes, cap, OPENING_MAX_BYTES, &render,
-    );
+    let truncated = rule_notes_block_within(notes, config, rules_scope, executor, OPENING_MAX_BYTES);
     crate::log_err_here(&format!(
         "开场注入超限：规则笔记 {} 字节 > 上限 {OPENING_MAX_BYTES} 字节，截断后 {} 字节",
-        text.len(),
+        block.len(),
         truncated.len()
     ));
     truncated
+}
+
+/// 先扣固定 PARA 判据的字节，剩下的全给规则正文与常驻目录。
+pub(crate) fn rule_notes_block_within(
+    notes: &Path,
+    config: &ChatConfig,
+    rules_scope: &str,
+    executor: &str,
+    max_bytes: usize,
+) -> String {
+    let render = rule_notes_render_opts(config, rules_scope, executor);
+    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
+    let budget = max_bytes.saturating_sub(note_para_len());
+    let text = crate::agent::rule_notes::preamble_block_within(notes, cap, budget, &render);
+    join_note_para(&text)
+}
+
+fn note_para_len() -> usize {
+    NOTE_PARA_BLOCK.len() + 2
+}
+
+/// 固定 PARA 判据在前，规则正文与常驻目录在后；两边相接处一个空行。
+fn join_note_para(text: &str) -> String {
+    let note = text.trim();
+    if note.is_empty() {
+        NOTE_PARA_BLOCK.to_string()
+    } else {
+        format!("{NOTE_PARA_BLOCK}\n\n{note}")
+    }
 }
 
 pub(crate) fn attach_rules<'a>(rules: &str, prompt: &'a str) -> Cow<'a, str> {
@@ -158,8 +192,6 @@ fn assemble_opening(head: &str, rules: &str, skills: &str, tail: &str) -> String
 pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
     let executor = executor_scope(&opts.runner);
     let notes = note::notes_dir();
-    let render = rule_notes_render_opts(config, &opts.rules_scope, &executor);
-    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
     let head = sections([
         PREAMBLE_LINE.to_string(),
         PRECEDENCE.to_string(),
@@ -194,7 +226,9 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         let empty = assemble_opening(&head, "", "", &tail);
         // 非空块在 sections 里多占一个空行分隔（2 字节），块自身预算需先扣除。
         let rules_budget = OPENING_MAX_BYTES.saturating_sub(empty.len() + 2);
-        rules = crate::agent::rule_notes::preamble_block_within(&notes, cap, rules_budget, &render);
+        rules = crate::prompts::system::rule_notes_block_within(
+            &notes, config, &opts.rules_scope, &executor, rules_budget,
+        );
         let without_skills = assemble_opening(&head, &rules, "", &tail);
         let skills_budget = OPENING_MAX_BYTES.saturating_sub(without_skills.len() + 2);
         skills = if opts.allow_tools {
@@ -263,12 +297,45 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rumi-opening-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body = "规则正文。".repeat(1000);
-        std::fs::write(dir.join("R-大规则.md"), format!("---\nscope: global\npriority: 1\n---\n{body}\n")).unwrap();
-        std::fs::write(dir.join("R-小规则.md"), "---\nscope: global\npriority: 10\n---\n短规则。\n").unwrap();
+        std::fs::write(dir.join("Rule-大规则.md"), format!("---\nscope: global\npriority: 1\n---\n{body}\n")).unwrap();
+        std::fs::write(dir.join("Rule-小规则.md"), "---\nscope: global\npriority: 10\n---\n短规则。\n").unwrap();
         let text = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.len() <= OPENING_MAX_BYTES, "{}", text.len());
-        assert!(text.contains("短规则。") && text.contains("另有 1 篇未展示：R-大规则") && !text.contains(&body), "{text}");
+        assert!(text.starts_with(NOTE_PARA_BLOCK), "{text}");
+        assert!(text.contains("短规则。") && text.contains("另有 1 篇未展示：Rule-大规则") && !text.contains(&body), "{text}");
     }
+
+    /// 固定 PARA 判据：五前缀、对齐既有族、按关系不按主题、命名格式、新增域先问用户。
+    #[test]
+    fn fixed_para_criteria_ship_in_opening_and_tool_description() {
+        let description = crate::prompts::tools::note::DESCRIPTION;
+        for text in [NOTE_PARA_BLOCK, description] {
+            for part in [
+                "`Rule-`＝Rules 硬规矩",
+                "`R-`＝Resources 参考资料，不注入",
+                "`P-`＝Projects",
+                "`A-`＝Areas",
+                "索引不是口径，动手前读全文",
+                "`Archive-`＝Archives",
+                "新建或改名前先",
+                "list",
+                "既有族",
+                "按「我现在和它的关系」不按学科主题",
+                "<前缀>-<域>-<主题>",
+                "同族合并",
+                "新增域先问用户",
+            ] {
+                assert!(text.contains(part), "缺 {part}：{text}");
+            }
+            assert!(!text.contains(concat!("硬规", "矩以")), "{text}");
+        }
+        let dir = std::env::temp_dir().join(format!("rumi-para-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(empty, NOTE_PARA_BLOCK, "没有笔记也固定注入判据");
+    }
+
 
 }
