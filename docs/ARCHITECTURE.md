@@ -75,7 +75,7 @@ src/（rumi 应用）
 | `hub.json`、`prefer-hub.json` | Hub 启动元数据；客户端首选 Hub（回落链见 client/device/hub_config.rs，`DEFAULT_HUB_PORT = 8787`，L29） | cli/mod.rs:1163；client/device.rs |
 | `log/backups/`、`log/service/error.log` | 配置迁移/历史损坏备份；服务错误日志 | backups.rs；lib.rs `log_err` |
 
-仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`），登记与锁在 git 公共目录 `rumi-worktrees/`、`rumi-worktree-lock/`（repo_policy.rs）。
+仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`），登记与锁在 git 公共目录 `rumi-worktrees/`、`rumi-worktree-lock/`（repo_policy.rs）。卡落成 done 时由收尾路径自动回收：无未提交改动即删目录与本地分支；有未提交改动或删除失败只保留并记内部日志，不阻塞结案、不进对话。`rumi worktree prune` 仅作运维盘点/清理入口。
 
 ## 4. 四条主链路
 
@@ -300,7 +300,7 @@ src/（rumi 应用）
 | `src/prompts/task_history.rs` | 49 | 03-agent-tools-and-prompts.md §`src/prompts/task_history.rs` | 全文读取（1–49 行） |
 | `src/prompts/tools.rs` | 74 | 03-agent-tools-and-prompts.md §`src/prompts/tools.rs` | 全文读取（1–74 行） |
 | `src/reach.rs` | 30 | 01-core-and-foundation.md §`src/reach.rs` | 全文读取（1–30 行） |
-| `src/repo_policy.rs` | 1449 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（1–1453 行） |
+| `src/repo_policy.rs` | 1556 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（1–1556 行） |
 | `src/result_page.rs` | 19 | 01-core-and-foundation.md §`src/result_page.rs` | 全文读取（1–19 行） |
 | `src/security/log_redaction.rs` | 253 | 07-cli-presentation-security.md §`src/security/log_redaction.rs` | 全文读取（1–253 行）。 |
 | `src/security/mod.rs` | 2 | 07-cli-presentation-security.md §`src/security/mod.rs` | 全文读取（1–2 行）。 |

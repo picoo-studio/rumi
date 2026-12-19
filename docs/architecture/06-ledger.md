@@ -51,9 +51,9 @@
 - 职责：任务控制的纯判定 + 记录落盘：pause/stop/start/resume/delete 的状态机检查（`check`）、动作落盘（`record`）、步骤标记与续跑 prompt 组装。hub 只负责派发和取消，判定集中在此便于单测。
 - 关键类型/函数/常量：
   - 控制判定：`check`（L20，TaskAction × 三态 × alive 纯判定矩阵：Stop 仅 Done 拒绝、Pause 须 alive 且非 Done、Start/Resume/Delete 须非 alive）。
-  - 落盘：`record`（L95，Pause→Todo+pause_req；Stop→Todo+清 pending，**若卡带 `owner_decision` 则 stop＝结案：置 Done＋「提出人拍板结案（close）」并清标记**，note 结案理由经 `task_fold::with_note` 写进 result；Start/Resume→Todo+清零 finalize_failures+**清 `owner_decision`（继续）**；Delete→deleted+清 pending；写 `control:*` 日志，cursor>0 才记）。
+  - 落盘：`record`（L95，Pause→Todo+pause_req；Stop→Todo+清 pending，**若卡带 `owner_decision` 则 stop＝结案：置 Done＋「提出人拍板结案（close）」并清标记**，note 结案理由经 `task_fold::with_note` 写进 result；Start/Resume→Todo+清零 finalize_failures+**清 `owner_decision`（继续）**；Delete→deleted+清 pending；写 `control:*` 日志，cursor>0 才记）。stop 新落成 Done 后调用 `repo_policy::reclaim_done_worktree` 自动回收任务 worktree（失败只记内部日志，不阻塞结案）。
   - 展示与续跑：`resume_prompt`（L67，转 `prompts::task::resume_prompt`）、`mark`（L72，✓●○✗–≠，含 NoChange）、`verb`（L83，停止/暂停/启动/继续/删除）；`same_requester_identity` 经 L16 从 rumi_core 重导出。
-- 上下游：依赖 `super::task`（load/save/append_log）、`super::task_fold`、`rumi_core::protocol::{TaskAction, now_ms, same_requester_identity}`、`crate::prompts::task`。调用方：`src/hub/{dispatch,scheduler,jobs}.rs`、`src/hub/dispatch/workspace.rs`、`src/task_ops.rs`、`src/agent/tools/task.rs`、`src/client/tui/{task_view,tasks}.rs`、`src/ledger/task/*`。
+- 上下游：依赖 `super::task`（load/save/append_log）、`super::task_fold`、`rumi_core::protocol::{TaskAction, now_ms, same_requester_identity}`、`crate::prompts::task`、`crate::repo_policy`（done 自动回收）。调用方：`src/hub/{dispatch,scheduler,jobs}.rs`、`src/hub/dispatch/workspace.rs`、`src/task_ops.rs`、`src/agent/tools/task.rs`、`src/client/tui/{task_view,tasks}.rs`、`src/ledger/task/*`。
 
 ### `src/ledger/filing.rs`（147 行）
 - 读取深度：全文读取（1–147 行）。
