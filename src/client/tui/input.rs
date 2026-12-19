@@ -460,6 +460,12 @@ fn room_key_tracked(
             paste_text(ui, "\n");
             *hist_pos = None;
         }
+        // 原始模式下终端把 Shift+Enter 上报成 LF（0x0A）时，crossterm 把它解成 Ctrl+J；
+        // 不接这一手的话，这类终端上 Shift+Enter 既不换行也不提交，按键直接被吞掉。
+        KeyCode::Char('j' | 'J') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            paste_text(ui, "\n");
+            *hist_pos = None;
+        }
         KeyCode::Enter => {
             if !ui.images.is_empty() {
                 return submit_images(ui, history, hist_pos, net_tx);
@@ -1105,6 +1111,59 @@ mod tests {
         assert_eq!(ui.input, "first\n\nlast\nend");
         assert_eq!(composer::lines(&ui, 80).len(), 4);
         assert!(ui.pending_send.is_empty());
+    }
+
+    #[test]
+    fn shift_enter_and_ctrl_j_insert_newline_without_sending() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        ui.input = "ab".into();
+        ui.cursor = 1;
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        for key in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            // 终端把 Shift+Enter 上报成 LF 时，crossterm 在原始模式下解成 Ctrl+J。
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            assert!(!handle_key(&mut ui, Event::Key(key), &mut history, Some(&tx), &mut inflight));
+        }
+
+        // 光标处各插一个换行：内容留在输入框，什么都没发出去。
+        assert_eq!(ui.input, "a\n\nb");
+        assert_eq!(ui.cursor, 3);
+        assert!(ui.pending_send.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn enter_submits_multiline_text_intact() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        ui.input = "第一行\n第二行\n第三行".into();
+        ui.cursor = ui.input.chars().count();
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight
+        ));
+
+        assert!(ui.input.is_empty());
+        match rx.try_recv() {
+            Ok(ClientMsg::Say { text, .. }) => assert_eq!(text, "第一行\n第二行\n第三行"),
+            other => panic!("期望发出 Say，实际 {other:?}"),
+        }
     }
 
     #[test]
