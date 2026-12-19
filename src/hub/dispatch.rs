@@ -4,6 +4,7 @@
 use super::*;
 use crate::client::mention::{leading_room_mention as room_mention, room_mention_group};
 pub(super) mod mention;
+mod task_queries;
 mod workspace;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";

@@ -33,7 +33,7 @@ pub(crate) type HubDispatch = Arc<dyn Fn(TaskToolRequest) -> Result<Value, Strin
 static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
 static OWNER: Mutex<String> = Mutex::new(String::new());
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum TaskToolRequest {
     Create {
         text: String,
@@ -66,8 +66,13 @@ pub(crate) enum TaskToolRequest {
         text: Option<String>,
         from: String,
     },
-    /// 只读动作转发：由 Hub 侧账本执行，供远端会话读 list/board/show。
+    /// 只读动作转发：由 Hub 侧账本执行，供会话读 list/board/show。
     Read { args: Value },
+    /// 带会话身份的只读转发：Hub 侧账本按 Access 裁剪并回答 board/show/tasks。
+    ReadAccess {
+        access: super::task_read::Access,
+        args: Value,
+    },
     /// 挂外部链接；经 Hub 账本写入，不在客户端本地写。
     Link {
         task_id: String,
@@ -80,7 +85,7 @@ pub(crate) enum TaskToolRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     Create,
     Promote,
     List,
@@ -127,7 +132,7 @@ const ACTION_CATALOG: &[ActionSpec] = &[
 ];
 
 impl Action {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let normalized = raw.trim().to_ascii_lowercase();
         ACTION_CATALOG
             .iter()
@@ -195,63 +200,63 @@ pub(crate) fn action_surface(dir: Option<&Path>) -> ActionSurface {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TaskArgs {
-    action: String,
+pub(crate) struct TaskArgs {
+    pub(crate) action: String,
     #[serde(default)]
-    handoff: bool,
+    pub(crate) handoff: bool,
     #[serde(default)]
-    await_result: bool,
+    pub(crate) await_result: bool,
     #[serde(default)]
-    task_id: Option<String>,
+    pub(crate) task_id: Option<String>,
     #[serde(default)]
-    detail: Option<ShowDetail>,
+    pub(crate) detail: Option<ShowDetail>,
     #[serde(default)]
-    offset: Option<usize>,
+    pub(crate) offset: Option<usize>,
     #[serde(default)]
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     #[serde(default)]
-    dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+    pub(crate) dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(default)]
-    assignee: Option<String>,
+    pub(crate) assignee: Option<String>,
     /// 以下两个字段不在 schema 里下发，只做兼容解析。
     #[serde(default)]
-    runner: Option<String>,
+    pub(crate) runner: Option<String>,
     #[serde(default)]
-    to: Option<String>,
+    pub(crate) to: Option<String>,
     /// 旧验收项兼容解析（reach assign 仍会转交）：不再作门禁，并入目标正文。
     #[serde(default)]
-    acceptance: Option<Vec<String>>,
+    pub(crate) acceptance: Option<Vec<String>>,
     #[serde(default)]
-    priority: Option<i32>,
+    pub(crate) priority: Option<i32>,
     #[serde(default)]
-    resources: Option<Vec<String>>,
+    pub(crate) resources: Option<Vec<String>>,
     #[serde(default)]
-    depends_on: Option<Vec<String>>,
+    pub(crate) depends_on: Option<Vec<String>>,
     #[serde(default)]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
     #[serde(default)]
-    done_limit: Option<usize>,
+    pub(crate) done_limit: Option<usize>,
     #[serde(default)]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
     #[serde(default)]
-    reference: Option<String>,
+    pub(crate) reference: Option<String>,
     #[serde(default)]
-    open: Option<String>,
+    pub(crate) open: Option<String>,
     #[serde(default)]
-    label: Option<String>,
+    pub(crate) label: Option<String>,
     #[serde(default)]
-    from: Option<String>,
+    pub(crate) from: Option<String>,
     /// list 的状态筛选；不传只看活跃任务。
     #[serde(default)]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     /// list 是否连软删卡（deleted=true）一起列出。
     #[serde(default)]
-    include_deleted: Option<bool>,
+    pub(crate) include_deleted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ShowDetail {
+pub(crate) enum ShowDetail {
     Title,
     Goal,
     Steps,
@@ -263,7 +268,7 @@ pub(super) enum ShowDetail {
     Result,
 }
 
-pub(super) fn show_detail_schema() -> Value {
+pub(crate) fn show_detail_schema() -> Value {
     json!({
         "type":"string","enum":["title","goal","steps","events","links","delivery_state","delivery_result","dispatch","result"],
         "description":prompt::DETAIL
@@ -387,7 +392,6 @@ pub(crate) fn clear_hub_dispatch() {
 
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     match prepare(data, args, task_ctx)? {
-        PreparedTask::Ready(value) => Ok(value),
         PreparedTask::Wait(id) => wait_task_sync(data, &id),
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating(data, req)?;
@@ -406,7 +410,6 @@ pub(crate) async fn execute_async(
     task_ctx: Option<&str>,
 ) -> Result<Value, String> {
     match prepare(data, args, task_ctx)? {
-        PreparedTask::Ready(value) => Ok(value),
         PreparedTask::Wait(id) => wait_task(data, &id, WAIT).await,
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating_async(data, req).await?;
@@ -420,7 +423,6 @@ pub(crate) async fn execute_async(
 }
 
 enum PreparedTask {
-    Ready(Value),
     Wait(String),
     Mutate(TaskToolRequest, TaskReply),
 }
@@ -465,25 +467,19 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             surface.names().join("/")
         ));
     }
-    if matches!(action, Action::List | Action::Board | Action::Show) && remote_hub_only() {
+    if args.await_result && (!matches!(action, Action::Create | Action::Promote) || args.handoff) {
+        return Err("await_result 只能用于 create/promote，不能和 handoff 同用".into());
+    }
+    if matches!(action, Action::List | Action::Board | Action::Show) {
         return Ok(PreparedTask::Mutate(
             TaskToolRequest::Read { args: raw_args },
             TaskReply::Forward,
         ));
     }
-    if args.await_result && (!matches!(action, Action::Create | Action::Promote) || args.handoff) {
-        return Err("await_result 只能用于 create/promote，不能和 handoff 同用".into());
-    }
     match action {
-        Action::List => list_tasks(
-            data,
-            args.limit,
-            args.status.as_deref(),
-            args.include_deleted.unwrap_or(false),
-        )
-        .map(PreparedTask::Ready),
-        Action::Board => board_tasks(data, args.done_limit).map(PreparedTask::Ready),
-        Action::Show => show_task(data, &args).map(PreparedTask::Ready),
+        Action::List | Action::Board | Action::Show => {
+            unreachable!("read actions forwarded above")
+        }
         Action::Wait => wait_target(data, &args, task_ctx).map(PreparedTask::Wait),
         Action::Create | Action::Promote => {
             let verb = action.spec().name;
@@ -548,9 +544,6 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             ))
         }
         Action::Link => {
-            if !remote_hub_only() {
-                return link_task(data, &args).map(PreparedTask::Ready);
-            }
             let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Link {
@@ -672,20 +665,15 @@ fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
     Ok(executor)
 }
 
-pub(crate) fn execute_read_in(data: &Path, args: &Value) -> Result<Value, String> {
-    let args: TaskArgs = serde_json::from_value(args.clone())
-        .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
-    match Action::parse(&args.action)? {
-        Action::List => list_tasks(
-            data,
-            args.limit,
-            args.status.as_deref(),
-            args.include_deleted.unwrap_or(false),
-        ),
-        Action::Board => board_tasks(data, args.done_limit),
-        Action::Show => show_task(data, &args),
-        _ => Err("Hub 侧只接受 list/board/show 读动作".into()),
-    }
+pub(crate) fn link_receipt(task_id: String, link: rumi_core::protocol::TaskExternalLink) -> Value {
+    json!({
+        "phase":"linked",
+        "task_id": task_id,
+        "kind": link.kind,
+        "reference": link.r#ref,
+        "open": link.open,
+        "label": link.label,
+    })
 }
 
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {
@@ -789,263 +777,6 @@ fn resolve_reassign_from(
         return Ok(owner);
     }
     Ok(from)
-}
-
-fn list_tasks(
-    data: &Path,
-    limit: Option<usize>,
-    status: Option<&str>,
-    include_deleted: bool,
-) -> Result<Value, String> {
-    if !data.exists() {
-        return Err(format!("数据目录不存在: {}", data.display()));
-    }
-    // 默认只给活跃任务：已收尾（done）的历史卡不进初始化上下文。
-    let want = status
-        .map(str::trim)
-        .filter(|want| !want.is_empty())
-        .map(str::to_ascii_lowercase);
-    // task::list / list_open 都先滤掉 deleted，要软删卡得直接从记录取。
-    let with_deleted = || crate::ledger::task::matching(data, |_| true);
-    let mut records: Vec<crate::ledger::task::TaskRecord> = match &want {
-        Some(want) => {
-            // 旧状态名（planned/queued/paused/failed…）按核心账本映射到三态再筛。
-            let wanted = crate::ledger::task::TaskStatus::from_name(want);
-            let base = if include_deleted {
-                with_deleted()
-            } else {
-                crate::ledger::task::list(data)
-            };
-            base.into_iter()
-                .filter(|record| {
-                    // 自动收口的卡仍可显式按状态查；只有搬进归档目录的才查不到。
-                    !record.archive_moved()
-                        && (include_deleted || !record.deleted)
-                        && wanted.is_some_and(|status| record.status == status)
-                })
-                .collect()
-        }
-        // include_deleted 时只多放一类：软删且未归档的卡（含已完结的），状态取记录原值。
-        None if include_deleted => with_deleted()
-            .into_iter()
-            .filter(|record| {
-                !record.archive_moved() && (record.deleted || !record.status.is_closed())
-            })
-            .collect(),
-        None => crate::ledger::task::list_open(data),
-    };
-    if let Some(limit) = limit {
-        records.truncate(limit.max(1));
-    }
-    let tasks: Vec<_> = records
-        .into_iter()
-        .map(|record| {
-            let mut row = json!({
-                "id": record.id,
-                "status": record.status.as_str(),
-                "title": record.title,
-                "headline": list_headline(&record),
-                "updated_ms": record.updated_ms,
-            });
-            if include_deleted {
-                row["deleted"] = json!(record.deleted);
-            }
-            row
-        })
-        .collect();
-    let note = if include_deleted {
-        "含软删卡（deleted=true，状态为记录原值）；步骤与结果用 show 取，已收尾须显式传 status=done"
-    } else {
-        "只含活跃任务；步骤与结果用 show 取，已收尾须显式传 status=done"
-    };
-    Ok(json!({
-        "phase": "listed",
-        "tasks": tasks,
-        "note": note
-    }))
-}
-
-/// 列表用的轻量一行摘要：当前步骤标题，退化为结果首行。
-fn list_headline(record: &crate::ledger::task::TaskRecord) -> String {
-    if let Some(step) = record
-        .steps
-        .iter()
-        .find(|step| step.n == record.cursor && !step.title.trim().is_empty())
-    {
-        return crate::clip_head(step.title.trim(), 120);
-    }
-    crate::clip_head(crate::first_line(&record.result), 120)
-}
-
-const SHOW_MAX_BYTES: usize = 8 * 1024;
-const SHOW_FIELD_BYTES: usize = 1536;
-// Each source byte can expand to at most six bytes when encoded in a JSON string.
-const SHOW_DETAIL_PAGE_BYTES: usize = 1024;
-
-fn show_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
-    let id = require_task_id(args)?;
-    if args.offset.is_some() && args.detail.is_none() {
-        return Err("show 的 offset 需要同时指定 detail".into());
-    }
-    let task_id = resolve_task(data, id)?;
-    let Some(record) = crate::ledger::task::projected(data, &task_id) else {
-        return Err(format!("找不到任务: {id}"));
-    };
-    show_record(&record, args.detail, args.offset)
-}
-
-pub(super) fn show_record(
-    record: &crate::ledger::task::TaskRecord,
-    detail: Option<ShowDetail>,
-    offset: Option<usize>,
-) -> Result<Value, String> {
-    match (detail, offset) {
-        (Some(detail), offset) => show_detail(record, detail, offset.unwrap_or(0)),
-        (None, None) => Ok(show_summary(record)),
-        (None, Some(_)) => Err("show 的 offset 需要同时指定 detail".into()),
-    }
-}
-
-fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
-    let mut reply = json!({
-        "phase":"shown",
-        "task_id": record.id,
-        "status": record.status.as_str(),
-        "truncated_fields": [],
-        "detail_hint": "长字段或历史事件用 show + detail 按字段读；续读传 next_offset。",
-        "task": {
-            "id": record.id,
-            "status": record.status.as_str(),
-            "runner": record.runner,
-            "latest_job_id": record.jobs.last(),
-            "last_reassign": record.last_reassign,
-            "cursor": record.cursor,
-            "step_count": record.steps.len(),
-            "event_count": record.events.len(),
-            "updated_ms": record.updated_ms
-        }
-    });
-    let mut truncated = Vec::new();
-    // Reserve space for the truncation metadata; prefer exact delivery and dispatch fields.
-    let mut remaining = (SHOW_MAX_BYTES - 256usize).saturating_sub(reply.to_string().len());
-    for detail in [
-        ShowDetail::DeliveryState,
-        ShowDetail::Dispatch,
-        ShowDetail::Title,
-        ShowDetail::Goal,
-        ShowDetail::Steps,
-        ShowDetail::Result,
-        ShowDetail::DeliveryResult,
-        ShowDetail::Links,
-    ] {
-        let (key, value) = detail.field(record);
-        let overhead = key.len() + 4;
-        let available = remaining.saturating_sub(overhead);
-        let budget = match detail {
-            ShowDetail::DeliveryState | ShowDetail::Dispatch => available,
-            _ => available.min(SHOW_FIELD_BYTES),
-        };
-        let full_len = value.to_string().len();
-        if full_len <= budget {
-            reply["task"][key] = value;
-            remaining -= full_len + overhead;
-            continue;
-        }
-        truncated.push(key);
-        let preview = match value {
-            Value::String(text) => Some(json!(crate::clip_ends(&text, budget / 6))),
-            Value::Array(_) if matches!(detail, ShowDetail::Steps) => {
-                Some(step_preview(record, budget))
-            }
-            _ => None,
-        };
-        if let Some(preview) = preview {
-            let len = preview.to_string().len();
-            if len <= budget {
-                reply["task"][key] = preview;
-                remaining -= len + overhead;
-            }
-        }
-    }
-    reply["truncated_fields"] = json!(truncated);
-    reply
-}
-
-fn step_preview(record: &crate::ledger::task::TaskRecord, budget: usize) -> Value {
-    use rumi_core::protocol::StepStatus;
-
-    let steps = &record.steps;
-    let start = steps
-        .iter()
-        .position(|step| step.n == record.cursor)
-        .or_else(|| {
-            steps
-                .iter()
-                .position(|step| {
-                    !matches!(
-                        step.status,
-                        StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
-                    )
-                })
-        })
-        .unwrap_or(steps.len().saturating_sub(1));
-    let mut items = Vec::new();
-    let mut remaining = budget.saturating_sub(2);
-    for step in steps.iter().skip(start).take(3) {
-        let row = json!({
-            "n": step.n,
-            "status": step.status,
-            "title": crate::clip_head(&step.title, 120),
-        });
-        let size = row.to_string().len() + usize::from(!items.is_empty());
-        if size > remaining {
-            break;
-        }
-        items.push(row);
-        remaining -= size;
-    }
-    Value::Array(items)
-}
-
-impl ShowDetail {
-    fn field(self, record: &crate::ledger::task::TaskRecord) -> (&'static str, Value) {
-        match self {
-            Self::Title => ("title", json!(record.title)),
-            Self::Goal => ("goal", json!(record.goal)),
-            Self::Steps => ("steps", json!(record.steps)),
-            Self::Events => ("events", json!(record.events)),
-            Self::Links => ("links", json!(crate::task_ops::links_note_first(record))),
-            Self::DeliveryState => ("delivery_state", record.delivery_state()),
-            Self::DeliveryResult => ("delivery_result", json!(record.current_delivery_result())),
-            Self::Dispatch => ("dispatch", json!(record.dispatch_spec)),
-            Self::Result => ("result", json!(record.result)),
-        }
-    }
-}
-
-fn show_detail(
-    record: &crate::ledger::task::TaskRecord,
-    detail: ShowDetail,
-    offset: usize,
-) -> Result<Value, String> {
-    let (field, value) = detail.field(record);
-    let (format, text) = match value {
-        Value::String(text) => ("text", text),
-        other => ("json", other.to_string()),
-    };
-    if !text.is_char_boundary(offset) {
-        return Err("show 的 offset 无效，请使用上次回执的 next_offset".into());
-    }
-    let end = text.floor_char_boundary(offset.saturating_add(SHOW_DETAIL_PAGE_BYTES));
-    Ok(json!({
-        "phase": "detail",
-        "task_id": record.id,
-        "field": field,
-        "format": format,
-        "offset": offset,
-        "next_offset": (end < text.len()).then_some(end),
-        "content": &text[offset..end],
-    }))
 }
 
 fn is_current_task(data: &Path, task_id: &str, task_ctx: Option<&str>) -> bool {
@@ -1218,14 +949,6 @@ fn observed_task(record: &crate::ledger::task::TaskRecord) -> Value {
     reply
 }
 
-fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> {
-    if !data.exists() {
-        return Err(format!("数据目录不存在: {}", data.display()));
-    }
-    let board = crate::task_ops::board_data(data, done_limit);
-    Ok(json!({"phase":"board","board":board}))
-}
-
 fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
     if args.priority.is_none() && args.resources.is_none() && args.depends_on.is_none() {
         return Err(
@@ -1234,26 +957,6 @@ fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
-    let id = require_task_id(args)?;
-    let (task_id, link) = crate::task_ops::link_task(
-        data,
-        id,
-        args.kind.as_deref().unwrap_or_default(),
-        args.reference.as_deref().unwrap_or_default(),
-        args.open.clone(),
-        args.label.clone(),
-    )?;
-    Ok(json!({
-        "phase":"linked",
-        "task_id": task_id,
-        "kind": link.kind,
-        "reference": link.r#ref,
-        "open": link.open,
-        "label": link.label,
-    }))
 }
 
 fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
@@ -1284,6 +987,14 @@ async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Val
     }
 }
 
+pub(super) async fn request_read_async(
+    access: super::task_read::Access,
+    args: Value,
+) -> Result<Value, String> {
+    let data = crate::data_dir_or_default();
+    request_mutating_async(&data, TaskToolRequest::ReadAccess { access, args }).await
+}
+
 fn resolve_mutating_route(data: &Path) -> TaskRoute {
     resolve_task_route(
         configured_hub().is_some(),
@@ -1303,17 +1014,13 @@ impl TaskToolRequest {
             TaskToolRequest::Create { from, .. }
             | TaskToolRequest::Reassign { from, .. }
             | TaskToolRequest::Update { from, .. }
-            | TaskToolRequest::Control { from, .. } => {
+            | TaskToolRequest::Control { from, .. }
+            | TaskToolRequest::Link { from, .. } => {
                 if from.trim().is_empty() {
                     *from = owner;
                 }
             }
-            TaskToolRequest::Link { from, .. } => {
-                if from.trim().is_empty() {
-                    *from = owner;
-                }
-            }
-            TaskToolRequest::Read { .. } => {}
+            TaskToolRequest::Read { .. } | TaskToolRequest::ReadAccess { .. } => {}
         }
         self
     }
@@ -1392,6 +1099,16 @@ async fn request_inner(hub: HubCandidate, req: TaskToolRequest) -> Result<Value,
     .map_err(|_| "rumi_task 回执超时，执行状态未知；请先核对原任务，不要重派".to_string())?
 }
 
+macro_rules! send_then_wait {
+    ($client:expr, $msg:expr, $task_id:expr, $phase:expr, $label:expr) => {{
+        $client
+            .send($msg)
+            .await
+            .map_err(|error| format!("{}：{error}", $label))?;
+        wait_simple_sys($client, &$task_id, $phase).await
+    }};
+}
+
 async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value, String> {
     match req {
         TaskToolRequest::Create {
@@ -1438,16 +1155,8 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             note,
             from,
         } => {
-            client
-                .send(ClientMsg::TaskReassign {
-                    id: task_id.clone(),
-                    runner,
-                    note,
-                    from: Some(from),
-                })
-                .await
-                .map_err(|error| format!("改派写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "reassign").await
+            let id = task_id.clone();
+            send_then_wait!(client, ClientMsg::TaskReassign { id, runner, note, from: Some(from) }, task_id, "reassign", "改派写出失败")
         }
         TaskToolRequest::Update {
             task_id,
@@ -1456,17 +1165,8 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             depends_on,
             from,
         } => {
-            client
-                .send(ClientMsg::TaskUpdate {
-                    id: task_id.clone(),
-                    priority,
-                    resources,
-                    depends_on,
-                    from: Some(from),
-                })
-                .await
-                .map_err(|error| format!("更新调度写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "update").await
+            let id = task_id.clone();
+            send_then_wait!(client, ClientMsg::TaskUpdate { id, priority, resources, depends_on, from: Some(from) }, task_id, "update", "更新调度写出失败")
         }
         TaskToolRequest::Control {
             task_id,
@@ -1474,16 +1174,8 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             text,
             from,
         } => {
-            client
-                .send(ClientMsg::TaskControl {
-                    id: task_id.clone(),
-                    action,
-                    text,
-                    from: Some(from),
-                })
-                .await
-                .map_err(|error| format!("控制写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "control").await
+            let id = task_id.clone();
+            send_then_wait!(client, ClientMsg::TaskControl { id, action, text, from: Some(from) }, task_id, "control", "控制写出失败")
         }
         TaskToolRequest::Link {
             task_id,
@@ -1493,18 +1185,33 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             label,
             from,
         } => {
+            let id = task_id.clone();
+            send_then_wait!(client, ClientMsg::TaskLink { id, kind, reference, open, label, from: Some(from) }, task_id, "linked", "挂链接写出失败")
+        }
+        TaskToolRequest::ReadAccess { access, args } => {
+            let id = rumi_core::protocol::nid();
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             client
-                .send(ClientMsg::TaskLink {
-                    id: task_id.clone(),
-                    kind,
-                    reference,
-                    open,
-                    label,
-                    from: Some(from),
+                .send(ClientMsg::TaskRead {
+                    id: id.clone(),
+                    action,
+                    args,
+                    asker: access.asker().to_string(),
+                    room: access.room(),
                 })
                 .await
-                .map_err(|error| format!("挂链接写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "linked").await
+                .map_err(|error| format!("任务读请求写出失败：{error}"))?;
+            read_reply(client, &id, |msg| match msg {
+                ServerMsg::TaskReadResult { id: rid, result, error } if *rid == id => {
+                    Some((error.clone(), result.clone()))
+                }
+                _ => None,
+            })
+            .await
         }
         TaskToolRequest::Read { args } => {
             let id = rumi_core::protocol::nid();
@@ -1515,24 +1222,36 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 })
                 .await
                 .map_err(|error| format!("任务读请求写出失败：{error}"))?;
-            loop {
-                match client.recv().await {
-                    Some(Ok(ServerMsg::TaskToolReadResult {
-                        id: rid,
-                        result,
-                        error,
-                    })) if rid == id => {
-                        if let Some(message) = error {
-                            return Err(message);
-                        }
-                        return Ok(result.unwrap_or_else(|| json!({})));
-                    }
-                    Some(Ok(ServerMsg::Err { message })) => return Err(message),
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(format!("任务读回执读取失败：{error}")),
-                    None => return Err("Hub 已断开，未取得任务读回执".into()),
+            read_reply(client, &id, |msg| match msg {
+                ServerMsg::TaskToolReadResult { id: rid, result, error } if *rid == id => {
+                    Some((error.clone(), result.clone()))
+                }
+                _ => None,
+            })
+            .await
+        }
+    }
+}
+
+async fn read_reply<F>(client: &mut Client, id: &str, match_msg: F) -> Result<Value, String>
+where
+    F: Fn(&ServerMsg) -> Option<(Option<String>, Option<Value>)>,
+{
+    loop {
+        match client.recv().await {
+            Some(Ok(msg)) => {
+                if let Some((error, result)) = match_msg(&msg) {
+                    return match error {
+                        Some(message) => Err(message),
+                        None => Ok(result.unwrap_or_else(|| json!({}))),
+                    };
+                }
+                if let ServerMsg::Err { message } = msg {
+                    return Err(message);
                 }
             }
+            Some(Err(error)) => return Err(format!("任务读回执读取失败：{error}")),
+            None => return Err(format!("Hub 已断开，未取得任务读回执：{id}")),
         }
     }
 }
@@ -1560,347 +1279,6 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 mod tests {
     use super::*;
 
-    #[test]
-    fn default_surface_opens_the_whole_catalog() {
-        let surface = action_surface(None);
-        let all: Vec<&str> = ACTION_CATALOG.iter().map(|spec| spec.name).collect();
-        assert_eq!(surface.names(), all);
-        assert_eq!(default_advertised_names(), surface.names());
-        for spec in ACTION_CATALOG {
-            assert!(surface.allows(spec.action), "{}", spec.name);
-        }
-        assert_eq!(Action::parse(" Cancel ").unwrap(), Action::Cancel);
-        assert!(Action::parse("nope").unwrap_err().contains("action enum"));
-    }
-
-    #[test]
-    fn task_allow_opens_cancel_in_schema_and_runtime() {
-        let data = temp_data("surface-open-cancel");
-        std::fs::write(
-            data.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"task":{"allow":["rumi_task/show","rumi_task/cancel"]}}}"#,
-        )
-        .unwrap();
-        let schema = Task::parameters_for(Some(&data));
-        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        assert!(actions.iter().any(|value| value == "cancel"));
-        let surface = action_surface(Some(&data));
-        assert!(surface.allows(Action::Cancel));
-        assert!(!surface.allows(Action::Delete));
-        // cancel 过了动作面；不存在的卡在查找阶段报错，而不是动作面拒绝。
-        let error = prepare(
-            &data,
-            &json!({"action":"cancel","task_id":"no-such-card","from":"tester"}),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(!error.contains("permissions.task.allow"), "{error}");
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn explicit_task_allow_rejects_unlisted_actions_before_any_hub_call() {
-        let data = temp_data("surface-only-show");
-        std::fs::write(
-            data.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"task":{"allow":["rumi_task/show"]}}}"#,
-        )
-        .unwrap();
-        let schema = Task::parameters_for(Some(&data));
-        assert_eq!(schema["properties"]["action"]["enum"], json!(["show"]));
-        let error = prepare(&data, &json!({"action":"create","text":"x"}), None)
-            .err()
-            .unwrap();
-        assert!(error.contains("permissions.task.allow"), "{error}");
-        assert!(error.contains("当前允许：show"), "{error}");
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn broken_task_allow_rejects_every_action() {
-        let data = temp_data("surface-broken");
-        std::fs::write(
-            data.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"task":{"allow":"not-an-array"}}}"#,
-        )
-        .unwrap();
-        let surface = action_surface(Some(&data));
-        assert!(surface.names().is_empty());
-        assert!(!surface.allows(Action::Cancel));
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn wildcard_or_whole_tool_task_allow_advertises_the_whole_catalog() {
-        for allow in [r#"["*"]"#, r#"["rumi_task"]"#, r#"["rumi_task/*"]"#] {
-            let data = temp_data("surface-all");
-            std::fs::write(
-                data.join(crate::config::CONFIG_FILE),
-                format!(r#"{{"permissions":{{"task":{{"allow":{allow}}}}}}}"#),
-            )
-            .unwrap();
-            let surface = action_surface(Some(&data));
-            assert_eq!(surface.names().len(), ACTION_CATALOG.len(), "{allow}");
-            assert!(surface.advertises(Action::Stop), "{allow}");
-            assert!(surface.allows(Action::Delete), "{allow}");
-            let _ = std::fs::remove_dir_all(&data);
-        }
-    }
-
-    #[test]
-    fn session_handoff_request_distinguishes_create_from_waiting_and_read_only() {
-        assert_eq!(
-            handoff_request(r#"{"action":" CREATE ","handoff":true}"#),
-            Some(true)
-        );
-        assert_eq!(
-            handoff_request(r#"{"action":"create"}"#),
-            Some(false)
-        );
-        assert_eq!(
-            handoff_request(r#"{"action":"show","handoff":true}"#),
-            None
-        );
-        assert_eq!(
-            handoff_request(r#"{"action":"create","await_result":true}"#),
-            None
-        );
-    }
-
-    /// 升卡是显性入口，不是新通道：promote 与 create 同参时产出同一个 Create 请求。
-    #[test]
-    fn promote_shares_the_create_channel() {
-        let data = temp_data("promote-create-channel");
-        let plan = "计划一条：核对只读取证链路并落报告";
-        let args = json!({
-            "action": "promote",
-            "text": plan,
-            "assignee": "workerone",
-            "depends_on": ["1a2843f5443-1de"],
-        });
-        let PreparedTask::Mutate(req, reply) = prepare(&data, &args, None).unwrap() else {
-            panic!("promote 应走建卡通道");
-        };
-        assert!(matches!(reply, TaskReply::Create { await_result: false }));
-        let create_args = json!({
-            "action": "create",
-            "text": plan,
-            "assignee": "workerone",
-            "depends_on": ["1a2843f5443-1de"],
-        });
-        let PreparedTask::Mutate(create_req, _) = prepare(&data, &create_args, None).unwrap()
-        else {
-            panic!("create 应走建卡通道");
-        };
-        let promote_fields = match req {
-            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch } => {
-                (text, runner, to, priority, resources, depends_on, from, dispatch)
-            }
-            _ => panic!("promote 应复用 Create 请求"),
-        };
-        let create_fields = match create_req {
-            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch } => {
-                (text, runner, to, priority, resources, depends_on, from, dispatch)
-            }
-            _ => panic!("create 应产出 Create 请求"),
-        };
-        assert_eq!(promote_fields, create_fields);
-        assert_eq!(promote_fields.0, plan);
-        assert_eq!(promote_fields.1, "workerone");
-        // await_result 与 create 同口径。
-        let awaited = json!({
-            "action": "promote",
-            "text": plan,
-            "assignee": "workerone",
-            "await_result": true,
-        });
-        let PreparedTask::Mutate(_, reply) = prepare(&data, &awaited, None).unwrap() else {
-            panic!("promote 应走建卡通道");
-        };
-        assert!(matches!(reply, TaskReply::Create { await_result: true }));
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn promote_requires_text_but_assignee_is_optional() {
-        let data = temp_data("promote-validation");
-        let error = prepare(
-            &data,
-            &json!({"action":"promote","assignee":"workerone"}),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(error.contains("promote 需要非空 text"), "{error}");
-        // 缺省 assignee 交给 Hub 自动路由，不再报错。
-        assert!(matches!(
-            prepare(&data, &json!({"action":"promote","text":"x"}), None),
-            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()
-        ));
-        let error = prepare(
-            &data,
-            &json!({"action":"promote","text":"x","assignee":"workerone","await_result":true,"handoff":true}),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(error.contains("await_result"), "{error}");
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn promote_is_advertised_gated_and_handoff_aware() {
-        let schema = Task::parameters_for(None);
-        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        assert!(actions.iter().any(|value| value == "promote"));
-        assert!(schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("promote: text[/assignee]（会话内一条计划升成卡）"));
-        assert_eq!(
-            handoff_request(r#"{"action":"promote","handoff":true}"#),
-            Some(true)
-        );
-        assert_eq!(handoff_request(r#"{"action":"promote"}"#), Some(false));
-        assert_eq!(
-            handoff_request(r#"{"action":"promote","await_result":true}"#),
-            None
-        );
-        // allow 名单只开 create 时，promote 在动作面被拒，不发任何建卡请求。
-        let data = temp_data("promote-gated");
-        std::fs::write(
-            data.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"task":{"allow":["rumi_task/create"]}}}"#,
-        )
-        .unwrap();
-        let error = prepare(
-            &data,
-            &json!({"action":"promote","text":"x","assignee":"workerone"}),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(error.contains("permissions.task.allow"), "{error}");
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn task_legacy_list_requests_still_work() {
-        let data = temp_data("legacy-list");
-        assert!(execute(&data, &json!({"action": "list", "status": "all"}), None).is_ok());
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn task_link_receipt_matches_the_saved_link() {
-        let data = temp_data("link-receipt");
-        crate::ledger::task::save(
-            &data,
-            &crate::ledger::task::TaskRecord {
-                id: "link-card".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut args = json!({
-            "action": "link",
-            "task_id": "link-card",
-            "kind": " NOTE ",
-            "reference": " plan.md ",
-            "open": " https://example.test/plan?token=placeholder ",
-            "label": " Plan ",
-        });
-        let receipt = execute(&data, &args, None).unwrap();
-        assert_eq!(execute(&data, &args, None).unwrap(), receipt);
-        args["open"] = json!("  ");
-        assert!(execute(&data, &args, None).is_err());
-
-        let record = crate::ledger::task::load(&data, "link-card").unwrap();
-        let [link] = record.external_links.as_slice() else {
-            panic!("expected exactly one saved link");
-        };
-        assert_eq!(link.open, "https://example.test/plan");
-        assert_eq!(
-            receipt,
-            json!({
-                "phase": "linked",
-                "task_id": record.id,
-                "kind": link.kind,
-                "reference": link.r#ref,
-                "open": link.open,
-                "label": link.label,
-            })
-        );
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn task_create_rejects_retired_dispatch_field() {
-        let data = temp_data("generic-create");
-        let mut create = json!({
-            "action": "create",
-            "text": "整理文件",
-            "assignee": "workerone",
-            "dispatch": {
-                "input": {"reference": "fixtures/orders.csv", "version": "v2"},
-                "output": {"reference": "reports/orders.csv", "subject": "首行"}
-            }
-        });
-        assert!(matches!(
-            prepare(&data, &create, None),
-            Ok(PreparedTask::Mutate(
-                TaskToolRequest::Create {
-                    dispatch: Some(_),
-                    ..
-                },
-                _,
-            ))
-        ));
-        create["dispatch"]["output"]["store_session"] = json!({});
-        assert!(execute(&data, &create, None)
-            .unwrap_err()
-            .contains("unknown field `store_session`"));
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn task_create_keeps_hub_receipt_when_an_open_card_has_the_same_title() {
-        use crate::ledger::task::{save, TaskRecord, TaskStatus};
-
-        let data = temp_data("same-title-create");
-        let title = "[用户] 整理文件";
-        save(
-            &data,
-            &TaskRecord {
-                id: "other-card".into(),
-                title: title.into(),
-                dispatch_id: "other-dispatch".into(),
-                status: TaskStatus::Todo,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let args = json!({
-            "action": "create",
-            "text": title,
-            "assignee": "workerone"
-        });
-        for receipt in [
-            json!({"phase": "created", "task_id": "new-card"}),
-            json!({
-                "phase": "duplicate", "task_id": "matching-card",
-                "duplicate_of": "matching-card", "duplicate_hint": "先 show 该卡判断续跑"
-            }),
-        ] {
-            let PreparedTask::Mutate(_, reply) = prepare(&data, &args, None).unwrap() else {
-                panic!("create must go to the Hub");
-            };
-            assert_eq!(reply.finish(receipt.clone()), receipt);
-        }
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
     fn temp_data(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-task-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1908,177 +1286,182 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn show_keeps_current_state_without_returning_long_history() {
-        use crate::ledger::task::{save, TaskRecord};
-        use rumi_core::protocol::TaskStep;
-
-        let data = temp_data("show-summary");
-        let history = "历史\n".repeat(6000);
-        let record = TaskRecord {
-            id: "show-summary".into(),
-            runner: "workerone".into(),
-            jobs: vec!["job-summary".into()],
-            last_reassign: Some(crate::ledger::task::ReassignReceipt {
-                runner: "mac".into(),
-                error: Some("请先停止任务再改派".into()),
-                at_ms: 1,
-            }),
-            cursor: 2,
-            steps: (1..=20)
-                .map(|n| TaskStep {
-                    n,
-                    title: format!("步骤 {n}"),
-                    summary: history.clone(),
-                    ..Default::default()
-                })
-                .collect(),
-            events: vec![TaskStep {
-                summary: history.clone(),
-                ..Default::default()
-            }],
-            result: history,
-            ..Default::default()
-        };
-        assert!(record.result.len() > 37_000);
-        save(&data, &record).unwrap();
-        let reply = execute(&data, &json!({"action":"show", "task_id":record.id}), None).unwrap();
-        assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
-        assert_eq!(reply["phase"], "shown");
-        assert_eq!(reply["task"]["runner"], "workerone");
-        assert_eq!(reply["task"]["latest_job_id"], "job-summary");
-        assert_eq!(
-            reply["task"]["last_reassign"]["error"],
-            "请先停止任务再改派"
-        );
-        assert_eq!(reply["task"]["step_count"], 20);
-        assert_eq!(reply["task"]["steps"][0]["n"], 2);
-        assert_eq!(reply["task"]["event_count"], 1);
-        assert!(reply["task"].get("events").is_none());
-        assert!(reply["truncated_fields"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("result")));
-        std::fs::remove_dir_all(&data).unwrap();
+    fn with_allow(tag: &str, allow: &str) -> PathBuf {
+        let data = temp_data(tag);
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            format!(r#"{{"permissions":{{"task":{{"allow":{allow}}}}}}}"#),
+        )
+        .unwrap();
+        data
     }
 
-    #[tokio::test]
-    async fn show_detail_pages_round_trip_utf8_and_json() {
-        use crate::ledger::task::{save, TaskRecord};
-        use rumi_core::protocol::TaskStep;
-
-        let data = temp_data("show-detail");
-        let record = TaskRecord {
-            id: "show-detail".into(),
-            result: format!("起{}", "终\"\\\n\u{0000}".repeat(800)),
-            events: vec![TaskStep {
-                summary: "回报".repeat(600),
-                ..Default::default()
-            }],
+    fn written_task(data: &Path, id: &str, from: &str, runner: &str) {
+        let rec = crate::ledger::task::TaskRecord {
+            id: id.into(),
+            source: crate::ledger::task::TaskSource { from: from.into(), ..Default::default() },
+            runner: runner.into(),
             ..Default::default()
         };
-        save(&data, &record).unwrap();
-        for (field, format, expected) in [
-            ("result", "text", record.result.clone()),
-            ("events", "json", json!(record.events).to_string()),
-        ] {
-            let mut offset = 0;
-            let mut combined = String::new();
-            loop {
-                let args = json!({
-                    "action":"show", "task_id":record.id, "detail":field, "offset":offset,
-                });
-                let reply = execute_async(&data, &args, None).await.unwrap();
-                assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
-                assert_eq!(reply["format"], format);
-                combined.push_str(reply["content"].as_str().unwrap());
-                match reply["next_offset"].as_u64() {
-                    Some(next) => {
-                        assert!(next > offset);
-                        offset = next;
-                    }
-                    None => break,
-                }
+        crate::ledger::task::save(data, &rec).expect("写任务记录");
+    }
+
+    #[test]
+    fn task_allow_surfaces_open_catalog_or_reject_gated_actions() {
+        let surface = action_surface(None);
+        let all: Vec<&str> = ACTION_CATALOG.iter().map(|spec| spec.name).collect();
+        assert_eq!(surface.names(), all);
+        assert_eq!(default_advertised_names(), surface.names());
+        assert!(ACTION_CATALOG.iter().all(|spec| surface.allows(spec.action)), "all catalog actions advertised");
+        assert_eq!(Action::parse(" Cancel ").unwrap(), Action::Cancel);
+        assert!(Action::parse("nope").unwrap_err().contains("action enum"));
+        for (tag, allow) in [("surface-all", r#"["*"]"#), ("surface-all", r#"["rumi_task"]"#),
+            ("surface-all", r#"["rumi_task/*"]"#), ("surface-broken", r#""not-an-array""#)] {
+            let data = with_allow(tag, allow);
+            let s = action_surface(Some(&data));
+            if allow.contains("not-an-array") {
+                assert!(s.names().is_empty() && !s.allows(Action::Cancel));
+            } else {
+                assert_eq!(s.names().len(), ACTION_CATALOG.len(), "{allow}");
+                assert!(s.advertises(Action::Stop) && s.allows(Action::Delete), "{allow}");
             }
-            assert_eq!(combined, expected);
+            let _ = std::fs::remove_dir_all(&data);
         }
-        let error = execute(
-            &data,
-            &json!({"action":"show", "task_id":record.id, "detail":"result", "offset":1}),
-            None,
-        )
-        .unwrap_err();
-        assert!(error.contains("next_offset"));
-        std::fs::remove_dir_all(&data).unwrap();
+        let data = with_allow("surface-open-cancel", r#"["rumi_task/show","rumi_task/cancel"]"#);
+        let schema = Task::parameters_for(Some(&data));
+        assert!(schema["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "cancel"));
+        let surface = action_surface(Some(&data));
+        assert!(surface.allows(Action::Cancel) && !surface.allows(Action::Delete));
+        let error = prepare(&data, &json!({"action":"cancel","task_id":"no-such-card","from":"tester"}), None).err().unwrap();
+        assert!(!error.contains("permissions.task.allow"), "{error}");
+        let _ = std::fs::remove_dir_all(&data);
+        let data = with_allow("surface-only-show", r#"["rumi_task/show"]"#);
+        assert_eq!(Task::parameters_for(Some(&data))["properties"]["action"]["enum"], json!(["show"]));
+        let error = prepare(&data, &json!({"action":"create","text":"x"}), None).err().unwrap();
+        assert!(error.contains("permissions.task.allow") && error.contains("当前允许：show"), "{error}");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// 极简化建卡：一句目标＋执行器即可建卡，不再要求 dispatch/acceptance。
     #[test]
-    fn create_with_goal_only_is_accepted() {
-        let data = temp_data("goal-only-create");
-        let PreparedTask::Mutate(req, _) = prepare(
-            &data,
-            &json!({"action":"create","text":"只跑个命令","assignee":"workerone"}),
-            None,
-        )
-        .expect("目标＋执行器就该放行")
-        else {
-            panic!("create 应进入派单请求");
+    fn promote_shares_the_create_channel_and_is_gated() {
+        let data = temp_data("promote-create-channel");
+        let plan = "计划一条：核对只读取证链路并落报告";
+        let make = |action: &str, await_result: bool| prepare(&data, &json!({
+            "action": action, "text": plan, "assignee": "workerone",
+            "depends_on": ["1a2843f5443-1de"], "await_result": await_result,
+        }), None).unwrap();
+        let PreparedTask::Mutate(req, reply) = make("promote", false) else { panic!("promote 应走建卡通道") };
+        assert!(matches!(reply, TaskReply::Create { await_result: false }));
+        let PreparedTask::Mutate(create_req, _) = make("create", false) else { panic!("create 应走建卡通道") };
+        let fields = |r: TaskToolRequest| match r {
+            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch } =>
+                (text, runner, to, priority, resources, depends_on, from, dispatch),
+            _ => panic!("应复用 Create 请求"),
         };
-        assert!(matches!(
-            req,
-            TaskToolRequest::Create { dispatch: None, .. }
-        ));
-        assert!(
-            crate::ledger::task::list(&data).is_empty(),
-            "prepare 只做参数校验，落卡由 Hub 负责"
-        );
-        std::fs::remove_dir_all(&data).unwrap();
+        let promote_fields = fields(req);
+        assert_eq!(promote_fields, fields(create_req));
+        assert_eq!((promote_fields.0.as_str(), promote_fields.1.as_str()), (plan, "workerone"));
+        let PreparedTask::Mutate(_, reply) = make("promote", true) else { panic!("promote 应走建卡通道") };
+        assert!(matches!(reply, TaskReply::Create { await_result: true }));
+        let error = prepare(&data, &json!({"action":"promote","assignee":"workerone"}), None).err().unwrap();
+        assert!(error.contains("promote 需要非空 text"), "{error}");
+        assert!(matches!(prepare(&data, &json!({"action":"promote","text":"x"}), None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()));
+        let error = prepare(&data, &json!({"action":"promote","text":"x","assignee":"workerone","await_result":true,"handoff":true}), None).err().unwrap();
+        assert!(error.contains("await_result"), "{error}");
+        let schema = Task::parameters_for(None);
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "promote"));
+        assert!(schema["properties"]["action"]["description"].as_str().unwrap().contains("promote: text[/assignee]（会话内一条计划升成卡）"));
+        let gated = with_allow("promote-gated", r#"["rumi_task/create"]"#);
+        let error = prepare(&gated, &json!({"action":"promote","text":"x","assignee":"workerone"}), None).err().unwrap();
+        assert!(error.contains("permissions.task.allow"), "{error}");
+        for dir in [data, gated] { std::fs::remove_dir_all(dir).unwrap(); }
     }
 
     #[test]
-    fn delegated_create_defaults_to_hub_auto_routing() {
-        let data = temp_data("missing-assignee");
+    fn task_link_receipt_matches_the_saved_link() {
+        let data = temp_data("link-receipt");
+        crate::ledger::task::save(&data, &crate::ledger::task::TaskRecord { id: "link-card".into(), ..Default::default() }).unwrap();
         let mut args = json!({
-            "action": "create",
-            "text": "生成清单"
+            "action": "link", "task_id": "link-card", "kind": " NOTE ",
+            "reference": " plan.md ", "open": " https://example.test/plan?token=placeholder ", "label": " Plan ",
         });
-        // 不显式指定执行器：runner 留空，由 Hub 按能力与在线状态自动路由。
-        assert!(matches!(
-            prepare(&data, &args, None),
-            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()
-        ));
-        args["assignee"] = json!("workerone");
-        assert!(matches!(
-            prepare(&data, &args, None),
-            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _))
-                if runner == "workerone"
-        ));
+        let link_args = |args: &Value| {
+            crate::task_ops::link_task(
+                &data, args["task_id"].as_str().unwrap(), args["kind"].as_str().unwrap(),
+                args["reference"].as_str().unwrap(), args["open"].as_str().map(str::to_string),
+                args["label"].as_str().map(str::to_string),
+            )
+            .map(|(task_id, link)| link_receipt(task_id, link))
+        };
+        let receipt = link_args(&args).unwrap();
+        assert_eq!(link_args(&args).unwrap(), receipt);
+        args["open"] = json!("  ");
+        assert!(link_args(&args).is_err());
+        let record = crate::ledger::task::load(&data, "link-card").unwrap();
+        let [link] = record.external_links.as_slice() else { panic!("expected exactly one saved link") };
+        assert_eq!(link.open, "https://example.test/plan");
+        assert_eq!(receipt, json!({
+            "phase": "linked", "task_id": record.id, "kind": link.kind,
+            "reference": link.r#ref, "open": link.open, "label": link.label,
+        }));
         std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
-    fn dispatch_adapter_does_not_depend_on_assignee_name() {
-        let data = temp_data("explicit-dispatch-adapter");
-        let mut args = json!({
-            "action": "create",
-            "assignee": "test-executor",
-            "text": "生成任务书",
+    fn create_prepare_keeps_hub_ownership_and_rejects_retired_fields() {
+        for (args, want) in [
+            (r#"{"action":" CREATE ","handoff":true}"#, Some(true)),
+            (r#"{"action":"create"}"#, Some(false)),
+            (r#"{"action":"promote","handoff":true}"#, Some(true)),
+            (r#"{"action":"promote"}"#, Some(false)),
+            (r#"{"action":"show","handoff":true}"#, None),
+            (r#"{"action":"create","await_result":true}"#, None),
+            (r#"{"action":"promote","await_result":true}"#, None),
+        ] {
+            assert_eq!(handoff_request(args), want, "{args}");
+        }
+        let data = temp_data("create-prepare");
+        for args in [
+            json!({"action": "create", "await_result": true, "handoff": true}),
+            json!({"action": "show", "await_result": true}),
+        ] {
+            let Err(error) = prepare(&data, &args, None) else { panic!("invalid await_result reached dispatch") };
+            assert!(error.contains("await_result"));
+        }
+        let PreparedTask::Mutate(req, _) =
+            prepare(&data, &json!({"action":"create","text":"只跑个命令","assignee":"workerone"}), None).unwrap()
+        else { panic!("create 应进入派单请求") };
+        assert!(matches!(req, TaskToolRequest::Create { dispatch: None, .. }));
+        assert!(crate::ledger::task::list(&data).is_empty(), "prepare 只做参数校验，落卡由 Hub 负责");
+        assert!(matches!(prepare(&data, &json!({"action":"create","text":"生成清单"}), None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()));
+        assert!(matches!(prepare(&data, &json!({"action":"create","text":"生成清单","assignee":"workerone"}), None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner == "workerone"));
+        let mut create = json!({
+            "action": "create", "text": "整理文件", "assignee": "workerone",
             "dispatch": {
-                "input": {"reference": "fixture", "version": "v1"},
-                "output": {"reference": "task.md", "subject": "交付物清单"}
+                "input": {"reference": "fixtures/orders.csv", "version": "v2"},
+                "output": {"reference": "reports/orders.csv", "subject": "首行"}
             }
         });
-        assert!(matches!(
-            prepare(&data, &args, None),
-            Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _))
-                if spec.executor.is_none()
-        ));
-        args["dispatch"]["executor"] = json!("retired-v1");
-        assert_eq!(
-            prepare(&data, &args, None).err().as_deref(),
-            Some(crate::ledger::task::RETIRED_ADAPTER)
-        );
+        assert!(matches!(prepare(&data, &create, None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _)) if spec.executor.is_none()));
+        create["dispatch"]["executor"] = json!("retired-v1");
+        assert_eq!(prepare(&data, &create, None).err().as_deref(), Some(crate::ledger::task::RETIRED_ADAPTER));
+        create["dispatch"]["executor"] = json!(null);
+        create["dispatch"]["output"]["store_session"] = json!({});
+        assert!(execute(&data, &create, None).unwrap_err().contains("unknown field `store_session`"));
+        let duplicate = json!({"phase": "duplicate", "task_id": "matching-card",
+            "duplicate_of": "matching-card", "duplicate_hint": "先 show 该卡判断续跑"});
+        let created = json!({"phase":"created","task_id":"new-card"});
+        let make = || match prepare(&data, &json!({"action":"create","text":"[用户] 整理文件","assignee":"workerone"}), None).unwrap() {
+            PreparedTask::Mutate(_, reply) => reply,
+            _ => panic!("create must go to the Hub"),
+        };
+        assert_eq!(make().finish(duplicate.clone()), duplicate);
+        assert_eq!(make().finish(created.clone()), created);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -2087,48 +1470,22 @@ mod tests {
         use crate::ledger::task::{load, on_job, save, JobEvent, TaskRecord, TaskStatus};
         let data = temp_data("wait-timeout");
         let id = "1a25watch-1";
-        let card = TaskRecord {
-            id: id.into(),
-            status: TaskStatus::Doing,
-            ..Default::default()
-        };
-        save(&data, &card).unwrap();
-        // save() 会补齐创建时间；以落盘快照为基线，验证 wait 不改卡。
+        save(&data, &TaskRecord { id: id.into(), status: TaskStatus::Doing, ..Default::default() }).unwrap();
         let card = load(&data, id).unwrap();
         let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
-        assert_eq!(receipt["status"], "unknown");
-        assert_eq!(receipt["task_id"], id);
+        assert_eq!((&receipt["status"], &receipt["task_id"]), (&json!("unknown"), &json!(id)));
         assert_eq!(load(&data, id).unwrap(), card);
-        assert!(
-            execute_async(&data, &json!({"action": "wait", "task_id": id}), Some(id))
-                .await
-                .unwrap_err()
-                .contains("不能等待自己")
-        );
-        on_job(
-            &data,
-            &JobEvent {
-                id,
-                phase: "done",
-                kind: "managed_task",
-                result: "已回报",
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        assert!(execute_async(&data, &json!({"action": "wait", "task_id": id}), Some(id))
+            .await.unwrap_err().contains("不能等待自己"));
+        on_job(&data, &JobEvent { id, phase: "done", kind: "managed_task", result: "已回报", ..Default::default() }).unwrap();
         // 执行 done 不直接结案：卡停 doing 等收尾判断，wait 继续等而不提前交回执。
         let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
-        assert_eq!(receipt["status"], "unknown");
-        assert_eq!(receipt["last_observed_status"], "doing");
+        assert_eq!((&receipt["status"], &receipt["last_observed_status"]), (&json!("unknown"), &json!("doing")));
         let mut card = load(&data, id).unwrap();
-        assert!(crate::ledger::task::apply_verdict(
-            &mut card,
-            crate::ledger::task::FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] },
-        ));
+        assert!(crate::ledger::task::apply_verdict(&mut card,
+            crate::ledger::task::FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] }));
         save(&data, &card).unwrap();
-        let receipt = execute_async(&data, &json!({"action": "wait", "task_id": id}), None)
-            .await
-            .unwrap();
+        let receipt = execute_async(&data, &json!({"action": "wait", "task_id": id}), None).await.unwrap();
         assert_eq!(receipt["status"], "done");
         assert!(receipt["result"].as_str().unwrap().contains("已回报"));
         assert_eq!(receipt["delivery_state"]["execution_delivered"], id);
@@ -2136,15 +1493,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_wakes_all_observers_after_a_local_status_is_saved() {
+    async fn wait_wakes_observers_and_sees_external_replacements() {
         use crate::ledger::task::{save, TaskRecord, TaskStatus};
-
         let data = temp_data("wait-local-wakeup");
         let record = TaskRecord {
-            id: "await-local".into(),
-            status: TaskStatus::Doing,
-            dispatch_id: "dispatch".into(),
-            ..Default::default()
+            id: "await-local".into(), status: TaskStatus::Doing,
+            dispatch_id: "dispatch".into(), ..Default::default()
         };
         save(&data, &record).unwrap();
         let slow = Duration::from_secs(10);
@@ -2164,32 +1518,18 @@ mod tests {
         settled.result = "已收尾".into();
         save(&data, &settled).unwrap();
         let (first, second) = tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .expect("local save should wake both observers before polling");
+            .await.expect("local save should wake both observers before polling");
         for reply in [first.unwrap(), second.unwrap()] {
-            assert_eq!(reply["status"], "done");
-            assert_eq!(reply["result"], settled.result);
+            assert_eq!((&reply["status"], &reply["result"]), (&json!("done"), &json!(settled.result)));
         }
-        std::fs::remove_dir_all(&data).unwrap();
-    }
 
-    #[tokio::test]
-    async fn wait_observes_external_snapshot_replacements_without_a_wakeup() {
-        use crate::ledger::task::{save, TaskRecord, TaskStatus};
-
-        let data = temp_data("wait-external-replace");
         let record = TaskRecord {
-            id: "await-external".into(),
-            status: TaskStatus::Doing,
-            dispatch_id: "dispatch".into(),
-            ..Default::default()
+            id: "await-external".into(), status: TaskStatus::Doing,
+            dispatch_id: "dispatch".into(), ..Default::default()
         };
         save(&data, &record).unwrap();
         let mut wait = std::pin::pin!(wait_task_with_poll(
-            &data,
-            &record.id,
-            Duration::from_secs(10),
-            Duration::from_millis(10),
+            &data, &record.id, Duration::from_secs(10), Duration::from_millis(10),
         ));
         tokio::select! {
             biased;
@@ -2203,11 +1543,8 @@ mod tests {
         std::fs::write(&tmp, serde_json::to_vec(&settled).unwrap()).unwrap();
         std::fs::rename(tmp, data.join("log/task/await-external.json")).unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .expect("external replacement should still be observed by polling")
-            .unwrap();
-        assert_eq!(reply["status"], "done");
-        assert_eq!(reply["result"], settled.result);
+            .await.expect("external replacement should still be observed by polling").unwrap();
+        assert_eq!((&reply["status"], &reply["result"]), (&json!("done"), &json!(settled.result)));
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -2215,258 +1552,90 @@ mod tests {
     #[tokio::test]
     async fn wait_keeps_waiting_while_a_dependency_is_pending() {
         use crate::ledger::task::{save, TaskRecord, TaskStatus};
-
         let data = temp_data("wait-dependency");
-        let prerequisite = TaskRecord {
-            id: "await-prerequisite".into(),
-            status: TaskStatus::Doing,
-            ..Default::default()
-        };
+        let prerequisite = TaskRecord { id: "await-prerequisite".into(), status: TaskStatus::Doing, ..Default::default() };
         let record = TaskRecord {
-            id: "await-dependent".into(),
-            status: TaskStatus::Todo,
-            dispatch_id: "dispatch".into(),
-            depends_on: vec![prerequisite.id.clone()],
-            ..Default::default()
+            id: "await-dependent".into(), status: TaskStatus::Todo, dispatch_id: "dispatch".into(),
+            depends_on: vec![prerequisite.id.clone()], ..Default::default()
         };
         save(&data, &prerequisite).unwrap();
         save(&data, &record).unwrap();
-        let reply = wait_task_with_poll(
-            &data,
-            &record.id,
-            Duration::from_millis(50),
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reply["phase"], "wait_timeout");
-        assert_eq!(reply["last_observed_status"], "todo");
-        // 依赖注记只进读侧投影，不改卡。
-        let stored = crate::ledger::task::load(&data, &record.id).unwrap();
-        assert!(stored.result.is_empty());
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn create_cannot_request_both_wait_and_handoff() {
-        let data = temp_data("create-await-conflict");
-        for args in [
-            json!({"action": "create", "await_result": true, "handoff": true}),
-            json!({"action": "show", "await_result": true}),
-        ] {
-            let Err(error) = prepare(&data, &args, None) else {
-                panic!("invalid await_result reached dispatch");
-            };
-            assert!(error.contains("await_result"));
-        }
+        let reply = wait_task_with_poll(&data, &record.id, Duration::from_millis(50), Duration::from_millis(10))
+            .await.unwrap();
+        assert_eq!((&reply["phase"], &reply["last_observed_status"]), (&json!("wait_timeout"), &json!("todo")));
+        assert!(crate::ledger::task::load(&data, &record.id).unwrap().result.is_empty());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[tokio::test]
     async fn create_observation_preserves_creation_evidence_on_timeout_or_wait_error() {
         use crate::ledger::task::{save, TaskRecord, TaskStatus};
-
         let data = temp_data("create-await-receipt");
         let id = "await-card";
-        let created = json!({
-            "phase": "created", "task_id": id, "dispatch_id": "initial", "status": "todo"
-        });
+        let created = json!({"phase": "created", "task_id": id, "dispatch_id": "initial", "status": "todo"});
         let reply = TaskReply::Create { await_result: true };
         assert_eq!(reply.awaited_task_id(&created), Some(id));
-        assert!(reply
-            .awaited_task_id(&json!({"phase": "reused", "task_id": id}))
-            .is_none());
-
+        assert!(reply.awaited_task_id(&json!({"phase": "reused", "task_id": id})).is_none());
         let mut missing = created.clone();
         attach_observation(&mut missing, id, wait_task(&data, id, Duration::ZERO).await);
         assert_eq!(missing["observation"]["phase"], "wait_error");
         assert_eq!(created_id(&missing.to_string()).as_deref(), Some(id));
-
-        save(
-            &data,
-            &TaskRecord {
-                id: id.into(),
-                status: TaskStatus::Doing,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        save(&data, &TaskRecord { id: id.into(), status: TaskStatus::Doing, ..Default::default() }).unwrap();
         let mut timed_out = created;
         attach_observation(&mut timed_out, id, wait_task(&data, id, Duration::ZERO).await);
         assert_eq!(timed_out["observation"]["phase"], "wait_timeout");
         assert_eq!(created_id(&timed_out.to_string()).as_deref(), Some(id));
-        assert_eq!(
-            crate::ledger::task::load(&data, id).unwrap().status,
-            TaskStatus::Doing
-        );
+        assert_eq!(crate::ledger::task::load(&data, id).unwrap().status, TaskStatus::Doing);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[tokio::test]
     async fn wait_returns_a_bounded_current_delivery_preview() {
         use crate::ledger::task::{save, TaskRecord, TaskStatus};
-
         let data = temp_data("wait-delivery-preview");
         let record = TaskRecord {
-            id: "wait-card".into(),
-            status: TaskStatus::Todo,
-            result: "已停止，回执可回读".into(),
-            dispatch_id: "current".into(),
+            id: "wait-card".into(), status: TaskStatus::Todo,
+            result: "已停止，回执可回读".into(), dispatch_id: "current".into(),
             delivery_job: "runner-job".into(),
             delivery_result: format!("report.csv\n{}\n完成", "交付内容".repeat(512)),
             ..Default::default()
         };
         save(&data, &record).unwrap();
         let reply = wait_task(&data, &record.id, Duration::ZERO).await.unwrap();
-        assert_eq!(reply["status"], "todo");
-        assert_eq!(reply["result"], record.result);
+        assert_eq!((&reply["status"], &reply["result"]), (&json!("todo"), &json!(record.result)));
         let delivery = reply["delivery_result"].as_str().unwrap();
-        assert!(delivery.starts_with("report.csv"));
-        assert!(delivery.ends_with("完成"));
+        assert!(delivery.starts_with("report.csv") && delivery.ends_with("完成"));
         assert!(delivery.len() < record.delivery_result.len());
         assert_eq!(reply["truncated_fields"], json!(["delivery_result"]));
         assert_eq!(reply["delivery_state"]["execution_delivered"], "runner-job");
         std::fs::remove_dir_all(&data).unwrap();
     }
 
-    fn write_task(data: &Path, id: &str, from: &str, runner: &str) {
-        let rec = crate::ledger::task::TaskRecord {
-            id: id.into(),
-            source: crate::ledger::task::TaskSource {
-                from: from.into(),
-                ..Default::default()
-            },
-            runner: runner.into(),
-            ..Default::default()
-        };
-        crate::ledger::task::save(data, &rec).expect("写任务记录");
+    #[test]
+    fn control_from_prefers_ctx_and_unwraps_device_target() {
+        let data = temp_data("control-from");
+        written_task(&data, "t1", "smc", "workerone");
+        written_task(&data, "ctx1", "smc", "rumi");
+        assert_eq!(resolve_control_from(&data, "t1", None, Some("ctx1")).unwrap(), "rumi");
+        written_task(&data, "ctx2", "smc", "smc/MBP/rumi");
+        assert_eq!(resolve_control_from(&data, "t1", None, Some("ctx2")).unwrap(), "rumi");
+        assert_eq!(resolve_control_from(&data, "t1", Some("operator".into()), Some("ctx1")).unwrap(), "operator");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
-    fn control_from_prefers_agent_runner_from_task_ctx() {
-        let data = temp_data("control-from-task-ctx");
-        write_task(&data, "t1", "smc", "workerone");
-        write_task(&data, "ctx1", "smc", "rumi");
-        let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 runner");
-        assert_eq!(from, "rumi");
+    fn task_route_resolves_in_process_hub_or_preferred_fallback() {
+        let data = Path::new("/tmp/ignored");
+        let fallback = || PathBuf::from("/tmp/fallback");
+        assert_eq!(resolve_task_route(true, true, Some(data), None, fallback), TaskRoute::InProcess);
+        assert_eq!(resolve_task_route(false, true, Some(data), Some("mac".into()), fallback),
+            TaskRoute::HubLocal { owner: "mac".into() });
+        assert_eq!(resolve_task_route(false, true, Some(data), None, fallback),
+            TaskRoute::HubLocal { owner: rumi_core::protocol::DEFAULT_SOURCE.to_string() });
+        assert_eq!(resolve_task_route(false, false, Some(Path::new("/tmp/process-data")), Some("mac".into()),
+            || panic!("fallback should not run when process data exists")),
+            TaskRoute::PreferredHub { data: PathBuf::from("/tmp/process-data"), owner: "mac".into() });
+        assert_eq!(resolve_task_route(false, false, None, Some("mac".into()), || PathBuf::from("/tmp/fallback-data")),
+            TaskRoute::PreferredHub { data: PathBuf::from("/tmp/fallback-data"), owner: "mac".into() });
     }
-
-    #[test]
-    fn control_from_unwraps_device_target_runner() {
-        let data = temp_data("control-from-device-target");
-        write_task(&data, "t1", "smc", "workerone");
-        write_task(&data, "ctx1", "smc", "smc/MBP/rumi");
-        let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 agent 名");
-        assert_eq!(from, "rumi");
-    }
-
-    #[test]
-    fn control_from_keeps_explicit_from() {
-        let data = temp_data("control-from-explicit");
-        write_task(&data, "t1", "smc", "workerone");
-        write_task(&data, "ctx1", "smc", "rumi");
-        let from = resolve_control_from(&data, "t1", Some("operator".into()), Some("ctx1"))
-            .expect("显式 from 应优先");
-        assert_eq!(from, "operator");
-    }
-
-    #[test]
-    fn task_route_prefers_in_process_connection() {
-        let route = resolve_task_route(true, true, Some(Path::new("/tmp/ignored")), None, || {
-            PathBuf::from("/tmp/fallback")
-        });
-        assert_eq!(route, TaskRoute::InProcess);
-    }
-
-    #[test]
-    fn task_route_prefers_hub_dispatch_with_saved_owner() {
-        let route = resolve_task_route(
-            false,
-            true,
-            Some(Path::new("/tmp/ignored")),
-            Some("mac".into()),
-            || PathBuf::from("/tmp/fallback"),
-        );
-        assert_eq!(
-            route,
-            TaskRoute::HubLocal {
-                owner: "mac".into()
-            }
-        );
-    }
-
-    #[test]
-    fn task_route_uses_default_owner_without_saved_name() {
-        let route = resolve_task_route(
-            false,
-            true,
-            Some(Path::new("/tmp/ignored")),
-            None,
-            || PathBuf::from("/tmp/fallback"),
-        );
-        assert_eq!(
-            route,
-            TaskRoute::HubLocal {
-                owner: rumi_core::protocol::DEFAULT_SOURCE.to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn task_route_uses_process_data_before_fallback() {
-        let route = resolve_task_route(
-            false,
-            false,
-            Some(Path::new("/tmp/process-data")),
-            Some("mac".into()),
-            || panic!("fallback should not run when process data exists"),
-        );
-        assert_eq!(
-            route,
-            TaskRoute::PreferredHub {
-                data: PathBuf::from("/tmp/process-data"),
-                owner: "mac".into()
-            }
-        );
-    }
-
-    #[test]
-    fn task_route_falls_back_to_cli_data_dir_when_process_data_missing() {
-        let route = resolve_task_route(false, false, None, Some("mac".into()), || {
-            PathBuf::from("/tmp/fallback-data")
-        });
-        assert_eq!(
-            route,
-            TaskRoute::PreferredHub {
-                data: PathBuf::from("/tmp/fallback-data"),
-                owner: "mac".into()
-            }
-        );
-    }
-    #[test]
-    fn read_in_serves_list_and_board_from_hub_data() {
-        let data = temp_data("read-in");
-        crate::ledger::task::save(
-            &data,
-            &crate::ledger::task::TaskRecord {
-                id: "card-list".into(),
-                title: "列表卡".into(),
-                status: crate::ledger::task::TaskStatus::Todo,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let listed = execute_read_in(&data, &json!({"action":"list"})).unwrap();
-        assert_eq!(listed["phase"], "listed");
-        assert!(listed["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|task| task["id"] == "card-list"));
-        let board = execute_read_in(&data, &json!({"action":"board"})).unwrap();
-        assert_eq!(board["phase"], "board");
-        assert!(execute_read_in(&data, &json!({"action":"create","text":"x"})).is_err());
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
 }

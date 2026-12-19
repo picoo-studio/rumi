@@ -27,7 +27,10 @@ impl Inner {
     ) -> Result<serde_json::Value, String> {
         match request {
             crate::agent::tools::task::TaskToolRequest::Read { args } => {
-                crate::agent::tools::task::execute_read_in(&self.data, &args)
+                super::task_queries::execute_read(&self.data, &args)
+            }
+            crate::agent::tools::task::TaskToolRequest::ReadAccess { access, args } => {
+                self.task_read_local(&access, &args)
             }
             crate::agent::tools::task::TaskToolRequest::Link {
                 task_id,
@@ -45,14 +48,7 @@ impl Inner {
                     open,
                     label,
                 )?;
-                Ok(serde_json::json!({
-                    "phase": "linked",
-                    "task_id": task_id,
-                    "kind": link.kind,
-                    "reference": link.r#ref,
-                    "open": link.open,
-                    "label": link.label,
-                }))
+                Ok(crate::agent::tools::task::link_receipt(task_id, link))
             }
             crate::agent::tools::task::TaskToolRequest::Create {
                 text,
@@ -147,6 +143,26 @@ impl Inner {
                 }))
             }
         }
+    }
+
+    fn task_read_local(
+        &self,
+        access: &crate::agent::tools::task_read::Access,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let scope = if access.room() {
+            rumi_core::protocol::Scope::Room
+        } else {
+            rumi_core::protocol::Scope::Dm
+        };
+        super::task_queries::execute_rpc_with(&self.data, access, args, |channel| {
+            Ok(crate::hub::session_route::visible_executor_tasks(
+                self,
+                scope,
+                access.asker(),
+                channel.as_deref(),
+            ))
+        })
     }
 
     pub(in crate::hub) fn note_tool_local(
@@ -251,7 +267,7 @@ impl Inner {
             }
             ClientMsg::TaskToolRead { id, args } => {
                 let (result, error) =
-                    match crate::agent::tools::task::execute_read_in(&self.data, &args) {
+                    match super::task_queries::execute_read(&self.data, &args) {
                         Ok(value) => (Some(value), None),
                         Err(message) => (None, Some(message)),
                     };
@@ -267,9 +283,7 @@ impl Inner {
                 let (result, error) = match crate::agent::tools::task_read::Access::for_rpc(
                     &asker, room,
                 )
-                .and_then(|access| {
-                    crate::agent::tools::task_read::execute_rpc(&self.data, &access, &args)
-                }) {
+                .and_then(|access| self.task_read_local(&access, &args)) {
                     Ok(value) => (Some(value), None),
                     Err(message) => (None, Some(message)),
                 };

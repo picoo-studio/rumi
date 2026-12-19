@@ -6,7 +6,6 @@
 //! frontmatter 可选 `scope:`（与规则笔记同口径）只收窄开场清单，不改可读范围。
 //! 根目录两处：`{data}/skills`（本机自有，同名覆盖共享）与 `~/.agents/skills`（跨 agent 共享）。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const HEADER: &str = crate::prompts::system::SKILLS_HEADER;
@@ -44,13 +43,26 @@ pub(crate) fn preamble_block(scope: &str) -> String {
     preamble_block_in(&roots(), scope)
 }
 
+/// 开场注入总上限收紧时，技能清单（最低优先级）按剩余字节严格截断。
+pub(crate) fn preamble_block_within(scope: &str, max_bytes: usize) -> String {
+    render_block(&roots(), scope, max_bytes.min(BLOCK_MAX_BYTES), true)
+}
+
 fn preamble_block_in(roots: &[PathBuf], scope: &str) -> String {
+    render_block(roots, scope, BLOCK_MAX_BYTES, false)
+}
+
+fn render_block(roots: &[PathBuf], scope: &str, max_bytes: usize, strict: bool) -> String {
     let all = discover_in(roots);
     if all.is_empty() {
         return String::new();
     }
     let wanted = crate::agent::rule_notes::scope_set(scope);
-    let mut text = format!("{HEADER}{HINT}");
+    let header = format!("{HEADER}{HINT}");
+    if strict && header.len() > max_bytes {
+        return String::new();
+    }
+    let mut text = header;
     let mut listed = 0;
     for skill in all.iter().filter(|skill| skill.admits(&wanted)) {
         let line = if skill.description.is_empty() {
@@ -58,19 +70,30 @@ fn preamble_block_in(roots: &[PathBuf], scope: &str) -> String {
         } else {
             format!("- {}：{}\n", skill.name, skill.description)
         };
-        if text.len() + line.len() > BLOCK_MAX_BYTES {
+        let tail_len = omitted_note(listed + 1, all.len()).len();
+        let limit = if strict { max_bytes.saturating_sub(tail_len) } else { max_bytes };
+        if text.len() + line.len() > limit {
             break;
         }
         text.push_str(&line);
         listed += 1;
     }
-    if listed < all.len() {
-        text.push_str(&format!(
-            "（另有 {} 个技能未列出，rumi_skill 不带 skill 参数可列全）\n",
-            all.len() - listed
-        ));
+    let note = omitted_note(listed, all.len());
+    if !note.is_empty() && (!strict || text.len() + note.len() <= max_bytes) {
+        text.push_str(&note);
     }
     text
+}
+
+fn omitted_note(listed: usize, total: usize) -> String {
+    if listed >= total {
+        String::new()
+    } else {
+        format!(
+            "（另有 {} 个技能未列出，rumi_skill 不带 skill 参数可列全）\n",
+            total - listed
+        )
+    }
 }
 
 pub(crate) fn discover() -> Vec<Skill> {
@@ -209,63 +232,8 @@ pub(crate) fn body(text: &str) -> &str {
     frontmatter(text).1
 }
 
-/// 只取 frontmatter 的顶层标量：`SKILL.md` 的 description 常用 `>`／`|` 折叠块，
-/// 续行是缩进行；嵌套字段（metadata 等）不进清单。
-fn frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
-    let Some(rest) = content.strip_prefix("---\n") else {
-        return (BTreeMap::new(), content);
-    };
-    let Some(end) = rest.find("\n---") else {
-        return (BTreeMap::new(), content);
-    };
-    let body = rest[end + 4..].trim_start_matches(['\r', '\n']);
-    let mut fields = BTreeMap::new();
-    let mut lines = rest[..end].lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = if value.is_empty()
-            || matches!(value, ">" | "|" | ">-" | "|-" | ">+" | "|+")
-        {
-            block_scalar(value, &mut lines)
-        } else {
-            unquote(value).to_string()
-        };
-        fields.insert(key.trim().to_ascii_lowercase(), value);
-    }
-    (fields, body)
-}
-
-fn block_scalar(indicator: &str, lines: &mut std::iter::Peekable<std::str::Lines<'_>>) -> String {
-    let mut parts = Vec::new();
-    while let Some(next) = lines.peek() {
-        if next.trim().is_empty() {
-            lines.next();
-            continue;
-        }
-        if !next.starts_with([' ', '\t']) {
-            break;
-        }
-        parts.push(next.trim());
-        lines.next();
-    }
-    parts.join(if indicator.starts_with('|') { "\n" } else { " " })
-}
-
-fn unquote(value: &str) -> &str {
-    let quoted = value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')));
-    if quoted {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    }
+fn frontmatter(content: &str) -> (std::collections::BTreeMap<String, String>, &str) {
+    crate::agent::rule_notes::split_frontmatter(content)
 }
 
 #[cfg(test)]
@@ -279,29 +247,29 @@ mod tests {
         path
     }
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("rumi-skills-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
     #[test]
     fn folded_description_and_nested_fields_are_read_from_frontmatter() {
         let text = "---\nname: demo\ndescription: >\n  第一行\n  第二行\nmetadata:\n  category: product\n  name: 覆盖不了顶层\n---\n\n# 正文\n";
         let (fields, body) = frontmatter(text);
-        assert_eq!(fields.get("name").unwrap(), "demo");
-        assert_eq!(fields.get("description").unwrap(), "第一行 第二行");
-        assert_eq!(fields.get("category"), None);
-        assert_eq!(body, "# 正文\n");
+        assert_eq!((fields.get("name").unwrap().as_str(), fields.get("description").unwrap().as_str(), fields.get("category"), body), ("demo", "第一行 第二行", None, "# 正文\n"));
         let literal = "---\ndescription: |\n  甲\n  乙\n---\n正文";
         assert_eq!(frontmatter(literal).0.get("description").unwrap(), "甲\n乙");
         let plain = "---\nname: \"quoted\"\ndescription: 一句话\n---\n正文";
         let (fields, body) = frontmatter(plain);
-        assert_eq!(fields.get("name").unwrap(), "quoted");
-        assert_eq!(fields.get("description").unwrap(), "一句话");
-        assert_eq!(body, "正文");
+        assert_eq!((fields["name"].as_str(), fields["description"].as_str(), body), ("quoted", "一句话", "正文"));
         assert_eq!(frontmatter("没有 frontmatter").1, "没有 frontmatter");
     }
 
     #[test]
     fn local_root_overrides_shared_name_and_missing_frontmatter_falls_back_to_dir() {
-        let base = std::env::temp_dir().join(format!("rumi-skills-{}", std::process::id()));
-        let local = base.join("local");
-        let shared = base.join("shared");
+        let base = temp_root("discover");
+        let (local, shared) = (base.join("local"), base.join("shared"));
         write_skill(&local, "demo", "---\nname: demo\ndescription: 本机\n---\n本机正文");
         write_skill(&shared, "demo", "---\nname: demo\ndescription: 共享\n---\n共享正文");
         write_skill(&shared, "bare", "# 没有 frontmatter");
@@ -309,100 +277,55 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|skill| skill.name.as_str()).collect();
         assert_eq!(names, ["bare", "demo"]);
         let demo = found.iter().find(|skill| skill.name == "demo").unwrap();
-        assert_eq!(demo.description, "本机");
-        assert!(demo.dir.starts_with(&local));
-        assert_eq!(
-            read_file(&demo.dir, "").unwrap(),
-            "---\nname: demo\ndescription: 本机\n---\n本机正文"
-        );
-        assert_eq!(body(&read_file(&demo.dir, "").unwrap()), "本机正文");
+        assert!(demo.description == "本机" && demo.dir.starts_with(&local));
+        let raw = read_file(&demo.dir, "").unwrap();
+        assert_eq!((raw.as_str(), body(&raw)), ("---\nname: demo\ndescription: 本机\n---\n本机正文", "本机正文"));
         std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn preamble_lists_names_and_descriptions_and_caps_the_block() {
-        let base = std::env::temp_dir().join(format!("rumi-skill-block-{}", std::process::id()));
-        let root = base.join("skills");
-        assert_eq!(preamble_block_in(&[root.clone()], ""), "");
+        let root = temp_root("block");
+        assert_eq!(preamble_block_in(std::slice::from_ref(&root), ""), "");
         write_skill(&root, "demo", "---\nname: demo\ndescription: 适用场景\n---\n正文");
-        let block = preamble_block_in(&[root.clone()], "");
-        assert!(block.starts_with(HEADER));
-        assert!(block.contains(HINT));
-        assert!(block.contains("- demo：适用场景\n"));
-        let head = format!("{HEADER}{HINT}").len();
-        let fill = BLOCK_MAX_BYTES - 5 - head - "- aaa：\n".len();
-        write_skill(
-            &root,
-            "aaa",
-            &format!("---\nname: aaa\ndescription: {}\n---\n正文", "x".repeat(fill)),
-        );
-        let capped = preamble_block_in(&[root], "");
-        assert!(capped.len() <= BLOCK_MAX_BYTES + 200, "{}", capped.len());
-        assert!(capped.contains("- aaa："));
-        assert!(capped.contains("另有 1 个技能未列出"));
-        assert!(!capped.contains("- demo："));
-        std::fs::remove_dir_all(&base).unwrap();
+        let block = preamble_block_in(std::slice::from_ref(&root), "");
+        assert!(block.starts_with(HEADER) && block.contains(HINT) && block.contains("- demo：适用场景\n"));
+        let fill = BLOCK_MAX_BYTES - 5 - format!("{HEADER}{HINT}").len() - "- aaa：\n".len();
+        write_skill(&root, "aaa", &format!("---\nname: aaa\ndescription: {}\n---\n正文", "x".repeat(fill)));
+        let capped = preamble_block_in(&[root.clone()], "");
+        assert!(capped.len() <= BLOCK_MAX_BYTES + 200 && capped.contains("- aaa：") && capped.contains("另有 1 个技能未列出") && !capped.contains("- demo："), "{}", capped.len());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// `scope:` 只收窄开场清单：命中的执行器才驮这条描述，未列出的仍点名可列全，
-    /// 且 `discover`/`find` 不受影响——发现与注入分离，能力不因 scope 丢失。
     #[test]
     fn scope_narrows_the_preamble_without_hiding_skills_from_reading() {
-        let base = std::env::temp_dir().join(format!("rumi-skill-scope-{}", std::process::id()));
-        let root = base.join("skills");
+        let root = temp_root("scope");
         write_skill(&root, "any", "---\nname: any\ndescription: 无 scope\n---\n正文");
-        write_skill(
-            &root,
-            "dingtalk-chat",
-            "---\nname: dingtalk-chat\ndescription: 钉钉\nscope: dws\n---\n正文",
-        );
-        write_skill(
-            &root,
-            "shared",
-            "---\nname: shared\ndescription: 全局\nscope: worker-a, global\n---\n正文",
-        );
+        write_skill(&root, "dingtalk-chat", "---\nname: dingtalk-chat\ndescription: 钉钉\nscope: dws\n---\n正文");
+        write_skill(&root, "shared", "---\nname: shared\ndescription: 全局\nscope: worker-a, global\n---\n正文");
         let roots = [root.clone()];
         let mac = preamble_block_in(&roots, "mac");
-        assert!(mac.contains("- any：") && mac.contains("- shared："));
-        assert!(!mac.contains("dingtalk-chat"), "{mac}");
-        assert!(mac.contains("另有 1 个技能未列出"), "{mac}");
+        assert!(mac.contains("- any：") && mac.contains("- shared：") && mac.contains("另有 1 个技能未列出") && !mac.contains("dingtalk-chat"), "{mac}");
         let dws = preamble_block_in(&roots, "dws");
-        assert!(dws.contains("- dingtalk-chat：钉钉"));
-        assert!(!dws.contains("另有"), "{dws}");
-        // 多值 scope 与大小写/空白归一，与规则笔记同口径。
+        assert!(dws.contains("- dingtalk-chat：钉钉") && !dws.contains("另有"), "{dws}");
         assert!(preamble_block_in(&roots, " Worker-A ,mac ").contains("- shared："));
-        // 全被过滤时仍留清单头与「可列全」提示，不把能力藏死。
-        write_skill(
-            &root,
-            "any",
-            "---\nname: any\ndescription: 无 scope\nscope: dws\n---\n正文",
-        );
+        write_skill(&root, "any", "---\nname: any\ndescription: 无 scope\nscope: dws\n---\n正文");
         let none = preamble_block_in(&roots, "mac");
-        assert!(
-            none.starts_with(HEADER) && none.contains("另有 2 个技能未列出"),
-            "{none}"
-        );
-        // 读取侧不受 scope 影响。
+        assert!(none.starts_with(HEADER) && none.contains("另有 2 个技能未列出"), "{none}");
         let found = discover_in(&roots);
-        assert_eq!(found.len(), 3);
-        assert!(found.iter().any(|skill| skill.name == "dingtalk-chat"));
-        std::fs::remove_dir_all(&base).unwrap();
+        assert!(found.len() == 3 && found.iter().any(|skill| skill.name == "dingtalk-chat"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn reference_reads_stay_inside_the_skill_directory() {
-        let base = std::env::temp_dir().join(format!("rumi-skill-refs-{}", std::process::id()));
+        let base = temp_root("refs");
         let dir = write_skill(&base, "demo", "---\nname: demo\n---\n正文");
         std::fs::create_dir_all(dir.join("references")).unwrap();
-        std::fs::write(dir.join("references/routing.md"), "分册正文").unwrap();
-        std::fs::write(base.join("outside.md"), "目录外").unwrap();
+        std::fs::write(dir.join("references/routing.md"), "分册正文").unwrap(); std::fs::write(base.join("outside.md"), "目录外").unwrap();
         assert_eq!(read_file(&dir, "references/routing.md").unwrap(), "分册正文");
-        assert!(read_file(&dir, "../outside.md").is_err());
-        assert!(read_file(&dir, &base.join("outside.md").display().to_string()).is_err());
-        assert!(read_file(&dir, "references/missing.md").is_err());
-        let (files, total) = files(&dir);
-        assert_eq!(files, ["references/routing.md"]);
-        assert_eq!(total, 1);
+        assert!(read_file(&dir, "../outside.md").is_err() && read_file(&dir, &base.join("outside.md").display().to_string()).is_err() && read_file(&dir, "references/missing.md").is_err());
+        assert_eq!(files(&dir), (vec!["references/routing.md".to_string()], 1));
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

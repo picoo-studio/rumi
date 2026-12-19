@@ -1165,111 +1165,56 @@ mod outside_root_guidance_tests {
     use super::*;
     use std::fs;
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-coding-root-{tag}-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn appends_note_hint_for_notes_path() {
+    fn outside_root_guidance_and_scoped_description_keep_behavior() {
         let original = "~/.rumi/notes/x.md is outside /repo, the only directory this tool works in";
         let mapped = with_outside_root_guidance(Err(ToolExecutionError::refused(original)))
             .expect_err("should stay error");
         let message = mapped.message();
-        assert!(message.starts_with(original));
-        assert!(message.contains("rumi_note get/write"));
-        assert!(mapped.is_refusal());
-    }
-
-    #[test]
-    fn appends_shell_hint_for_other_path() {
-        let original = "/tmp/x.md is outside /repo, the only directory this tool works in";
-        let mapped = with_outside_root_guidance(Err(ToolExecutionError::other(original)))
+        assert!(message.starts_with(original) && message.contains("rumi_note get/write") && mapped.is_refusal());
+        let other = "/tmp/x.md is outside /repo, the only directory this tool works in";
+        let mapped = with_outside_root_guidance(Err(ToolExecutionError::other(other)))
             .expect_err("should stay error");
-        let message = mapped.message();
-        assert!(message.starts_with(original));
-        assert!(message.contains("改用 shell"));
-    }
-
-    #[test]
-    fn keeps_non_outside_error_unchanged() {
-        let original = "permission denied";
-        let mapped = with_outside_root_guidance(Err(ToolExecutionError::other(original)))
+        assert!(mapped.message().starts_with(other) && mapped.message().contains("改用 shell"));
+        let unchanged = with_outside_root_guidance(Err(ToolExecutionError::other("permission denied")))
             .expect_err("should stay error");
-        assert_eq!(mapped.message(), original);
-    }
-
-    #[test]
-    fn scoped_description_mentions_rumi_note_for_notes() {
+        assert_eq!(unchanged.message(), "permission denied");
         let desc = scoped_tool_description("test");
         assert!(desc.contains("~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内"));
         assert!(desc.contains("目录外用 shell"));
     }
 
-    #[test]
-    fn no_extra_root_keeps_only_cwd_scope() {
-        let cwd = std::env::temp_dir().join(format!(
-            "rumi-coding-root-cwd-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
-        fs::create_dir_all(&cwd).unwrap();
-        let conf = std::env::temp_dir().join(format!(
-            "rumi-coding-root-conf-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
-        fs::create_dir_all(&conf).unwrap();
+    #[tokio::test]
+    async fn coding_roots_keep_cwd_and_allow_configured_extra_root_reads() {
+        let (cwd, conf) = (temp_dir("cwd"), temp_dir("conf"));
         let roots = coding_roots_from(Some(cwd.clone()), Some(conf.as_path()));
         assert_eq!(roots.readable_roots, vec![normalize_path(&cwd)]);
-        fs::remove_dir_all(cwd).unwrap();
-        fs::remove_dir_all(conf).unwrap();
-    }
-
-    #[tokio::test]
-    async fn configured_extra_root_can_be_read() {
-        let cwd = std::env::temp_dir().join(format!(
-            "rumi-coding-root-main-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
-        let conf = std::env::temp_dir().join(format!(
-            "rumi-coding-root-data-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
-        let extra = std::env::temp_dir().join(format!(
-            "rumi-coding-root-extra-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&conf).unwrap();
-        fs::create_dir_all(&extra).unwrap();
-        fs::write(
-            conf.join(crate::config::CONFIG_FILE),
-            format!(r#"{{"tool_roots":["{}"]}}"#, extra.display()),
-        )
-        .unwrap();
+        let extra = temp_dir("extra");
+        fs::write(conf.join(crate::config::CONFIG_FILE), format!(r#"{{"tool_roots":["{}"]}}"#, extra.display())).unwrap();
         let file = extra.join("a.txt");
         fs::write(&file, "ok").unwrap();
-
         let roots = coding_roots_from(Some(cwd.clone()), Some(conf.as_path()));
         let seen = rig_tools::Seen::default();
-        let adapters: Vec<Arc<ToolAdapter<rig_tools::Read>>> = roots
-            .readable_roots
-            .iter()
-            .map(|base| {
-                Arc::new(ToolAdapter::new(rig_tools::Read {
-                    root: tool_root_from_base(base),
-                    seen: seen.clone(),
-                }))
-            })
+        let adapters: Vec<Arc<ToolAdapter<rig_tools::Read>>> = roots.readable_roots.iter()
+            .map(|base| Arc::new(ToolAdapter::new(rig_tools::Read { root: tool_root_from_base(base), seen: seen.clone() })))
             .collect();
         let mut args = json!({"path": file.display().to_string()});
         let index = select_root_for_path_arg(&mut args, &roots.readable_roots).unwrap();
         let mut context = rig_core::tool::ToolContext::default();
-        let result = adapters[index].run_with(&mut context, args).await;
-        assert!(result.is_ok());
-
-        fs::remove_dir_all(extra).unwrap();
-        fs::remove_dir_all(conf).unwrap();
-        fs::remove_dir_all(cwd).unwrap();
+        assert!(adapters[index].run_with(&mut context, args).await.is_ok());
+        for dir in [extra, conf, cwd] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -1337,24 +1282,13 @@ mod shell_wait_tests {
     use super::*;
 
     #[test]
-    fn rejects_sleep_at_the_command_position() {
-        assert!(waits_with_sleep("sleep 30"));
-        assert!(waits_with_sleep("echo a; sleep 5"));
-        assert!(waits_with_sleep("/bin/sleep 2"));
-        assert!(waits_with_sleep("while true; do sleep 5; done"));
-        assert!(waits_with_sleep("(sleep 1)"));
-        assert!(waits_with_sleep("$(sleep 1)"));
-        assert!(waits_with_sleep("curl x & wait"));
-    }
-
-    #[test]
-    fn keeps_sleep_as_plain_text() {
-        assert!(!waits_with_sleep("echo sleep"));
-        assert!(!waits_with_sleep("grep -n sleep file"));
-        assert!(!waits_with_sleep("echo \"a; sleep 5\""));
-        assert!(!waits_with_sleep("echo 'sleep 5'"));
-        assert!(!waits_with_sleep("sleepwalk 1"));
-        assert!(!waits_with_sleep("waitress start"));
+    fn sleep_detection_rejects_commands_and_keeps_plain_text() {
+        for cmd in ["sleep 30", "echo a; sleep 5", "/bin/sleep 2", "while true; do sleep 5; done", "(sleep 1)", "$(sleep 1)", "curl x & wait"] {
+            assert!(waits_with_sleep(cmd), "{cmd}");
+        }
+        for cmd in ["echo sleep", "grep -n sleep file", "echo \"a; sleep 5\"", "echo 'sleep 5'", "sleepwalk 1", "waitress start"] {
+            assert!(!waits_with_sleep(cmd), "{cmd}");
+        }
     }
 }
 
@@ -1365,24 +1299,16 @@ mod tool_description_budget_tests {
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
     const BUDGET: [(&str, usize, usize); 6] = [
-        ("rumi_task", 188, 216),
-        ("rumi_note", 271, 288),
-        ("rumi_executor", 256, 272),
-        ("rumi_cron", 202, 208),
-        ("rumi_skill", 179, 192),
-        ("rumi_reach", 163, 176),
+        ("rumi_task", 188, 216), ("rumi_note", 271, 288), ("rumi_executor", 256, 272),
+        ("rumi_cron", 202, 208), ("rumi_skill", 179, 192), ("rumi_reach", 163, 176),
     ];
-
     const TOTAL_BUDGET: usize = 1290;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
-            ("rumi_task", task::Task.description().len()),
-            ("rumi_note", note::Note.description().len()),
-            ("rumi_executor", executor::Executor.description().len()),
-            ("rumi_cron", cron::Cron.description().len()),
-            ("rumi_skill", skill::Skill.description().len()),
-            ("rumi_reach", reach::Reach.description().len()),
+            ("rumi_task", task::Task.description().len()), ("rumi_note", note::Note.description().len()),
+            ("rumi_executor", executor::Executor.description().len()), ("rumi_cron", cron::Cron.description().len()),
+            ("rumi_skill", skill::Skill.description().len()), ("rumi_reach", reach::Reach.description().len()),
         ]
     }
 
@@ -1391,24 +1317,14 @@ mod tool_description_budget_tests {
         let got = measured();
         assert_eq!(got.len(), BUDGET.len(), "入口数与预算表不一致");
         for (name, base, cap) in BUDGET {
-            let found = got
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, b)| *b)
-                .unwrap_or_else(|| panic!("{name} 不在 measured() 里"));
-            assert!(
-                found <= cap,
-                "{name} 描述 {found} 字节超过上限 {cap}（基线 {base}）；要加句子先改 BUDGET"
-            );
+            let found = got.iter().find(|(n, _)| *n == name).map(|(_, b)| *b).unwrap_or_else(|| panic!("{name} 不在 measured() 里"));
+            assert!(found <= cap, "{name} 描述 {found} 字节超过上限 {cap}（基线 {base}）；要加句子先改 BUDGET");
         }
     }
 
     #[test]
     fn total_description_within_budget() {
         let total: usize = measured().iter().map(|(_, b)| *b).sum();
-        assert!(
-            total <= TOTAL_BUDGET,
-            "描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET"
-        );
+        assert!(total <= TOTAL_BUDGET, "描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET");
     }
 }

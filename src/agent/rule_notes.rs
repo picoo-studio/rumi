@@ -53,7 +53,18 @@ pub(crate) struct RenderOpts {
 
 /// 从当前笔记目录组装规则块；失败或没有可展示条目时返回空串。
 pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderOpts) -> String {
-    if max_chars == 0 {
+    preamble_block_within(notes, max_chars, usize::MAX, opts)
+}
+
+/// 与 `preamble_block_with` 同序，但总字节不得超过 `max_bytes`；
+/// 超限时先让常驻目录（`A-`）截断，再截断规则正文，硬规矩优先。
+pub(crate) fn preamble_block_within(
+    notes: &Path,
+    max_chars: usize,
+    max_bytes: usize,
+    opts: &RenderOpts,
+) -> String {
+    if max_chars == 0 || max_bytes == 0 {
         return String::new();
     }
     let rules = match collect_rules(notes, opts) {
@@ -64,8 +75,15 @@ pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderO
         .into_iter()
         .partition(|note| note.kind == Inject::Full);
     // 顺序固定：frontmatter 的 `priority:` 越大越靠前，同值按名，保证同输入同输出。
-    let rules_block = render_notes(&sorted(full), max_chars, opts);
-    let index_block = render_index(&sorted(index), max_chars);
+    let full = sorted(full);
+    let index = sorted(index);
+    let rules_block = render_notes_within(&full, max_chars, max_bytes, opts);
+    let sep = usize::from(!rules_block.is_empty());
+    let index_block = render_index_within(
+        &index,
+        max_chars,
+        max_bytes.saturating_sub(rules_block.len() + sep),
+    );
     match (rules_block.is_empty(), index_block.is_empty()) {
         (true, true) => String::new(),
         (false, true) => rules_block,
@@ -407,24 +425,25 @@ pub(crate) fn priority_of(fields: &BTreeMap<String, String>) -> i64 {
 
 pub(crate) fn split_frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
     let text = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let Some(rest) = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))
-    else {
+    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
         return (BTreeMap::new(), text);
     };
-    let close = rest
-        .find("\n---\n")
-        .map(|i| (i, 5))
-        .or_else(|| rest.find("\n---\r\n").map(|i| (i, 6)))
-        .or_else(|| rest.find("\r\n---\r\n").map(|i| (i, 8)));
-    let Some((idx, skip)) = close else {
+    let mut offset = 0;
+    let mut close = None;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            close = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let Some((header_end, body_start)) = close else {
         return (BTreeMap::new(), text);
     };
     let mut fields = BTreeMap::new();
-    for line in rest[..idx].lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    let mut lines = rest[..header_end].lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with([' ', '\t']) {
             continue;
         }
         let Some((key, value)) = line.split_once(':') else {
@@ -434,10 +453,32 @@ pub(crate) fn split_frontmatter(content: &str) -> (BTreeMap<String, String>, &st
         if key.is_empty() {
             continue;
         }
-        fields.insert(key, unquote(value.trim()).to_string());
+        let value = value.trim();
+        let value = if value.is_empty() || matches!(value, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+            block_scalar(value, &mut lines)
+        } else {
+            unquote(value).to_string()
+        };
+        fields.insert(key, value);
     }
-    let body = rest[idx + skip..].trim_start_matches(['\r', '\n']);
+    let body = rest[body_start..].trim_start_matches(['\r', '\n']);
     (fields, body)
+}
+
+fn block_scalar(indicator: &str, lines: &mut std::iter::Peekable<std::str::Lines<'_>>) -> String {
+    let mut parts = Vec::new();
+    while let Some(next) = lines.peek() {
+        if next.trim().is_empty() {
+            lines.next();
+            continue;
+        }
+        if !next.starts_with([' ', '\t']) {
+            break;
+        }
+        parts.push(next.trim());
+        lines.next();
+    }
+    parts.join(if indicator.starts_with('|') { "\n" } else { " " })
 }
 
 fn unquote(value: &str) -> &str {
@@ -557,27 +598,57 @@ fn item_text(title: &str, lead: &str) -> String {
     }
 }
 
-fn render_notes(rules: &[RuleNote], max_chars: usize, opts: &RenderOpts) -> String {
+fn render_notes_within(
+    rules: &[RuleNote],
+    max_chars: usize,
+    max_bytes: usize,
+    opts: &RenderOpts,
+) -> String {
     let blocks = blocks_of(rules, opts);
-    if opts.mode == Mode::Full {
-        if blocks.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from(HEADER);
-        for block in blocks {
-            out.push_str(block.head.as_deref().unwrap_or_default());
-            for line in block.lines {
-                out.push_str(&line);
-            }
-        }
-        return out;
+    if blocks.is_empty() {
+        return String::new();
     }
-    fit_blocks(&blocks, max_chars, HEADER, HINT)
+    if opts.mode == Mode::Full {
+        return fit_full_blocks(&blocks, max_bytes);
+    }
+    fit_blocks_by(&blocks, max_chars, max_bytes, HEADER, HINT)
+}
+
+fn fit_full_blocks(blocks: &[Block], max_bytes: usize) -> String {
+    let mut out = String::from(HEADER);
+    let mut omitted = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let mut piece = String::new();
+        if let Some(head) = &block.head {
+            piece.push_str(head);
+        }
+        for line in &block.lines {
+            piece.push_str(line);
+        }
+        if out.len() + piece.len() > max_bytes {
+            omitted.extend(blocks[i..].iter().map(|block| block.name.as_str()));
+            break;
+        }
+        out.push_str(&piece);
+    }
+    if out.len() == HEADER.len() {
+        return String::new();
+    }
+    if !omitted.is_empty() {
+        let note = format!("另有 {} 篇未展示：{}。\n", omitted.len(), omitted.join("、"));
+        if out.len() + note.len() <= max_bytes {
+            out.push_str(&note);
+        }
+    }
+    out
 }
 
 /// 常驻口径目录：一篇一行 `篇名：手写 summary`，没有 summary 的不出条目，
 /// 也不拿正文顶替。预算与规则块同一套逐条试放逻辑，放不下的篇名逐个点名。
-fn render_index(notes: &[RuleNote], max_chars: usize) -> String {
+fn render_index_within(notes: &[RuleNote], max_chars: usize, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
     let blocks: Vec<Block> = notes
         .iter()
         .filter(|note| !note.summary.is_empty())
@@ -590,7 +661,7 @@ fn render_index(notes: &[RuleNote], max_chars: usize) -> String {
     if blocks.is_empty() {
         return String::new();
     }
-    fit_blocks(&blocks, max_chars, INDEX_HEADER, INDEX_HINT)
+    fit_blocks_by(&blocks, max_chars, max_bytes, INDEX_HEADER, INDEX_HINT)
 }
 
 fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
@@ -635,16 +706,24 @@ fn render_blocks(blocks: &[Block], taken: &[usize], header: &str, hint: &str) ->
 }
 
 /// 逐条试放：一篇要么整篇进，要么整篇不进；进到一半即停，后面的优先级更低。
-fn fit_blocks(blocks: &[Block], max_chars: usize, header: &str, hint: &str) -> String {
+fn fit_blocks_by(
+    blocks: &[Block],
+    max_chars: usize,
+    max_bytes: usize,
+    header: &str,
+    hint: &str,
+) -> String {
+    let fits = |text: &str| char_len(text) <= max_chars && text.len() <= max_bytes;
     let mut taken = vec![0usize; blocks.len()];
-    if char_len(&render_blocks(blocks, &taken, header, hint)) > max_chars {
+    if !fits(&render_blocks(blocks, &taken, header, hint)) {
         return String::new();
     }
     for (i, block) in blocks.iter().enumerate() {
         let mut got = 0;
         for k in 1..=block.lines.len() {
             taken[i] = k;
-            if char_len(&render_blocks(blocks, &taken, header, hint)) > max_chars {
+            let text = render_blocks(blocks, &taken, header, hint);
+            if !fits(&text) {
                 taken[i] = got;
                 break;
             }
@@ -672,115 +751,50 @@ mod tests {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn temp_notes() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-rule-notes-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir().join(format!("rumi-rule-notes-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).expect("建临时笔记目录");
         dir
     }
 
     fn fields(scope: &str) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        out.insert("scope".to_string(), scope.to_string());
-        out
+        BTreeMap::from([("scope".to_string(), scope.to_string())])
     }
 
-    /// 多值 scope 命中其中之一即注入：`scope: rumi,workerone` 两个执行器都拿得到。
-    #[test]
-    fn multi_scope_matches_each_listed_executor() {
-        let fields = fields("rumi,workerone");
-        assert!(scope_allows("R-通用-纪律.md", &fields, "workerone"));
-        assert!(scope_allows("R-通用-纪律.md", &fields, "rumi"));
-        assert_eq!(
-            note_scope("R-通用-纪律.md", &fields),
-            vec!["rumi".to_string(), "workerone".to_string()]
-        );
-    }
-
-    /// 多值 scope 不命中：交集为空就不进开场，不退化成全给。
-    #[test]
-    fn multi_scope_misses_unlisted_executor() {
-        let fields = fields("rumi,workerone");
-        assert!(!scope_allows("R-通用-纪律.md", &fields, "workertwo"));
-        assert!(!scope_allows("R-通用-纪律.md", &fields, "runner"));
+    fn opts(scope: &str) -> RenderOpts {
+        RenderOpts { scope: scope.to_string(), ..ChatConfig::default().rule_notes_opts() }
     }
 
     #[test]
-    fn only_explicit_global_rules_go_to_everyone() {
+    fn scope_resolution_matches_multi_value_global_override_case_and_filename_tags() {
+        let multi = fields("rumi,workerone");
+        for wanted in ["rumi", "workerone"] {
+            assert!(scope_allows("R-通用-纪律.md", &multi, wanted));
+        }
+        assert_eq!(note_scope("R-通用-纪律.md", &multi), vec!["rumi", "workerone"]);
+        for wanted in ["workertwo", "runner"] {
+            assert!(!scope_allows("R-通用-纪律.md", &multi, wanted));
+        }
         let none = BTreeMap::new();
         for wanted in ["workerone", "rumi", "workertwo", ""] {
             assert!(!scope_allows("R-任务卡.md", &none, wanted));
             assert!(scope_allows("R-任务卡.md", &fields("global"), wanted));
         }
         assert!(!scope_allows("R-任务卡.md", &fields(" , "), "workerone"));
-        assert!(scope_allows(
-            "R-Workerone-任务卡.md",
-            &fields(" , "),
-            "workerone"
-        ));
-    }
-
-    /// `scope:` 覆盖文件名推导：文件名写 workerone，字段写 rumi 就只给 rumi。
-    #[test]
-    fn frontmatter_scope_overrides_filename_tag() {
-        let fields = fields("rumi");
-        assert!(scope_allows("R-Workerone-纪律.md", &fields, "rumi"));
-        assert!(!scope_allows("R-Workerone-纪律.md", &fields, "workerone"));
-        // 没有字段时仍按文件名单值推导，行为不变。
-        let none = BTreeMap::new();
+        assert!(scope_allows("R-Workerone-任务卡.md", &fields(" , "), "workerone"));
+        let rumi = fields("rumi");
+        assert!(scope_allows("R-Workerone-纪律.md", &rumi, "rumi"));
+        assert!(!scope_allows("R-Workerone-纪律.md", &rumi, "workerone"));
         assert_eq!(note_scope("R-Workerone-纪律.md", &none), vec!["workerone"]);
         assert!(scope_allows("R-Workerone-纪律.md", &none, "Workerone"));
-    }
-
-    /// 空白与大小写不敏感，两侧都成立；`rules_scope` 侧同样可写逗号多值。
-    #[test]
-    fn scope_match_ignores_case_and_spaces() {
-        let fields = fields(" Rumi , WORKERONE ");
-        assert!(scope_allows("R-通用-纪律.md", &fields, "workerone"));
-        assert!(scope_allows("R-通用-纪律.md", &fields, "RUMI"));
-        assert!(scope_allows(
-            "R-Workerone-纪律.md",
-            &BTreeMap::new(),
-            " workerone "
-        ));
-        assert!(scope_allows(
-            "R-WORKERTWO-用法.md",
-            &BTreeMap::new(),
-            "workerone,workertwo"
-        ));
-        assert!(!scope_allows(
-            "R-WORKERTWO-用法.md",
-            &BTreeMap::new(),
-            "workerone,runner"
-        ));
-    }
-
-    /// 端到端：同一篇 `scope: rumi,workerone` 在两份执行器开场里都出现，别的执行器没有。
-    #[test]
-    fn preamble_injects_multi_scope_note_to_both_executors() {
-        let dir = temp_notes();
-        std::fs::write(
-            dir.join("R-通用-纪律.md"),
-            "---\nsummary: 通用纪律\nscope: rumi,workerone\n---\n## 1 通用\n\n判据一句话。\n",
-        )
-        .expect("写笔记");
-        let render = |scope: &str| {
-            preamble_block_with(
-                &dir,
-                100_000,
-                &RenderOpts {
-                    scope: scope.to_string(),
-                    ..ChatConfig::default().rule_notes_opts()
-                },
-            )
-        };
-        assert!(render("workerone").contains("R-通用-纪律"));
-        assert!(render("rumi").contains("R-通用-纪律"));
-        assert!(render("").is_empty());
-        assert!(!render("workertwo").contains("R-通用-纪律"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let spaced = fields(" Rumi , WORKERONE ");
+        assert!(scope_allows("R-通用-纪律.md", &spaced, "workerone"));
+        assert!(scope_allows("R-通用-纪律.md", &spaced, "RUMI"));
+        assert!(scope_allows("R-Workerone-纪律.md", &none, " workerone "));
+        assert!(scope_allows("R-WORKERTWO-用法.md", &none, "workerone,workertwo"));
+        assert!(!scope_allows("R-WORKERTWO-用法.md", &none, "workerone,runner"));
+        assert_eq!(note_scope("Rule-Rumi-口味", &none), vec!["rumi"]);
+        assert_eq!(note_scope("A-Rumi-笔记命名", &none), vec!["rumi"]);
+        assert!(note_scope("Rule-先执行再声明", &none).is_empty());
     }
 
     #[test]
@@ -788,33 +802,35 @@ mod tests {
         let dir = temp_notes();
         let body = "首段原文\n\n## 背景\n\n| 规则 | 原文 |\n| --- | --- |\n| A | B |\n\n末尾规则。";
         for (name, content) in [
-            (
-                "R-A.md",
-                "---\nscope: global\n---\n另一篇没有摘要，也没有标题。".into(),
-            ),
-            (
-                "R-Z.md",
-                format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n"),
-            ),
+            ("R-A.md", "---\nscope: global\n---\n另一篇没有摘要，也没有标题。".into()),
+            ("R-Z.md", format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n")),
             ("R-Runner-规则.md", "别的执行器正文。".into()),
             ("R-废弃.md", "---\nstatus: retired\n---\n废弃正文。".into()),
             ("P-项目.md", "项目正文。".into()),
         ] {
             std::fs::write(dir.join(name), content).expect("写笔记");
         }
-        let config = ChatConfig {
-            rule_notes_preamble_max_chars: 12,
-            ..ChatConfig::default()
-        };
+        let config = ChatConfig { rule_notes_preamble_max_chars: 12, ..ChatConfig::default() };
         let prompt = crate::prompts::system::compose_prompt(&dir, &config, "职责", "", "rumi");
         let _ = std::fs::remove_dir_all(&dir);
-
         assert!(prompt.contains(&format!("### R-Z\n{body}")));
         assert!(prompt.contains("### R-A\n另一篇没有摘要，也没有标题。"));
         assert!(prompt.find("### R-Z").unwrap() < prompt.find("### R-A").unwrap());
         for absent in ["priority:", "别的执行器正文", "废弃正文", "项目正文"] {
             assert!(!prompt.contains(absent), "{absent}");
         }
+        let dir = temp_notes();
+        std::fs::write(
+            dir.join("R-通用-纪律.md"),
+            "---\nsummary: 通用纪律\nscope: rumi,workerone\n---\n## 1 通用\n\n判据一句话。\n",
+        )
+        .expect("写笔记");
+        let render = |scope: &str| preamble_block_with(&dir, 100_000, &opts(scope));
+        assert!(render("workerone").contains("R-通用-纪律"));
+        assert!(render("rumi").contains("R-通用-纪律"));
+        assert!(render("").is_empty());
+        assert!(!render("workertwo").contains("R-通用-纪律"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -828,20 +844,15 @@ mod tests {
         let config = ChatConfig::default();
         assert!(preamble_block_with(&dir, 0, &config.rule_notes_opts()).is_empty());
         for (mode, expected) in [("outline", "章节要点"), ("summary", "摘要材料")] {
-            let config = ChatConfig {
-                rule_notes_preamble_mode: mode.into(),
-                ..ChatConfig::default()
-            };
+            let config = ChatConfig { rule_notes_preamble_mode: mode.into(), ..ChatConfig::default() };
             let opts = config.rule_notes_opts();
             let text = preamble_block_with(&dir, 1000, &opts);
-            assert!(text.contains(expected), "{text}");
-            assert!(!text.contains("完整正文"), "{text}");
+            assert!(text.contains(expected) && !text.contains("完整正文"), "{text}");
             assert!(preamble_block_with(&dir, 1, &opts).is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 数据目录夹具：`base/rumi.config.json` + `base/notes/`，与生产布局一致。
     fn temp_data(config: Option<&str>) -> PathBuf {
         let base = temp_notes();
         let notes = base.join("notes");
@@ -850,15 +861,9 @@ mod tests {
             std::fs::write(base.join(crate::config::CONFIG_FILE), text).expect("写配置");
         }
         for (name, content) in [
-            (
-                "Rule-硬规矩.md",
-                "---\nscope: global\n---\n硬规矩全文判据。\n",
-            ),
+            ("Rule-硬规矩.md", "---\nscope: global\n---\n硬规矩全文判据。\n"),
             ("R-旧规矩.md", "---\nscope: global\n---\n旧前缀全文判据。\n"),
-            (
-                "A-常驻口径.md",
-                "---\nscope: global\nsummary: 常驻口径的一句话定位\n---\n口径正文不该进开场。\n",
-            ),
+            ("A-常驻口径.md", "---\nscope: global\nsummary: 常驻口径的一句话定位\n---\n口径正文不该进开场。\n"),
             ("P-项目.md", "---\nscope: global\n---\n项目正文。\n"),
             ("Archive-旧账.md", "---\nscope: global\n---\n归档正文。\n"),
         ] {
@@ -868,117 +873,49 @@ mod tests {
     }
 
     fn render_data(base: &Path) -> String {
-        preamble_block_with(
-            &base.join("notes"),
-            100_000,
-            &RenderOpts {
-                scope: "rumi".into(),
-                ..ChatConfig::default().rule_notes_opts()
-            },
-        )
+        preamble_block_with(&base.join("notes"), 100_000, &opts("rumi"))
     }
 
-    /// 配置驱动：`rules.inject` 说注入谁、什么形态，就只注入谁；R- 移出表即不再当规则。
     #[test]
-    fn config_inject_table_drives_prefixes_and_modes() {
+    fn inject_config_table_drives_prefixes_and_falls_back_when_missing_or_invalid() {
         let base = temp_data(Some(
             r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"full"},{"prefix":"A-","mode":"summary"}]}}"#,
         ));
         let text = render_data(&base);
         let _ = std::fs::remove_dir_all(&base);
         assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
-        assert!(
-            text.contains("- A-常驻口径：常驻口径的一句话定位"),
-            "{text}"
-        );
+        assert!(text.contains("- A-常驻口径：常驻口径的一句话定位"), "{text}");
         assert!(text.contains("这是目录，动手前读全文"), "{text}");
-        for absent in [
-            "旧前缀全文判据",
-            "R-旧规矩",
-            "口径正文不该进开场",
-            "项目正文",
-            "归档正文",
-        ] {
+        for absent in ["旧前缀全文判据", "R-旧规矩", "口径正文不该进开场", "项目正文", "归档正文"] {
             assert!(!text.contains(absent), "{absent}：{text}");
         }
-    }
-
-    /// 缺省保守：没有 rules 节时旧 `R-` 全文行为保留，`Rule-` 全文、`A-` 目录同时生效。
-    #[test]
-    fn missing_rules_section_keeps_legacy_full_injection() {
-        let base = temp_data(None);
-        let text = render_data(&base);
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(text.contains("### R-旧规矩\n旧前缀全文判据。"), "{text}");
-        assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
-        assert!(
-            text.contains("- A-常驻口径：常驻口径的一句话定位"),
-            "{text}"
-        );
-        assert!(!text.contains("项目正文"), "{text}");
-        assert!(!text.contains("归档正文"), "{text}");
-    }
-
-    /// 非法配置整表回退缺省，绝不出现「规则一条都不注入」。
-    #[test]
-    fn invalid_inject_falls_back_to_the_builtin_default() {
         for config in [
-            r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"bogus"}]}}"#,
-            r#"{"rules":{"inject":[{"prefix":"Rule","mode":"full"}]}}"#,
-            r#"{"rules":{"inject":[{"prefix":"R-","mode":"full"},{"prefix":"r-","mode":"summary"}]}}"#,
-            r#"{"rules":{"inject":"Rule-"}}"#,
-            r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"full","extra":1}]}}"#,
+            None,
+            Some(r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"bogus"}]}}"#),
+            Some(r#"{"rules":{"inject":[{"prefix":"Rule","mode":"full"}]}}"#),
+            Some(r#"{"rules":{"inject":[{"prefix":"R-","mode":"full"},{"prefix":"r-","mode":"summary"}]}}"#),
+            Some(r#"{"rules":{"inject":"Rule-"}}"#),
+            Some(r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"full","extra":1}]}}"#),
         ] {
-            let base = temp_data(Some(config));
+            let base = temp_data(config);
             let text = render_data(&base);
             let _ = std::fs::remove_dir_all(&base);
-            assert!(text.contains("旧前缀全文判据"), "{config} → {text}");
-            assert!(text.contains("硬规矩全文判据"), "{config} → {text}");
-            assert!(text.contains("- A-常驻口径："), "{config} → {text}");
+            assert!(text.contains("旧前缀全文判据") && text.contains("硬规矩全文判据"), "{config:?} → {text}");
+            assert!(text.contains("- A-常驻口径："), "{config:?} → {text}");
+            assert!(!text.contains("项目正文") && !text.contains("归档正文"), "{text}");
         }
-    }
-
-    /// 显式空表是用户主动关注入，与「配置缺失」不同，照办。
-    #[test]
-    fn explicit_empty_inject_disables_injection() {
         let base = temp_data(Some(r#"{"rules":{"inject":[]}}"#));
-        let text = render_data(&base);
+        assert!(render_data(&base).is_empty());
         let _ = std::fs::remove_dir_all(&base);
-        assert!(text.is_empty(), "{text}");
-    }
-
-    /// 目录摘要整句照抄手写字段：超过旧的 80 字上限也不截断，且不拿正文顶替。
-    #[test]
-    fn index_summary_is_the_whole_handwritten_frontmatter_sentence() {
-        let base = temp_data(Some(
-            r#"{"rules":{"inject":[{"prefix":"A-","mode":"summary"}]}}"#,
-        ));
+        let base = temp_data(Some(r#"{"rules":{"inject":[{"prefix":"A-","mode":"summary"}]}}"#));
         let long = "一".repeat(SUMMARY_MAX_CHARS + 40);
-        std::fs::write(
-            base.join("notes").join("A-长摘要.md"),
-            format!("---\nscope: global\nsummary: {long}\n---\n正文首句不该被截来当摘要。\n"),
-        )
-        .expect("写笔记");
-        std::fs::write(
-            base.join("notes").join("A-无摘要.md"),
-            "---\nscope: global\n---\n没有手写摘要就不出条目。\n",
-        )
-        .expect("写笔记");
+        let notes = base.join("notes");
+        std::fs::write(notes.join("A-长摘要.md"),
+            format!("---\nscope: global\nsummary: {long}\n---\n正文首句不该被截来当摘要。\n")).unwrap();
+        std::fs::write(notes.join("A-无摘要.md"), "---\nscope: global\n---\n没有手写摘要就不出条目。\n").unwrap();
         let text = render_data(&base);
         let _ = std::fs::remove_dir_all(&base);
         assert!(text.contains(&format!("- A-长摘要：{long}")), "{text}");
-        assert!(!text.contains('…'), "{text}");
-        assert!(!text.contains("A-无摘要"), "{text}");
-        assert!(!text.contains("正文首句"), "{text}");
-    }
-
-    /// 前缀剥离对 `Rule-`／`A-` 同样成立：文件名域段仍能推导执行器范围。
-    #[test]
-    fn filename_scope_tag_works_for_every_injected_prefix() {
-        let none = BTreeMap::new();
-        assert_eq!(note_scope("Rule-Rumi-口味", &none), vec!["rumi"]);
-        assert_eq!(note_scope("A-Rumi-笔记命名", &none), vec!["rumi"]);
-        assert_eq!(note_scope("R-Workerone-纪律", &none), vec!["workerone"]);
-        assert!(note_scope("Rule-先执行再声明", &none).is_empty());
+        assert!(!text.contains('…') && !text.contains("A-无摘要") && !text.contains("正文首句"), "{text}");
     }
 }

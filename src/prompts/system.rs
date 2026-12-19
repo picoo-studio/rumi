@@ -7,6 +7,8 @@ use crate::executor;
 use crate::presentation::REPLY_STYLE;
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi。";
+/// 开场静态注入总硬上限：规则正文 > 常驻目录 > 技能清单，超限按此优先级反向截断。
+pub(crate) const OPENING_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
 pub(crate) const RULE_NOTES_HINT: &str =
     "细节用 rumi_note 读全文。\n";
@@ -90,6 +92,7 @@ pub(crate) fn chat_tail(prompt: &str) -> String {
     ])
 }
 
+#[cfg(test)]
 pub(crate) fn compose_prompt(
     notes: &Path,
     config: &ChatConfig,
@@ -111,15 +114,21 @@ pub(crate) fn rule_notes_block(
     rules_scope: &str,
     executor: &str,
 ) -> String {
-    let mut render = config.rule_notes_opts();
-    let scope = rules_scope.trim();
-    if !scope.is_empty() {
-        render.scope = scope.to_string();
-    } else if render.scope.is_empty() {
-        render.scope = executor.to_string();
-    }
+    let render = rule_notes_render_opts(config, rules_scope, executor);
     let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    crate::agent::rule_notes::preamble_block_with(notes, cap, &render)
+    let text = crate::agent::rule_notes::preamble_block_with(notes, cap, &render);
+    if text.len() <= OPENING_MAX_BYTES {
+        return text;
+    }
+    let truncated = crate::agent::rule_notes::preamble_block_within(
+        notes, cap, OPENING_MAX_BYTES, &render,
+    );
+    crate::log_err_here(&format!(
+        "开场注入超限：规则笔记 {} 字节 > 上限 {OPENING_MAX_BYTES} 字节，截断后 {} 字节",
+        text.len(),
+        truncated.len()
+    ));
+    truncated
 }
 
 pub(crate) fn attach_rules<'a>(rules: &str, prompt: &'a str) -> Cow<'a, str> {
@@ -130,31 +139,81 @@ pub(crate) fn attach_rules<'a>(rules: &str, prompt: &'a str) -> Cow<'a, str> {
     }
 }
 
+fn rule_notes_render_opts(config: &ChatConfig, rules_scope: &str, executor: &str) -> crate::agent::rule_notes::RenderOpts {
+    let mut render = config.rule_notes_opts();
+    let scope = rules_scope.trim();
+    if !scope.is_empty() {
+        render.scope = scope.to_string();
+    } else if render.scope.is_empty() {
+        render.scope = executor.to_string();
+    }
+    render
+}
+
+fn assemble_opening(head: &str, rules: &str, skills: &str, tail: &str) -> String {
+    sections([
+        head.to_string(),
+        rules.to_string(),
+        skills.to_string(),
+        tail.to_string(),
+    ])
+}
+
 pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
     let executor = executor_scope(&opts.runner);
-    let mut parts = vec![compose_prompt(
-        &note::notes_dir(),
-        config,
-        &duty_body_in(crate::data_dir(), opts),
-        &opts.rules_scope,
-        &executor,
-    )];
-    if opts.allow_tools {
-        let scope = opts.rules_scope.trim();
-        let scope = if scope.is_empty() { executor.as_str() } else { scope };
-        parts.push(crate::agent::skills::preamble_block(scope));
-    }
+    let notes = note::notes_dir();
+    let render = rule_notes_render_opts(config, &opts.rules_scope, &executor);
+    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
+    let head = sections([
+        PREAMBLE_LINE.to_string(),
+        PRECEDENCE.to_string(),
+        duty_body_in(crate::data_dir(), opts),
+    ]);
+    let scope = opts.rules_scope.trim();
+    let scope = if scope.is_empty() { executor.as_str() } else { scope };
+    let mut rules = crate::prompts::system::rule_notes_block(&notes, config, &opts.rules_scope, &executor);
+    let mut skills = if opts.allow_tools {
+        crate::agent::skills::preamble_block(scope)
+    } else {
+        String::new()
+    };
+    let mut tail = Vec::new();
     if for_chat_reply(opts.kind) {
         if executor == rumi_core::protocol::RUMI {
-            parts.push(SESSION_FOLLOWUP.to_string());
+            tail.push(SESSION_FOLLOWUP.to_string());
         }
         if opts.allow_tools {
-            parts.push(TOOL_ROUTING.to_string());
+            tail.push(TOOL_ROUTING.to_string());
         }
-        parts.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
-        parts.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
+        tail.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
+        tail.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
     }
-    sections(parts)
+    let tail = sections(tail);
+    let mut prompt = assemble_opening(&head, &rules, &skills, &tail);
+    if prompt.len() > OPENING_MAX_BYTES {
+        let original_prompt = prompt.len();
+        let original_rules = rules.len();
+        let original_skills = skills.len();
+        let empty = assemble_opening(&head, "", "", &tail);
+        // 非空块在 sections 里多占一个空行分隔（2 字节），块自身预算需先扣除。
+        let rules_budget = OPENING_MAX_BYTES.saturating_sub(empty.len() + 2);
+        rules = crate::agent::rule_notes::preamble_block_within(&notes, cap, rules_budget, &render);
+        let without_skills = assemble_opening(&head, &rules, "", &tail);
+        let skills_budget = OPENING_MAX_BYTES.saturating_sub(without_skills.len() + 2);
+        skills = if opts.allow_tools {
+            crate::agent::skills::preamble_block_within(scope, skills_budget)
+        } else {
+            String::new()
+        };
+        prompt = assemble_opening(&head, &rules, &skills, &tail);
+        crate::log_err_here(&format!(
+            "开场注入超限：{original_prompt} 字节 > 上限 {OPENING_MAX_BYTES} 字节；规则笔记 {original_rules}→{} 字节，技能清单 {original_skills}→{} 字节，截断后 {} 字节",
+            rules.len(),
+            skills.len(),
+            prompt.len()
+        ));
+    }
+    prompt
 }
 
 #[cfg(test)]
@@ -162,64 +221,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reply_style_applies_to_conversation_not_machine_contracts() {
-        let config = ChatConfig {
-            rule_notes_preamble_max_chars: 0,
-            ..ChatConfig::default()
-        };
+    fn reply_style_and_sections_follow_kind_order_and_one_heading_level() {
+        let config = ChatConfig { rule_notes_preamble_max_chars: 0, ..ChatConfig::default() };
         let mut opts = Opts::for_test();
         opts.duty = "测试职责".into();
         for (kind, runner) in [("chat", "rumi"), ("foreground", "reviewer")] {
             opts.kind = kind;
             opts.runner = runner.into();
             let prompt = system_prompt(&config, &opts);
-            assert!(prompt.ends_with(REPLY_STYLE));
+            assert!(prompt.ends_with(REPLY_STYLE) && prompt.contains(PROCESS_EVIDENCE));
             assert_eq!(prompt.contains(SESSION_FOLLOWUP), runner == "rumi");
-            assert!(prompt.contains(PROCESS_EVIDENCE));
         }
-        for kind in ["task"] {
-            opts.kind = kind;
-            assert!(!system_prompt(&config, &opts).contains(REPLY_STYLE));
-        }
-        assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
-    }
-
-    #[test]
-    fn chat_prompt_sections_keep_one_order_and_one_heading_level() {
-        let config = ChatConfig {
-            rule_notes_preamble_max_chars: 0,
-            ..ChatConfig::default()
-        };
-        let mut opts = Opts::for_test();
-        opts.duty = "测试职责".into();
         opts.kind = "chat";
         opts.runner = "rumi".into();
         opts.allow_tools = true;
         let prompt = system_prompt(&config, &opts);
         let positions: Vec<usize> = [
-            PREAMBLE_LINE,
-            PRECEDENCE,
-            "测试职责",
-            SESSION_FOLLOWUP,
-            TOOL_ROUTING,
-            "## 进程证据",
-            "## 回复口径",
+            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, TOOL_ROUTING, "## 进程证据", "## 回复口径",
         ]
         .iter()
         .filter(|part| !part.is_empty())
         .map(|part| prompt.find(part).expect("分区缺失"))
         .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(
-            !prompt.lines().any(|line| line.starts_with("# ")),
-            "分区标题统一二级：{prompt}"
-        );
+        assert!(!prompt.lines().any(|line| line.starts_with("# ")), "分区标题统一二级：{prompt}");
         assert_eq!(chat_tail("本轮正文").lines().last(), Some("本轮正文"));
-
+        assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
         opts.allow_tools = false;
         assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
         opts.allow_tools = true;
-        opts.kind = "task";
-        assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
+        for kind in ["task"] {
+            opts.kind = kind;
+            assert!(!system_prompt(&config, &opts).contains(REPLY_STYLE) && !system_prompt(&config, &opts).contains(TOOL_ROUTING));
+        }
     }
+
+    #[test]
+    fn opening_injection_caps_static_rules_at_eight_kib() {
+        let dir = std::env::temp_dir().join(format!("rumi-opening-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "规则正文。".repeat(1000);
+        std::fs::write(dir.join("R-大规则.md"), format!("---\nscope: global\npriority: 1\n---\n{body}\n")).unwrap();
+        std::fs::write(dir.join("R-小规则.md"), "---\nscope: global\npriority: 10\n---\n短规则。\n").unwrap();
+        let text = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.len() <= OPENING_MAX_BYTES, "{}", text.len());
+        assert!(text.contains("短规则。") && text.contains("另有 1 篇未展示：R-大规则") && !text.contains(&body), "{text}");
+    }
+
 }

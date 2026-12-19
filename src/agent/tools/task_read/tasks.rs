@@ -20,18 +20,36 @@ pub(crate) struct ExecutorTask {
     pub(crate) runner: String,
 }
 
-pub(super) async fn list(
-    lookup: Option<&TaskLookup>,
-    channel: Option<String>,
+pub(crate) fn validate_channel(channel: Option<&str>) -> Result<(), String> {
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    let valid = if channel.contains('/') {
+        rumi_core::protocol::device_agent_parts(channel)
+            .is_some_and(|(_, _, agent)| rumi_core::protocol::valid_runner(&agent))
+    } else {
+        rumi_core::protocol::valid_runner(channel) && !channel.chars().any(char::is_control)
+    };
+    if !valid {
+        return Err("channel 须为执行器名或 owner/device/agent".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_page(page: u32, size: u32) -> Result<(), String> {
+    if page == 0 || !(1..=100).contains(&size) {
+        return Err("执行器分页要求 page >= 1、1 <= size <= 100".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn paginate(
+    mut tasks: Vec<ExecutorTask>,
     task: Option<&TaskRecord>,
     page: u32,
     size: u32,
 ) -> Result<(Vec<ExecutorTask>, usize), String> {
-    if page == 0 || !(1..=100).contains(&size) {
-        return Err("执行器分页要求 page >= 1、1 <= size <= 100".into());
-    }
-    let lookup = lookup.ok_or("当前会话没有 Hub 在途任务查询能力")?;
-    let mut tasks = lookup(channel).await?;
+    validate_page(page, size)?;
     if let Some(task) = task {
         tasks.retain(|row| row.task_id == task.id);
     }
@@ -43,4 +61,17 @@ pub(super) async fn list(
         .take(size as usize)
         .collect();
     Ok((tasks, total))
+}
+
+pub(super) async fn list(
+    lookup: Option<&TaskLookup>,
+    channel: Option<String>,
+    task: Option<&TaskRecord>,
+    page: u32,
+    size: u32,
+) -> Result<(Vec<ExecutorTask>, usize), String> {
+    validate_channel(channel.as_deref())?;
+    let lookup = lookup.ok_or("当前会话没有 Hub 在途任务查询能力")?;
+    let tasks = lookup(channel).await?;
+    paginate(tasks, task, page, size)
 }
