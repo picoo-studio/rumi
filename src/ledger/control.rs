@@ -144,3 +144,22 @@ pub fn record(
     task::append_log(data, id, event, cursor, job_id, who);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn done_card_cannot_start_stop_pause_or_resume() {
+        // 已结案卡没有控制入口能绕过 settle_done 回到 todo/doing。
+        for action in [TaskAction::Start, TaskAction::Resume, TaskAction::Stop] {
+            assert_eq!(check(action, "done", false), Err("任务已完成"));
+        }
+        assert_eq!(
+            check(TaskAction::Pause, "done", true),
+            Err("只能暂停正在执行或排队的任务")
+        );
+        // 软删不改状态，允许对 done 卡执行。
+        assert_eq!(check(TaskAction::Delete, "done", false), Ok(()));
+    }
+}
