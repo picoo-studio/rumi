@@ -456,7 +456,15 @@ fn room_key_tracked(
         return false;
     }
     match key.code {
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+        // Shift+Enter 与 Alt+Enter 都只插换行、不提交。
+        // Apple Terminal（TERM_PROGRAM=Apple_Terminal）不支持 kitty 键盘协议，
+        // 实测它把 Shift+Enter 上报成 ESC CR（1b 0d），crossterm 把它解成 Alt+Enter；
+        // 不接 ALT 这一手，Shift+Enter 在这类终端上就落到下面的 Enter 分支直接提交。
+        KeyCode::Enter
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+        {
             paste_text(ui, "\n");
             *hist_pos = None;
         }
@@ -1114,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_enter_and_ctrl_j_insert_newline_without_sending() {
+    fn shift_alt_enter_and_ctrl_j_insert_newline_without_sending() {
         let mut ui = bare("tester");
         ui.name = "tester".into();
         ui.input = "ab".into();
@@ -1127,13 +1135,15 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
             // 终端把 Shift+Enter 上报成 LF 时，crossterm 在原始模式下解成 Ctrl+J。
             KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            // Apple Terminal 把 Shift+Enter 上报成 ESC CR，crossterm 解成 Alt+Enter。
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
         ] {
             assert!(!handle_key(&mut ui, Event::Key(key), &mut history, Some(&tx), &mut inflight));
         }
 
         // 光标处各插一个换行：内容留在输入框，什么都没发出去。
-        assert_eq!(ui.input, "a\n\nb");
-        assert_eq!(ui.cursor, 3);
+        assert_eq!(ui.input, "a\n\n\nb");
+        assert_eq!(ui.cursor, 4);
         assert!(ui.pending_send.is_empty());
         assert!(matches!(
             rx.try_recv(),
