@@ -9,7 +9,7 @@
 - 关键类型/函数/常量：无自有定义，仅 `pub mod client; pub mod protocol; pub mod tcp; pub mod wire;`（L13–16）。
 - 上下游：被 `rumi` 应用（`src/` 各处以 `rumi_core::protocol::*`、`rumi_core::client::Client` 引用）及外部执行器适配器依赖；自身依赖四个子模块。
 
-### `crates/rumi-core/src/protocol.rs`（2160 行）
+### `crates/rumi-core/src/protocol.rs`（2232 行）
 - 读取深度：全文读取（1–2160 行，分 5 页读完，含全部测试）
 - 职责：全部线上消息、任务/历史/定时任务数据结构、协议常量与地址/身份判据的唯一权威定义；另含 PNG 图片校验、任务快照 gzip+base64 压缩、时间戳/id 生成。
 - 关键类型/函数/常量：
@@ -60,10 +60,10 @@
 - 关键类型/函数/常量：`OUT_CAP: usize = 32`（client.rs:L17，出向队列容量）；`Join{name,token,agent,editor,silent,device,client_kind,session}`，构造器 `Join::chat`（phone、不占 agent/工作区）与 `Join::silent`（名字固定 "send"，只可 assign）；`Client::connect/connect_chat/connect_silent/join/say/say_to/dm/assign/assign_task_with/rename/send/recv`；`pump`（L234 起：`tokio::select!{biased}` 出向优先，`read_msg` future 被 pin 住跨 select 保持帧边界；收到 `ServerMsg::DevicePing` 即回 `ClientMsg::DevicePong`；`skippable_frame` 错误继续读，硬错误上报后断）。`recv()` 返回 `None`＝读端已停。
 - 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）及外部适配器使用。
 
-### `src/lib.rs`（319 行）
-- 读取深度：全文读取（1–319 行，含内联测试）
+### `src/lib.rs`（326 行）
+- 读取深度：全文读取（1–326 行，含内联测试）
 - 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希/模型回执解析等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
-- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`（L30）；`set_data`（L50）/`data_dir() -> Option<&'static Path>`（L52，必须已设置）/`data_dir_or_default() -> PathBuf`（L56，回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（L64，`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp()`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`parse_model_report<T>`（剥 ```json 围栏，失败再试 `escape_control_in_strings`：只转义字符串字面量内裸控制字符）；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
+- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`（L30）；`set_data`（L50）/`data_dir() -> Option<&'static Path>`（L52，必须已设置）/`data_dir_or_default() -> PathBuf`（L56，回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（L64，`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp()`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`parse_model_report<T>`（剥 ```json 围栏，失败再试 `escape_control_in_strings`：只转义字符串字面量内裸控制字符）；`parse_truncated_model_report<T>`（输出被截断且截断点在字符串外时，由 `close_truncated_json` 补齐右括号/右方括号后再解析，字符串内截断不猜内容）；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
 - 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 `health.rs` 用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
 
 ### `src/main.rs`（3 行）
@@ -72,7 +72,7 @@
 - 关键类型/函数/常量：`fn main()`。
 - 上下游：依赖 `src/lib.rs::cli_main`。
 
-### `src/config.rs`（434 行）
+### `src/config.rs`（437 行）
 - 读取深度：全文读取（1–434 行，含测试）
 - 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 四节 + `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。报错只给键名与行列号，密钥值绝不外泄。
 - 关键类型/函数/常量：
@@ -84,15 +84,15 @@
   - 优先级实测：新文件节 > 旧文件（prefer-hub.json / notify.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`hub.token` 明确不并入。
 - 上下游：依赖 serde_json、`crate::log_err_here`、`crate::agent::model_gateway::ChatConfig`；被 `src/cli/config.rs`（show/migrate）、hub/agent/notify/客户端配置读取方使用。
 
-### `src/limits.rs`（149 行）
-- 读取深度：全文读取（1–149 行，含测试）
+### `src/limits.rs`（139 行）
+- 读取深度：全文读取（1–139 行，含测试）
 - 职责：执行位上限的唯一解析处，hub 调度、池视图、客户端本地队列共用。读 `{data}/runtime/config/execution-nodes.json`（NotFound 回落旧位置 `{data}/execution-nodes.json`）：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`；生效顺序＝本机节点名 > default > `BACKGROUND_SLOTS`；0 或非法配置报错不派发。
 - 关键类型/函数/常量（全部限额数值）：
   - `CONFIG_FILE: &str = "execution-nodes.json"`（limits.rs:L13）
   - `CRON_SLOTS: usize = 1`（limits.rs:L16，cron 专用槽缺省固定 1，保证任务线永远有空槽）
   - 兜底 `rumi_core::protocol::BACKGROUND_SLOTS = 8`（protocol.rs:L1336）
-  - `NodeLimits{default,nodes,cron,session}`（`deny_unknown_fields`）：`load`（缺文件当没配；default/cron/session/nodes 任一为 0 → Err）、`background(node)`（nodes[node] > default > 8）、`cron()`（缺省 1）、`session(node)`（缺省与任务 lane 同容量，不单列）
-  - `background_limit(data,node)` / `session_limit(data,node)`：hub 现读现用，配错报错不派发
+  - `NodeLimits{default,nodes,cron,session}`（`deny_unknown_fields`）：`load`（缺文件当没配；default/cron/session/nodes 任一为 0 → Err）、`background(node)`（nodes[node] > default > 8）、`cron()`（缺省 1）；`session` 仅兼容解析与 0 值校验，对话 lane 不设容量上限，不再暴露限额读取
+  - `background_limit(data,node)`：hub 现读现用，配错报错不派发
   - `LocalLimits`：客户端开机/`/reload` 读一次盘的快照；`background(person)` 用 `protocol::device_agent_target(person, stable_device, "")` 查表；配置坏返回 0（本机不起后台任务），`error()` 供提示
 - 上下游：依赖 `rumi_core::protocol::{BACKGROUND_SLOTS, device_agent_target}`、`crate::client::device::stable_device`；被 hub 调度/池视图与客户端本地队列调用。
 
@@ -106,7 +106,7 @@
 - 读取深度：全文读取（1–20 行）
 - 职责：笔记名前缀语义：`R-`＝长期规则、`Archive-`＝归档；前缀须为 ASCII 字母 + `-` + 非空主题。
 - 关键类型/函数/常量：`PREFIX_SEP: char = '-'`（note_name.rs:L1）；`stem`（剥 `.md`）、`prefix_badge`、`is_rule`（前缀忽略大小写等于 "R"）、`is_archived`（等于 "Archive"）。
-- 上下游：无外部依赖；调用方：`src/agent/tools/note.rs`、`src/client/tui/notes.rs`、`src/client/tui/tasks.rs`。
+- 上下游：无外部依赖；调用方：`src/agent/tools/note.rs`、`src/client/tui/notes.rs`。
 
 ### `src/result_page.rs`（19 行）
 - 读取深度：全文读取（1–19 行）
@@ -132,7 +132,7 @@
 - 关键类型/函数/常量：`Kind::{ConfigMigration, CorruptHistory}`（分别落 `{data}/log/backups/config-migrate/`、`{data}/log/backups/history-corrupt/`）；`Batch::new(data,kind)`（批次目录名 `{nid()}-{pid}`；已存在目录若 mode & 0o077 ≠ 0 拒绝使用；`log` 目录被非目录占位也拒绝）；`Batch::path`；`Batch::save(name,bytes)`（create_new 防覆盖，写后 sync_all，失败清理）。
 - 上下游：依赖 `rumi_core::protocol::nid`；调用方：`src/cli/config.rs`（配置迁移）、`src/hub/history.rs`（hist.json 损坏时先备份再移开）。
 
-### `src/device_rpc.rs`（119 行）
+### `src/device_rpc.rs`（122 行）
 - 读取深度：全文读取（1–119 行）
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
 - 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs:L15，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`、`reach_connection_status(target)`（DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid()` 作 request id）。`DeviceAction::Assign` 不经此文件：建卡只走 `rumi_task create`。
@@ -157,7 +157,7 @@
 
 ---
 
-本组覆盖 Rumi 内核中「执行器是谁、怎么跑」与围绕部署运维的六个支撑模块。执行器身份与配置由 `src/executor.rs` 及其三个子模块（`configuration.rs` 运行方式切换、`duty.rs` 职责文件、`process.rs` 受控进程通道）管理：每个执行器是数据目录 `executors/<id>/` 下的一份 `executor.json` 清单，后端分为本机回合（turn）、本机 headless 子进程、process 白名单命令、Python 适配器（外部注入契约）与 external 席位五类，Hub 决定实际运行位置。`src/update.rs` 实现源码自更新：fetch 与预编译并行、ff-only 快进、双 sha 校验后原子替换二进制并重启过期 runner/hub；`src/repo_policy.rs` 管任务 worktree 的建立、登记、交付物定位、落地（land）与清理（prune），并提供 `~/.rumi/runtime/cargo-target/<hash>` 共享编译目录及 7 天过期产物清理。`src/notify.rs` 是持久化 webhook 外发队列（确认/任务状态两类事件，指数退避、崩溃后不盲重放）；`src/mulling.rs` 是「琢磨」联想：先强制检索账本/笔记/git 的真实依据，再让模型产出联结，引用检索清单之外的依据整条拒收。`src/device_state.rs` 采集部署状态（源码 HEAD、release 二进制、进程注册表）并周期上报；`src/hub_tunnel.rs` 用 SSH 控制主连接建本机端口转发隧道；`src/task_ops.rs` 是任务卡读侧投影与「手动继续」请求编码的共享层。
+本组覆盖 Rumi 内核中「执行器是谁、怎么跑」与围绕部署运维的六个支撑模块。执行器身份与配置由 `src/executor.rs` 及其三个子模块（`configuration.rs` 运行方式切换、`duty.rs` 职责文件、`process.rs` 受控进程通道）管理：每个执行器是数据目录 `executors/<id>/` 下的一份 `executor.json` 清单，后端分为本机回合（turn）、本机 headless 子进程、process 白名单命令、Python 适配器（外部注入契约）与 external 席位五类，Hub 决定实际运行位置。`src/update.rs` 实现源码自更新：fetch 与预编译并行、ff-only 快进、双 sha 校验后原子替换二进制并重启过期 runner/hub；`src/repo_policy.rs` 管任务 worktree 的建立、登记、交付物定位、落地（land）、done 收尾自动回收与运维清理（prune），并提供 `~/.rumi/runtime/cargo-target/<hash>` 共享编译目录及 7 天过期产物清理。`src/notify.rs` 是持久化 webhook 外发队列（确认/任务状态两类事件，指数退避、崩溃后不盲重放）；「琢磨」联想（mull）已整体退役，读写代码已删。`src/device_state.rs` 采集部署状态（源码 HEAD、release 二进制、进程注册表）并周期上报；`src/hub_tunnel.rs` 用 SSH 控制主连接建本机端口转发隧道；`src/task_ops.rs` 是任务卡读侧投影与「手动继续」请求编码的共享层。
 
 ### `src/device_state.rs`（546 行）
 - 读取深度：全文读取（1–546 行）
@@ -210,22 +210,23 @@
   - `reload()`（L630）：`/reload` 只支持 loopback hub；`cleanup_legacy_update_state()`（L157）清 `update-activate.json`/`activation.lock`/`rumi-update.json`、git 公共目录里的 `rumi-update.{json,lock}` 与 `runtime/*.update-ready`；`path_binary()`（L648）PATH 找原生 rumi，非原生（脚本包装）回落当前 exe。
 - 上下游：依赖 `device_state`（HEAD/脏度/版本采集）、`repo_policy`（prune_build_caches/absolute_common_dir）、`crate::cli`（data_dir/reload_hub_force/HubMeta/restart_outdated_runners）、`crate::client::device`（update_repo_candidate/primary_repo_and_common_dir/collect_runtime_processes）；被 CLI update/reload 命令与 TUI 调用。
 
-### `src/repo_policy.rs`（1453 行）
-- 读取深度：全文读取（1–1453 行）
-- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、以及只清「登记且终态干净已推」的 worktree prune。
+### `src/repo_policy.rs`（1556 行）
+- 读取深度：全文读取（1–1556 行）
+- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、卡 done 收尾时的 worktree 自动回收、以及只清「登记且终态干净已推」的运维 worktree prune。
 - 关键类型/函数/常量：
   - `task_branch()`（L5）= `task/<task_id>`；**`task_worktree_path()`（L9）= `<repo_root>/.worktrees/<task_id>`**（id 只允许字母数字-`_`）；旧布局 `../<name>-worktrees/<task>`（L22）仅用于 prune 认旧登记。
   - `preflight()`（L215）：仓库卡必须在 linked worktree 的 `task/<id>` 分支上执行；`prepare_task_worktree()`（L229）要求主仓在 main（主仓只 pull+build），fetch --prune 后从 `origin/task/<id>`（存在时）或 `origin/main` 建 worktree，新分支 `push -u origin`；`prepare_local_task_worktree()`（L234）允许已在 worktree 内直接复用。
   - **共享编译目录 `cargo_target_dir()`（L354）= `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir)>`**；`llm_cargo_target()`（L359）仅在 linked worktree 且 `task/` 分支时启用（`CARGO_TARGET_DIR` 环境变量优先），`shared_cargo_target()`（L378）不要求分支，主仓与全部任务 worktree 共用同一哈希目录。`engine_cargo_target()`（L409）供 voice 引擎进程启动时用：进程按仓库复用、环境变量首次启动钉死，故同仓全部 linked worktree（不限 `task/` 分支）都解析到共享目录。`voice_engine_anchor()`（L387）返回（进程启动目录，池键身份）：仓库内锚定主 checkout（`git worktree list` 首条，bare 回落原目录），池键用规范化 common dir。
   - **`prune_build_caches()`（L475）：`MAX_AGE = 7*24*60*60 秒（7 天，L476）`**，对本地 target（env 或 `repo/target`）与共享目录各跑 `prune_stale_build_artifacts()`（L422）：只动 `debug|release` 下 `deps/build/.fingerprint/incremental` 四类子目录，按条目内最新写入时间判过期（`newest_write` L453，符号链接不跟随），返回释放字节数；最终二进制不碰。
   - `WorktreeGuard`：`<git-common-dir>/rumi-worktree-lock` 目录锁，**等待上限 60s、重试间隔 250ms**，撞锁重试、非撞锁立即失败。取锁即在锁内登记 `holder.json`（持锁 PID，登记失败即释放报错）；撞锁时每 5s 探活一次（`ps`/`tasklist`，查不到按活处理）：持锁进程已死的残留锁立即接管（重启/被杀不再卡死任务），活锁绝不自动移除；无元数据的遗留锁按目录年龄兜底（30s 宽限，防误删正在登记的活锁）。
-  - 登记 `register_worktree()`（L620）：`<git-common-dir>/rumi-worktrees/<task>.json` 存 `ManagedWorktree{task,repo,path,data}`（全 canonicalize），归属冲突保留目录报错。
-  - 交付物读侧：`registered_worktree_output()`（L650，内部 `registered_worktree_output_from` L662）严格校验登记归属+preflight+canonicalize 后路径不逃逸，任一校验不过返回 None；旧 `registered_worktree_output_lenient` 宽松回落已移除。
-  - `land()`（L1053）：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
-  - `worktree_entry()`（L1085）CLI：`rumi worktree land` / `rumi worktree prune [--repo 主仓] [--apply]`；prune 默认 dry-run 不联网，`--apply` 才 fetch --all --prune 并二次核 `prune_reason()`（L973：归属匹配、任务快照 `log/task/<id>.json` 状态为 done/cancelled/failed、`lsof -d cwd` 无活跃工作目录、`status --porcelain --untracked-files=all` 干净（不带 --ignored）、HEAD 已被某远端分支包含）后 `git worktree remove` 并删登记；未登记 worktree 一律保留。
-- 上下游：依赖 `crate::cli::data_dir`、`crate::sha256_hex`、外部 git/lsof；被 hub 派发（建 worktree）、执行端（preflight/llm_cargo_target）、交付读侧（registered_worktree_output）、`update.rs`（prune_build_caches）与 CLI worktree 命令调用。
+  - 登记 `register_worktree()`（L616）：`<git-common-dir>/rumi-worktrees/<task>.json` 存 `ManagedWorktree{task,repo,path,data}`（全 canonicalize），归属冲突保留目录报错。
+  - 交付物读侧：`registered_worktree_output()`（L646，内部 `registered_worktree_output_from` L658）严格校验登记归属+preflight+canonicalize 后路径不逃逸，任一校验不过返回 None；旧 `registered_worktree_output_lenient` 宽松回落已移除。
+  - **done 自动回收 `reclaim_done_worktree()`（L706）**：由 `hub/jobs.rs::maybe_finalize` 与 `ledger/control.rs::record`（stop 结案）在卡落成 done 后调用。按登记反查仓库与 worktree，校验归属+preflight；`status --porcelain --untracked-files=all` 非空则保留目录与分支，只记一条内部日志；干净则非阻塞取 worktree 锁后 `git worktree remove`、删登记、`git branch -D task/<id>`。任何失败只记 `log/service/error.log`，不阻塞 done 落盘、不发房间消息、不进巡检或回执正文。
+  - `land()`（L1156）：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
+  - `worktree_entry()`（L1188）CLI：`rumi worktree land` / `rumi worktree prune [--repo 主仓] [--apply]`；prune 是运维盘点/清理入口，日常回收已由 done 收尾自动完成。prune 默认 dry-run 不联网，`--apply` 才 fetch --all --prune 并二次核 `prune_reason()`（L1076：归属匹配、任务快照 `log/task/<id>.json` 状态为 done/cancelled/failed、`lsof -d cwd` 无活跃工作目录、`status --porcelain --untracked-files=all` 干净（不带 --ignored）、HEAD 已被某远端分支包含）后 `git worktree remove` 并删登记；未登记 worktree 一律保留。
+- 上下游：依赖 `crate::cli::data_dir`、`crate::sha256_hex`、`crate::log_err`、外部 git/lsof；被 hub 派发（建 worktree）、hub 收尾与 ledger control（done 自动回收）、执行端（preflight/llm_cargo_target）、交付读侧（registered_worktree_output）、`update.rs`（prune_build_caches）与 CLI worktree 命令调用。
 
-### `src/task_ops.rs`（341 行）
+### `src/task_ops.rs`（331 行）
 - 读取深度：全文读取（1–341 行）
 - 职责：任务卡读侧投影与共享请求编码：`rumi_task` 工具、hub 派发与 TUI 共用的看板/进度视图、外部链接登记、卡面显式命令解析与「手动继续」请求编解码；不连 hub、不打印、不解析自然语言意图。
 - 关键类型/函数/常量：
@@ -238,20 +239,7 @@
   - `resolve_task_id()`（L320）/`resolve_task_alias()`（L327）：卡号 → owner 别名 → 唯一 dispatch_id 匹配 → 旧账本行 owner。
 - 上下游：依赖 `crate::ledger::{task, control, task_fold}`、`crate::agent::llm::one_line`、`crate::prompts::task`、`crate::links`、`rumi_core::protocol`；被 `agent/tools`（rumi_task）、hub 派发与 TUI 共用。
 
-### `src/mulling.rs`（786 行）
-- 读取深度：全文读取（1–786 行）
-- 职责：「琢磨」联想（词云两词碰撞产出联结）：校验词对与提示词模板、强制从账本/笔记/git 检索可回读依据、调模型生成联结并只接受检索清单内的依据引用；联结可保存为笔记并回填词云。
-- 关键类型/函数/常量：
-  - **`TEMPLATE_MAX = 2_000`（L10）、`LABEL_MAX = 48`（L11）、`REFLECTION = "反思"`（L12，常驻词不可删）、`EXCERPT_MAX = 320`（L13）、`EVIDENCE_MAX = 12`（L307）、`SEARCH_MAX = 6`（L308）**；词云落盘 `storage_dir()`（L15）= `<data>/ruminations/<sha256(name)>.json`（`.lock` 文件锁 + tmp/rename）。
-  - 线协议形状（定义在 `rumi_core::protocol`，本文件消费）：请求 `ClientMsg::Mull`（serde rename **`ruminate`**，protocol.rs L420）携带 `{id, prompt_template, pair: [MullTerm; 2]}`；结果 HubMsg **`rumination_result`**（protocol.rs L921）携带 `{id, result: Result<MullLink, String>}`。`MullTerm{label,source,excerpt,kind}`，kind ∈ keyword/conversation/note/task/executor/reflection；`MullLink{label,insight,evidence: Vec<MullEvidence>}`，`MullEvidence{kind: task|note|git, reference, excerpt}`——excerpt 一律取 Hub 检索结果，不取模型自述。
-  - `prompt()`（L301）：产出模型载荷 `{"instruction": 渲染后的模板, "terms": pair}`；模板变量只允许 `{{词A}}/{{词B}}/{{描述A}}/{{描述B}}`（`template_parts` L253）；`validate_pair()`（L237）两词须不同，「反思」必须配对象词。
-  - **`gather_evidence()`（L386）强制检索**：笔记按名精确回读（source/label/剥「前缀：」「前缀 · 」后的核心词各试一遍，`search_key` L311，避免相近名误入上下文）；来源/名称中拆出合法卡号 token 直接 `load`；核心词 ≥2 字符时按标题子串检索账本（截 6 条）；命中卡再核 `git cat-file -e <sha>^{commit}`（`git_commit_exists` L328）真实存在才产出 Git 依据。去重后最多 12 条。
-  - `parse_link()`（L445）：模型只许回 `{label, insight, evidence: [reference字符串]}`；insight 1–2000 字符；**引用不在检索清单中的 reference 整条拒收**（防杜撰）；依据类别与摘要取 Hub 候选。
-  - `mull()`（L471）：先 spawn_blocking 检索，**候选为空直接报错「未检索到可回读依据…不凭印象生成联结」**；用 `model_gateway` 配置（优先 `model_routing.background` 模型），`enable_rig_loop` 时走 `rig_loop::complete_once`，否则单轮 chat_completion，系统提示词 `prompts::system::MULL_LINK`，带网关超时。
-  - `save()`（L164，测试态）：联结存为笔记 `思考云-<subject>-<key前24>`（去重键），无依据时正文标「模型联想，未核实（推断，无依据）」，有依据列「账本卡/笔记/git：<ref>」；词云 CRUD（add_term/remove_term/save_template/open）目前 `#[cfg(test)]`。
-- 上下游：依赖 `rumi_core::protocol`（Mull* 类型）、`crate::ledger::task`（load/matching/safe）、`crate::agent::tools::note`（read_note/create_note_once）、`crate::agent::{model_gateway, rig_loop, llm}`、`crate::prompts::system::MULL_LINK`；由 Hub 处理 `ruminate` 请求时调用，结果经 `rumination_result` 回客户端。
-
-### `src/executor.rs`（1091 行）
+### `src/executor.rs`（1100 行）
 - 读取深度：全文读取（1–1091 行）
 - 职责：执行器身份与配置的核心：`executors/<id>/executor.json` 清单的读写、身份投影（backend 分类）、职责/用法/权限动作、headless 命令与 Python 适配器解析、link_rules 汇总与运行时探活；清单由设备持有，设备入会用 `cards()`/`card()` 生成摘要上报；Hub 只在内存保存投影并决定派发与运行位置。
 - 关键类型/函数/常量：
@@ -308,7 +296,7 @@
 - `runtime/notify/outbox/<sha256(key)>.json(.lock)`：通知外发队列（旧 `notify/outbox` 兼容）；目录 0o700、文件 0o600。
 - `ruminations/<sha256(云名)>.json`：词云；联结正文存 `notes/思考云-<subject>-<key[..24]>.md`。
 - `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir绝对路径)>`：主仓与全部任务 worktree 共享编译目录。
-- 仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`；旧布局 `../<name>-worktrees/` 仅 prune 识别）；登记与锁在 git 公共目录 `rumi-worktrees/<task>.json`、`rumi-worktree-lock/`。
+- 仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`；旧布局 `../<name>-worktrees/` 仅 prune 识别）；登记与锁在 git 公共目录 `rumi-worktrees/<task>.json`、`rumi-worktree-lock/`。卡 done 收尾自动回收干净 worktree 与本地分支；脏目录/删除失败保留并只记内部日志。
 
 **执行器外部注入契约要点**
 - 后端五类（Identity.backend 实测字符串）：`turn` / `headless` / `process` / `adapter`（Python）/ `external`，另有 `session`（session_only，禁派单）。内置 RUMI 固定本机回合类，不可归档。

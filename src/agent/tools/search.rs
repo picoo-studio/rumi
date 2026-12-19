@@ -339,102 +339,54 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rumi-{tag}-{}-{}", std::process::id(), rumi_core::protocol::now_ms()))
+    }
+
+    fn tool_for(dir: &std::path::Path) -> Search {
+        Search { root: Root { base: Some(dir.to_path_buf()), confine: true, ..Root::default() } }
+    }
+
     #[tokio::test]
     async fn search_tree_preserves_filters_pagination_and_rig_facts() {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-rig-list-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
+        let dir = temp_dir("rig-list");
         for folder in ["src/deep", "target/build", ".hidden"] {
             fs::create_dir_all(dir.join(folder)).unwrap();
         }
-        for file in [
-            "src/a.rs",
-            "src/deep/b.rs",
-            "target/build/c.rs",
-            ".hidden/d.rs",
-        ] {
+        for file in ["src/a.rs", "src/deep/b.rs", "target/build/c.rs", ".hidden/d.rs"] {
             fs::write(dir.join(file), "").unwrap();
         }
-        let tool = Search {
-            root: Root {
-                base: Some(dir.clone()),
-                confine: true,
-                ..Root::default()
-            },
-        };
-        let mut context = ToolContext::default();
-        let text = tool.call(&mut context, json!({"tree":true})).await.unwrap();
+        let tool = tool_for(&dir);
+        let text = tool.call(&mut ToolContext::default(), json!({"tree":true})).await.unwrap();
         assert_eq!(text, "src/\ntarget/\n");
-
-        let mut context = ToolContext::default();
-        let args = json!({"tree":true,"depth":5,"glob":"*.rs"});
-        let text = tool.call(&mut context, args.clone()).await.unwrap();
+        let text = tool.call(&mut ToolContext::default(), json!({"tree":true,"depth":5,"glob":"*.rs"})).await.unwrap();
         assert_eq!(text, "src/a.rs\nsrc/deep/b.rs\n");
-
         let mut context = ToolContext::default();
-        let text = tool
-            .call(
-                &mut context,
-                json!({"tree":true,"depth":5,"glob":"*.rs","limit":1}),
-            )
-            .await
-            .unwrap();
+        let text = tool.call(&mut context, json!({"tree":true,"depth":5,"glob":"*.rs","limit":1})).await.unwrap();
         assert_eq!(text, "src/a.rs\n还有结果；续读 next_offset: 1\n");
-        assert_eq!(
-            context.result::<FilesListed>().unwrap().unwrap().entries,
-            ["src/a.rs"]
-        );
-        let text = tool
-            .call(
-                &mut ToolContext::default(),
-                json!({"tree":true,"depth":5,"glob":"*.rs","limit":1,"offset":1}),
-            )
-            .await
-            .unwrap();
+        assert_eq!(context.result::<FilesListed>().unwrap().unwrap().entries, ["src/a.rs"]);
+        let text = tool.call(&mut ToolContext::default(),
+            json!({"tree":true,"depth":5,"glob":"*.rs","limit":1,"offset":1})).await.unwrap();
         assert_eq!(text, "src/deep/b.rs\n");
         fs::write(dir.join("src/a.rs"), "matching line\n").unwrap();
-        let text = tool
-            .call(&mut context, json!({"pattern":"matching","path":"src"}))
-            .await
-            .unwrap();
+        let text = tool.call(&mut context, json!({"pattern":"matching","path":"src"})).await.unwrap();
         assert!(text.contains("src/a.rs:1: matching line"), "{text}");
-        assert!(tool
-            .call(&mut context, json!({"tree":true,"pattern":"matching"}))
-            .await
-            .is_err());
+        assert!(tool.call(&mut context, json!({"tree":true,"pattern":"matching"})).await.is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
     /// 构建缓存（含自定义 CARGO_TARGET_DIR 名 `cargo-target`）不进正文查找。
     #[tokio::test]
     async fn pattern_search_skips_build_caches() {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-search-cache-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
+        let dir = temp_dir("search-cache");
         for folder in ["src", "cargo-target/debug", "node_modules/pkg"] {
             fs::create_dir_all(dir.join(folder)).unwrap();
             fs::write(dir.join(folder).join("a.rs"), "needle here\n").unwrap();
         }
-        let tool = Search {
-            root: Root {
-                base: Some(dir.clone()),
-                confine: true,
-                ..Root::default()
-            },
-        };
-        let text = tool
-            .call(&mut ToolContext::default(), json!({"pattern":"needle"}))
-            .await
-            .unwrap();
+        let tool = tool_for(&dir);
+        let text = tool.call(&mut ToolContext::default(), json!({"pattern":"needle"})).await.unwrap();
         assert_eq!(text, "src/a.rs:1: needle here", "{text}");
-        let text = tool
-            .call(&mut ToolContext::default(), json!({"tree":true,"depth":3}))
-            .await
-            .unwrap();
+        let text = tool.call(&mut ToolContext::default(), json!({"tree":true,"depth":3})).await.unwrap();
         assert_eq!(text, "cargo-target/\nnode_modules/\nsrc/\nsrc/a.rs\n");
         fs::remove_dir_all(dir).unwrap();
     }

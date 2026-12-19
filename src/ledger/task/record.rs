@@ -23,15 +23,17 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-/// 对外三态口径：在做 / 等你拍板 / 做完了。内部 todo/doing 都投影成「在做」，
-/// 待提出人拍板标记优先；排队、席位、内部重试不对外露。
+/// 对外三态口径：待办 / 在做 / 做完了。待提出人拍板标记优先；
+/// 只有账本状态 doing 才算在做，todo（含已停止回到待办的卡）不投影成在做。
 pub fn public_state_label(status: TaskStatus, await_owner: bool) -> &'static str {
     if await_owner {
         "等你拍板"
-    } else if status == TaskStatus::Done {
-        "做完了"
     } else {
-        "在做"
+        match status {
+            TaskStatus::Todo => "待办",
+            TaskStatus::Doing => "在做",
+            TaskStatus::Done => "做完了",
+        }
     }
 }
 
@@ -212,6 +214,30 @@ pub struct TaskSource {
     pub kind: SourceKind,
     pub from: String,
     pub submission_id: String,
+    /// 开出这张卡的来源会话（对话 lane 的记忆键：房间或某场私信）。
+    /// 任务开场按它回读原会话上下文，不再把工具事件提炼成交接文字。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    /// 来源会话里开出这张卡的那一轮 job id。回程也按它把结果关联回原会话。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub anchor_job: String,
+}
+
+/// 会话 lane → 任务 lane 的交接来源标识。
+///
+/// `session` 是对话 lane 的记忆键（`room` / `dm-<a>-<b>`），`anchor_job` 是开出这张卡的
+/// 那一轮对话 job id。任务开场按它回读原会话原文，回程按它把结果关联回原会话。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskOrigin {
+    pub session: String,
+    pub anchor_job: String,
+}
+
+impl TaskOrigin {
+    pub fn is_empty(&self) -> bool {
+        self.session.trim().is_empty() && self.anchor_job.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,23 +409,12 @@ impl TaskRecord {
         })
     }
 
-    /// 结果文本是否表示已手动停止。
-    pub(crate) fn is_stopped_result(&self) -> bool {
-        let r = self.result.trim();
-        r == rumi_core::protocol::STOPPED
-            || r.starts_with("已停止：")
-            || r.starts_with("已停止:")
-    }
-
-    /// 是否已退出默认会话活跃视图：已完成、已删除、已归档、自动收口，或已停止（且未待拍板）。
+    /// 是否已退出默认会话活跃视图：已完成、已删除、已归档、自动收口。
     pub(crate) fn is_inactive_for_session(&self) -> bool {
         self.deleted
             || self.archive_moved()
             || self.auto_closed
             || self.status.is_closed()
-            || (self.status == TaskStatus::Todo
-                && self.owner_decision.is_none()
-                && self.is_stopped_result())
     }
 
     /// 交付状态三态枚举，供只读枚举按交付状态筛任务。
@@ -759,5 +774,6 @@ pub struct JobEvent<'a> {
     pub submission_id: &'a str,
     pub dispatch_id: &'a str,
     pub create_spec: Option<&'a rumi_core::protocol::TaskDispatchSpec>,
+    pub origin: Option<&'a TaskOrigin>,
     pub ts: u64,
 }

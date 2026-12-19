@@ -21,6 +21,10 @@ const CONCLUDED_LOST_NOTE: &str =
     "执行端失联；卡上已有结论，未自动排队。可重派续跑，或人工处理";
 /// 反复失联或执行者未接通时的停留说明。
 const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
+/// 长任务进展播报：轮次阈值。到这一轮才往来源会话播一行，快速卡（少手轮）不额外播报。
+const PROGRESS_MIN_TURNS: u32 = 3;
+/// 同一张卡两次进展播报的最小间隔（频率上限）。
+const PROGRESS_INTERVAL_MS: u64 = 60_000;
 /// 「最近删除」一屏只放这么多条：够翻回误删的那几张，又不至于把一帧拖慢。
 const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
@@ -739,6 +743,21 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     }
 }
 
+/// 卡号：`1a23976b053-46b` 这种 `<十位以上十六进制>-<1~8 位后缀>`。
+///
+/// 尾段位数不定：`nid()` 用 `{:x}` 打尾段，1 位（`1a24afafa07-e`）到 4 位都出现过。
+/// 按 2~4 位卡会把 1 位那批判成非卡号，一句话里点名这类卡就跟没点名一样。
+pub(super) fn is_card_id(token: &str) -> bool {
+    let mut parts = token.split('-');
+    let (Some(head), Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    head.chars().count() >= 10
+        && head.chars().all(|ch| ch.is_ascii_hexdigit())
+        && (1..=8).contains(&tail.chars().count())
+        && tail.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
 impl Inner {
     pub(super) fn status_event(job: &Job) -> ServerMsg {
         ServerMsg::Prog {
@@ -1047,6 +1066,66 @@ impl Inner {
             return;
         }
         job.turn = Some(stats);
+        job.turns = job.turns.saturating_add(1);
+        self.maybe_broadcast_task_progress(job_id);
+    }
+
+    /// 长任务在跑期间向发起方（来源会话）周期播报一行进展。
+    ///
+    /// 只用已有结构化字段（轮次、最近工具调用是否成功、同一调用连续失败次数）；
+    /// 不读自然语言、不新增状态；有轮次阈值与频率上限；卡收尾（job 不再 inflight）自然就停。
+    fn maybe_broadcast_task_progress(&mut self, job_id: &str) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        if job.life != Life::Inflight
+            || job.chat
+            || job.cron_only()
+            || !(job.task || job.managed)
+        {
+            return;
+        }
+        let turns = job.turns;
+        if turns < PROGRESS_MIN_TURNS {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(job.progress_ms) < PROGRESS_INTERVAL_MS {
+            return;
+        }
+        let Some(card) = crate::ledger::task::owner(&self.data, job_id) else {
+            return;
+        };
+        let Some(record) = crate::ledger::task::load(&self.data, &card) else {
+            return;
+        };
+        let Some((scope, asker, to)) = self.origin_route(Some(&record)) else {
+            return;
+        };
+        let text = task_progress_line(&record, &card, job_id, turns);
+        if let Some(job) = self.jobs.get_mut(job_id) {
+            job.progress_ms = now;
+        }
+        self.publish(
+            ServerMsg::Prog {
+                job_id: card.clone(),
+                scope,
+                asker,
+                runner: RUMI.to_string(),
+                to,
+                phase: Phase::Note,
+                text,
+                ts: now,
+                gateway_diag: None,
+                details: None,
+                tag: rumi_core::protocol::TAG_RESULT.to_string(),
+                task_id: card,
+            },
+            None,
+            Some(false),
+            None,
+            None,
+        );
     }
 
     pub(super) fn on_job_prog(
@@ -1153,6 +1232,46 @@ impl Inner {
         flags: Option<&AskFlags>,
     ) -> Option<String> {
         const RECENT_MS: u64 = 60_000;
+        // 会话到任务的交接只转归属、不做让位等待；防重做靠来源标识：
+        // 同一轮对话（session + anchor_job）建过同一目标的卡，就复用原卡。
+        if let Some(origin) = flags
+            .map(|flags| &flags.origin)
+            .filter(|origin| {
+                !origin.session.trim().is_empty() && !origin.anchor_job.trim().is_empty()
+            })
+        {
+            let existing = crate::ledger::task::matching(&self.data, |record| {
+                !record.deleted
+                    && record.source.session == origin.session
+                    && record.source.anchor_job == origin.anchor_job
+                    && (record.goal == text || record.original_request == text)
+            })
+            .into_iter()
+            .max_by_key(|record| record.created_ms);
+            if let Some(card) = existing {
+                self.publish(
+                    ServerMsg::Prog {
+                        job_id: submission_id.into(),
+                        scope,
+                        asker: asker.into(),
+                        runner: runner.into(),
+                        to: to.map(str::to_string),
+                        phase: Phase::Done,
+                        text: format!("{runner} 已有相同任务在处理（本句未派发）"),
+                        ts: now_ms(),
+                        gateway_diag: None,
+                        details: None,
+                        tag: String::new(),
+                        task_id: card.id.clone(),
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                return Some(card.id);
+            }
+        }
         let duplicate = self
             .jobs
             .values()
@@ -1404,6 +1523,7 @@ impl Inner {
                         dispatch_id: &job.dispatch_id,
                         goal: Some(&job.goal),
                         create_spec: job.create_spec.as_ref(),
+                        origin: Some(&job.origin),
                         ts,
                     },
                 )
@@ -1511,7 +1631,11 @@ impl Inner {
             .jobs
             .iter()
             .map(|(id, job)| {
-                if job.life == Life::Inflight && !job.foreground && !job.chat {
+                if job.life == Life::Inflight
+                    && !job.foreground
+                    && !job.chat
+                    && !job.isolated_stop
+                {
                     if let Some(owner) = crate::ledger::task::owner(&self.data, id) {
                         active.insert(owner, id.clone());
                     }
@@ -1627,6 +1751,7 @@ impl Inner {
         fallback_reason: Option<String>,
         record: bool,
         create: Option<Option<rumi_core::protocol::TaskDispatchSpec>>,
+        origin: crate::ledger::task::TaskOrigin,
     ) -> Result<StartIndependentOutcome, String> {
         // 建卡不再要求验收清单与交付坐标：目标＋可选 TODO 即可；dispatch 坐标可选。
         let create_card = create.is_some();
@@ -1689,6 +1814,7 @@ impl Inner {
         flags.depends_on = depends_on;
         flags.create_card = create_card;
         flags.create_spec = dispatch;
+        flags.origin = origin;
         flags.edit = !chat && self.edit_granted(who, runner);
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
@@ -2357,13 +2483,20 @@ impl Inner {
                 };
                 let (scope, peer, job_id) = (task.scope, task.peer.clone(), task.job_id.clone());
                 let id = task.id.clone();
-                if self
-                    .assign(&runner, scope, who, peer, text, flags)
-                    .is_none()
-                {
+                let Some(assigned) = self.assign(&runner, scope, who, peer, text, flags) else {
                     return Err("执行者不在线，任务未恢复".into());
+                };
+                if let Some(mut record) = crate::ledger::task::load(&self.data, &id) {
+                    if record.dispatch_id.is_empty() {
+                        record.dispatch_id = assigned;
+                        if let Err(error) = crate::ledger::task::save(&self.data, &record) {
+                            return Err(format!("任务派单绑定失败：{error}"));
+                        }
+                    }
                 }
                 crate::ledger::control::record(&self.data, &id, action, who, &job_id, None)?;
+                self.schedule();
+                self.publish_tasks();
             }
         }
         Ok(crate::ledger::task::load(&self.data, &task.id)
@@ -2740,7 +2873,7 @@ impl Inner {
     fn inflight_card_in(&self, text: &str) -> Option<String> {
         text.split_whitespace()
             .map(|token| token.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '-'))
-            .filter(|token| super::lane_yield::is_card_id(token))
+            .filter(|token| is_card_id(token))
             .find(|token| {
                 self.jobs
                     .get(*token)
@@ -2770,86 +2903,6 @@ impl Inner {
                     && interactive(&self.data, job)
             })
             .min_by_key(|job| job.seq)
-    }
-
-    /// 让位交接卡的释放：被让位的那一轮真的收口了才把卡放出去。
-    ///
-    /// 判据只看一条：老 job 是否还在跑。老 job 在工具边界收口之前，它手上那个
-    /// 工具调用还会跑完；卡这时候动手就是同一件事做两遍——建会话、写笔记这类
-    /// 写操作不留文件落点，重复执行就等于多做一次。
-    ///
-    /// 事实清单也在这里重算：收口之后 `tool_event_lines` 才含老 job 的全部落点。
-    /// 每次调度都扫一遍，自然也是重启后的自愈：老 job 不在队列里就当场放卡。
-    ///
-    /// 返回这一轮是否放出过卡（调用方据此广播任务视图）。
-    pub(super) fn release_yielded_cards(&mut self) -> bool {
-        use crate::ledger::task::{self, TaskStatus};
-        let ready: Vec<String> = self
-            .jobs
-            .values()
-            .filter(|job| job.life == Life::Queued)
-            .filter(|job| {
-                super::lane_yield::yielded_job_of(&job.submission_id).is_some_and(|old| {
-                    !self
-                        .jobs
-                        .get(old)
-                        .is_some_and(|old| old.life == Life::Inflight)
-                })
-            })
-            .map(|job| job.id.clone())
-            .collect();
-        let mut released = false;
-        for job_id in ready {
-            let Some(card_id) = task::owner(&self.data, &job_id) else {
-                continue;
-            };
-            let Some(mut record) = task::load(&self.data, &card_id) else {
-                continue;
-            };
-            // 已经放出去过的卡不再重算：正文一改，接手者手上的现场就对不上了。
-            if record.status != TaskStatus::Todo {
-                continue;
-            }
-            let Some(old_id) = self
-                .jobs
-                .get(&job_id)
-                .and_then(|job| super::lane_yield::yielded_job_of(&job.submission_id))
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let facts =
-                super::lane_yield::landed_facts(&task::tool_event_lines(&self.data, &old_id));
-            record.goal = super::lane_yield::refresh_facts(&record.goal, &facts);
-            record.original_request = record.goal.clone();
-            record.result = "被让位的那一轮已收口，交接卡放行开跑".into();
-            record.updated_ms = now_ms();
-            if let Err(error) = task::save(&self.data, &record) {
-                crate::log_err(
-                    &self.data,
-                    &format!("让位交接卡释放失败 {card_id}: {error}"),
-                );
-                continue;
-            }
-            task::append_log(
-                &self.data,
-                &card_id,
-                "lane_yield_release",
-                None,
-                &old_id,
-                &format!(
-                    "老 job {old_id} 已收口，交接卡放行（落点 {} 条）",
-                    facts.len()
-                ),
-            );
-            if let Some(job) = self.jobs.get_mut(&job_id) {
-                // 卡还没开跑，改正文不影响任何在途的东西。
-                job.text = record.goal.clone();
-                job.goal = record.goal.clone();
-            }
-            released = true;
-        }
-        released
     }
 
     pub(super) fn assign(
@@ -2935,7 +2988,14 @@ impl Inner {
             crate::ledger::task::owner(&self.data, &flags.parent)
                 .or_else(|| (!flags.parent.is_empty()).then(|| flags.parent.clone()))
                 .and_then(|id| crate::ledger::task::load(&self.data, &id))
-                .map_or_else(String::new, |record| record.dispatch_id)
+                .map_or_else(String::new, |record| {
+                    // 停止后回到待办的卡已清掉旧派单，续跑时重新绑定新派单。
+                    if record.dispatch_id.is_empty() {
+                        job_id.clone()
+                    } else {
+                        record.dispatch_id
+                    }
+                })
         } else {
             String::new()
         };
@@ -2973,6 +3033,7 @@ impl Inner {
                 submission_id: flags.submission_id,
                 dispatch_id,
                 create_spec: flags.create_spec,
+                origin: flags.origin,
                 accepted_ms: now_ms(),
                 heartbeat_ms: 0,
                 foreground: flags.foreground,
@@ -2982,6 +3043,8 @@ impl Inner {
                 held: false,
                 turn: None,
                 progress_archived_ms: 0,
+                turns: 0,
+                progress_ms: 0,
             },
         );
         let create_card = flags.create_card || flags.require_new_card;
@@ -3412,13 +3475,18 @@ impl Inner {
         let lane = Some(hidden_report(job));
         let report = self.terminal_report(job, phase, &text);
         let (tag, task_id) = self.result_marker(job);
+        // 回程按卡上的来源会话送回那段对话：结构化关联（result 标记 + 卡号）随行，
+        // 续问在原会话里能直接接上原卡。
+        let (scope, asker, to) = self
+            .origin_route(record.as_ref())
+            .unwrap_or_else(|| (job.scope, job.asker.clone(), job.to.clone()));
         self.publish(
             ServerMsg::Prog {
                 job_id: job.id.clone(),
-                scope: job.scope,
-                asker: job.asker.clone(),
+                scope,
+                asker,
                 runner: public_runner(job),
-                to: job.to.clone(),
+                to,
                 phase,
                 text: report,
                 ts: now_ms(),
@@ -3435,11 +3503,40 @@ impl Inner {
         phase
     }
 
+    /// 卡上记了来源会话（`room` / `dm-<a>-<b>`）时，结果按那段对话的收发关系送回；
+    /// 没有来源标识的旧卡沿用 job 自己的路由。
+    fn origin_route(
+        &self,
+        record: Option<&crate::ledger::task::TaskRecord>,
+    ) -> Option<(Scope, String, Option<String>)> {
+        let record = record?;
+        let key = record.source.session.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if key == "room" {
+            let asker = record.source.from.trim();
+            if asker.is_empty() {
+                return None;
+            }
+            return Some((Scope::Room, asker.to_string(), None));
+        }
+        if !key.starts_with("dm-") {
+            return None;
+        }
+        let (a, b) = self.dms.keys().find_map(|pair| {
+            let (a, b) = pair.split_once('\0')?;
+            (crate::agent::rig_memory::history_key(Scope::Dm, a, Some(b), RUMI) == key)
+                .then(|| (a.to_string(), b.to_string()))
+        })?;
+        Some((Scope::Dm, a, Some(b)))
+    }
+
     /// TODO 全了结、或回执结构化声明无事可做的 doing 卡：直接结案。
     /// 独立收尾裁判轮次已砍掉——执行器交付回执与交付前自验就是实证底线，
     /// Hub 不再另起一次推理复判 done/gaps，也不再有补差续派回环。
     fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) {
-        use crate::ledger::task::{finalize_ready, FinalizeVerdict, TaskStatus};
+        use crate::ledger::task::{finalize_ready, settle_done, TaskStatus};
         if record.deleted
             || record.pause_req
             || record.status != TaskStatus::Doing
@@ -3456,17 +3553,67 @@ impl Inner {
         if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing || !finalize_ready(&rec) {
             return;
         }
-        crate::ledger::task::apply_verdict(
-            &mut rec,
-            FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] },
-        );
+        settle_done(&mut rec, "收尾：已完成。");
         rec.updated_ms = now_ms();
         if let Err(error) = crate::ledger::task::save(&self.data, &rec) {
             crate::log_err(&self.data, &format!("收尾保存失败 {}: {error}", rec.id));
             return;
         }
         crate::ledger::task::append_log(&self.data, &rec.id, "finalize:done", None, "", &rec.result);
+        crate::repo_policy::reclaim_done_worktree(
+            self.worktree_repo.as_deref(),
+            &self.data,
+            &rec.id,
+        );
         self.publish_tasks();
+        // 卡收尾：结果行已在 emit_terminal_as 投递；这里再起一轮对话把来源会话唤醒。
+        self.wake_origin_session(&rec);
+    }
+
+    /// 卡收尾后唤回来源会话：用带卡号与结果的自动回执起一轮新对话。
+    ///
+    /// 只在来源会话那一轮已经让位（anchor job 不在 inflight）时发：还在轮内说明这一轮
+    /// 自己会看到结果（chat_task_report 直出），不另起一轮。
+    /// 让位期间用户新消息不等卡（会话 lane 已空出来），唤醒按同一会话串行排队。
+    fn wake_origin_session(&mut self, record: &crate::ledger::task::TaskRecord) {
+        let Some((scope, asker, to)) = self.origin_route(Some(record)) else {
+            return;
+        };
+        let anchor = record.source.anchor_job.trim();
+        if !anchor.is_empty()
+            && self
+                .jobs
+                .values()
+                .any(|job| job.id == anchor && job.life == Life::Inflight)
+        {
+            return;
+        }
+        let text = wake_text(record);
+        // 用当初那一轮对话的 runner 起新一轮；查不到帐时回落 rumi 本人。
+        let runner = if anchor.is_empty() {
+            RUMI.to_string()
+        } else {
+            crate::ledger::query(
+                &self.data,
+                &crate::ledger::JobQuery {
+                    id: Some(anchor.to_string()),
+                    limit: 1,
+                },
+            )
+            .first()
+            .map(|row| row.runner.clone())
+            .filter(|runner| !runner.trim().is_empty())
+            .unwrap_or_else(|| RUMI.to_string())
+        };
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        flags.submission_id = format!("task-wake:{}", record.id);
+        if let Err(message) = self.assign_checked(&runner, scope, &asker, to, text, flags) {
+            crate::log_err(
+                &self.data,
+                &format!("卡 {} 收尾唤醒来源会话失败：{message}", record.id),
+            );
+        }
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。
@@ -4030,6 +4177,61 @@ mod tests {
         }
         std::fs::remove_dir_all(data).unwrap();
     }
+}
+
+/// 卡收尾后唤起来源会话的那轮对话的正文：带卡号与结果，并声明不是用户新消息。
+fn wake_text(record: &crate::ledger::task::TaskRecord) -> String {
+    let result = record.result.trim();
+    let total = result.chars().count();
+    let clip: String = result.chars().take(1200).collect();
+    let tail = if total > 1200 {
+        format!("\n（结果较长，这里只截开头；全文用 rumi_task show {} 查）", record.id)
+    } else {
+        String::new()
+    };
+    format!(
+        "〔卡收尾回执，不是用户新消息〕卡 {}《{}》已收尾。\n结果：\n{}{}\n\n请据此向用户交代结论与下一步。",
+        record.id, record.title, clip, tail
+    )
+}
+
+/// 长任务的一行进展。只读卡上已有结构化字段：轮次、最近一次工具调用是否成功、
+/// 同一调用连续失败次数（看 `TaskStep.status` 的 Failed 尾串）。不读自然语言。
+fn task_progress_line(
+    record: &crate::ledger::task::TaskRecord,
+    card: &str,
+    job_id: &str,
+    turns: u32,
+) -> String {
+    use rumi_core::protocol::StepStatus;
+    let steps: Vec<&rumi_core::protocol::TaskStep> = record
+        .events
+        .iter()
+        .filter(|step| step.job_id == job_id)
+        .collect();
+    let last_tool = match steps.last().map(|step| &step.status) {
+        Some(StepStatus::Done) | Some(StepStatus::NoChange) => "成功",
+        Some(StepStatus::Failed) => "失败",
+        _ => "无记录",
+    };
+    let mut streak = 0u32;
+    let mut same: Option<&str> = None;
+    for step in steps.iter().rev() {
+        if step.status != StepStatus::Failed {
+            break;
+        }
+        match same {
+            None => {
+                same = Some(step.title.as_str());
+                streak = 1;
+            }
+            Some(title) if title == step.title => streak = streak.saturating_add(1),
+            _ => break,
+        }
+    }
+    format!(
+        "进展：卡 {card} 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
+    )
 }
 
 /// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。

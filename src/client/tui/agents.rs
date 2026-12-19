@@ -36,15 +36,6 @@ pub(super) fn sanitize_name(raw: &str) -> String {
     }
 }
 
-#[allow(dead_code)] // 在线人数还没做，先不画。
-pub(super) fn online_label(ui: &UiState) -> String {
-    if ui.devices.len() > ui.peers.len() {
-        format!("{} 端在线", ui.devices.len())
-    } else {
-        format!("{}人在线", ui.peers.len())
-    }
-}
-
 pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
     // 对外不露机器/席位/部署细节：只说是不是自己、在不在线。
     if name == ui.name {

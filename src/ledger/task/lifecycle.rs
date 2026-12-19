@@ -202,6 +202,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                     },
                     scope: &origin.scope,
                     submission_id: &origin.submission_id,
+                    origin: ev.origin,
                     ts: origin.created_ms,
                     ..Default::default()
                 },
@@ -237,7 +238,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let goal = ev.goal.unwrap_or(ev.text);
     let mut rec = existing.unwrap_or_else(|| TaskRecord {
         id: id.clone(),
-        parent_task,
+        parent_task: parent_task.clone(),
         title: crate::clip_head(crate::first_line(goal), 200),
         goal: goal.to_string(),
         original_request: ev.text.to_string(),
@@ -247,11 +248,22 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             kind: source_of(ev),
             from: ev.from.to_string(),
             submission_id: ev.submission_id.to_string(),
+            session: ev.origin.map_or(String::new(), |o| o.session.clone()),
+            anchor_job: ev
+                .origin
+                .map_or(String::new(), |o| o.anchor_job.clone()),
         },
         scope: ev.scope.to_string(),
         created_ms: ev.ts,
         ..TaskRecord::default()
     });
+    // 派生卡没有直接来源会话时沿用父卡的会话标识，交接链在账本上仍是同一段对话。
+    if rec.source.session.is_empty() && !parent_task.is_empty() {
+        if let Some(parent) = load(data, &parent_task) {
+            rec.source.session = parent.source.session;
+            rec.source.anchor_job = parent.source.anchor_job;
+        }
+    }
     auto_register_external_links(&mut rec, ev);
     if !rec.jobs.iter().any(|j| j == ev.id) {
         rec.jobs.push(ev.id.to_string());
@@ -504,9 +516,10 @@ pub const DISCONNECT_NOTE: &str = "客户端断线，停在 doing，可重派";
 pub const EXECUTION_LOST_NOTE: &str = "执行端重启/断线，进程已不在，停在 doing";
 
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）停在 doing，可重派，不再算失败。
+/// 只对账本状态已经是 doing 的孤卡补说明；todo 卡（包括停止后回到待办的卡）不抬成 doing。
 /// 入参是三态线协议状态（todo/doing/done）；返回是否改了。
 pub fn pause_orphan(task: &mut rumi_core::protocol::Task, alive: bool) -> bool {
-    if alive || !matches!(task.status.as_str(), "todo" | "doing") {
+    if alive || task.status != "doing" {
         return false;
     }
     task.status = "doing".into();

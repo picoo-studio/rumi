@@ -1,20 +1,12 @@
 //! 追问收件箱：任务正在执行时，hub 把追问按 job 投到执行进程，
-//! rig 循环在下一次模型调用前取走并插入同一轮。只按 job id 归属，不跨任务、不进聊天。
-//!
-//! 也接收旧 Hub 的「让位」信号：写入权转给交接卡，本轮在工具边界收口。
-
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+//! 执行端取走并插入同一轮——rig 循环在下一次模型调用前注入，headless 引擎
+//! （如 copilot）用 `session.send` 的 immediate 模式在工具→模型边界插话。
+//! 只按 job id 归属，不跨任务、不进聊天。
 
 use super::inbox::Inbox;
-use rumi_core::protocol::YIELD_ID_PREFIX;
 
 /// 执行端回报“已插入”的任务事件动作名。
 pub(crate) const INJECTED_ACTION: &str = "followup_injected";
-
-/// 收口时回给 rig 循环的原因前缀：rig 循环看到它就把这一轮按「已让位」收尾，
-/// 不再当失败重试。
-pub(crate) const YIELD_STOP_PREFIX: &str = "__rumi_yield__:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Followup {
@@ -24,19 +16,9 @@ pub(crate) struct Followup {
 
 static INBOX: Inbox<Followup> = Inbox::new();
 
-/// job → 接管写入权的任务卡。收到让位即写，直到进程退出。
-static YIELDS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// 收到 hub 转来的追问。空 job 或空文本直接忽略。
-///
-/// id 带让位前缀时不是追问，而是「这一轮该收口了」：记下接管写入权的任务卡。
 pub(crate) fn push(job_id: &str, id: &str, text: &str) {
     if job_id.trim().is_empty() {
-        return;
-    }
-    if let Some(card_id) = id.strip_prefix(YIELD_ID_PREFIX) {
-        request_yield(job_id, card_id);
         return;
     }
     if text.trim().is_empty() {
@@ -53,36 +35,9 @@ pub(crate) fn drain(job_id: &str) -> Vec<Followup> {
     INBOX.drain(job_id)
 }
 
-/// hub 让位：本 job 的这一轮在下一次工具调用边界收口，文件写入权转给 `card_id`。
-pub(crate) fn request_yield(job_id: &str, card_id: &str) {
-    if job_id.trim().is_empty() || card_id.trim().is_empty() {
-        return;
-    }
-    YIELDS
-        .lock()
-        .unwrap()
-        .insert(job_id.to_string(), card_id.trim().to_string());
-}
-
-/// 接管写入权的任务卡（有值即这一轮只读）。工具层用它拒绝写入。
-pub(crate) fn write_lock(job_id: &str) -> Option<String> {
-    YIELDS.lock().unwrap().get(job_id).cloned()
-}
-
-/// 取走让位信号：拿到卡号就表示要在这次边界收口，只生效一次。
-pub(crate) fn take_yield(job_id: &str) -> Option<String> {
-    YIELDS.lock().unwrap().remove(job_id)
-}
-
 /// 本轮结束：丢弃残留（hub 会把没确认插入的追问另行续跑）。
 pub(super) fn clear(job_id: &str) {
     INBOX.clear(job_id);
-    YIELDS.lock().unwrap().remove(job_id);
-}
-
-/// 写入被拒时的错误原文：必须点明写入权去了哪张卡，否则模型会反复重试。
-pub(crate) fn write_denial(card_id: &str) -> String {
-    crate::prompts::runtime::write_denial(card_id)
 }
 
 /// 只限制注入模型上下文的追问；收件箱与续跑仍保留原文。

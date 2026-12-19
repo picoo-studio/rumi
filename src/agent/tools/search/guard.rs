@@ -171,44 +171,31 @@ mod tests {
     use super::*;
     use rig_tools::workspace::Local;
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rumi-{tag}-{}-{}", std::process::id(), rumi_core::protocol::now_ms()))
+    }
+
     #[test]
     fn broad_roots_are_the_home_data_dir_and_their_ancestors() {
-        let home = Path::new("/Users/someone");
-        let data = Path::new("/Users/someone/.rumi");
+        let (home, data) = (Path::new("/Users/someone"), Path::new("/Users/someone/.rumi"));
         for root in ["/", "/Users", "/Users/someone", "/Users/someone/.rumi"] {
             assert!(too_broad(Path::new(root), Some(home), Some(data)), "{root}");
         }
-        for root in [
-            "/Users/someone/project",
-            "/Users/someone/.rumi/notes",
-            "/tmp/other",
-        ] {
-            assert!(
-                !too_broad(Path::new(root), Some(home), Some(data)),
-                "{root}"
-            );
+        for root in ["/Users/someone/project", "/Users/someone/.rumi/notes", "/tmp/other"] {
+            assert!(!too_broad(Path::new(root), Some(home), Some(data)), "{root}");
         }
         assert!(too_broad(Path::new("/"), None, None));
     }
 
     #[test]
     fn listing_skips_build_caches() {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-search-guard-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
+        let dir = temp_dir("search-guard");
         for folder in ["src", "cargo-target", "node_modules", "target"] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
             std::fs::write(dir.join(folder).join("a.rs"), "needle\n").unwrap();
         }
-        let bounded = Bounded::new(Arc::new(Local), SEARCH_TIMEOUT);
-        let listed = bounded.files(&dir, None, Listing::Visible).unwrap();
-        let files: Vec<String> = listed
-            .files
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
+        let listed = Bounded::new(Arc::new(Local), SEARCH_TIMEOUT).files(&dir, None, Listing::Visible).unwrap();
+        let files: Vec<String> = listed.files.iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(files, ["a.rs"], "只应留下 src 下的文件：{listed:?}");
         assert_eq!(listed.files.len(), 1);
         assert!(listed.files[0].starts_with(dir.join("src")));
@@ -217,15 +204,10 @@ mod tests {
 
     #[test]
     fn expired_budget_stops_the_walk() {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-search-timeout-{}-{}",
-            std::process::id(),
-            rumi_core::protocol::now_ms()
-        ));
+        let dir = temp_dir("search-timeout");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.rs"), "needle\n").unwrap();
-        let bounded = Bounded::new(Arc::new(Local), Duration::ZERO);
-        let error = bounded.files(&dir, None, Listing::Visible).unwrap_err();
+        let error = Bounded::new(Arc::new(Local), Duration::ZERO).files(&dir, None, Listing::Visible).unwrap_err();
         assert!(error.to_string().contains("查找超时"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }

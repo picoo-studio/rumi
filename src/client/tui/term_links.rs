@@ -2,10 +2,6 @@
 
 use std::{process::Command, process::Stdio};
 
-use ratatui::layout::Rect;
-
-use super::UiState;
-
 pub(super) fn is_external_url(open: &str) -> bool {
     let value = open.trim();
     value.starts_with("http://")
@@ -85,9 +81,4 @@ fn open_system_link_platform(value: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("打开链接失败：{error}"))
-}
-
-/// 本帧屏幕上的可点链接：面板退役后不再有屏幕级外部链接。
-pub(super) fn screen_links(_ui: &UiState, _area: Rect) -> Vec<(Rect, String)> {
-    Vec::new()
 }

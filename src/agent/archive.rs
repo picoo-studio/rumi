@@ -638,12 +638,7 @@ fn jobs_mu() -> &'static Mutex<HashMap<PathBuf, JobSnapshots>> {
 }
 
 pub(crate) fn job_log_utf8(raw: &[u8]) -> Option<&str> {
-    // The SIMD loop is slower than std's validator without compiler optimization.
-    if cfg!(debug_assertions) {
-        std::str::from_utf8(raw).ok()
-    } else {
-        simdutf8::basic::from_utf8(raw).ok()
-    }
+    std::str::from_utf8(raw).ok()
 }
 
 pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {

@@ -60,25 +60,25 @@
 - 关键类型/函数/常量：`pub(crate) use reply::{final_text, split_reasoning, trim_owned, REPLY_STYLE}`（L9）、`pub(crate) use table::TableIntent`（L10）；glossary/links/markdown 为 pub(crate) 模块，reply/table 私有仅经 re-export。
 - 上下游：被 `src/agent/`（llm/rig_loop/rig_hook）、`src/prompts/system.rs`、`src/client/tui/` 各视图、`src/cli/mod.rs`（links::install）使用。
 
-### `src/presentation/glossary.rs`（410 行）
+### `src/presentation/glossary.rs`（467 行）
 - 读取深度：全文读取（1–410 行）。
 - 职责：词条（字典）语义：从 `R-*.md` 笔记（frontmatter `entry: true`）与 Markdown 表格解析 `DictEntry`；提供大小写不敏感、ASCII 词边界约束的最长匹配索引 `GlossaryIndex`，以及 `【词条】`/`#词条` 标记识别，供 TUI 弹窗与补全使用。
 - 关键类型/函数/常量：`ENTRY_PREFIX: &str = "R-"`（L9）、`ENTRY_EXT: &str = ".md"`（L10）、`DEFINITION_MAX_CHARS: usize = 48`（L54，定义/hint 截断上限，超出末位换省略号）；`DictEntry`（L13，term/definition/source/registered/link）、`entry_from_note()`（L23，定义优先 frontmatter `summary:` 第一分句，来源标「规则摘要」）、`summary_definition()`（L57，按 `；;。` 切首句）、`clamp_chars()`（L71）、`note_hint()`（L81，`#` 补全 hint）、`term_from_path()`（L100）、`note_body_parts()`（L108，正文首句为定义，`来源：X · 日期` 行给来源/登记日）、`parse_entries()`（L137，Markdown 表格，表头须含 词条/term/术语）、`strip_term_brackets()`（L231）、ASCII 边界 `ascii_word_cont/lead/trail`（L246–256，`rumi` 不命中 `rumi_task`，句读不算词）、`eq_ignore_case`/`starts_with_ignore_case`（L258/L264）、`marked_term_at()`（L277，`【…】`）、`hash_term_start()`（L288，排除行首 ATX 标题）、`GlossaryIndex`（L308：按 term 字符数降序排序去重、首字符折叠分桶 `by_first`、`fingerprint` 用 DefaultHasher；`match_at()` L354 最长优先匹配）。测试（L376 起）覆盖最长匹配、Unicode 大小写折叠（İş/K）与边界。
 - 上下游：依赖 `super::links::{parse_link, DictLink}`、`crate::agent::rule_notes::split_frontmatter`；被 `client/tui/dictionary.rs`、`client/tui/input.rs`、`client/tui/transcript.rs` 等使用。
 
-### `src/presentation/links.rs`（573 行）
+### `src/presentation/links.rs`（606 行）
 - 读取深度：全文读取（1–573 行）。
 - 职责：链接语义中枢：内置识别 `rumi-note:`/`rumi-task:`/裸 URL/任务号/笔记名，叠加执行器注入的 `LinkResolver` 规则（prefix/regex → URL 模板）；规则产物受 scheme 白名单约束，执行器规则优先于内置解析，同文本命中多条时最晚声明者胜。
 - 关键类型/函数/常量：`ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "rumi-note", "rumi-task", "aide"]`（L135）；`LinkKind`（L7，Url/Note/Task/External/Cmd/ExecutorActionConfirm/Other）、`DictLink`（L30）、`LinkRule`（L37，serde `match`+pattern+url_template）、`MatchKind`（L46，Prefix/Regex）、`CompiledRule`（L51，bare/exact 两条锚定正则）、`LinkResolver`（L58）与全局 `RESOLVER: OnceLock`（L60）、`install()`（L62，cli 启动时调用一次）、`add()`（L67，模板必须以白名单 scheme 开头，http/https/aide 须 `scheme://`，模式不得匹配空文本）、`resolve()`（L99，`rev()` 后声明优先；捕获组 expand 进模板）、`dest()`/`rule_at()`（L113/L120）、`link_from_rule_url()`（L144，产物禁控制字符/空白；http(s)/aide 经 `url::Url` 校验 host 非空且无用户名密码）、`dict_link_from_frontmatter()`（L177，只认 note/task/url）、`parse_link()`（L194，`kind:target`，可带 `link:` 前缀）、`dict_link_from_dest()`（L219，Markdown 目的地入口）、`builtin_dest()`（L230，`%20` 还原空格）、`task_id_at()`（L264，首段 ≥6 位小写 hex 且含字母 + `-` + 1–6 位 hex，两侧非词字符，`2026-12-04` 不误认）、`note_name_at()`（L309，前缀 `R-/P-/A-/Archive-`，可带 `.md`）、`url_at()`（L334，到空白/非 ASCII 止，剪尾部标点 `.,;:!?)]}`）、`bare_link_at()`/`rule_link_at()`/`rule_code_link()`/`builtin_bare_at()`（L369–398）。测试（L401 起）覆盖规则优先、scheme 负对照（javascript:/data:/file: 等一律不产链接）、`SES_(\d+)` → `aide://session/$1` 运行时规则、后声明覆盖。
 - 上下游：依赖 `regex`、`url`、`serde`；`install` 由 `cli/mod.rs` 用 `crate::executor::load_link_resolver` 注入；被 `client/tui/`（notes/tasks/transcript/markdown/input/state）、`agent/llm.rs`、`agent/rig_rmcp.rs`、`executor.rs`、`glossary.rs` 使用。
 
-### `src/presentation/markdown.rs`（88 行）
-- 读取深度：全文读取（1–88 行）。
+### `src/presentation/markdown.rs`（254 行）
+- 读取深度：全文读取（1–254 行）。
 - 职责：显示用 Markdown 预处理：把 AVG 式双链 `[[笔记名]]` 归一成 `[名](<rumi-note:名>)` 再交 pulldown-cmark 解析（启用 TABLES/STRIKETHROUGH/TASKLISTS，TextMergeStream 合并文本事件）；围栏代码块内原样保留。
-- 关键类型/函数/常量：`DisplayMarkdown<'a>(Cow<'a, str>)`（L5）、`new()`（L8）、`events()`（L12）、`normalize_note_links()`（L22，```/~~~ 围栏开关；名字为空或含 `[]\n\r` 不当链接；尖括号包住目标防空格截断）。无数值常量。测试（L66 起）验证双链解析与围栏内字面保留。
+- 关键类型/函数/常量：`DisplayMarkdown<'a>(Cow<'a, str>)`（L5）、`new()`（L8）、`events()`（L12）、`normalize_note_links()`（L22，```/~~~ 围栏开关；名字为空或含 `[]\n\r` 不当链接；尖括号包住目标防空格截断）、`strip_emoji`（TUI 与详情渲染共用的 emoji 过滤）、`short_url_label`（长 URL 缩短显示）、`heading_matches_note_name`（标题是否命中笔记名）。测试（L66 起）验证双链解析与围栏内字面保留。
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
-### `src/presentation/reply.rs`（86 行）
+### `src/presentation/reply.rs`（81 行）
 - 读取深度：全文读取（1–86 行）。
 - 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏、常规答复不超 300 字）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
 - 关键类型/函数/常量：`REPLY_STYLE: &str`（L1）、`final_text()`（L8）、`split_reasoning()`（L12）、`trim_owned()`（L26，原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks()`（L59，`keep_unclosed` 区分两种口径）。测试（L35 起）覆盖缓冲复用与未闭合块行为。
@@ -102,7 +102,7 @@
 - 关键类型/函数/常量：`HEADERS`（L3，authorization:/proxy-authorization:/cookie:/set-cookie:/x-api-key:/api-key:/x-rumi-token: 共 7 项）、`KEYS`（L12，api_key=/apikey=/token=/password=/secret= 共 5 项）、`PREFIXES`（L13，Bearer /bearer /sk-/ghp_/github_pat_/xoxb-/xoxp- 共 7 项）、`LogKind`（L24）；`gateway_log()`（L29）、`tool_log()`（L33）、`tool_log_owned()`（L37，无改动复用原 String，测试断言指针）、`tool_log_view()`（L44）、`redact()`（L48，逐行）、`redact_line()`（L62）、边界函数 `gateway_key_end`/`gateway_prefix_end`/`tool_prefix_end`（L117/L121/L125，gateway 的 sk- 值可含 `/`，tool 的到 `/` 即止等差异）、`redact_value()`（L129，循环替换全部出现）、`redact_urls()`（L154，http/https/ws/wss 大小写不敏感）。测试（L191 起）覆盖两档边界差异、借用零拷贝、CRLF 归一。
 - 上下游：无 crate 内依赖（纯 std）；被 `agent/llm.rs`（gateway_log）、`agent/rig_hook.rs`、`agent/rig_rmcp.rs`、`hub/dispatch/mention.rs`（tool_log*）使用。
 
-### `src/security/perm.rs`（1859 行）
+### `src/security/perm.rs`（1858 行）
 - 读取深度：部分读取（L184–202 默认名单；其余沿用上一轮）。
 - 职责：工具权限判定中心。执行端每次工具调用（`permission.request`/`permission.requested`）由 `reply()` 决定放行/拒绝：先过硬拒黑名单（shell 命令解析），再按 lane（Task/Session）的 allow 名单 glob 匹配，最后按 lane 的 `shell` 命令前缀规则核对每个子命令。白名单只读 `{data}/rumi.config.json` 的 `permissions` 节；无配置时任务 AllowAll、会话用安全默认名单；配置写坏（含节顶层旧 `shell` 字段）一律 Broken 全拒。另提供任务进程标识与 CLI 拒绝、MCP 服务器门、读路径额外根目录。
 - 关键类型/函数/常量（按功能块）：

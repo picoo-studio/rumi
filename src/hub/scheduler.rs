@@ -1,6 +1,7 @@
 //! One conversation lane and non-preemptive background lanes per execution node.
-//! 对话 lane 与任务 lane 同容量（默认都取 BACKGROUND_SLOTS），不再固定一条。
-//! 上限的解析在 crate::limits：`{data}/execution-nodes.json` 的 default / nodes / session。
+//! 对话 lane 不设容量上限：房间对话不等执行位，也不被后台任务占位；
+//! 同一会话内仍按顺序串行，后台结果只投递进对话，不占对话资源。
+//! 后台槽上限的解析在 crate::limits：`{data}/execution-nodes.json` 的 default / nodes / cron。
 //! 缺文件才回落 BACKGROUND_SLOTS；配错（0 或非法）就报错不派发。
 
 use super::*;
@@ -127,7 +128,9 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             .flatten();
         let card = record.as_ref().or(parent_card.as_ref());
         if !job.dispatch_id.is_empty() {
-            let Some(card) = card.filter(|card| card.dispatch_id == job.dispatch_id) else {
+            let Some(card) = card.filter(|card| {
+                card.dispatch_id.is_empty() || card.dispatch_id == job.dispatch_id
+            }) else {
                 crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
                 continue;
             };
@@ -174,13 +177,6 @@ fn write_queue(data: &Path, mut jobs: Vec<&Job>) -> std::io::Result<()> {
     let tmp = dir.join("queue.json.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join("queue.json"))
-}
-
-/// 两条交互任务是否抢同一条 lane：只有宿主解析得出且相同才算抢。
-///
-/// 宿主管不出来的一律不挡路——那是正在收尾或要判死的席位，拿它挡人只会白等。
-fn shares_lane(this_host: &Option<String>, other_host: &Option<String>) -> bool {
-    other_host.is_some() && other_host == this_host
 }
 
 impl Inner {
@@ -239,11 +235,6 @@ impl Inner {
     /// 本机执行位的生效值：本机节点名 > default > 常量；配错就报错，调用方不派发。
     pub(super) fn node_background_limit(&self, host: &str) -> Result<usize, String> {
         crate::limits::background_limit(&self.data, &self.execution_node(host))
-    }
-
-    /// 对话 lane 的生效容量：本机节点名 > default > 任务 lane 同容量。
-    pub(super) fn node_session_limit(&self, host: &str) -> Result<usize, String> {
-        crate::limits::session_limit(&self.data, &self.execution_node(host))
     }
 
     pub(super) fn validate_dependencies(
@@ -781,19 +772,6 @@ impl Inner {
         if job.held {
             return Some("已暂停，等待显式继续".into());
         }
-        // 让位交接卡：老 job 还在跑就不开跑。它手上那个工具调用会跑完，
-        // 这时候并行干同一件事会建出两份产物。
-        if let Some(old) = super::lane_yield::yielded_job_of(&job.submission_id) {
-            if self
-                .jobs
-                .get(old)
-                .is_some_and(|old| old.life == Life::Inflight)
-            {
-                return Some(format!(
-                    "等待被让位的那一轮 {old} 收口（工具边界停一步，避免同一件事跑两遍）"
-                ));
-            }
-        }
         if let Some(id) = crate::ledger::task::owner(&self.data, &job.id) {
             let sources = crate::ledger::task::merge_sources(&self.data, &id);
             if !sources.is_empty()
@@ -854,22 +832,8 @@ impl Inner {
             ) {
                 return Some(format!("等待同一会话 {} 收口", current.id));
             }
-            // 交互 lane 按执行宿主分池：一台设备各有一池，别人的问话不排在自己前面。
-            // 池的容量跟任务 lane 一致（缺省 BACKGROUND_SLOTS），只有真占满才排队；
-            // 宿主解析不出的在跑任务不挡路，交判死去收。
-            let this_host = host.clone();
-            let running: Vec<_> = active
-                .iter()
-                .filter(|other| interactive(&self.data, other))
-                .filter(|other| shares_lane(&this_host, &self.runner_host_for_job(other)))
-                .collect();
-            let limit = match self.node_session_limit(host.as_deref().unwrap_or_default()) {
-                Ok(limit) => limit,
-                Err(error) => return Some(error),
-            };
-            if running.len() >= limit {
-                return Some(format!("等待对话任务 {} 收口", running[0].id));
-            }
+            // 对话 lane 不等执行位、不设并发限额：别的对话与后台任务都不挡房间对话。
+            // 同一会话的先后仍由上面的 running_session_job 串行保证。
             return None;
         }
         let background: Vec<_> = active
@@ -969,8 +933,6 @@ impl Inner {
         }
         self.scheduling = true;
         let reconciled = self.reconcile_running_task_liveness(None, now_ms());
-        // 先放行老 job 已收口的交接卡，再进派发循环：顺序反了就会拿旧正文先跑一步。
-        let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
         self.queue_planned_tasks();
@@ -1028,7 +990,6 @@ impl Inner {
         if self.task_publication_pending.replace(false)
             || changed
             || reconciled
-            || released
             || traced
         {
             self.publish_tasks();

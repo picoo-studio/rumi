@@ -122,9 +122,7 @@ fn apply_missing_assignee(
         || task.result.starts_with("排队：")
         || task.result.trim().is_empty();
     task.result = if waiting {
-        if task.status == "queued" && !task.result.starts_with("排队：") {
-            format!("排队：{marker}")
-        } else if task.result.starts_with("排队：") {
+        if task.status == "queued" || task.result.starts_with("排队：") {
             format!("排队：{marker}")
         } else {
             marker.to_string()
@@ -319,6 +317,19 @@ mod tests {
             &data, "orphan-card", "alice", "mac/rumi", "running", "失联的卡", "", 100, "", "task",
             "room", "",
         );
+        let stopped = crate::ledger::task::TaskRecord {
+            id: "stopped-card".into(),
+            title: "已停止的卡".into(),
+            scope: "room".into(),
+            status: crate::ledger::task::TaskStatus::Todo,
+            result: rumi_core::protocol::STOPPED.into(),
+            source: crate::ledger::task::TaskSource {
+                from: "alice".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::ledger::task::save(&data, &stopped).unwrap();
         let mut jobs = HashMap::new();
         jobs.insert(
             "live-job".to_string(),
@@ -363,6 +374,11 @@ mod tests {
         assert_eq!(orphan.status, "doing");
         assert_eq!(orphan.result, crate::ledger::task::ORPHAN_NOTE);
 
+        // 停止后回到待办的卡：没活 job 也不会被孤卡投影抬成 doing。
+        let stopped = tasks.iter().find(|task| task.id == "stopped-card").unwrap();
+        assert_eq!(stopped.status, "todo");
+        assert_eq!(stopped.result, rumi_core::protocol::STOPPED);
+
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -387,7 +403,7 @@ mod tests {
                 turns: Vec::new(),
             },
         };
-        // 第一份没有 job：卡会被 pause_orphan 落成 doing；最新一份带 job，内容不同。
+        // 第一份没有 job：卡停在 todo；最新一份带 job，内容不同。
         queue_task_publication(base());
         let mut latest = base();
         latest.jobs.insert(

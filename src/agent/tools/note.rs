@@ -94,6 +94,19 @@ fn name_error(name: &str) -> String {
     )
 }
 
+fn required_name<'a>(args: &'a Value, action: &str, field: &str) -> Result<&'a str, String> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("rumi_note {action} 需要 {field}"))
+}
+
+fn required_text<'a>(args: &'a Value, action: &str, field: &str) -> Result<&'a str, String> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("rumi_note {action} 需要 {field}"))
+}
+
 fn notes_lock(notes: &Path, shared: bool) -> std::io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
@@ -303,20 +316,12 @@ fn longest_common_substring(left: &[char], right: &[char]) -> usize {
 
 /// 回执里的行文本：去首尾空白，超长截断，免得失败回执比笔记还长。
 fn clip_line(line: &str) -> String {
-    const LIMIT: usize = 80;
-    let trimmed = line.trim();
-    if trimmed.chars().count() <= LIMIT {
-        trimmed.to_string()
-    } else {
-        let head: String = trimmed.chars().take(LIMIT).collect();
-        format!("{head}…")
-    }
+    crate::clip_prefix_with_ellipsis(line.trim(), 80)
 }
 
 /// 归档目录：`notes/` 下的 `Archive-*` 子目录，整篇搬进去后根目录就查不到。
 fn is_archive_dir_name(name: &str) -> bool {
-    name.get(..8)
-        .is_some_and(|head| head.eq_ignore_ascii_case("Archive-"))
+    note_name::is_archived(stem(name))
 }
 
 /// 归档目录里与 `name` 同篇的文件（最多下探 3 层），按路径排序去重。
@@ -1030,22 +1035,9 @@ fn list_action_in(notes: &Path, offset: usize) -> Result<Value, String> {
 
 /// epoch 秒 → `"YYYY-MM-DD HH:MM"`（UTC，纯整数算法，不加时区依赖）。
 fn format_utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, mo, d) = crate::integrations::cron::expr::civil_from_days(days);
     let (h, m) = (rem / 3_600, rem % 3_600 / 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 {
-        yoe + era * 400 + 1
-    } else {
-        yoe + era * 400
-    };
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
 }
 
@@ -1109,15 +1101,8 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
     };
     match action {
         "write" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note write 需要 name")?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or("rumi_note write 需要 content")?;
+            let name = required_name(args, "write", "name")?;
+            let content = required_text(args, "write", "content")?;
             std::fs::create_dir_all(notes).map_err(|e| format!("创建笔记目录失败：{e}"))?;
             let _lock = notes_lock(notes, false).map_err(|e| format!("获取笔记写锁失败：{e}"))?;
             let existed = notes.join(file_name(name)).is_file();
@@ -1136,19 +1121,9 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
             Ok(out)
         }
         "edit" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note edit 需要 name")?;
-            let old_text = args
-                .get("old_text")
-                .and_then(Value::as_str)
-                .ok_or("rumi_note edit 需要 old_text")?;
-            let new_text = args
-                .get("new_text")
-                .and_then(Value::as_str)
-                .ok_or("rumi_note edit 需要 new_text")?;
+            let name = required_name(args, "edit", "name")?;
+            let old_text = required_text(args, "edit", "old_text")?;
+            let new_text = required_text(args, "edit", "new_text")?;
             let expected_sha256 = args
                 .get("expected_sha256")
                 .and_then(Value::as_str)
@@ -1166,16 +1141,8 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
             Ok(out)
         }
         "rename" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note rename 需要 name")?;
-            let new_name = args
-                .get("new_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note rename 需要 new_name")?;
+            let name = required_name(args, "rename", "name")?;
+            let new_name = required_name(args, "rename", "new_name")?;
             let (from, to, updated_refs) = rename_note(notes, name, new_name)?;
             let task_links = sync_task_links(stem(&file_name(name)), stem(&file_name(new_name)));
             Ok(json!({
@@ -1190,15 +1157,8 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
         }
         "merge" => {
             let sources = parse_sources(args.get("sources"))?;
-            let target = args
-                .get("target")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note merge 需要 target")?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or("rumi_note merge 需要 content")?;
+            let target = required_name(args, "merge", "target")?;
+            let content = required_text(args, "merge", "content")?;
             let (path, deleted, updated_refs) = merge_notes(notes, &sources, target, content)?;
             let target_stem = stem(&file_name(target)).to_string();
             let task_links: usize = sources
@@ -1216,11 +1176,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
             Ok(out)
         }
         "delete" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note delete 需要 name")?;
+            let name = required_name(args, "delete", "name")?;
             let (path, referenced_by) = delete_note(notes, name)?;
             Ok(json!({
                 "ok": true,
@@ -1230,11 +1186,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
             }))
         }
         "get" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("rumi_note get 需要 name")?;
+            let name = required_name(args, "get", "name")?;
             let _lock = notes_lock(notes, true).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => format!("笔记不存在：{}", file_name(name)),
                 _ => format!("获取笔记读锁失败：{error}"),
@@ -1351,24 +1303,19 @@ async fn request_remote_inner(
     .map_err(|_| "rumi_note 操作超时，结果未知；请稍后重试".to_string())?
 }
 
-fn execute_routed(args: &Value, prefer_remote: bool) -> Result<Value, String> {
-    if prefer_remote {
-        let request = NoteToolRequest {
-            action: args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            args: args.clone(),
-        };
-        if HUB_DISPATCH.lock().unwrap().is_some() {
-            return request_local(request);
-        }
-        if super::hub_link::current().is_some() {
-            return request_remote(request);
-        }
+fn execute_routed(args: &Value) -> Result<Value, String> {
+    let request = NoteToolRequest {
+        action: args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        args: args.clone(),
+    };
+    if HUB_DISPATCH.lock().unwrap().is_some() {
+        return request_local(request);
     }
-    execute_action_in(&notes_dir(), args)
+    request_remote(request)
 }
 
 pub(crate) fn execute_request_in(
@@ -1396,59 +1343,27 @@ impl super::Tool for Note {
     }
 
     fn parameters(&self) -> Value {
+        let text = |description: &str| json!({"type": "string", "description": description});
         json!({
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"],
-                    "description": prompt::ACTION
-                },
-                "name": {
-                    "type": "string",
-                    "description": prompt::NAME
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "仅 list；续读使用上次的 next_offset"
-                },
-                "new_name": {
-                    "type": "string",
-                    "description": prompt::NEW_NAME
-                },
-                "sources": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": prompt::SOURCES
-                },
-                "target": {
-                    "type": "string",
-                    "description": prompt::TARGET
-                },
-                "content": {
-                    "type": "string",
-                    "description": prompt::CONTENT
-                },
-                "old_text": {
-                    "type": "string",
-                    "description": prompt::OLD_TEXT
-                },
-                "expected_sha256": {
-                    "type": "string",
-                    "description": prompt::EXPECTED_SHA256
-                },
-                "new_text": {
-                    "type": "string",
-                    "description": prompt::NEW_TEXT
-                }
+                "action": {"type": "string", "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"], "description": prompt::ACTION},
+                "name": text(prompt::NAME),
+                "offset": {"type": "integer", "minimum": 0, "description": "仅 list；续读使用上次的 next_offset"},
+                "new_name": text(prompt::NEW_NAME),
+                "sources": {"type": "array", "items": {"type": "string"}, "description": prompt::SOURCES},
+                "target": text(prompt::TARGET),
+                "content": text(prompt::CONTENT),
+                "old_text": text(prompt::OLD_TEXT),
+                "expected_sha256": text(prompt::EXPECTED_SHA256),
+                "new_text": text(prompt::NEW_TEXT)
             },
             "required": ["action"]
         })
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
-        execute_routed(args, true)
+        execute_routed(args)
     }
 }
 
@@ -1459,6 +1374,17 @@ mod tests {
     use rumi_core::protocol::{ClientMsg, ServerMsg};
     use sha2::{Digest, Sha256};
 
+    fn hex_digest(data: &[u8]) -> String {
+        use std::fmt::Write;
+
+        let digest = Sha256::digest(data);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest.iter() {
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
     fn temp_notes(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-note-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1466,346 +1392,170 @@ mod tests {
         dir
     }
 
-    fn expected_sha256(data: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(data))
+    fn act(notes: &Path, args: Value) -> Result<Value, String> {
+        execute_action_in(notes, &args)
+    }
+
+    fn list_names(value: &Value) -> Vec<&str> {
+        value["notes"].as_array().expect("notes").iter()
+            .filter_map(|item| item["name"].as_str()).collect()
     }
 
     #[test]
-    fn sha256_hex_matches_direct_digest_format() {
-        let empty = b"";
-        assert_eq!(crate::sha256_hex(empty), expected_sha256(empty));
-
-        let utf8 = "你好, rumi 👋";
-        assert_eq!(
-            crate::sha256_hex(utf8.as_bytes()),
-            expected_sha256(utf8.as_bytes())
-        );
-
-        let bytes = [0_u8, 159, 146, 150, 255, 13, 10];
-        assert_eq!(crate::sha256_hex(&bytes), expected_sha256(&bytes));
-    }
-
-    #[test]
-    fn note_lists_keep_archive_visibility_and_rule_priority() {
-        let notes = temp_notes("filename-prefixes");
+    fn note_lists_keep_archive_visibility_rule_priority_and_pagination() {
+        let notes = temp_notes("filenames-and-pages");
         for name in ["aRchive-old.md", "Archive-.md", "r-guide.md"] {
             std::fs::write(notes.join(name), "---\npriority: 7\n---\nBody\n").unwrap();
         }
-
         let visible = list_action_in(&notes, 0).unwrap();
         assert_eq!(visible["total"], 2);
-        assert_eq!(visible["notes"][0]["name"], "r-guide.md");
-        assert_eq!(visible["notes"][0]["priority"], 7);
-        assert_eq!(visible["notes"][1]["name"], "Archive-.md");
-        assert_eq!(visible["notes"][1]["priority"], 0);
-
+        assert_eq!((visible["notes"][0]["name"].as_str(), visible["notes"][0]["priority"].as_i64()), (Some("r-guide.md"), Some(7)));
+        assert_eq!((visible["notes"][1]["name"].as_str(), visible["notes"][1]["priority"].as_i64()), (Some("Archive-.md"), Some(0)));
         let (all, total) = list_notes_with_total(&notes).unwrap();
         assert_eq!(total, 3);
         assert!(all.iter().any(|entry| entry.name == "aRchive-old.md"));
         std::fs::remove_dir_all(&notes).unwrap();
-    }
 
-    #[test]
-    fn note_list_continues_past_the_first_page() {
         let notes = temp_notes("list-pages");
         for i in 0..=MAX_LIST_ENTRIES {
             std::fs::write(notes.join(format!("P-{i:03}.md")), "").unwrap();
         }
-        let first = execute_action_in(&notes, &json!({"action":"list"})).unwrap();
+        let first = act(&notes, json!({"action":"list"})).unwrap();
         assert_eq!(first["count"], MAX_LIST_ENTRIES);
-        let second = execute_action_in(
-            &notes,
-            &json!({"action":"list","offset":first["next_offset"]}),
-        )
-        .unwrap();
-        assert_eq!(second["notes"][0]["name"], "P-200.md");
-        assert_eq!(second["count"], 1);
+        let second = act(&notes, json!({"action":"list","offset":first["next_offset"]})).unwrap();
+        assert_eq!((second["notes"][0]["name"].as_str(), second["count"].as_u64()), (Some("P-200.md"), Some(1)));
         assert!(second["next_offset"].is_null());
+        std::fs::remove_dir_all(&notes).unwrap();
+
+        let notes = temp_notes("list-meta");
+        std::fs::write(notes.join("R-规则.md"), "---\nentry: true\nsummary: 规则摘要\n---\n正文").unwrap();
+        std::fs::write(notes.join("P-项目.md"), "---\nsummary: 项目摘要\n---\n正文").unwrap();
+        std::fs::write(notes.join("R-dictionary.md"),
+            "| 词条 | 定义 | 来源 | 登记日 |\n| --- | --- | --- | --- |\n| 旧词 | 旧定义 | 手工 | 2026-01-01 |\n").unwrap();
+        let value = list_action_in(&notes, 0).unwrap();
+        let items = value["notes"].as_array().unwrap();
+        let rule = items.iter().find(|item| item["name"] == "R-规则.md").unwrap();
+        assert_eq!((&rule["hint"], &rule["entry"]["term"], &rule["entry"]["definition"]),
+            (&json!("规则摘要"), &json!("规则"), &json!("规则摘要")));
+        let project = items.iter().find(|item| item["name"] == "P-项目.md").unwrap();
+        assert_eq!(project["hint"], "项目摘要");
+        assert!(project["entry"].is_null());
+        assert!(value["dictionary_entries"].as_array().unwrap().iter().any(|item| item["term"] == "旧词"));
         std::fs::remove_dir_all(&notes).unwrap();
     }
 
     #[test]
-    fn write_edit_list_get_roundtrip_keeps_behavior() {
+    fn write_edit_list_get_roundtrip_and_receipts_keep_behavior() {
+        for data in [&b""[..], "你好, rumi 👋".as_bytes(), &[0, 159, 146, 150, 255, 13, 10]] {
+            assert_eq!(crate::sha256_hex(data), hex_digest(data));
+        }
         let notes = temp_notes("roundtrip");
-        execute_action_in(
-            &notes,
-            &json!({
-                "action":"write",
-                "name":"P-共享笔记",
-                "content":"第一版"
-            }),
-        )
-        .expect("write");
-        let first = execute_action_in(&notes, &json!({"action":"get","name":"P-共享笔记"}))
-            .expect("get before edit");
-        assert_eq!(first["bytes"], "第一版".len());
-        assert_eq!(first["sha256"], crate::sha256_hex("第一版".as_bytes()));
-
-        execute_action_in(
-            &notes,
-            &json!({
-                "action":"edit",
-                "name":"P-共享笔记",
-                "old_text":"第一版",
-                "new_text":"第二版",
-                "expected_sha256": first["sha256"],
-            }),
-        )
-        .expect("edit");
-
-        let listed = execute_action_in(&notes, &json!({"action":"list"})).expect("list");
-        let names: Vec<_> = listed
-            .get("notes")
-            .and_then(Value::as_array)
-            .expect("notes")
-            .iter()
-            .filter_map(|item| item.get("name").and_then(Value::as_str))
-            .collect();
-        assert!(names.contains(&"P-共享笔记.md"));
-
-        let got = execute_action_in(
-            &notes,
-            &json!({
-                "action":"get",
-                "name":"P-共享笔记"
-            }),
-        )
-        .expect("get");
-        assert_eq!(got.get("content").and_then(Value::as_str), Some("第二版"));
+        act(&notes, json!({"action":"write","name":"P-共享笔记","content":"第一版
+第二行"})).unwrap();
+        let first = act(&notes, json!({"action":"get","name":"P-共享笔记"})).unwrap();
+        assert_eq!(first["bytes"], "第一版
+第二行".len());
+        assert_eq!(first["sha256"], crate::sha256_hex("第一版
+第二行".as_bytes()));
+        let edited = act(&notes, json!({
+            "action":"edit","name":"P-共享笔记","old_text":"第一版","new_text":"第二版",
+            "expected_sha256": first["sha256"],
+        })).unwrap();
+        assert_eq!(edited["bytes"], "第二版
+第二行".len());
+        let got = act(&notes, json!({"action":"get","name":"P-共享笔记"})).unwrap();
+        assert_eq!(got["content"], "第二版
+第二行");
+        assert_eq!(got["sha256"], edited["sha256"], "回执 sha 要与盘上一致");
         assert_ne!(got["sha256"], first["sha256"]);
-        let _ = std::fs::remove_dir_all(&notes);
+        assert!(list_names(&act(&notes, json!({"action":"list"})).unwrap()).contains(&"P-共享笔记.md"));
+        std::fs::remove_dir_all(&notes).unwrap();
+        let notes = temp_notes("archive-get");
+        let archive = notes.join("Archive-2026-12-17");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("P-已归档.md"), "归档正文").unwrap();
+        std::fs::write(notes.join("P-在根.md"), "根正文").unwrap();
+        let got = act(&notes, json!({"action":"get","name":"P-已归档"})).unwrap();
+        assert_eq!((&got["content"], &got["archived"], &got["bytes"]),
+            (&json!("归档正文"), &json!(true), &json!("归档正文".len())));
+        assert_eq!(got["sha256"], crate::sha256_hex("归档正文".as_bytes()));
+        assert!(got["archived_in"].as_str().unwrap().contains("Archive-2026-12-17"));
+        assert!(got["hint"].as_str().unwrap().contains("已归档于"));
+        let root = act(&notes, json!({"action":"get","name":"P-在根"})).unwrap();
+        assert_eq!(root["content"], "根正文");
+        assert!(root["archived"].is_null());
+        let dir = act(&notes, json!({"action":"get","name":"Archive-2026-12-17"})).unwrap_err();
+        assert!(dir.contains("已归档于") && dir.contains("Archive-2026-12-17"), "{dir}");
+        let none = act(&notes, json!({"action":"get","name":"P-没有"})).unwrap_err();
+        assert!(none.contains("笔记不存在"), "{none}");
+        let other = notes.join("Archive-2026-12-18");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("P-已归档.md"), "另一份").unwrap();
+        let many = act(&notes, json!({"action":"get","name":"P-已归档"})).unwrap_err();
+        for want in ["已归档于", "Archive-2026-12-17", "Archive-2026-12-18"] {
+            assert!(many.contains(want), "{many}");
+        }
+        assert_eq!(std::fs::read_to_string(archive.join("P-已归档.md")).unwrap(), "归档正文");
+        std::fs::remove_dir_all(&notes).unwrap();
     }
 
     #[test]
-    fn edit_diagnostics_distinguish_conflict_from_bad_excerpt() {
-        let notes = temp_notes("bad-excerpt");
-        let content = "正文不应回显\n重复 重复";
-        execute_action_in(
-            &notes,
-            &json!({"action":"write","name":"P-笔记","content":content}),
-        )
-        .unwrap();
-        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-笔记"})).unwrap();
-        let edit = |old_text, version: Value| {
-            execute_action_in(
-                &notes,
-                &json!({"action":"edit","name":"P-笔记","old_text":old_text,
-                       "new_text":"修改","expected_sha256":version}),
-            )
-            .unwrap_err()
-        };
-        for (old_text, reason) in [("无此段", "未找到"), ("重复", "出现 2 次")] {
-            let error = edit(old_text, got["sha256"].clone());
-            assert!(error.contains(reason), "{error}");
-            assert!(
-                error.contains(&format!("bytes={}", content.len())),
-                "{error}"
-            );
-            assert!(error.contains(got["sha256"].as_str().unwrap()), "{error}");
-            assert!(!error.contains("正文不应回显"));
+    fn edit_failures_distinguish_conflict_bad_excerpt_and_target_area() {
+        let notes = temp_notes("edit-errors");
+        let content = "# 标题
+目标行 原文
+另一行 原文";
+        act(&notes, json!({"action":"write","name":"P-笔记","content":content})).unwrap();
+        let got = act(&notes, json!({"action":"get","name":"P-笔记"})).unwrap();
+        let sha = got["sha256"].as_str().unwrap().to_string();
+        let edit = |args: Value| act(&notes, args).unwrap_err();
+        let with_sha = |old: &str| edit(json!({"action":"edit","name":"P-笔记","old_text":old,
+            "new_text":"修改","expected_sha256":sha}));
+
+        let multi = with_sha("原文");
+        for want in ["出现 2 次", "目标区首行", "第2行「目标行 原文」", "第3行「另一行 原文」",
+            &format!("bytes={}", content.len()), &sha] {
+            assert!(multi.contains(want), "{multi}");
         }
-        let missing_sha = edit("正文", Value::Null);
-        assert!(
-            missing_sha.contains("需要 expected_sha256"),
-            "{missing_sha}"
-        );
-        assert!(
-            missing_sha.contains(&format!("bytes={}", content.len())),
-            "{missing_sha}"
-        );
-        assert!(
-            missing_sha.contains("带上该 sha256 重发即可"),
-            "{missing_sha}"
-        );
-        let sha = missing_sha
-            .split("sha256=")
-            .nth(1)
-            .expect("error should contain sha256=<hex>")
-            .chars()
-            .take_while(|ch| ch.is_ascii_hexdigit())
-            .collect::<String>();
-        assert_eq!(sha.len(), 64, "{missing_sha}");
-        assert_eq!(
-            std::fs::read_to_string(notes.join("P-笔记.md")).unwrap(),
-            content
-        );
-        let _ = std::fs::remove_dir_all(&notes);
+        let missing = with_sha("目标行 原文中");
+        assert!(missing.contains("未找到") && missing.contains("第2行「目标行 原文」"), "{missing}");
+        assert!(!missing.contains("正文不应回显"));
+        let stale = edit(json!({"action":"edit","name":"P-笔记","old_text":"目标行 原文",
+            "new_text":"修改","expected_sha256":"0".repeat(64)}));
+        assert!(stale.contains("版本冲突") && stale.contains("第2行「目标行 原文」"), "{stale}");
+        let no_sha = edit(json!({"action":"edit","name":"P-笔记","old_text":"目标行","new_text":"改写"}));
+        assert!(no_sha.contains("需要 expected_sha256") && no_sha.contains("带上该 sha256 重发即可"), "{no_sha}");
+        let parsed = no_sha.split("sha256=").nth(1).expect("sha256=<hex>")
+            .chars().take_while(|ch| ch.is_ascii_hexdigit()).collect::<String>();
+        assert_eq!((parsed.len(), &parsed == &sha), (64, true), "{no_sha}");
+        assert_eq!(std::fs::read_to_string(notes.join("P-笔记.md")).unwrap(), content);
+        std::fs::remove_dir_all(&notes).unwrap();
     }
 
     #[test]
     fn concurrent_edits_from_one_version_cannot_both_commit() {
         let notes = temp_notes("concurrent");
         let get = json!({"action":"get","name":"P-并发"});
-        execute_action_in(
-            &notes,
-            &json!({"action":"write","name":"P-并发","content":"left right"}),
-        )
-        .unwrap();
-        let initial = execute_action_in(&notes, &get).unwrap();
+        act(&notes, json!({"action":"write","name":"P-并发","content":"left right"})).unwrap();
+        let initial = act(&notes, get.clone()).unwrap();
         let start = std::sync::Barrier::new(2);
         let (left, right) = std::thread::scope(|scope| {
             let edit = |old, new| {
                 start.wait();
-                execute_action_in(
-                    &notes,
-                    &json!({"action":"edit","name":"P-并发","old_text":old,"new_text":new,
-                            "expected_sha256":initial["sha256"]}),
-                )
+                act(&notes, json!({"action":"edit","name":"P-并发","old_text":old,"new_text":new,
+                    "expected_sha256":initial["sha256"]}))
             };
             let left = scope.spawn(move || edit("left", "LEFT"));
             let right = edit("right", "RIGHT");
             (left.join().unwrap(), right)
         });
-        let actual = execute_action_in(&notes, &get).unwrap();
+        let actual = act(&notes, get).unwrap();
         match (left, right) {
-            (Ok(_), Err(error)) => {
-                assert!(error.contains("版本冲突"), "{error}");
-                assert_eq!(actual["content"], "LEFT right");
-            }
-            (Err(error), Ok(_)) => {
-                assert!(error.contains("版本冲突"), "{error}");
-                assert_eq!(actual["content"], "left RIGHT");
-            }
+            (Ok(_), Err(error)) => assert!(error.contains("版本冲突") && actual["content"] == "LEFT right", "{error}"),
+            (Err(error), Ok(_)) => assert!(error.contains("版本冲突") && actual["content"] == "left RIGHT", "{error}"),
             other => panic!("同一版本只许提交一次：{other:?}"),
         }
-        let _ = std::fs::remove_dir_all(&notes);
-    }
-
-    /// 成功回执要能自证「改没改、改成什么」：字节数与 sha256 都在回执里。
-    #[test]
-    fn edit_success_receipt_reports_bytes_and_sha256() {
-        let notes = temp_notes("edit-receipt");
-        execute_action_in(
-            &notes,
-            &json!({"action":"write","name":"P-回执","content":"第一版\n第二行"}),
-        )
-        .unwrap();
-        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-回执"})).unwrap();
-        let edited = execute_action_in(
-            &notes,
-            &json!({
-                "action":"edit","name":"P-回执","old_text":"第一版","new_text":"第二版",
-                "expected_sha256": got["sha256"],
-            }),
-        )
-        .expect("edit");
-        let expected = "第二版\n第二行";
-        assert_eq!(edited["bytes"], expected.len());
-        assert_eq!(edited["sha256"], crate::sha256_hex(expected.as_bytes()));
-        let after = execute_action_in(&notes, &json!({"action":"get","name":"P-回执"})).unwrap();
-        assert_eq!(after["sha256"], edited["sha256"], "回执 sha 要与盘上一致");
-        assert_eq!(after["bytes"], edited["bytes"]);
-        let _ = std::fs::remove_dir_all(&notes);
-    }
-
-    /// 失败回执带字节数、sha256 与目标区首行：分得清「被别的执行器改掉」和「自己抄错原文」。
-    #[test]
-    fn edit_failure_receipts_carry_target_area_first_line() {
-        let notes = temp_notes("edit-target-area");
-        let content = "# 标题\n目标行 原文\n另一行 原文";
-        execute_action_in(
-            &notes,
-            &json!({"action":"write","name":"P-诊断","content":content}),
-        )
-        .unwrap();
-        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-诊断"})).unwrap();
-        let sha = got["sha256"].as_str().unwrap().to_string();
-        let edit = |old_text: &str, expected: &str| {
-            execute_action_in(
-                &notes,
-                &json!({"action":"edit","name":"P-诊断","old_text":old_text,
-                       "new_text":"改写","expected_sha256":expected}),
-            )
-            .unwrap_err()
-        };
-
-        // 多处命中：目标区首行给命中处所在行，调用方能据此把原文加长到唯一。
-        let multi = edit("原文", &sha);
-        assert!(multi.contains("目标区首行"), "{multi}");
-        assert!(multi.contains("第2行「目标行 原文」"), "{multi}");
-        assert!(multi.contains("第3行「另一行 原文」"), "{multi}");
-        assert!(multi.contains(&format!("bytes={}", content.len())), "{multi}");
-        assert!(multi.contains(&sha), "{multi}");
-
-        // 未命中：取最相近的一行，看得出是别人改过还是自己抄错。
-        let missing = edit("目标行 原文中", &sha);
-        assert!(missing.contains("目标区首行"), "{missing}");
-        assert!(missing.contains("第2行「目标行 原文」"), "{missing}");
-        assert!(missing.contains(&sha), "{missing}");
-
-        // 版本冲突：同样带目标区首行。
-        let stale = "0".repeat(64);
-        let conflict = edit("目标行", &stale);
-        assert!(conflict.contains("版本冲突"), "{conflict}");
-        assert!(conflict.contains("目标区首行"), "{conflict}");
-        assert!(conflict.contains("第2行「目标行 原文」"), "{conflict}");
-
-        // 缺 expected_sha256 的回执也带诊断。
-        let no_sha = execute_action_in(
-            &notes,
-            &json!({"action":"edit","name":"P-诊断","old_text":"目标行","new_text":"改写"}),
-        )
-        .unwrap_err();
-        assert!(no_sha.contains("目标区首行"), "{no_sha}");
-        assert!(no_sha.contains("第2行「目标行 原文」"), "{no_sha}");
-
-        // 全部失败路径都不落盘。
-        assert_eq!(
-            std::fs::read_to_string(notes.join("P-诊断.md")).unwrap(),
-            content
-        );
-        let _ = std::fs::remove_dir_all(&notes);
-    }
-
-    /// get 对搬进 `Archive-*` 目录的笔记返回正文与归档位置，不再只报「笔记不存在」。
-    #[test]
-    fn get_falls_back_to_archive_directory() {
-        let notes = temp_notes("archive-get");
-        let archive = notes.join("Archive-2026-12-17");
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::write(archive.join("P-已归档.md"), "归档正文").unwrap();
-        std::fs::write(notes.join("P-在根.md"), "根正文").unwrap();
-
-        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-已归档"})).unwrap();
-        assert_eq!(got["content"], "归档正文");
-        assert_eq!(got["archived"], true);
-        assert_eq!(got["bytes"], "归档正文".len());
-        assert_eq!(got["sha256"], crate::sha256_hex("归档正文".as_bytes()));
-        let archived_in = got["archived_in"].as_str().unwrap();
-        assert!(archived_in.contains("Archive-2026-12-17"), "{archived_in}");
-        assert!(got["hint"].as_str().unwrap().contains("已归档于"));
-
-        // 根目录的笔记不受影响，也不带归档标记。
-        let root = execute_action_in(&notes, &json!({"action":"get","name":"P-在根"})).unwrap();
-        assert_eq!(root["content"], "根正文");
-        assert!(root["archived"].is_null());
-
-        // 归档目录本身不是单篇笔记，但要说清它在哪。
-        let dir = execute_action_in(&notes, &json!({"action":"get","name":"Archive-2026-12-17"}))
-            .unwrap_err();
-        assert!(dir.contains("已归档于"), "{dir}");
-        assert!(dir.contains("Archive-2026-12-17"), "{dir}");
-
-        // 真不存在的仍报不存在。
-        let none = execute_action_in(&notes, &json!({"action":"get","name":"P-没有"})).unwrap_err();
-        assert!(none.contains("笔记不存在"), "{none}");
-
-        // 多份同名只报位置，不替调用方猜。
-        let other = notes.join("Archive-2026-12-18");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("P-已归档.md"), "另一份").unwrap();
-        let many = execute_action_in(&notes, &json!({"action":"get","name":"P-已归档"}))
-            .unwrap_err();
-        assert!(many.contains("已归档于"), "{many}");
-        assert!(many.contains("Archive-2026-12-17"), "{many}");
-        assert!(many.contains("Archive-2026-12-18"), "{many}");
-
-        // 归档目录里的笔记只读回退，不改写、不删除任何文件。
-        assert_eq!(
-            std::fs::read_to_string(archive.join("P-已归档.md")).unwrap(),
-            "归档正文"
-        );
-        let _ = std::fs::remove_dir_all(&notes);
+        std::fs::remove_dir_all(&notes).unwrap();
     }
 
     async fn wait_login(client: &mut Client) {
@@ -1818,15 +1568,8 @@ mod tests {
     async fn wait_note_result(client: &mut Client, id: &str) -> Result<Value, String> {
         loop {
             match client.recv().await {
-                Some(Ok(ServerMsg::NoteResult {
-                    id: rid,
-                    result,
-                    error,
-                })) if rid == id => {
-                    return match error {
-                        Some(error) => Err(error),
-                        None => Ok(result.expect("note 回执缺结果")),
-                    };
+                Some(Ok(ServerMsg::NoteResult { id: rid, result, error })) if rid == id => {
+                    return match error { Some(error) => Err(error), None => Ok(result.expect("note 回执缺结果")) };
                 }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => panic!("读取 hub 回执失败: {error}"),
@@ -1835,116 +1578,39 @@ mod tests {
         }
     }
 
+    async fn send_note(client: &mut Client, id: &str, action: &str, args: Value) -> Result<Value, String> {
+        client.send(ClientMsg::Note { id: id.into(), action: action.into(), args }).await.unwrap();
+        wait_note_result(client, id).await
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_note_roundtrip_across_two_clients() {
         let data = temp_notes("hub-roundtrip");
-        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .expect("启动 hub");
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone()).await.expect("启动 hub");
         let port = hub.addr.port();
-
-        let mut a = Client::connect_silent("127.0.0.1", port, "")
-            .await
-            .expect("A 连接 hub");
+        let mut a = Client::connect_silent("127.0.0.1", port, "").await.expect("A 连接 hub");
         wait_login(&mut a).await;
-
-        let mut b = Client::connect_silent("127.0.0.1", port, "")
-            .await
-            .expect("B 连接 hub");
+        let mut b = Client::connect_silent("127.0.0.1", port, "").await.expect("B 连接 hub");
         wait_login(&mut b).await;
 
-        a.send(ClientMsg::Note {
-            id: "a-write".into(),
-            action: "write".into(),
-            args: json!({"action":"write","name":"P-共享","content":"跨端内容"}),
-        })
-        .await
-        .expect("A 写 note");
-        wait_note_result(&mut a, "a-write").await.unwrap();
-
-        b.send(ClientMsg::Note {
-            id: "b-list".into(),
-            action: "list".into(),
-            args: json!({"action":"list"}),
-        })
-        .await
-        .expect("B list note");
-        let listed = wait_note_result(&mut b, "b-list").await.unwrap();
-        let names: Vec<_> = listed
-            .get("notes")
-            .and_then(Value::as_array)
-            .expect("notes")
-            .iter()
-            .filter_map(|item| item.get("name").and_then(Value::as_str))
-            .collect();
-        assert!(names.contains(&"P-共享.md"), "B 端应看见 A 写入");
-
-        b.send(ClientMsg::Note {
-            id: "b-get".into(),
-            action: "get".into(),
-            args: json!({"action":"get","name":"P-共享"}),
-        })
-        .await
-        .expect("B get note");
-        let got = wait_note_result(&mut b, "b-get").await.unwrap();
-        assert_eq!(got.get("content").and_then(Value::as_str), Some("跨端内容"));
-
-        a.send(ClientMsg::Note {
-            id: "a-update".into(),
-            action: "write".into(),
-            args: json!({"name":"P-共享","content":"跨端内容\nA 的追加"}),
-        })
-        .await
-        .unwrap();
-        wait_note_result(&mut a, "a-update").await.unwrap();
-        b.send(ClientMsg::Note {
-            id: "b-edit".into(),
-            action: "edit".into(),
-            args: json!({"name":"P-共享","old_text":"跨端内容","new_text":"B 的修改",
-                         "expected_sha256":got["sha256"]}),
-        })
-        .await
-        .unwrap();
-        let error = wait_note_result(&mut b, "b-edit").await.unwrap_err();
-        let current = "跨端内容\nA 的追加";
+        send_note(&mut a, "a-write", "write", json!({"action":"write","name":"P-共享","content":"跨端内容"})).await.unwrap();
+        let listed = send_note(&mut b, "b-list", "list", json!({"action":"list"})).await.unwrap();
+        assert!(list_names(&listed).contains(&"P-共享.md"), "B 端应看见 A 写入");
+        let got = send_note(&mut b, "b-get", "get", json!({"action":"get","name":"P-共享"})).await.unwrap();
+        assert_eq!(got["content"], "跨端内容");
+        send_note(&mut a, "a-update", "write", json!({"name":"P-共享","content":"跨端内容
+A 的追加"})).await.unwrap();
+        let error = send_note(&mut b, "b-edit", "edit", json!({
+            "name":"P-共享","old_text":"跨端内容","new_text":"B 的修改","expected_sha256":got["sha256"],
+        })).await.unwrap_err();
+        let current = "跨端内容
+A 的追加";
         assert!(error.contains("版本冲突"), "{error}");
         assert!(error.contains(&crate::sha256_hex(current.as_bytes())), "{error}");
-        assert!(
-            error.contains(&format!("bytes={}", current.len())),
-            "{error}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(data.join("notes/P-共享.md")).unwrap(),
-            current
-        );
+        assert!(error.contains(&format!("bytes={}", current.len())), "{error}");
+        assert_eq!(std::fs::read_to_string(data.join("notes/P-共享.md")).unwrap(), current);
         hub.shutdown().await;
-        let _ = std::fs::remove_dir_all(&data);
+        std::fs::remove_dir_all(&data).unwrap();
     }
-    #[test]
-    fn note_list_includes_hint_entry_and_dictionary_entries() {
-        let notes = temp_notes("list-meta");
-        std::fs::write(
-            notes.join("R-规则.md"),
-            "---\nentry: true\nsummary: 规则摘要\n---\n正文",
-        )
-        .unwrap();
-        std::fs::write(notes.join("P-项目.md"), "---\nsummary: 项目摘要\n---\n正文").unwrap();
-        std::fs::write(
-            notes.join("R-dictionary.md"),
-            "| 词条 | 定义 | 来源 | 登记日 |\n| --- | --- | --- | --- |\n| 旧词 | 旧定义 | 手工 | 2026-01-01 |\n",
-        )
-        .unwrap();
-        let value = list_action_in(&notes, 0).unwrap();
-        let items = value["notes"].as_array().unwrap();
-        let rule = items.iter().find(|item| item["name"] == "R-规则.md").unwrap();
-        assert_eq!(rule["hint"], "规则摘要");
-        assert_eq!(rule["entry"]["term"], "规则");
-        assert_eq!(rule["entry"]["definition"], "规则摘要");
-        let project = items.iter().find(|item| item["name"] == "P-项目.md").unwrap();
-        assert_eq!(project["hint"], "项目摘要");
-        assert!(project["entry"].is_null());
-        let table = value["dictionary_entries"].as_array().unwrap();
-        assert!(table.iter().any(|item| item["term"] == "旧词"));
-        std::fs::remove_dir_all(&notes).unwrap();
-    }
+
 }

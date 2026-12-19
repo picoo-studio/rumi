@@ -1,6 +1,6 @@
 pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
 
-pub(crate) const SESSION_PROGRESS: &str = "\n\n## 会话进展\n没有新进展就只调用工具，不报开工或等待。";
+pub(crate) const SESSION_PROGRESS: &str = "\n\n没有新进展就只调用工具，不报开工或等待。";
 
 pub(crate) fn link_mcp_hint(domain: &str, capabilities: &[String], node_id: &str) -> String {
     format!(
@@ -22,10 +22,6 @@ pub(crate) fn task_result_history_line(task_id: &str, title: &str, text: &str) -
         crate::clip_head(title.trim(), 40),
         crate::clip_head(first, 80)
     )
-}
-
-pub(crate) fn write_denial(card_id: &str) -> String {
-    format!("【系统】写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
 }
 
 pub(crate) fn followup_message_text(text: &str, max_chars: usize) -> String {
@@ -66,4 +62,15 @@ pub(crate) fn missing_tool_feedback(tool_name: &str) -> String {
 
 pub(crate) fn unavailable_tool_feedback(tool_name: &str) -> String {
     format!("【系统】工具 `{tool_name}` 在当前会话不可用，请不要调用它；改用已可用工具或直接给出无需该工具的回答。")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_progress_is_a_bare_sentence_without_heading() {
+        assert_eq!(SESSION_PROGRESS, "\n\n没有新进展就只调用工具，不报开工或等待。");
+        assert!(!SESSION_PROGRESS.contains("## "));
+    }
 }

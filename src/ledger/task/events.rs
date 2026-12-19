@@ -463,24 +463,28 @@ pub(crate) fn session_handoff_reply() -> String {
     "已接手，完成后把结果交到这里。".into()
 }
 
-/// 不再把内部校验硬覆盖成「任务回执：…」机械模板，直接保留会话自然回复。
-pub(crate) fn chat_task_report_without_events(_text: &str) -> Option<String> {
-    None
-}
-
 pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
-    let events = read_tool_events(data, job_id);
+    // 先按账本里的结构化来源关联找本轮建出的卡（source.anchor_job = 本轮回合）。
     let mut created = std::collections::BTreeMap::new();
-    for event in events
-        .iter()
-        .filter(|event| event.succeeded() && event.action == "管理任务")
-    {
-        let Some((action, id)) = event.target.split_once(' ') else {
-            continue;
-        };
-        if action == "create" {
-            if let Some(card) = load(data, id) {
-                created.insert(card.id.clone(), card);
+    for card in matching(data, |record| {
+        !record.deleted && !job_id.trim().is_empty() && record.source.anchor_job == job_id
+    }) {
+        created.insert(card.id.clone(), card);
+    }
+    // 兼容没有来源标识的旧卡：退回本轮工具回执里记下的建卡记录。
+    if created.is_empty() {
+        let events = read_tool_events(data, job_id);
+        for event in events
+            .iter()
+            .filter(|event| event.succeeded() && event.action == "管理任务")
+        {
+            let Some((action, id)) = event.target.split_once(' ') else {
+                continue;
+            };
+            if action == "create" {
+                if let Some(card) = load(data, id) {
+                    created.insert(card.id.clone(), card);
+                }
             }
         }
     }
@@ -706,6 +710,7 @@ fn without_quoted_text(line: &str) -> Cow<'_, str> {
 ///
 /// 交接卡要自带落点（路径、提交号、卡号），这些只在工具事件里有；
 /// 不调模型写摘要，避免摘要本身再占一次对话 lane。
+#[cfg(test)]
 pub fn tool_event_lines(data: &Path, job_id: &str) -> Vec<String> {
     read_tool_events(data, job_id)
         .into_iter()

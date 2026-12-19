@@ -34,6 +34,8 @@
 
 **维护边界**：诊断文件按各自的轮转规则处理；任务、队列、聊天回放等持久数据不能按日志目录整体清理。恢复副本与人工快照按各自来源核对后再处理。
 
+任务 worktree 不作为人工维护步骤：卡落成 done 时 Hub 自动回收，无未提交改动即删除 `.worktrees/<id>` 与本地 `task/<id>` 分支；有未提交改动或删除失败只保留现场并记 `log/service/error.log`，不阻塞结案。`rumi worktree prune` 仅保留为运维盘点/清理入口。
+
 **日志总量上限**：`runtime.log_total_max_bytes`（缺省 200 MiB，`0` 视为无效回落缺省；`src/hub/prune.rs` 的 `enforce_log_total_cap`）管 `log/` 总字节数，Hub 启动与每日清理各跑一次。超限时按上表「可删」类从低代价到高代价、类内最旧优先回收：`log/out` → `log/t-archive` → `log/archive` → `log/t`（只收文件名毫秒时间戳前缀早于一天的整轮文件，不碰 `t/event/`）→ `log/plan`；仍超再把 `log/index` 截尾保留 1 MiB（UTF-8/整行对齐，读侧只读尾巴，兼容不变）。表中标「需保留」的数据（chat/jobs/task/cron/queue/room-results/backups 等）永不按总量回收；可删类收尽仍超上限只记错误日志，不强行清持久数据。
 
 编译缓存分两处：主仓 `target/` 与 `runtime/cargo-target/<hash>/`（任务 worktree 共享）。dev profile 对依赖关闭 debuginfo、工作区保留行表（见 `Cargo.toml`），产物体积与编译耗时显著下降；release 另加 `strip = "symbols"`，发布二进制去掉符号表（调试走 dev）。update 编译前自动清理两处缓存中 7 天未写入的产物条目（`repo_policy::prune_build_caches`），缺失产物由 cargo 按需重建，无需手工维护；旧布局的裸 `runtime/cargo-target/debug/` 已废弃，可直接删除。

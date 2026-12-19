@@ -424,6 +424,126 @@ fn stop_on_owner_decision_card_closes_to_done() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 停止一张在跑的卡：回到 todo 的同时清掉派单与回执标记，彻底退出待回执；
+/// 对外投影也不再把它抬成 doing。
+#[test]
+fn stop_clears_dispatch_and_receipt_marks() {
+    let dir = std::env::temp_dir().join(format!("rumi-stop-clear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let id = "1a283a1d9d7-c3";
+    let rec = TaskRecord {
+        id: id.into(),
+        title: "在跑的卡".into(),
+        goal: "跑完并回报".into(),
+        status: TaskStatus::Doing,
+        dispatch_id: "job-1".into(),
+        delivery_job: String::new(),
+        delivery_result: String::new(),
+        ..Default::default()
+    };
+    save(&dir, &rec).expect("写卡");
+    let before = load(&dir, id).expect("读 stop 前卡");
+    assert_eq!(before.delivery_label(), "awaiting", "在跑派单待回执");
+    crate::ledger::control::record(
+        &dir,
+        id,
+        rumi_core::protocol::TaskAction::Stop,
+        "smc",
+        id,
+        None,
+    )
+    .expect("stop");
+    let after = load(&dir, id).expect("读 stop 后卡");
+    assert_eq!(after.status, TaskStatus::Todo);
+    assert!(after.dispatch_id.is_empty(), "清掉在途派单");
+    assert!(after.delivery_job.is_empty() && after.delivery_result.is_empty());
+    assert_eq!(after.delivery_label(), "none", "不再停在待回执");
+    let state = after.delivery_state();
+    assert_eq!(state["delivery"], "none");
+    assert!(state["dispatch_id"].is_null());
+    assert!(state["receipt"].is_null());
+    assert!(state["execution_delivered"].is_null());
+    // 对外标签与孤儿投影都不把回到 todo 的停止卡算成在做。
+    assert_eq!(public_state_label(after.status, after.owner_decision.is_some()), "待办");
+    let mut task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+        "id": id, "job_id": id, "scope": "room", "from": "smc", "runner": "mac/rumi",
+        "title": "在跑的卡", "status": "todo", "result": rumi_core::protocol::STOPPED,
+        "updated_ms": 1
+    }))
+    .unwrap();
+    assert!(!crate::ledger::task::pause_orphan(&mut task, false));
+    assert_eq!(task.status, "todo");
+    assert_eq!(task.result, rumi_core::protocol::STOPPED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 重跑清掉残留：stop 后结果栏留着「已停止」，resume 重新进入运行后结果栏必须为空，
+/// 转 doing 时也不能把上一终止周期的文案挂回去。
+#[test]
+fn resume_after_stop_clears_stale_result() {
+    let dir = std::env::temp_dir().join(format!("rumi-resume-clear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let id = "1a283a1d9d7-c4";
+    save(
+        &dir,
+        &TaskRecord {
+            id: id.into(),
+            title: "停过的卡".into(),
+            goal: "重跑并回报".into(),
+            status: TaskStatus::Doing,
+            dispatch_id: "job-1".into(),
+            ..Default::default()
+        },
+    )
+    .expect("写卡");
+    // 执行终态落「已停止」：卡回 todo，结果栏留着已停止。
+    let stopped = on_job(
+        &dir,
+        &JobEvent {
+            id,
+            dispatch_id: "job-1",
+            phase: "error",
+            kind: "managed_task",
+            result: rumi_core::protocol::STOPPED,
+            ..JobEvent::default()
+        },
+    )
+    .expect("停止事件");
+    assert_eq!(stopped.status, TaskStatus::Todo);
+    assert!(stopped.result.contains(rumi_core::protocol::STOPPED));
+    // resume 重新进入运行：上一终止周期遗留的 result 清掉。
+    crate::ledger::control::record(
+        &dir,
+        id,
+        rumi_core::protocol::TaskAction::Resume,
+        "smc",
+        "job-1",
+        None,
+    )
+    .expect("resume");
+    let resumed = load(&dir, id).expect("读 resume 后卡");
+    assert_eq!(resumed.status, TaskStatus::Todo);
+    assert!(resumed.result.is_empty(), "重跑前清掉上一轮的已停止");
+    // 新派单进 inflight：转 doing，结果栏仍为空。
+    let running = on_job(
+        &dir,
+        &JobEvent {
+            id: "job-2",
+            parent: id,
+            dispatch_id: "job-2",
+            phase: "inflight",
+            kind: "managed_task",
+            ..JobEvent::default()
+        },
+    )
+    .expect("在跑事件");
+    assert_eq!(running.status, TaskStatus::Doing);
+    assert!(running.result.is_empty(), "doing 不挂上一轮的已停止");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 待提出人拍板的卡：start/resume＝继续（continue），清除标记、清零失败计数、回 todo。
 #[test]
 fn start_on_owner_decision_card_continues() {
@@ -1064,6 +1184,44 @@ fn save_accepts_all_three_states_alongside_delivered_job_rows() {
     // 没有 job 行时同样可落盘。
     std::fs::remove_file(dir.join("log/jobs")).unwrap();
     save(&dir, &record).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn save_enforces_done_transition_invariants() {
+    let dir =
+        std::env::temp_dir().join(format!("rumi-save-transition-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut record = TaskRecord {
+        id: "transition-card".into(),
+        steps: vec![TaskStep {
+            n: 1,
+            title: "未完成的步骤".into(),
+            status: StepStatus::Pending,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    record.status = TaskStatus::Done;
+    let error = save(&dir, &record).unwrap_err();
+    assert!(error.to_string().contains("未了结 TODO"), "{error}");
+    record.steps[0].status = StepStatus::Done;
+    save(&dir, &record).unwrap();
+    // 终态不可回退：直接改 todo 或 doing 都被拒绝。
+    record.status = TaskStatus::Todo;
+    let error = save(&dir, &record).unwrap_err();
+    assert!(error.to_string().contains("拒绝回退"), "{error}");
+    record.status = TaskStatus::Doing;
+    assert!(save(&dir, &record).is_err());
+    // 追加新要求是显式重开通道。
+    record.status = TaskStatus::Todo;
+    record.requirement_updates.push(RequirementUpdate {
+        source: "owner".into(),
+        text: "补一项新要求".into(),
+    });
+    save(&dir, &record).unwrap();
+    assert_eq!(load(&dir, "transition-card").unwrap().status, TaskStatus::Todo);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

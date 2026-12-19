@@ -17,7 +17,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let hub_catalog = ui.hub_notes.catalog();
     ui.dictionary
         .refresh_with_hub(crate::data_dir(), note_links, hub_catalog.as_deref());
-    ui.progress.clear_frame_marks();
     sync_comp(ui);
     let (foot, status_hits) = footer(ui, area.width);
     let foot_h = (foot.len() as u16).clamp(1, area.height.max(1));
@@ -42,17 +41,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         ui.input_cursor = Some((chunks[1].x.saturating_add(col as u16), y));
     }
     frame.render_widget(Paragraph::new(foot), chunks[1]);
-    super::progress::draw_hint(
-        frame,
-        ui,
-        Rect::new(
-            chunks[1].x,
-            chunks[1].bottom().saturating_sub(1),
-            chunks[1].width,
-            chunks[1].height.min(1),
-        ),
-    );
-    super::progress::draw_drawer(frame, ui);
 }
 
 fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
@@ -385,8 +373,6 @@ fn composer_bar(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         "─".repeat(cols),
         Style::default().fg(ui.palette.rule),
     ));
-    // 在线人数还没做，先不画。恢复时换回 status::online。
-    // let mut lines = vec![status::online(ui, cols)];
     let mut lines = Vec::new();
     let suggest = suggest::lines(ui, width);
     if !suggest.is_empty() {

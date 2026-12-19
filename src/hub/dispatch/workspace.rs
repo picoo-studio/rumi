@@ -27,7 +27,10 @@ impl Inner {
     ) -> Result<serde_json::Value, String> {
         match request {
             crate::agent::tools::task::TaskToolRequest::Read { args } => {
-                crate::agent::tools::task::execute_read_in(&self.data, &args)
+                super::task_queries::execute_read(&self.data, &args)
+            }
+            crate::agent::tools::task::TaskToolRequest::ReadAccess { access, args } => {
+                self.task_read_local(&access, &args)
             }
             crate::agent::tools::task::TaskToolRequest::Link {
                 task_id,
@@ -45,14 +48,7 @@ impl Inner {
                     open,
                     label,
                 )?;
-                Ok(serde_json::json!({
-                    "phase": "linked",
-                    "task_id": task_id,
-                    "kind": link.kind,
-                    "reference": link.r#ref,
-                    "open": link.open,
-                    "label": link.label,
-                }))
+                Ok(crate::agent::tools::task::link_receipt(task_id, link))
             }
             crate::agent::tools::task::TaskToolRequest::Create {
                 text,
@@ -63,6 +59,7 @@ impl Inner {
                 depends_on,
                 from,
                 dispatch,
+                origin,
             } => {
                 let from = from.trim();
                 if !from.is_empty() && !valid_source(from) {
@@ -87,6 +84,7 @@ impl Inner {
                     None,
                     false,
                     Some(dispatch),
+                    origin,
                 )? {
                     StartIndependentOutcome::Created {
                         task_id,
@@ -103,6 +101,19 @@ impl Inner {
                         Ok(self.reused_create_receipt(&task_id, phase))
                     }
                 }
+            }
+            crate::agent::tools::task::TaskToolRequest::Continue {
+                task_id,
+                text,
+                from,
+            } => {
+                let note = self.continue_task(&from, &task_id, &text)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "continue",
+                    "status": "running",
+                    "note": note
+                }))
             }
             crate::agent::tools::task::TaskToolRequest::Reassign {
                 task_id,
@@ -146,16 +157,27 @@ impl Inner {
                     "status": status
                 }))
             }
-            crate::agent::tools::task::TaskToolRequest::Continue { task_id, text, from } => {
-                // 与 TUI 追问同一条路：在跑投 Followup，未在跑先 merge_requirement 再重启。
-                let note = self.continue_task(&from, &task_id, &text)?;
-                Ok(serde_json::json!({
-                    "task_id": task_id,
-                    "phase": "continue",
-                    "note": note,
-                }))
-            }
         }
+    }
+
+    fn task_read_local(
+        &self,
+        access: &crate::agent::tools::task_read::Access,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let scope = if access.room() {
+            rumi_core::protocol::Scope::Room
+        } else {
+            rumi_core::protocol::Scope::Dm
+        };
+        super::task_queries::execute_rpc_with(&self.data, access, args, |channel| {
+            Ok(crate::hub::session_route::visible_executor_tasks(
+                self,
+                scope,
+                access.asker(),
+                channel.as_deref(),
+            ))
+        })
     }
 
     pub(in crate::hub) fn note_tool_local(
@@ -197,6 +219,7 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+        origin: crate::ledger::task::TaskOrigin,
         name: &str,
     ) -> Result<(), String> {
         let who = self
@@ -226,6 +249,7 @@ impl Inner {
             None,
             false,
             Some(dispatch),
+            origin,
         )? {
             StartIndependentOutcome::Created { .. } => Ok(()),
             StartIndependentOutcome::Reused { task_id, phase } => {
@@ -260,7 +284,7 @@ impl Inner {
             }
             ClientMsg::TaskToolRead { id, args } => {
                 let (result, error) =
-                    match crate::agent::tools::task::execute_read_in(&self.data, &args) {
+                    match super::task_queries::execute_read(&self.data, &args) {
                         Ok(value) => (Some(value), None),
                         Err(message) => (None, Some(message)),
                     };
@@ -276,9 +300,7 @@ impl Inner {
                 let (result, error) = match crate::agent::tools::task_read::Access::for_rpc(
                     &asker, room,
                 )
-                .and_then(|access| {
-                    crate::agent::tools::task_read::execute_rpc(&self.data, &access, &args)
-                }) {
+                .and_then(|access| self.task_read_local(&access, &args)) {
                     Ok(value) => (Some(value), None),
                     Err(message) => (None, Some(message)),
                 };

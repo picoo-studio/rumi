@@ -9,26 +9,26 @@
 - 关键类型/函数/常量：无（纯模块声明，L1–L2）。
 - 上下游：被 `src/lib.rs` 挂载；下游是 `cron/` 与 `tailscale.rs`。
 
-### `src/integrations/cron/mod.rs`（479 行）
+### `src/integrations/cron/mod.rs`（476 行）
 - 读取深度：全文读取（1–479 行）。
 - 职责：定时任务定义与运行记录的数据层。定义存 `log/cron/<id>.json`（写 `.{id}.json.tmp` 再 rename 原子落盘），运行记录追加 `log/cron/runs/<id>.jsonl`；字段全带 serde 默认，旧文件缺字段也能读。本模块只管数据，不调度。
 - 关键类型/函数/常量：
   - 常量：`SELF_HEAL_RETIRED`（L13，self_heal 已下线的提示文案）；`CRON_ZOMBIE_REAPED = "定时运行僵尸轮已收口"`（L17，僵尸轮兜底收口的结构化 reason 前缀，由 `src/hub/cron.rs` 写入）；`RECENT_RUNS = 20`（L20，定义内只留最近 20 条运行摘要，全量在 jsonl）。
   - 定义侧类型：`Schedule`（L24，默认 expr `"0 3 * * *"`、human「每天 03:00」，L34–35）；`OnMiss`（L42，Skip/RunOnce，默认 RunOnce 只补一次）；`OnOverlap`（L51，Skip/Queue，默认 Skip）；`OnFail`（L60，默认 `notify: true`、`pause_after: 3`，L69–70，失败或受阻连续 3 轮自动暂停，0 = 不暂停）；`Decision`（L77）、`CardStep`（L85，含 `dry` 试跑标记）、`CardTemplate`（L98，执行说明含 `text` 正文原样透传卡面）、`CreatedBy`（L112）。
   - 运行侧类型：`Trigger`（L121，Schedule/Catchup/Manual/Dry）；`RunStatus`（L131，Skipped/Started/Ok/Checked/NoChange/Progress/Blocked/Failed/AwaitConfirm(仅读旧)/Stopped）；`RunStatus::observed()`（L148，Ok/Checked/NoChange/Progress/Blocked 算「有观察结果」）；`RunStatus::stalled()`（L157，Failed/Blocked 算本轮没推进，计入连续未推进；受阻同时仍算观察，输入基线照更）；`Watch`（L165，显式本地输入：task_ids、follow_latest_task、notes、output_notes、recheck_minutes）；`LessonCandidate`/`LessonVerdict`/`LessonRecheck`（L177/L186/L193，历史 self_heal 遗留字段，仅保可读）；`CronRun`（L202，run_id/due_at/fired_at/trigger/task_id/job_id/status/input_version/output_versions 等）。
-  - `CronDef`（L233）：id/name/schedule/tz（默认 `"Asia/Shanghai"`，L273）/runner/card/on_miss/on_overlap/on_fail/`defer_when_busy`（默认 false，任务线忙时延后重试而非记 skipped）/enabled/dry_run/next_run（ms 缓存）/last_due（跨重启去重）/fail_streak/paused_reason/`legacy_self_heal`（保留旧标记防旧门控定义变无门控）/watch/runs。
+  - `CronDef`（L233）：id/name/schedule/tz（默认 `"Asia/Shanghai"`，L268）/runner/card/on_miss/on_overlap/on_fail/enabled/dry_run/next_run（ms 缓存）/last_due（跨重启去重）/fail_streak/paused_reason/`legacy_self_heal`（保留旧标记防旧门控定义变无门控）/watch/runs；任务线忙不再是字段：cron 占独立 cron 槽，到点即派（旧 `defer_when_busy` 退役，磁盘上带这个键的旧定义照旧可读、写出时丢掉）。
   - 方法：`from_input`（L296，拒收带 self_heal 的新输入）、`retired`（L303）、`last`（L307）、`record`（L312，按终态维护 fail_streak 与自动暂停：stalled 累加并到 pause_after 暂停，其余 observed 清零；同 run_id 覆盖否则追加；淘汰超出 RECENT_RUNS 的旧摘要但不淘汰未结束的 Started 运行）。
   - 落盘函数：`safe_id`（L343，非空、≤128 字符、仅 ASCII 字母数字/`-`/`_`）；`dir(log)`（L352，返回 `log/cron`）；`save`（L356，tmp+rename）；`load`（L372，retired 定义强制停用并写 paused_reason）；`load_all`（L387，按 id 排序、坏文件跳过）；`append_run`（L402，追加 `log/cron/runs/<id>.jsonl`）；`load_runs`（L420）/`read_runs`（L424，同 run_id 后写为准、保持首次出现顺序）。
 - 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）、`src/cli/channel/cron.rs`（人工通道）、`src/ledger/archive_clean.rs`、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明（L10–12）。
 
-### `src/integrations/cron/edit.rs`（558 行）
+### `src/integrations/cron/edit.rs`（557 行）
 - 读取深度：全文读取（1–558 行）。
 - 职责：定时定义的建改与读侧投影。人工通道（`rumi channel cron`）与对话工具（`rumi_cron`）共用同一套合并/校验逻辑，不开第二套；只加工定义数据，不派发、不写盘（落盘由调用方交给 Hub）。
 - 关键类型/函数/常量：
   - 入口与校验：`require_id`（L11）；`parse_def`（L17，from_input + validate_def）；`validate_def`（L24，pub(crate)，供 Hub 创建期静态干跑校验复用；card.title/card.goal 要么全空走 name，要么都不能空，防空卡）。
   - 读侧投影：`list`（L42，返回 id/name/enabled/next_run/schedule 摘要）；`show`（L58，定义 + 全量 runs）；`with_update_receipt`（L65，回执补 changed 现值与「只影响下一次建卡」的 scope 语义）。
-  - 合并核心：`merge_update`（L77，递归对象合并，未知字段报错）；常量 `CARD_ALIASES`（L93，5 个顶层照收的 card 字段：steps/no_go/scope_note/goal/text）、`CARD_ONLY`（L96，3 个必须写 card. 前缀的字段：title/kind/decisions）、`RUNTIME_KEYS`（L99，7 个 hub 自维护的运行期字段一律拒改：id/created_by/runs/last_due/fail_streak/paused_reason/next_run）、`SAVE_KEYS`（L110，11 个可 patch 顶层字段：name/schedule/tz/runner/on_miss/on_overlap/on_fail/defer_when_busy/enabled/dry_run/watch）。
-  - `normalize_patch`（L126，顶层别名与嵌套 card 归一，同字段两处写拒收，self_heal 拒收）；`inspect_card_patch`（L181，card 子键值校验 + 回执现值摘要；`acceptance` 键直接拒收（已随验收链路删除，不再可写）；text 空串合法表示清正文）；`validate_steps`（L224，pub(crate)，供 Hub 创建期静态干跑校验复用；n 从 1 起连续唯一、deps 指向存在的 n 且不许自依赖、title/target/check 不能全空）。
+  - 合并核心：`merge_update`（L77，递归对象合并，未知字段报错）；常量 `CARD_ALIASES`（L93，5 个顶层照收的 card 字段：steps/no_go/scope_note/goal/text）、`CARD_ONLY`（L96，3 个必须写 card. 前缀的字段：title/kind/decisions）、`RUNTIME_KEYS`（L99，7 个 hub 自维护的运行期字段一律拒改：id/created_by/runs/last_due/fail_streak/paused_reason/next_run）、`SAVE_KEYS`（L110，10 个可 patch 顶层字段：name/schedule/tz/runner/on_miss/on_overlap/on_fail/enabled/dry_run/watch）。
+  - `normalize_patch`（L126，顶层别名与嵌套 card 归一，同字段两处写拒收，self_heal 拒收，`defer_when_busy` 已退役直接报错）；`inspect_card_patch`（L181，card 子键值校验 + 回执现值摘要；`acceptance` 键直接拒收（已随验收链路删除，不再可写）；text 空串合法表示清正文）；`validate_steps`（L224，pub(crate)，供 Hub 创建期静态干跑校验复用；n 从 1 起连续唯一、deps 指向存在的 n 且不许自依赖、title/target/check 不能全空）。
   - `update_def`（L274，load → retired 拒 → normalize → inspect → merge → 反序列化校验 → 回执贴改后现值；校验不过盘上不动；watch 从无到有时先铺 `Watch::default()` 再合并，`watch: null` 可整体清除）。
   - 测试（L315–558，`mod tests`）：扁平/嵌套写法等价、text 透传与旧定义缺省、步骤连续性与 deps 校验、acceptance 键拒绝（`acceptance_patch_rejected_and_empty_no_go_items_rejected` L488，已随验收链路删除）、未知/分层/运行期键拒绝、watch 增量合并与清除。
 - 上下游：依赖 `super`（load/load_all/read_runs/CardStep/CronDef/Watch/SELF_HEAL_RETIRED）；被 `src/agent/tools/cron.rs`、`src/cli/channel/cron.rs`、`src/hub/cron.rs`（L854 `cron_tool_local` 起）与 `src/hub/dispatch/relay_record_tests.rs` 使用。
@@ -52,7 +52,7 @@
   - 观察侧：`append_report`（L12，转调 `crate::prompts::cron::append_report`）；`note_name`（L16，去 `.md` 后缀）；`validate`（L20，至少一个输入；上限 256 个任务、128 篇输入/输出笔记，L27–29；笔记名合法且不重复、任务号 `task::safe`）；`note_version`（L46，笔记内容 sha256，拒绝符号链接等非普通文件）；`watched_tasks`（L60，task_ids ∪ follow_latest_task 指向的最近一次 Progress 非 Dry 运行的卡）；`input_version`（L75，任务快照字段 + 输入笔记指纹 + card 模板整体 sha256）；`should_review`（L102，输入版本变了、或超过 recheck_minutes×60_000 ms 的全量巡检间隔才复查）；`output_versions`（L121，业务输出笔记的当前指纹，可缺省 None）。
   - 收口侧：`Kind`（L139，Checked/NoChange/Progress/Blocked）；`Report`（L148，deny_unknown_fields：kind/reason/evidence/next_step/task_id/note）；`Settlement`（L157，status/reason/task_id）；`settle`（L163，结论 ≤16_000 字节（L169）、reason/evidence ≤4000 字符非空（L173）、Progress/Blocked 必须给 next_step；Dry 试跑不许记 Progress；Progress+task_id 必须核验本轮 job 的成功建卡回执与新卡快照（created_ms ≥ fired_at、未删除），缺 task_id 时仅当本轮恰有唯一成功建卡才补全；Progress+note 必须核验笔记内容变化且存在本轮写入回执；其余组合拒绝）。
   - 测试（L240–302）：fenced JSON 结论、缺 task_id 时的唯一建卡回执补全与各种拒绝路径。
-- 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle，L463–611）。
+- 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle，L463–611）；`settle` 先按 `parse_model_report` 解析，失败时用 `parse_truncated_model_report` 容忍仅缺收尾括号的截断（字符串内截断仍报格式无效）。
 
 ### `src/integrations/tailscale.rs`（726 行）
 - 读取深度：部分读取（SSH 执行段；其余沿用上一轮）。

@@ -63,11 +63,8 @@ mod tests {
         assert_eq!(messages[1].id, "second");
 
         followup::push(job, "late", "late message");
-        followup::push(job, "yield:next-card", "");
-        assert_eq!(followup::write_lock(job).as_deref(), Some("next-card"));
         drop(guard);
         assert!(followup::drain(job).is_empty());
-        assert!(followup::write_lock(job).is_none());
         assert_eq!(followup::drain(other)[0].text, "other message");
     }
 }

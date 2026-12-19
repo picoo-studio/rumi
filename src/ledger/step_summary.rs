@@ -1,7 +1,6 @@
 //! Shared, idempotent step summaries for persisted tasks, CLI and TUI.
 
 use super::task::{StepStatus, TaskStep};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone)]
 struct Action {
@@ -135,10 +134,6 @@ fn parse(text: &str) -> Option<Action> {
         result,
         seconds,
     })
-}
-
-pub fn is_action(text: &str) -> bool {
-    parse(text.trim()).is_some()
 }
 
 /// Only recognized tool actions are normalized. Model prose remains unchanged.
@@ -280,56 +275,4 @@ fn clip_summary(summary: &str) -> String {
         None => tail.as_str(),
     };
     format!("{head}\n…（早期进度见事件）\n{tail}")
-}
-
-pub fn with_progress(summary: &str, current: Option<&str>, status: StepStatus) -> String {
-    let mut summary = summary.to_string();
-    if let Some(current) = current {
-        for line in current.lines() {
-            if !summary.lines().any(|saved| saved == line) {
-                if !summary.is_empty() {
-                    summary.push('\n');
-                }
-                summary.push_str(line);
-            }
-        }
-    }
-    normalize(&summary, status)
-}
-
-pub fn outcome(status: StepStatus) -> &'static str {
-    match status {
-        StepStatus::Done => " · 过",
-        StepStatus::Failed => " · 失败",
-        StepStatus::Skipped => " · 已跳过",
-        StepStatus::NoChange => " · 无需改动",
-        _ => "",
-    }
-}
-
-/// ASCII identifiers and filenames are indivisible; CJK characters are boundaries.
-pub fn elide(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    // Keep result/duration visible even when the object does not fit.
-    if let Some((head, tail)) = text.split_once(" · ") {
-        let suffix = format!(" · {tail}");
-        if suffix.width() < width {
-            return format!("{}{}", elide(head, width - suffix.width()), suffix);
-        }
-    }
-    let mut end = 0;
-    for (index, ch) in text.char_indices() {
-        if text[..index + ch.len_utf8()].width() + "…".width() > width {
-            break;
-        }
-        if ch.is_whitespace() || (!ch.is_ascii() && ch.width().unwrap_or(0) > 1) {
-            end = index + ch.len_utf8();
-        }
-    }
-    format!("{}…", text[..end].trim_end())
 }

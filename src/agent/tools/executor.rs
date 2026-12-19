@@ -313,27 +313,23 @@ mod tests {
     use super::*;
     use crate::security::perm::Policy;
 
+    fn temp_data(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rumi-{tag}-{}", rumi_core::protocol::nid()))
+    }
+
+    fn allow(extra: &[&str]) -> Policy {
+        let mut patterns = vec![NAME.to_string()];
+        patterns.extend(extra.iter().map(|item| item.to_string()));
+        Policy::AllowList { patterns, shell: Vec::new() }
+    }
+
     #[test]
     fn identity_read_does_not_grant_management() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-executor-permission-{}",
-            rumi_core::protocol::nid()
-        ));
-        let read = Policy::AllowList {
-            patterns: vec![NAME.into()],
-            shell: Vec::new(),
-        };
+        let data = temp_data("executor-permission");
+        let read = allow(&[]);
+        assert_eq!(execute(&data, &read, &json!({"action":"get","id":"rumi"}), false).unwrap()["id"], "rumi");
         assert_eq!(
-            execute(&data, &read, &json!({"action":"get","id":"rumi"}), false).unwrap()["id"],
-            "rumi"
-        );
-        assert_eq!(
-            execute(
-                &data,
-                &read,
-                &json!({"action":"update","id":"rumi","duty":"read only"}),
-                false
-            ),
+            execute(&data, &read, &json!({"action":"update","id":"rumi","duty":"read only"}), false),
             Err(format!("工具未获授权: {MANAGE}"))
         );
         assert!(!data.exists());
@@ -341,28 +337,17 @@ mod tests {
 
     #[test]
     fn configuration_round_trip_is_private_and_preserves_unmanaged_fields() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-config-session-{}",
-            rumi_core::protocol::nid()
-        ));
+        let data = temp_data("config-session");
         let dir = data.join("executors/draft");
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join("executor.json");
         std::fs::write(&manifest, r#"{"id":"draft","archived":true,"duty":"duty.md","private_setting":"fixture-private"}"#).unwrap();
-        let policy = Policy::AllowList {
-            patterns: vec![NAME.into(), CONFIGURE.into()],
-            shell: Vec::new(),
-        };
+        let policy = allow(&[CONFIGURE]);
         let args = json!({"action":"configure","id":"draft",
             "runtime":{"kind":"headless","command":"worker","inherit_mcp":false}});
+        let restore = json!({"action":"restore","id":"draft"});
         assert!(execute(&data, &policy, &args, false).is_err());
-        assert!(execute(
-            &data,
-            &policy,
-            &json!({"action":"restore","id":"draft"}),
-            false
-        )
-        .is_err());
+        assert!(execute(&data, &policy, &restore, false).is_err());
         let response = execute(&data, &policy, &args, true).unwrap();
         assert_eq!(response["identity"]["archived"], true);
         assert_eq!(response["runtime"], args["runtime"]);
@@ -371,52 +356,29 @@ mod tests {
         assert_eq!(execute(&data, &policy, &config, true).unwrap(), response);
         let changed_command = session_args(
             r#"configure draft {"kind":"headless","command":["/usr/local/bin/worker","--headless","--stdio"]}"#,
-        )
-        .unwrap();
+        ).unwrap();
         let changed = execute(&data, &policy, &changed_command, true).unwrap();
-        assert_eq!(
-            changed["runtime"]["command"],
-            changed_command["runtime"]["command"]
-        );
+        assert_eq!(changed["runtime"]["command"], changed_command["runtime"]["command"]);
         assert_eq!(changed["runtime"]["inherit_mcp"], false);
         for invalid in [json!([]), json!([""]), json!(["worker", "bad\0arg"])] {
-            let args = json!({"action":"configure","id":"draft",
-                "runtime":{"kind":"headless","command":invalid}});
+            let args = json!({"action":"configure","id":"draft","runtime":{"kind":"headless","command":invalid}});
             assert!(execute(&data, &policy, &args, true).is_err());
         }
         assert_eq!(execute(&data, &policy, &config, true).unwrap(), changed);
         let version = json!(["/bin/echo", "1.0"]);
-        execute(
-            &data,
-            &policy,
-            &json!({"action":"update","id":"draft","version":version}),
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            execute(&data, &policy, &config, true).unwrap()["version"],
-            version
-        );
+        execute(&data, &policy, &json!({"action":"update","id":"draft","version":version}), true).unwrap();
+        assert_eq!(execute(&data, &policy, &config, true).unwrap()["version"], version);
         let reconfigured = execute(&data, &policy, &args, true).unwrap();
         assert_eq!(reconfigured["version"], version);
-        assert!(execute(
-            &data,
-            &policy,
-            &json!({"action":"configure","id":"draft","runtime":{"kind":"turn"},"version":version}),
-            true
-        )
-        .is_err());
+        assert!(execute(&data, &policy,
+            &json!({"action":"configure","id":"draft","runtime":{"kind":"turn"},"version":version}), true).is_err());
         assert!(!response.to_string().contains("fixture-private"));
         let stored: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        assert_eq!(stored["private_setting"], "fixture-private");
-        assert_eq!(stored["duty"], "duty.md");
+        assert_eq!((&stored["private_setting"], &stored["duty"]), (&json!("fixture-private"), &json!("duty.md")));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_eq!(std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -424,31 +386,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn inventory_lists_unregistered_folders_without_following_links() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-inventory-session-{}",
-            rumi_core::protocol::nid()
-        ));
+        let data = temp_data("inventory-session");
         let root = data.join("executors");
         std::fs::create_dir_all(root.join("_runner")).unwrap();
         std::fs::create_dir_all(root.join("assets/scripts")).unwrap();
         std::fs::write(root.join("assets/scripts/setup.py"), "fixture").unwrap();
         std::os::unix::fs::symlink(&data, root.join("escape")).unwrap();
-        let policy = Policy::AllowList {
-            patterns: vec![NAME.into(), CONFIGURE.into()],
-            shell: Vec::new(),
-        };
+        let policy = allow(&[CONFIGURE]);
         let inventory = execute(&data, &policy, &json!({"action":"files"}), true).unwrap();
-        assert_eq!(
-            inventory["entries"],
-            json!({"_runner":"directory","assets":"directory","escape":"link"})
-        );
-        let subdir = execute(
-            &data,
-            &policy,
-            &session_args("files assets/scripts").unwrap(),
-            true,
-        )
-        .unwrap();
+        assert_eq!(inventory["entries"], json!({"_runner":"directory","assets":"directory","escape":"link"}));
+        let subdir = execute(&data, &policy, &session_args("files assets/scripts").unwrap(), true).unwrap();
         assert_eq!(subdir["entries"], json!({"setup.py":"file"}));
         for path in ["escape", "assets/../..", "/"] {
             assert!(execute(&data, &policy, &json!({"action":"files","path":path}), true).is_err());
@@ -458,47 +405,23 @@ mod tests {
 
     #[test]
     fn configuring_python_retains_references_and_rejects_escaping_adapters() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-config-adapter-{}",
-            rumi_core::protocol::nid()
-        ));
-        let dir = data.join("executors/draft");
-        let runner = data.join("executors/_runner");
+        let data = temp_data("config-adapter");
+        let (dir, runner) = (data.join("executors/draft"), data.join("executors/_runner"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&runner).unwrap();
         std::fs::write(runner.join("executor.py"), "").unwrap();
         std::fs::write(dir.join("new.py"), "").unwrap();
         std::fs::write(dir.join("secret.json"), "fixture-content").unwrap();
-        let source =
-            r#"{"id":"draft","adapter":"old.py","env_files":{"APP_CONFIG":"secret.json"}}"#;
+        let source = r#"{"id":"draft","adapter":"old.py","env_files":{"APP_CONFIG":"secret.json"}}"#;
         std::fs::write(dir.join("executor.json"), source).unwrap();
-        let policy = Policy::AllowList {
-            patterns: vec![NAME.into(), CONFIGURE.into()],
-            shell: Vec::new(),
-        };
-        let change = |path| {
-            json!({"action":"configure","id":"draft",
-            "runtime":{"kind":"python","adapter":path}})
-        };
-        let invalid = execute(&data, &policy, &change("../_runner/executor.py"), true);
-        assert!(invalid.is_err());
-        assert_eq!(
-            std::fs::read_to_string(dir.join("executor.json")).unwrap(),
-            source
-        );
+        let policy = allow(&[CONFIGURE]);
+        let change = |path| json!({"action":"configure","id":"draft","runtime":{"kind":"python","adapter":path}});
+        assert!(execute(&data, &policy, &change("../_runner/executor.py"), true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("executor.json")).unwrap(), source);
         let updated = execute(&data, &policy, &change("new.py"), true).unwrap();
-        assert_eq!(
-            updated["runtime"]["env_files"],
-            json!({"APP_CONFIG":"secret.json"})
-        );
+        assert_eq!(updated["runtime"]["env_files"], json!({"APP_CONFIG":"secret.json"}));
         assert!(!updated.to_string().contains("fixture-content"));
-        assert_eq!(
-            executor::python_adapter(&data, "draft")
-                .unwrap()
-                .unwrap()
-                .script,
-            dir.join("new.py").canonicalize().unwrap()
-        );
+        assert_eq!(executor::python_adapter(&data, "draft").unwrap().unwrap().script, dir.join("new.py").canonicalize().unwrap());
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

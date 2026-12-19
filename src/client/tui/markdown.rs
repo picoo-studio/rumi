@@ -3,7 +3,6 @@
 use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use unicode_width::UnicodeWidthStr;
 
 use rumi_core::protocol::{valid_name, RUMI};
 
@@ -13,15 +12,19 @@ use crate::presentation::links::{
     task_id_at, DictLink, LinkKind,
 };
 use crate::presentation::markdown::DisplayMarkdown;
+pub(super) use crate::presentation::markdown::{short_url_label, strip_emoji};
+use unicode_width::UnicodeWidthStr;
 
 use super::paint::{span_width, wrap_spans_links_hanging};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
 
 pub(super) struct MdLine {
-    pub spans: Vec<Span<'static>>,
-    pub hang: usize,
+    pub(super) spans: Vec<Span<'static>>,
+    pub(super) hang: usize,
     /// 与 `spans` 平行：词条解析出的可选 link，本层只带出，不动作。
-    pub links: Vec<Option<DictLink>>,
+    pub(super) links: Vec<Option<DictLink>>,
+    /// 详情阅读视图的标题层级；对话流渲染不用。
+    pub(super) heading_level: Option<u8>,
 }
 
 impl MdLine {
@@ -30,6 +33,7 @@ impl MdLine {
             spans: Vec::new(),
             hang,
             links: Vec::new(),
+            heading_level: None,
         }
     }
 
@@ -37,12 +41,12 @@ impl MdLine {
         self.push_linked(span, None);
     }
 
-    fn push_linked(&mut self, span: Span<'static>, link: Option<DictLink>) {
+    pub(super) fn push_linked(&mut self, span: Span<'static>, link: Option<DictLink>) {
         self.spans.push(span);
         self.links.push(link);
     }
 
-    fn extend_linked(
+    pub(super) fn extend_linked(
         &mut self,
         pieces: impl IntoIterator<Item = (Span<'static>, Option<DictLink>)>,
     ) {
@@ -51,14 +55,18 @@ impl MdLine {
         }
     }
 
-    fn set_linked(&mut self, spans: Vec<Span<'static>>, links: Vec<Option<DictLink>>) {
+    pub(super) fn set_linked(&mut self, spans: Vec<Span<'static>>, links: Vec<Option<DictLink>>) {
         let mut links = links;
         links.resize(spans.len(), None);
         self.spans = spans;
         self.links = links;
     }
 
-    fn dim_missing_notes(&mut self, dim: Color, missing_note: &mut dyn FnMut(&str) -> bool) {
+    pub(super) fn dim_missing_notes(
+        &mut self,
+        dim: Color,
+        missing_note: &mut dyn FnMut(&str) -> bool,
+    ) {
         let text = line_plain(&self.spans);
         // Match the visible title across inline spans, before wrapping can split it.
         let mut ranges = text
@@ -469,15 +477,15 @@ pub(super) fn line_plain(spans: &[Span<'static>]) -> String {
     text
 }
 
-fn current_style(styles: &[Style]) -> Style {
+pub(super) fn current_style(styles: &[Style]) -> Style {
     *styles.last().unwrap_or(&Style::default())
 }
 
-fn current_hang(list_stack: &[ListState]) -> usize {
+pub(super) fn current_hang(list_stack: &[ListState]) -> usize {
     list_stack.last().map(|list| list.item_hang).unwrap_or(0)
 }
 
-fn ensure_line_start(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize) {
+pub(super) fn ensure_line_start(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize) {
     if !*at_line_start || lines.last().is_none_or(|line| !line.spans.is_empty()) {
         lines.push(MdLine::new(hang));
     } else if let Some(line) = lines.last_mut() {
@@ -486,13 +494,27 @@ fn ensure_line_start(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: us
     *at_line_start = true;
 }
 
-fn ensure_newline(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize) {
+pub(super) fn ensure_newline(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize) {
     if lines.last().is_none_or(|line| !line.spans.is_empty()) {
         lines.push(MdLine::new(hang));
     } else if let Some(line) = lines.last_mut() {
         line.hang = hang;
     }
     *at_line_start = true;
+}
+
+pub(super) fn ensure_blank_gap(lines: &mut Vec<MdLine>) {
+    if !lines.iter().any(|l| !l.spans.is_empty()) {
+        return;
+    }
+    let trailing_empty = lines
+        .iter()
+        .rev()
+        .take_while(|l| l.spans.is_empty())
+        .count();
+    if trailing_empty < 2 {
+        lines.push(MdLine::new(0));
+    }
 }
 
 fn ensure_heading_gap(lines: &mut Vec<MdLine>) {
@@ -507,7 +529,7 @@ fn ensure_heading_gap(lines: &mut Vec<MdLine>) {
     }
 }
 
-fn write_line_prefix(
+pub(super) fn write_line_prefix(
     ui: &UiState,
     lines: &mut Vec<MdLine>,
     quote_depth: usize,
@@ -562,7 +584,7 @@ fn write_line_prefix(
     hang
 }
 
-fn append_text(
+pub(super) fn append_text(
     ui: &UiState,
     lines: &mut Vec<MdLine>,
     table: Option<&mut TableBuild>,
@@ -576,10 +598,33 @@ fn append_text(
     link: Option<DictLink>,
     note_links: bool,
 ) {
+    append_text_mode(
+        ui, lines, table, list_stack, quote_depth, item_depth, at_line_start, text, style,
+        collapse_spaces, link, note_links, true, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_text_mode(
+    ui: &UiState,
+    lines: &mut Vec<MdLine>,
+    table: Option<&mut TableBuild>,
+    list_stack: &mut [ListState],
+    quote_depth: usize,
+    item_depth: usize,
+    at_line_start: &mut bool,
+    text: &str,
+    style: Style,
+    collapse_spaces: bool,
+    link: Option<DictLink>,
+    note_links: bool,
+    mentions: bool,
+    short_urls: bool,
+) {
     let text = strip_emoji(text, collapse_spaces);
     if let Some(table) = table {
         // 单元格与正文同规则着色；链接（词条自身或外层 markdown 链接）随段带出。
-        let pieces = paint_inline(ui, &text, style, false, false)
+        let pieces = paint_inline(ui, &text, style, false, false, mentions, short_urls)
             .into_iter()
             .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
         table.current_cell.extend_linked(pieces);
@@ -594,7 +639,7 @@ fn append_text(
             if part.is_empty() {
                 continue;
             }
-            append_text_line(
+            append_text_line_mode(
                 ui,
                 lines,
                 list_stack,
@@ -605,6 +650,8 @@ fn append_text(
                 style,
                 link.clone(),
                 note_links,
+                mentions,
+                short_urls,
             );
         }
         if ends_nl {
@@ -612,21 +659,14 @@ fn append_text(
         }
         return;
     }
-    append_text_line(
-        ui,
-        lines,
-        list_stack,
-        quote_depth,
-        item_depth,
-        at_line_start,
-        &text,
-        style,
-        link,
-        note_links,
+    append_text_line_mode(
+        ui, lines, list_stack, quote_depth, item_depth, at_line_start, &text, style, link,
+        note_links, mentions, short_urls,
     );
 }
 
-fn append_text_line(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_text_line_mode(
     ui: &UiState,
     lines: &mut Vec<MdLine>,
     list_stack: &mut [ListState],
@@ -637,6 +677,8 @@ fn append_text_line(
     style: Style,
     link: Option<DictLink>,
     note_links: bool,
+    mentions: bool,
+    short_urls: bool,
 ) {
     if *at_line_start {
         write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
@@ -644,14 +686,14 @@ fn append_text_line(
     }
     if let Some(line) = lines.last_mut() {
         // 词条自身的链接优先；链接文字里的普通文字继承外层 markdown 链接。
-        let pieces = paint_inline(ui, text, style, true, note_links)
+        let pieces = paint_inline(ui, text, style, true, note_links, mentions, short_urls)
             .into_iter()
             .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
         line.extend_linked(pieces);
     }
 }
 
-fn append_inline_code(
+pub(super) fn append_inline_code(
     ui: &UiState,
     lines: &mut Vec<MdLine>,
     table: Option<&mut TableBuild>,
@@ -662,6 +704,26 @@ fn append_inline_code(
     text: &str,
     base: Style,
     note_links: bool,
+) {
+    append_inline_code_mode(
+        ui, lines, table, list_stack, quote_depth, item_depth, at_line_start, text, base,
+        note_links, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_inline_code_mode(
+    ui: &UiState,
+    lines: &mut Vec<MdLine>,
+    table: Option<&mut TableBuild>,
+    list_stack: &mut [ListState],
+    quote_depth: usize,
+    item_depth: usize,
+    at_line_start: &mut bool,
+    text: &str,
+    base: Style,
+    note_links: bool,
+    mentions: bool,
 ) {
     let text = strip_emoji(text, false);
     let style = inline_code_style(ui, base);
@@ -705,7 +767,11 @@ fn append_inline_code(
     if pad {
         spans.push((Span::styled(" ", style), None));
     }
-    let mut inner = paint_mentions(ui, &text, style);
+    let mut inner = if mentions {
+        paint_mentions(ui, &text, style)
+    } else {
+        vec![Span::styled(text, style)]
+    };
     if !matches!(ui.palette.code_bg, Color::Reset) {
         for span in &mut inner {
             span.style = span.style.bg(ui.palette.code_bg);
@@ -729,7 +795,7 @@ fn append_inline_code(
     }
 }
 
-fn inline_code_style(ui: &UiState, base: Style) -> Style {
+pub(super) fn inline_code_style(ui: &UiState, base: Style) -> Style {
     let style = base.fg(ui.palette.summary);
     if matches!(ui.palette.code_bg, Color::Reset) {
         style
@@ -739,27 +805,30 @@ fn inline_code_style(ui: &UiState, base: Style) -> Style {
 }
 
 fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
-    paint_inline(ui, text, base, false, false)
+    paint_inline(ui, text, base, false, false, true, false)
         .into_iter()
         .map(|(span, _)| span)
         .collect()
 }
 
-fn paint_inline(
+pub(super) fn paint_inline(
     ui: &UiState,
     text: &str,
     base: Style,
     autolink: bool,
     note_links: bool,
+    mentions: bool,
+    short_urls: bool,
 ) -> Vec<(Span<'static>, Option<DictLink>)> {
     let mut spans = Vec::new();
     let mut i = 0;
     let mut plain = 0;
     // 词条只靠下划线区分，不改字色，与正文保持同一前景。
     let term_style = base.add_modifier(Modifier::UNDERLINED);
+    let url_style = base.fg(ui.palette.mention).add_modifier(Modifier::UNDERLINED);
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap();
-        if ch == '@' && lead_boundary(text, i) {
+        if mentions && ch == '@' && lead_boundary(text, i) {
             if let Some((end, color)) = mention_at(ui, text, i) {
                 if plain < i {
                     spans.push((Span::styled(text[plain..i].to_string(), base), None));
@@ -829,10 +898,13 @@ fn paint_inline(
                 if plain < i {
                     spans.push((Span::styled(text[plain..i].to_string(), base), None));
                 }
-                spans.push((
-                    Span::styled(text[i..end].to_string(), term_style),
-                    Some(link),
-                ));
+                let raw = &text[i..end];
+                let span = if short_urls && link.kind == LinkKind::Url {
+                    Span::styled(short_url_label(raw), url_style)
+                } else {
+                    Span::styled(raw.to_string(), term_style)
+                };
+                spans.push((span, Some(link)));
                 i = end;
                 plain = end;
                 continue;
@@ -897,39 +969,39 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     Some((at + 1 + token.len(), ui.palette.mention))
 }
 
-struct ListState {
-    ordered: Option<u64>,
-    next: u64,
-    item_hang: usize,
+pub(super) struct ListState {
+    pub(super) ordered: Option<u64>,
+    pub(super) next: u64,
+    pub(super) item_hang: usize,
 }
 
-struct TableBuild {
-    alignments: Vec<Alignment>,
-    rows: Vec<TableRow>,
-    in_head: bool,
-    current_row: Vec<TableCell>,
-    current_cell: TableCell,
+pub(super) struct TableBuild {
+    pub(super) alignments: Vec<Alignment>,
+    pub(super) rows: Vec<TableRow>,
+    pub(super) in_head: bool,
+    pub(super) current_row: Vec<TableCell>,
+    pub(super) current_cell: TableCell,
 }
 
-struct TableRow {
-    cells: Vec<TableCell>,
-    is_header: bool,
+pub(super) struct TableRow {
+    pub(super) cells: Vec<TableCell>,
+    pub(super) is_header: bool,
 }
 
 /// 表格单元格：spans 与 links 平行，单元格里的链接要一路带到 `MdLine.links`。
 #[derive(Clone, Default)]
-struct TableCell {
-    spans: Vec<Span<'static>>,
-    links: Vec<Option<DictLink>>,
+pub(super) struct TableCell {
+    pub(super) spans: Vec<Span<'static>>,
+    pub(super) links: Vec<Option<DictLink>>,
 }
 
 impl TableCell {
-    fn push(&mut self, span: Span<'static>, link: Option<DictLink>) {
+    pub(super) fn push(&mut self, span: Span<'static>, link: Option<DictLink>) {
         self.spans.push(span);
         self.links.push(link);
     }
 
-    fn extend_linked(
+    pub(super) fn extend_linked(
         &mut self,
         pieces: impl IntoIterator<Item = (Span<'static>, Option<DictLink>)>,
     ) {
@@ -938,22 +1010,26 @@ impl TableCell {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.spans.clear();
         self.links.clear();
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
 
-    fn width(&self) -> usize {
+    pub(super) fn width(&self) -> usize {
         span_width(&self.spans)
+    }
+
+    pub(super) fn plain(&self) -> String {
+        line_plain(&self.spans)
     }
 }
 
 impl TableBuild {
-    fn new(alignments: Vec<Alignment>) -> Self {
+    pub(super) fn new(alignments: Vec<Alignment>) -> Self {
         Self {
             alignments,
             rows: Vec::new(),
@@ -963,7 +1039,7 @@ impl TableBuild {
         }
     }
 
-    fn push_row(&mut self) {
+    pub(super) fn push_row(&mut self) {
         if !self.current_cell.is_empty() {
             self.current_row
                 .push(std::mem::take(&mut self.current_cell));
@@ -1106,7 +1182,7 @@ fn render_table(
     out
 }
 
-fn fit_columns(desired: &[usize], columns: usize, total_width: usize) -> Vec<usize> {
+pub(super) fn fit_columns(desired: &[usize], columns: usize, total_width: usize) -> Vec<usize> {
     let overhead = 3 * columns + 1;
     let budget = total_width.saturating_sub(overhead).max(columns);
     let mut widths: Vec<usize> = desired.iter().map(|width| (*width).max(1)).collect();
@@ -1127,7 +1203,7 @@ fn fit_columns(desired: &[usize], columns: usize, total_width: usize) -> Vec<usi
     widths
 }
 
-fn border_line(
+pub(super) fn border_line(
     widths: &[usize],
     left: char,
     mid: char,
@@ -1150,7 +1226,7 @@ fn border_line(
     vec![Span::styled(text, style)]
 }
 
-fn align_cell(
+pub(super) fn align_cell(
     spans: Vec<Span<'static>>,
     links: Vec<Option<DictLink>>,
     width: usize,
@@ -1176,125 +1252,6 @@ fn align_cell(
         out_links.push(None);
     }
     (out, out_links)
-}
-
-pub(super) fn strip_emoji(input: &str, collapse_spaces: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let mut just_removed = false;
-    while let Some(ch) = chars.next() {
-        if consume_emoji(ch, &mut chars) {
-            just_removed = true;
-            continue;
-        }
-        if collapse_spaces && ch == ' ' && just_removed && (out.is_empty() || out.ends_with(' ')) {
-            continue;
-        }
-        out.push(ch);
-        just_removed = false;
-    }
-    out
-}
-
-fn consume_emoji(first: char, rest: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> bool {
-    if is_keycap_base(first) && matches!(rest.peek(), Some(&'\u{FE0F}' | &'\u{20E3}')) {
-        while matches!(rest.peek(), Some(&'\u{FE0F}' | &'\u{20E3}')) {
-            rest.next();
-        }
-        return true;
-    }
-    if is_regional_indicator(first) {
-        if rest.peek().copied().is_some_and(is_regional_indicator) {
-            rest.next();
-        }
-        consume_emoji_tail(rest);
-        return true;
-    }
-    if is_emoji_base(first) {
-        consume_emoji_tail(rest);
-        return true;
-    }
-    is_variation_selector(first)
-        || first == '\u{200D}'
-        || first == '\u{20E3}'
-        || is_emoji_tag(first)
-}
-
-fn consume_emoji_tail(rest: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
-    loop {
-        match rest.peek().copied() {
-            Some(ch) if is_variation_selector(ch) || is_skin_tone(ch) || is_emoji_tag(ch) => {
-                rest.next();
-            }
-            Some('\u{200D}') => {
-                rest.next();
-                if let Some(next) = rest.peek().copied() {
-                    if is_emoji_base(next)
-                        || is_regional_indicator(next)
-                        || is_variation_selector(next)
-                    {
-                        let taken = rest.next().unwrap();
-                        if is_regional_indicator(taken)
-                            && rest.peek().copied().is_some_and(is_regional_indicator)
-                        {
-                            rest.next();
-                        }
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-}
-
-fn is_keycap_base(ch: char) -> bool {
-    matches!(ch, '#' | '*' | '0'..='9')
-}
-
-fn is_regional_indicator(ch: char) -> bool {
-    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
-}
-
-fn is_skin_tone(ch: char) -> bool {
-    (0x1F3FB..=0x1F3FF).contains(&(ch as u32))
-}
-
-fn is_variation_selector(ch: char) -> bool {
-    ch == '\u{FE0E}' || ch == '\u{FE0F}'
-}
-
-fn is_emoji_tag(ch: char) -> bool {
-    (0xE0020..=0xE007F).contains(&(ch as u32))
-}
-
-fn is_emoji_base(ch: char) -> bool {
-    let unit = ch as u32;
-    matches!(
-        unit,
-        0x203C
-            | 0x2049
-            | 0x2139
-            | 0x231A
-            | 0x231B
-            | 0x2328
-            | 0x23CF
-            | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
-            | 0x25AA
-            | 0x25AB
-            | 0x25B6
-            | 0x25C0
-            | 0x25FB..=0x25FE
-            | 0x2600..=0x26FF
-            | 0x2700..=0x27BF
-            | 0x2934
-            | 0x2935
-            | 0x2B05..=0x2B07
-            | 0x2B1B
-            | 0x2B1C
-            | 0x2B50
-            | 0x2B55
-    ) || (0x1F000..=0x1FAFF).contains(&unit)
 }
 
 #[cfg(test)]

@@ -292,8 +292,19 @@ fn fingerprint(root: &File, target: &str) -> io::Result<Option<Fingerprint>> {
         return Err(io::Error::other("仅核对不超过 16 MiB 的普通文件"));
     }
     let mut hasher = Sha256::new();
-    if io::copy(&mut (&file).take(MAX_BYTES + 1), &mut hasher)? > MAX_BYTES {
-        return Err(io::Error::other("核对时产物超过 16 MiB"));
+    let mut limited = (&file).take(MAX_BYTES + 1);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_BYTES {
+            return Err(io::Error::other("核对时产物超过 16 MiB"));
+        }
+        hasher.update(&buf[..n]);
     }
     Ok(Some(hasher.finalize().into()))
 }

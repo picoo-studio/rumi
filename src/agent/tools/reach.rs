@@ -151,70 +151,48 @@ mod tests {
     use super::*;
 
     fn prepared(args: Value) -> Result<Request, String> {
-        let args: Args = serde_json::from_value(args).unwrap();
-        prepare(args)
+        prepare(serde_json::from_value::<Args>(args).unwrap())
     }
 
     #[test]
     fn missing_target_text_and_command_are_rejected_before_any_call() {
-        for args in [
-            json!({"action":"probe"}),
-            json!({"action":"assign","target":"  "}),
-            json!({"action":"ssh","target":"a/b/c"}),
-        ] {
+        for args in [json!({"action":"probe"}), json!({"action":"assign","target":"  "}), json!({"action":"ssh","target":"a/b/c"})] {
             assert!(prepared(args.clone()).is_err(), "{args}");
         }
         let error = prepared(json!({"action":"assign","target":"a/b/c"})).unwrap_err();
         assert!(error.contains("text"), "{error}");
         let error = prepared(json!({"action":"ssh","target":"a/b/c","command":"  "})).unwrap_err();
         assert!(error.contains("command"), "{error}");
-        assert!(matches!(
-            prepared(json!({"action":"list"})),
-            Ok(Request::List)
-        ));
+        assert!(matches!(prepared(json!({"action":"list"})), Ok(Request::List)));
     }
 
     #[test]
     fn ssh_timeout_defaults_and_clamps() {
         let timeout = |secs: Option<u64>| {
             let mut args = json!({"action":"ssh","target":"a/b/c","command":"true"});
-            if let Some(secs) = secs {
-                args["timeout_secs"] = json!(secs);
-            }
+            if let Some(secs) = secs { args["timeout_secs"] = json!(secs); }
             match prepared(args).unwrap() {
                 Request::Ssh(_, _, timeout) => timeout,
                 _ => panic!("不是 ssh"),
             }
         };
-        assert_eq!(timeout(None), Duration::from_secs(SSH_DEFAULT_SECS));
-        assert_eq!(timeout(Some(0)), Duration::from_secs(1));
-        assert_eq!(timeout(Some(9_999)), Duration::from_secs(SSH_MAX_SECS));
+        assert_eq!((timeout(None), timeout(Some(0)), timeout(Some(9_999))), (
+            Duration::from_secs(SSH_DEFAULT_SECS), Duration::from_secs(1), Duration::from_secs(SSH_MAX_SECS)));
     }
 
     #[test]
     fn assign_is_assembled_as_a_task_create_for_the_target() {
         let request = prepared(json!({
-            "action":"assign",
-            "target":"tester/mac/tester",
-            "text":"整理文件",
+            "action":"assign", "target":"tester/mac/tester", "text":"整理文件",
             "acceptance":["reports/orders.csv 首行是 id,name"],
-            "dispatch":{
-                "input":{"reference":"fixtures/orders.csv","version":"v2"},
-                "output":{"reference":"reports/orders.csv","subject":"首行"}
-            }
-        }))
-        .unwrap();
-        let Request::Assign(create) = request else {
-            panic!("assign 须转交建卡");
-        };
-        assert_eq!(create["action"], "create");
-        assert_eq!(create["assignee"], "tester/mac/tester");
-        assert_eq!(create["text"], "整理文件");
+            "dispatch":{"input":{"reference":"fixtures/orders.csv","version":"v2"},
+                "output":{"reference":"reports/orders.csv","subject":"首行"}}
+        })).unwrap();
+        let Request::Assign(create) = request else { panic!("assign 须转交建卡") };
+        assert_eq!((&create["action"], &create["assignee"], &create["text"]),
+            (&json!("create"), &json!("tester/mac/tester"), &json!("整理文件")));
         assert_eq!(create["acceptance"][0], "reports/orders.csv 首行是 id,name");
-        assert_eq!(
-            create["dispatch"]["output"]["reference"],
-            "reports/orders.csv"
-        );
+        assert_eq!(create["dispatch"]["output"]["reference"], "reports/orders.csv");
     }
 
     #[test]
@@ -228,9 +206,6 @@ mod tests {
         let schema = Reach.parameters();
         assert_eq!(schema["additionalProperties"], json!(false));
         assert_eq!(schema["required"], json!(["action"]));
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(["list", "probe", "assign", "ssh"])
-        );
+        assert_eq!(schema["properties"]["action"]["enum"], json!(["list", "probe", "assign", "ssh"]));
     }
 }

@@ -477,6 +477,9 @@ pub(super) fn align_right(spans: Vec<Span<'static>>, cols: usize) -> Line<'stati
 }
 
 pub(super) fn fit(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if UnicodeWidthStr::width(s) <= max {
         return s.to_string();
     }

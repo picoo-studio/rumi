@@ -32,8 +32,8 @@ use crate::client::mention::*;
 use crate::client::run_log::*;
 use crate::client::theme::{self, Palette};
 use rumi_core::protocol::{
-    valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
-    ServerMsg, RUMI, STOPPED,
+    valid_name, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope, ServerMsg, RUMI,
+    STOPPED,
 };
 use rumi_core::wire::{read_msg, skippable_frame, write_msg};
 
@@ -137,7 +137,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         pending_send: VecDeque::new(),
         chat_epoch: String::new(),
         accept_dm: opts.accept_dm,
-        allow_tools: opts.allow_tools,
         queued: 0,
         queued_items: Vec::new(),
         login,

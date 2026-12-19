@@ -293,20 +293,7 @@ pub(super) struct Pump {
 pub(super) fn note_retry_fail(ui: &mut UiState, why: &str) {
     let text = retry_fail(why);
     ui.toast = text.clone();
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text,
-        details: None,
-        status: String::new(),
-        phase: Phase::Done,
-        ts: rumi_core::protocol::now_ms(),
-        tag: String::new(),
-        task_id: String::new(),
-    });
+    ui.bubbles.push(super::reconnect::sys_bubble(text));
 }
 
 pub(super) fn note_pump(ui: &mut UiState, pump: &Pump, again: bool, always: bool) {
@@ -317,20 +304,7 @@ pub(super) fn note_pump(ui: &mut UiState, pump: &Pump, again: bool, always: bool
         } else {
             fail
         };
-        ui.bubbles.push(Bubble {
-            job_id: None,
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Sys,
-            from: RUMI.into(),
-            text: ui.toast.clone(),
-            details: None,
-            status: String::new(),
-            phase: Phase::Done,
-            ts: rumi_core::protocol::now_ms(),
-            tag: String::new(),
-            task_id: String::new(),
-        });
+        ui.bubbles.push(super::reconnect::sys_bubble(ui.toast.clone()));
         return;
     }
     if always || again || pump.reissued {

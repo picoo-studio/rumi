@@ -182,20 +182,7 @@ fn wire_receipt(segments: &[Segment], concat: &str, wire: &str) -> String {
 /// 校验未过：在对话里留一条可回读的系统回执，指认渠道＋步骤。
 pub(super) fn notice(ui: &mut UiState, receipt: &str) {
     ui.toast = receipt.to_string();
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text: receipt.to_string(),
-        details: None,
-        status: String::new(),
-        phase: Phase::Done,
-        ts: rumi_core::protocol::now_ms(),
-        tag: String::new(),
-        task_id: String::new(),
-    });
+    ui.bubbles.push(super::reconnect::sys_bubble(receipt.to_string()));
     ui.scroll = 0;
     ui.follow = true;
 }

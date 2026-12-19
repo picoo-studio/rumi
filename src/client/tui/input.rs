@@ -70,7 +70,7 @@ pub(super) fn is_paste_key(key: &KeyEvent) -> bool {
 
 pub(super) fn input_note(
     ev: Event,
-    read_clipboard: impl FnOnce() -> Result<clipboard::Content, String>,
+    read_clipboard: impl FnOnce() -> Result<String, String>,
 ) -> Note {
     let clipboard_paste = match &ev {
         Event::Key(key) => is_paste_key(key),
@@ -121,25 +121,9 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     ui.comp_key.clear();
 }
 
-pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
-    if super::progress::open(ui) {
-        ui.toast = match content {
-            Err(error) => error,
-            Ok(_) => "进展抽屉只读；Esc 返回输入".into(),
-        };
-        return;
-    }
+pub(super) fn apply_paste(ui: &mut UiState, content: Result<String, String>) {
     match content {
-        Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
-        Ok(clipboard::Content::Image(image)) => {
-            ui.images.push(image);
-            if let Err(e) = validate_images(&ui.images) {
-                ui.images.pop();
-                ui.toast = e;
-            } else {
-                ui.toast = format!("已粘贴图片，共 {} 张，Enter 发送", ui.images.len());
-            }
-        }
+        Ok(text) => paste_text(ui, &text),
         Err(e) => ui.toast = e,
     }
 }
@@ -286,20 +270,6 @@ pub(super) fn handle_key(
                 inflight,
             )
         }
-        Event::Mouse(mouse) if super::progress::open(ui) => {
-            if matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            ) {
-                let code = if mouse.kind == MouseEventKind::ScrollUp {
-                    KeyCode::Up
-                } else {
-                    KeyCode::Down
-                };
-                super::progress::key(ui, KeyEvent::new(code, KeyModifiers::NONE));
-            }
-            false
-        }
         Event::Mouse(mouse) => {
             // Shift+左键拖选留给终端原生选择（多数终端按住 Shift 绕过鼠标上报）。
             if mouse.modifiers.contains(KeyModifiers::SHIFT)
@@ -382,9 +352,6 @@ pub(super) fn handle_key(
                             copy_text(ui, text, "已复制选中文案");
                         }
                     }
-                    if !moved && super::progress::click(ui, mouse.column, mouse.row) {
-                        return false;
-                    }
                     if !moved && click_status(ui, mouse.column, mouse.row) {
                         return false;
                     }
@@ -412,10 +379,6 @@ pub(super) fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text) if super::progress::open(ui) => {
-            apply_paste(ui, Ok(clipboard::Content::Text(text)));
-            false
-        }
         Event::Paste(text) => {
             paste_text(ui, &text);
             hist.pos = None;
@@ -459,9 +422,6 @@ fn selected_chat_text(ui: &UiState) -> Option<String> {
 }
 
 fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) -> bool {
-    if super::progress::open(ui) {
-        return false;
-    }
     if let Some(text) = selected_chat_text(ui) {
         copy(ui, text, "已复制选中文案");
         return true;
@@ -487,9 +447,6 @@ fn room_key_tracked(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
-    if super::progress::key(ui, key) {
-        return false;
-    }
     if super::detail::key(ui, &key, net_tx, copy_text) {
         return false;
     }
@@ -1129,7 +1086,7 @@ mod tests {
         let mut ui = bare("tester");
         let mut history = InputHist::default();
         let mut inflight = None;
-        apply_paste(&mut ui, Ok(clipboard::Content::Text("first".into())));
+        apply_paste(&mut ui, Ok("first".into()));
         ui.cursor = 0;
         for event in [
             Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
