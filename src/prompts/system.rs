@@ -45,6 +45,7 @@ const SESSION_FOLLOWUP: &str = "## 会话追问\n\
 先接当前这句话在问的对象。\n\
 查进展：有卡号用 rumi_task show；只有名称或问总览用 board。tasks 只列在途。\n\
 能在会话里做完的查询或操作，不建卡。\n\
+未收尾的卡要补要求用 continue，不另建卡。\n\
 普通应答、选方向、只记下问题，不等于授权开工。";
 
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {

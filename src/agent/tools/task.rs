@@ -44,6 +44,14 @@ pub(crate) enum TaskToolRequest {
         depends_on: Vec<String>,
         from: String,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+        /// 开卡这一轮所属的来源会话与定位；Hub 记到卡上，任务开场按它回读会话、回程按它投递。
+        origin: crate::ledger::task::TaskOrigin,
+    },
+    /// 向已有卡追加要求：在跑就投递，没在跑先并入要求再重启，不新建卡。
+    Continue {
+        task_id: String,
+        text: String,
+        from: String,
     },
     /// 改派卡住或排队的任务（仅 action=reassign 使用）。
     Reassign {
@@ -101,6 +109,7 @@ pub(crate) enum Action {
     Delete,
     Resume,
     Start,
+    Continue,
 }
 
 /// action 的单一入口：名字、描述标签与参数提示只在这张表里定义。
@@ -129,6 +138,7 @@ const ACTION_CATALOG: &[ActionSpec] = &[
     ActionSpec { action: Action::Delete, name: "delete", label: "删卡", usage: "task_id" },
     ActionSpec { action: Action::Resume, name: "resume", label: "恢复", usage: "task_id" },
     ActionSpec { action: Action::Start, name: "start", label: "启动", usage: "task_id" },
+    ActionSpec { action: Action::Continue, name: "continue", label: "补要求", usage: "task_id+要补的要求（在跑就投递、没在跑先并入再重启，不新建卡）" },
 ];
 
 impl Action {
@@ -360,6 +370,15 @@ pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Res
     execute_async(&crate::data_dir_or_default(), args, task_ctx).await
 }
 
+/// 带来源会话标识的任务工具调用：对话轮里开卡时把来源会话记到卡上。
+pub(super) async fn call_async_task_from(
+    args: &Value,
+    task_ctx: Option<&str>,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
+) -> Result<Value, String> {
+    execute_async_with_origin(&crate::data_dir_or_default(), args, task_ctx, origin).await
+}
+
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
     super::hub_link::configure(host, port, token);
 }
@@ -391,7 +410,7 @@ pub(crate) fn clear_hub_dispatch() {
 }
 
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    match prepare(data, args, task_ctx)? {
+    match prepare_with_origin(data, args, task_ctx, None)? {
         PreparedTask::Wait(id) => wait_task_sync(data, &id),
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating(data, req)?;
@@ -409,7 +428,16 @@ pub(crate) async fn execute_async(
     args: &Value,
     task_ctx: Option<&str>,
 ) -> Result<Value, String> {
-    match prepare(data, args, task_ctx)? {
+    execute_async_with_origin(data, args, task_ctx, None).await
+}
+
+async fn execute_async_with_origin(
+    data: &Path,
+    args: &Value,
+    task_ctx: Option<&str>,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
+) -> Result<Value, String> {
+    match prepare_with_origin(data, args, task_ctx, origin)? {
         PreparedTask::Wait(id) => wait_task(data, &id, WAIT).await,
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating_async(data, req).await?;
@@ -454,7 +482,17 @@ impl TaskReply {
     }
 }
 
+#[cfg(test)]
 fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<PreparedTask, String> {
+    prepare_with_origin(data, args, task_ctx, None)
+}
+
+fn prepare_with_origin(
+    data: &Path,
+    args: &Value,
+    task_ctx: Option<&str>,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
+) -> Result<PreparedTask, String> {
     let raw_args = args.clone();
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
@@ -505,10 +543,24 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                     dispatch,
+                    origin: origin.cloned().unwrap_or_default(),
                 },
                 TaskReply::Create {
                     await_result: args.await_result,
                 },
+            ))
+        }
+        Action::Continue => {
+            let text = require_create_text(&args, "continue")?;
+            let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            Ok(PreparedTask::Mutate(
+                TaskToolRequest::Continue {
+                    task_id,
+                    text,
+                    from,
+                },
+                TaskReply::Forward,
             ))
         }
         Action::Reassign => {
@@ -1012,6 +1064,7 @@ impl TaskToolRequest {
         }
         match &mut self {
             TaskToolRequest::Create { from, .. }
+            | TaskToolRequest::Continue { from, .. }
             | TaskToolRequest::Reassign { from, .. }
             | TaskToolRequest::Update { from, .. }
             | TaskToolRequest::Control { from, .. }
@@ -1119,6 +1172,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             resources,
             depends_on,
             dispatch,
+            origin,
             ..
         } => {
             client
@@ -1130,6 +1184,8 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     resources,
                     depends_on,
                     dispatch,
+                    session: origin.session,
+                    anchor_job: origin.anchor_job,
                 })
                 .await
                 .map_err(|error| format!("创建任务写出失败：{error}"))?;
@@ -1148,6 +1204,25 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     None => return Err("Hub 已断开，未取得创建回执".into()),
                 }
             }
+        }
+        TaskToolRequest::Continue {
+            task_id,
+            text,
+            from,
+        } => {
+            let id = task_id.clone();
+            send_then_wait!(
+                client,
+                ClientMsg::TaskEvent {
+                    job_id: id,
+                    action: crate::task_ops::CONTINUE_ACTION.into(),
+                    target: from,
+                    result: text,
+                },
+                task_id,
+                "continue",
+                "追问写出失败"
+            )
         }
         TaskToolRequest::Reassign {
             task_id,
@@ -1354,7 +1429,7 @@ mod tests {
         assert!(matches!(reply, TaskReply::Create { await_result: false }));
         let PreparedTask::Mutate(create_req, _) = make("create", false) else { panic!("create 应走建卡通道") };
         let fields = |r: TaskToolRequest| match r {
-            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch } =>
+            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch, .. } =>
                 (text, runner, to, priority, resources, depends_on, from, dispatch),
             _ => panic!("应复用 Create 请求"),
         };

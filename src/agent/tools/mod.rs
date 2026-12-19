@@ -63,10 +63,46 @@ pub(crate) fn register_session_task(sid: &str, task_id: &str) {
 
 pub(crate) fn unregister_session_task(sid: &str) {
     session_task_map().lock().unwrap().remove(sid);
+    session_origin_map().lock().unwrap().remove(sid);
 }
 
 pub(crate) fn session_task(sid: &str) -> Option<String> {
     session_task_map().lock().unwrap().get(sid).cloned()
+}
+
+/// 会话（引擎 sid）→ 来源会话标识：对话轮里用 rumi_task 开卡时按它记下来源会话与定位。
+static SESSION_ORIGIN: OnceLock<Mutex<HashMap<String, crate::ledger::task::TaskOrigin>>> =
+    OnceLock::new();
+
+fn session_origin_map() -> &'static Mutex<HashMap<String, crate::ledger::task::TaskOrigin>> {
+    SESSION_ORIGIN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_session_origin(sid: &str, origin: crate::ledger::task::TaskOrigin) {
+    session_origin_map()
+        .lock()
+        .unwrap()
+        .insert(sid.to_string(), origin);
+}
+
+pub(crate) fn session_origin(sid: &str) -> Option<crate::ledger::task::TaskOrigin> {
+    session_origin_map().lock().unwrap().get(sid).cloned()
+}
+
+/// 当前这一轮所属的来源会话与定位（`history_key` + 这一轮 job id）。
+/// 任务线（`task-`）与后台 job 级会话（`bg-`）不开任务面，返回 None。
+pub(crate) fn session_task_origin(
+    history_key: &str,
+    job_id: Option<&str>,
+) -> Option<crate::ledger::task::TaskOrigin> {
+    let key = history_key.trim();
+    if key.is_empty() || key.starts_with("task-") || key.starts_with("bg-") {
+        return None;
+    }
+    Some(crate::ledger::task::TaskOrigin {
+        session: key.to_string(),
+        anchor_job: job_id.unwrap_or_default().to_string(),
+    })
 }
 
 /// 进程内注册表。先注册的同名工具保留，后注册的同名工具被丢掉。
@@ -140,12 +176,12 @@ pub(crate) fn tool_exists_in_system(name: &str) -> bool {
     reg.get(name).is_some()
 }
 
-/// `job_id` 用来认「这一轮被让位后只读」：写入权已转任务卡，写文件类工具一律拒绝。
 pub(crate) fn advertised_rig_for_session(
     opts: &crate::agent::llm::Opts,
     shell_timeout: ShellTimeoutSettings,
     policy: &dyn PermissionPolicy,
 ) -> Vec<DynamicTool> {
+    let origin = session_task_origin(&opts.history_key, opts.source_job_id.as_deref());
     let mut tools = advertised_rig_for_session_with_policy(
         policy,
         opts.kind,
@@ -153,7 +189,7 @@ pub(crate) fn advertised_rig_for_session(
         &opts.cwd,
         shell_timeout,
         opts.task_id.as_deref(),
-        opts.source_job_id.as_deref(),
+        origin.as_ref(),
     );
     if let Some(access) = task_read::Access::for_turn(opts) {
         // 点名对话且主人身份时，rumi_executor 另带 prepare_action（回调存在即已授权准备草稿）。
@@ -214,11 +250,11 @@ fn advertised_rig_for_at(
     cwd: Option<&Path>,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
-    job_id: Option<&str>,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
     lane: Lane,
 ) -> Vec<DynamicTool> {
-    let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id, lane);
-    tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id, lane));
+    let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id, lane, origin);
+    tools.extend(coding_tools_for(policy, cwd, shell_timeout, lane));
     tools
 }
 
@@ -234,14 +270,13 @@ fn advertised_rig_for_session_with_policy(
     cwd: &Path,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
-    job_id: Option<&str>,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> Vec<DynamicTool> {
     if !allow_tools {
         return Vec::new();
     }
     let lane = Lane::for_turn(kind);
-    let tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
-    tools
+    advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, origin, lane)
 }
 
 #[cfg(test)]
@@ -414,7 +449,7 @@ fn task_action_catalog_is_the_only_definition_on_both_bridges() {
         shell: Vec::new(),
     };
     let workerone = advertised_for(&policy);
-    let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);
+    let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task, None);
     assert_eq!(workerone.len(), 1);
     assert_eq!(rig.len(), 1);
     assert_eq!(workerone[0]["name"], "rumi_task");
@@ -494,6 +529,7 @@ fn rig_tools_for(
     policy: &dyn PermissionPolicy,
     task_id: Option<&str>,
     lane: Lane,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> Vec<DynamicTool> {
     tools
         .iter()
@@ -504,6 +540,7 @@ fn rig_tools_for(
             let parameters = tool.parameters();
             let tool_name = tool.name().to_string();
             let task_id = task_id.map(str::to_string);
+            let origin = origin.cloned();
             Some(DynamicTool::new_with_context(
                 name,
                 description,
@@ -511,9 +548,16 @@ fn rig_tools_for(
                 move |_context, arguments| {
                     let name = tool_name.clone();
                     let task_id = task_id.clone();
+                    let origin = origin.clone();
                     Box::pin(async move {
-                        let reply =
-                            invoke_builtin_async(&name, &arguments, task_id.as_deref(), lane).await;
+                        let reply = invoke_builtin_async(
+                            &name,
+                            &arguments,
+                            task_id.as_deref(),
+                            lane,
+                            origin.as_ref(),
+                        )
+                        .await;
                         if reply.result_type == "failure" {
                             Err(ToolExecutionError::other(reply.text))
                         } else {
@@ -530,7 +574,6 @@ fn coding_tools_for(
     policy: &dyn PermissionPolicy,
     cwd: Option<&Path>,
     shell_timeout: ShellTimeoutSettings,
-    job_id: Option<&str>,
     lane: Lane,
 ) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
@@ -555,7 +598,6 @@ fn coding_tools_for(
         },
         policy,
         shell_timeout,
-        job_id,
         lane,
     );
     push_coding_tool(
@@ -566,7 +608,6 @@ fn coding_tools_for(
         },
         policy,
         shell_timeout,
-        job_id,
         lane,
     );
     push_multi_root_coding_tool(
@@ -579,7 +620,7 @@ fn coding_tools_for(
     if let Some(cwd) = cwd {
         shell.launcher.cwd = Some(cwd.to_path_buf());
     }
-    push_coding_tool(&mut tools, shell, policy, shell_timeout, job_id, lane);
+    push_coding_tool(&mut tools, shell, policy, shell_timeout, lane);
     tools
 }
 
@@ -771,7 +812,6 @@ fn push_coding_tool<T>(
     tool: T,
     policy: &dyn PermissionPolicy,
     shell_timeout: ShellTimeoutSettings,
-    job_id: Option<&str>,
     lane: Lane,
 ) where
     T: RigTool + Send + Sync + 'static,
@@ -783,8 +823,6 @@ fn push_coding_tool<T>(
         return;
     };
     let adapter = Arc::new(ToolAdapter::new(tool));
-    // 让位后这一轮只读：hub 已把写入权转给接管的任务卡，两个 job 不能改同一个 checkout。
-    let yield_job = job_id.map(str::to_owned);
     let description = if T::NAME == "shell" {
         shell_tool_description(shell_timeout, lane)
     } else if matches!(T::NAME, "read" | "write" | "edit" | "search") {
@@ -797,18 +835,7 @@ fn push_coding_tool<T>(
     let tool =
         DynamicTool::new_with_context(name, description, parameters, move |context, args| {
             let adapter = Arc::clone(&adapter);
-            let yield_job = yield_job.clone();
             Box::pin(async move {
-                if matches!(T::NAME, "shell" | "write" | "edit") {
-                    if let Some(card_id) = yield_job
-                        .as_deref()
-                        .and_then(crate::agent::followup::write_lock)
-                    {
-                        return Err(ToolExecutionError::refused(
-                            crate::agent::followup::write_denial(&card_id),
-                        ));
-                    }
-                }
                 if T::NAME == "shell" {
                     let args =
                         normalize_shell_args(args).map_err(ToolExecutionError::invalid_args)?;
@@ -1117,6 +1144,7 @@ async fn invoke_builtin_async(
     args: &Value,
     task_ctx: Option<&str>,
     lane: Lane,
+    origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> ToolReply {
     let policy = current_policy(lane);
     if !task::is_task_tool(name) {
@@ -1125,7 +1153,7 @@ async fn invoke_builtin_async(
     if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
-    let result = task::call_async_task(args, task_ctx).await;
+    let result = task::call_async_task_from(args, task_ctx, origin).await;
     match result {
         Ok(value) => ToolReply::success(text_of(value)),
         Err(error) => ToolReply::failure(error),
@@ -1259,9 +1287,15 @@ pub async fn handle_event(
     } else if let Some(lane) = lane {
         let name = name.to_owned();
         let task = session_task(sid);
-        tokio::task::spawn_blocking(move || invoke_builtin(&name, &args, task.as_deref(), lane))
-            .await
-            .map_err(|error| format!("本地工具执行失败：{error}"))?
+        if task::is_task_tool(&name) {
+            // 任务工具走异步路径，才带得上这一轮的来源会话标识（开卡时记到卡上）。
+            let origin = session_origin(sid);
+            invoke_builtin_async(&name, &args, task.as_deref(), lane, origin.as_ref()).await
+        } else {
+            tokio::task::spawn_blocking(move || invoke_builtin(&name, &args, task.as_deref(), lane))
+                .await
+                .map_err(|error| format!("本地工具执行失败：{error}"))?
+        }
     } else {
         ToolReply::failure(HEADLESS_TOOLS_DISABLED)
     };

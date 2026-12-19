@@ -491,6 +491,12 @@ pub enum ClientMsg {
         depends_on: Vec<String>,
         #[serde(default)]
         dispatch: Option<TaskDispatchSpec>,
+        /// 来源会话（对话 lane 记忆键：`room` / `dm-<a>-<b>`）；非对话开卡为空。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session: String,
+        /// 开出这张卡的那一轮对话 job id；回程按它把结果关联回原会话。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        anchor_job: String,
     },
     TaskMerge {
         goal: String,

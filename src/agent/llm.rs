@@ -2608,6 +2608,12 @@ impl Engine {
             if let Some(task_id) = opts.task_id.as_deref().filter(|id| !id.trim().is_empty()) {
                 crate::agent::tools::register_session_task(&sid, task_id);
             }
+            if let Some(origin) = crate::agent::tools::session_task_origin(
+                &opts.history_key,
+                opts.source_job_id.as_deref(),
+            ) {
+                crate::agent::tools::register_session_origin(&sid, origin);
+            }
             if !matches!(opts.kind, "chat" | "steer" | "compact") {
                 tx.send(Ev::ToolEvent {
                     action: "llm_session".into(),

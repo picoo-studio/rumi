@@ -202,6 +202,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                     },
                     scope: &origin.scope,
                     submission_id: &origin.submission_id,
+                    origin: ev.origin,
                     ts: origin.created_ms,
                     ..Default::default()
                 },
@@ -237,7 +238,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let goal = ev.goal.unwrap_or(ev.text);
     let mut rec = existing.unwrap_or_else(|| TaskRecord {
         id: id.clone(),
-        parent_task,
+        parent_task: parent_task.clone(),
         title: crate::clip_head(crate::first_line(goal), 200),
         goal: goal.to_string(),
         original_request: ev.text.to_string(),
@@ -247,11 +248,22 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             kind: source_of(ev),
             from: ev.from.to_string(),
             submission_id: ev.submission_id.to_string(),
+            session: ev.origin.map_or(String::new(), |o| o.session.clone()),
+            anchor_job: ev
+                .origin
+                .map_or(String::new(), |o| o.anchor_job.clone()),
         },
         scope: ev.scope.to_string(),
         created_ms: ev.ts,
         ..TaskRecord::default()
     });
+    // 派生卡没有直接来源会话时沿用父卡的会话标识，交接链在账本上仍是同一段对话。
+    if rec.source.session.is_empty() && !parent_task.is_empty() {
+        if let Some(parent) = load(data, &parent_task) {
+            rec.source.session = parent.source.session;
+            rec.source.anchor_job = parent.source.anchor_job;
+        }
+    }
     auto_register_external_links(&mut rec, ev);
     if !rec.jobs.iter().any(|j| j == ev.id) {
         rec.jobs.push(ev.id.to_string());

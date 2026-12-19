@@ -30,6 +30,8 @@ pub(super) struct AskFlags {
     pub(super) resources: Vec<String>,
     pub(super) depends_on: Vec<String>,
     pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
+    /// 会话 lane 交接来的来源标识（来源会话 + 开卡那一轮）；后台派发不带。
+    pub(super) origin: crate::ledger::task::TaskOrigin,
     /// 本次 assign 须建/更新任务卡（建卡入口）；普通续派不带。
     pub(super) create_card: bool,
     pub(super) require_new_card: bool,
@@ -58,6 +60,7 @@ impl AskFlags {
             resources: Vec::new(),
             depends_on: Vec::new(),
             create_spec: None,
+            origin: crate::ledger::task::TaskOrigin::default(),
             create_card: false,
             require_new_card: false,
             defer_schedule: false,
@@ -149,6 +152,9 @@ pub(super) struct Job {
     pub(super) dispatch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
+    /// 来源会话与开卡那一轮（会话 lane 交接）；后台派发为空。
+    #[serde(default, skip_serializing_if = "crate::ledger::task::TaskOrigin::is_empty")]
+    pub(super) origin: crate::ledger::task::TaskOrigin,
     #[serde(default)]
     pub(super) accepted_ms: u64,
     #[serde(default)]

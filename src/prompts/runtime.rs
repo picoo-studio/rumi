@@ -24,10 +24,6 @@ pub(crate) fn task_result_history_line(task_id: &str, title: &str, text: &str) -
     )
 }
 
-pub(crate) fn write_denial(card_id: &str) -> String {
-    format!("【系统】写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
-}
-
 pub(crate) fn followup_message_text(text: &str, max_chars: usize) -> String {
     format!(
         "【执行途中收到的追问】\n{}\n（请结合当前进度处理这条追问，再继续本任务。）",

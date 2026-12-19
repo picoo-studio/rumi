@@ -59,6 +59,7 @@ impl Inner {
                 depends_on,
                 from,
                 dispatch,
+                origin,
             } => {
                 let from = from.trim();
                 if !from.is_empty() && !valid_source(from) {
@@ -83,6 +84,7 @@ impl Inner {
                     None,
                     false,
                     Some(dispatch),
+                    origin,
                 )? {
                     StartIndependentOutcome::Created {
                         task_id,
@@ -99,6 +101,19 @@ impl Inner {
                         Ok(self.reused_create_receipt(&task_id, phase))
                     }
                 }
+            }
+            crate::agent::tools::task::TaskToolRequest::Continue {
+                task_id,
+                text,
+                from,
+            } => {
+                let note = self.continue_task(&from, &task_id, &text)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "continue",
+                    "status": "running",
+                    "note": note
+                }))
             }
             crate::agent::tools::task::TaskToolRequest::Reassign {
                 task_id,
@@ -204,6 +219,7 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+        origin: crate::ledger::task::TaskOrigin,
         name: &str,
     ) -> Result<(), String> {
         let who = self
@@ -233,6 +249,7 @@ impl Inner {
             None,
             false,
             Some(dispatch),
+            origin,
         )? {
             StartIndependentOutcome::Created { .. } => Ok(()),
             StartIndependentOutcome::Reused { task_id, phase } => {

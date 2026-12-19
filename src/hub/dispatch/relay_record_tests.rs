@@ -986,6 +986,7 @@ fn missing_local_adapter_rejects_create_but_does_not_gate_a_connected_executor()
         depends_on: vec![],
         from: "smc".into(),
         dispatch: test_dispatch(),
+        origin: Default::default(),
     };
     let error = hub.task_tool_local(request()).unwrap_err();
     assert!(error.contains("未配置 adapter"), "{error}");
@@ -1102,6 +1103,7 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
         depends_on: vec![],
         from: "smc".into(),
         dispatch: test_dispatch(),
+        origin: Default::default(),
     };
     let invalid = hub
         .task_tool_local(request("check --not-allowed"))
@@ -1190,6 +1192,7 @@ async def execute(task, report):
                 depends_on,
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                origin: Default::default(),
             })
             .unwrap();
         receipt["task_id"].as_str().unwrap().to_owned()
@@ -3004,6 +3007,7 @@ fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Valu
             depends_on: Vec::new(),
             from: "smc".into(),
             dispatch: test_dispatch(),
+            origin: Default::default(),
         })
         .expect("工具建卡应成功")
 }
@@ -3296,6 +3300,7 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
             depends_on: Vec::new(),
             from: "smc".into(),
             dispatch: test_dispatch(),
+            origin: Default::default(),
         })
         .unwrap();
     let id = result["task_id"].as_str().unwrap();
@@ -3510,6 +3515,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
                 depends_on,
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                origin: Default::default(),
             })
             .unwrap();
         assert_eq!(receipt["phase"], "created");
@@ -3810,6 +3816,8 @@ async fn silent_create_validates_dispatch_and_persists_the_card() {
             resources: vec![],
             depends_on: vec![],
             dispatch,
+            session: String::new(),
+            anchor_job: String::new(),
         };
         serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap()
     };
@@ -3966,6 +3974,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
                 depends_on: vec![],
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                origin: Default::default(),
             })
             .unwrap();
         let id = created["task_id"].as_str().unwrap();
@@ -4560,6 +4569,7 @@ async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
             depends_on: vec![parent.into()],
             from: "smc".into(),
             dispatch: test_dispatch(),
+            origin: Default::default(),
         })
         .unwrap();
     let child = child["task_id"].as_str().unwrap();
@@ -4702,6 +4712,7 @@ fn measure_structured_dependency_dispatch() {
                 depends_on: vec!["fixture-0".into()],
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                origin: Default::default(),
             })
             .unwrap();
         assert_eq!(out["phase"], "created");
@@ -4775,6 +4786,7 @@ async fn measure_fanout_dispatch_with_subscriber() {
                 depends_on: deps,
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                origin: Default::default(),
             })
             .unwrap();
     }
@@ -4866,6 +4878,7 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
                     },
                     from: "smc".into(),
                     dispatch: Some(spec),
+                    origin: Default::default(),
                 })
                 .unwrap();
             assert_eq!(out["phase"], "created", "{change}: {out}");
@@ -4954,6 +4967,7 @@ fn manual_talk_still_records_line() {
             None,
             true,
             None,
+            Default::default(),
         )
         .expect("手打消息应成功");
     assert!(
@@ -5290,4 +5304,196 @@ fn device_declared_executors_route_and_supply_duty() {
         .contains("已归档"));
     assert!(hub.runner_host("aide").is_none());
     let _ = std::fs::remove_dir_all(&hub.data);
+}
+
+fn create_from_session(
+    inner: &mut Inner,
+    text: &str,
+    origin: crate::ledger::task::TaskOrigin,
+) -> serde_json::Value {
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+            text: text.into(),
+            runner: "rumi".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            from: "smc".into(),
+            dispatch: test_dispatch(),
+            origin,
+        })
+        .expect("工具建卡应成功")
+}
+
+#[test]
+fn session_handoff_reuses_card_for_same_origin_turn_without_waiting() {
+    let mut inner = scratch_inner("origin-reuse");
+    let origin = crate::ledger::task::TaskOrigin {
+        session: "room".into(),
+        anchor_job: "chat-turn-1".into(),
+    };
+    let first = create_from_session(&mut inner, "把导出改成 CSV", origin.clone());
+    let id = first["task_id"].as_str().unwrap().to_string();
+    let record = crate::ledger::task::load(&inner.data, &id).unwrap();
+    assert_eq!(record.source.session, "room");
+    assert_eq!(record.source.anchor_job, "chat-turn-1");
+
+    let second = create_from_session(&mut inner, "把导出改成 CSV", origin);
+    assert_eq!(second["task_id"].as_str(), Some(id.as_str()));
+    assert_eq!(inner.jobs.len(), 1, "同一轮对话不重做第二张卡");
+    assert_eq!(
+        crate::ledger::task::matching(&inner.data, |record| !record.deleted).len(),
+        1
+    );
+
+    let other_turn = create_from_session(
+        &mut inner,
+        "把导出改成 JSON",
+        crate::ledger::task::TaskOrigin {
+            session: "room".into(),
+            anchor_job: "chat-turn-2".into(),
+        },
+    );
+    assert_ne!(other_turn["task_id"].as_str(), Some(id.as_str()));
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn task_result_returns_to_origin_session_with_card_association() {
+    use rumi_core::protocol::{Hist, Phase, Scope, RUMI, TAG_RESULT};
+    let mut inner = scratch_inner("origin-return");
+    let dm_key = crate::agent::rig_memory::history_key(Scope::Dm, "smc", Some("peer"), RUMI);
+    inner.push_dm(
+        "smc",
+        "peer",
+        Hist::Msg {
+            id: "d0".into(),
+            scope: Scope::Dm,
+            from: "smc".into(),
+            to: Some("peer".into()),
+            text: "@rumi 把导出改成 CSV".into(),
+            ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
+        },
+    );
+    let created = create_from_session(
+        &mut inner,
+        "把导出改成 CSV",
+        crate::ledger::task::TaskOrigin {
+            session: dm_key.clone(),
+            anchor_job: "chat-dm-1".into(),
+        },
+    );
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = HUB_CHAT_HOST.into();
+    job.life = Life::Inflight;
+    inner.finish_inflight(
+        HUB_CHAT_HOST,
+        &id,
+        Phase::Done,
+        "已改完并验证。".into(),
+        None,
+    );
+
+    let dm_result = inner
+        .dms
+        .get(&crate::hub::util::pair("smc", "peer"))
+        .and_then(|log| {
+            log.iter().rev().find(|item| {
+                matches!(item, Hist::Prog { phase: Phase::Done, text, .. } if text == "已改完并验证。")
+            })
+        });
+    let Some(Hist::Prog {
+        tag,
+        task_id,
+        scope,
+        ..
+    }) = dm_result
+    else {
+        panic!("回程结果应回到来源私信：{:?}", inner.dms);
+    };
+    assert_eq!(*scope, Scope::Dm);
+    assert_eq!(tag, TAG_RESULT);
+    assert_eq!(task_id, &id);
+    assert!(
+        !inner
+            .room
+            .iter()
+            .any(|item| matches!(item, Hist::Prog { text, .. } if text == "已改完并验证。")),
+        "不应投回房间"
+    );
+
+    // 续问能直接接上：原会话历史里带结构化卡号与结果标记。
+    let turns = crate::agent::rig_memory::load_turns(
+        &inner.data.join("hist.json"),
+        &dm_key,
+        "smc",
+        "peer",
+        RUMI,
+    );
+    let result_turn = turns
+        .iter()
+        .find(|turn| turn.task_id == id)
+        .expect("续问历史应带原卡号");
+    assert_eq!(result_turn.tag, TAG_RESULT);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn continue_appends_to_running_card_and_restarts_without_new_card() {
+    let mut inner = scratch_inner("continue-action");
+    let created = create(&mut inner, "把导出改成 CSV", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+
+    // 在跑：追问投递给执行端，记录补充要求；不新建卡。
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = HUB_CHAT_HOST.into();
+    job.life = Life::Inflight;
+    let running = inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Continue {
+            task_id: id.clone(),
+            text: "表头保留中文".into(),
+            from: "smc".into(),
+        })
+        .expect("在跑的卡应能补要求");
+    assert_eq!(running["phase"], "continue");
+    assert_eq!(running["task_id"].as_str(), Some(id.as_str()));
+    let record = crate::ledger::task::load(&inner.data, &id).unwrap();
+    assert!(record
+        .requirement_updates
+        .iter()
+        .any(|update| update.text.contains("表头保留中文")));
+    assert_eq!(
+        crate::ledger::task::matching(&inner.data, |record| !record.deleted).len(),
+        1,
+        "continue 绝不新建卡"
+    );
+
+    // 没在跑（卡上没有运行体）：先并入要求再重启；仍是同一张卡。
+    let mut record = crate::ledger::task::load(&inner.data, &id).unwrap();
+    record.status = crate::ledger::task::TaskStatus::Todo;
+    crate::ledger::task::save(&inner.data, &record).unwrap();
+    inner.jobs.remove(&id);
+    let restarted = inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Continue {
+            task_id: id.clone(),
+            text: "删掉旧文件".into(),
+            from: "smc".into(),
+        })
+        .expect("暂停的卡应能并入要求再重启");
+    assert_eq!(restarted["phase"], "continue");
+    assert!(
+        restarted["note"].as_str().unwrap_or("").contains("未新建卡"),
+        "{restarted}"
+    );
+    let record = crate::ledger::task::load(&inner.data, &id).unwrap();
+    assert!(record.goal.contains("删掉旧文件"), "{}", record.goal);
+    assert_eq!(
+        crate::ledger::task::matching(&inner.data, |record| !record.deleted).len(),
+        1
+    );
+    std::fs::remove_dir_all(&inner.data).unwrap();
 }

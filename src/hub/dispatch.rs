@@ -215,8 +215,11 @@ impl Inner {
                 let _ = crate::ledger::task::record_requirement(&self.data, id, update);
             }
         }
-        if let Some(job_id) = live_job {
-            return self.follow_running(who, id, &job_id, text);
+        if let Some(job_id) = live_job.as_deref() {
+            // 暂停中的 held job 不算在跑：不往它收件箱里投，走下面的重启。
+            if !held {
+                return self.follow_running(who, id, job_id, text);
+            }
         }
         // 待开始／暂停的卡：要求已追加进卡，按当前状态重启，不新建卡、不改原有目标与验收。
         // 重启没成（任务链不完整等）就退回下面原有的「续跑一轮」：追问不能悄悄丢。
@@ -945,6 +948,7 @@ impl Inner {
                     fallback_reason,
                     true,
                     None,
+                    Default::default(),
                 );
             }
             ClientMsg::TaskCreate { .. } => self.send_to(
@@ -967,6 +971,7 @@ impl Inner {
                     None,
                     true,
                     None,
+                    Default::default(),
                 );
             }
             ClientMsg::Plan {
@@ -1585,9 +1590,22 @@ impl Inner {
                 resources,
                 depends_on,
                 dispatch,
+                session,
+                anchor_job,
             } => {
                 let reply = self.create_task_from_silent(
-                    text, runner, to, priority, resources, depends_on, dispatch, name,
+                    text,
+                    runner,
+                    to,
+                    priority,
+                    resources,
+                    depends_on,
+                    dispatch,
+                    crate::ledger::task::TaskOrigin {
+                        session,
+                        anchor_job,
+                    },
+                    name,
                 );
                 if let Err(message) = reply {
                     self.send_to(name, &ServerMsg::Err { message });

@@ -170,7 +170,7 @@ pub(super) fn rig(access: Access, task_id: Option<String>) -> rig_core::tool::Dy
                     return result.map(|value| ToolOutput::text(value.to_string()))
                         .map_err(ToolExecutionError::other);
                 }
-                let reply = super::invoke_builtin_async(NAME, &args, task_id.as_deref(), Lane::Session).await;
+                let reply = super::invoke_builtin_async(NAME, &args, task_id.as_deref(), Lane::Session, None).await;
                 if reply.result_type == "failure" {
                     Err(ToolExecutionError::other(reply.text))
                 } else {

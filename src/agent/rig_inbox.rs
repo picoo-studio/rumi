@@ -74,15 +74,6 @@ impl InboxHook {
         let Some(job_id) = &self.inbox.job_id else {
             return CompletionCallAction::Continue;
         };
-        if let Some(card_id) = followup::take_yield(job_id) {
-            let _ = self
-                .tx
-                .send(Ev::Milestone(format!(
-                    "让位：上一件事已转任务 {card_id}，这一轮在工具边界收口"
-                )))
-                .await;
-            return CompletionCallAction::Stop(format!("{}{card_id}", followup::YIELD_STOP_PREFIX));
-        }
         let mut anchor = history.len();
         while anchor > 0 && has_tool_calls(&history[anchor - 1]) {
             anchor -= 1;
@@ -199,21 +190,4 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn yield_stops_before_injecting_queued_inputs() {
-        let job = "rig-inbox-yield";
-        let _guard = TurnInboxGuard(Some(job));
-        let inbox = Arc::new(RigInbox::for_job(Some(job.into())));
-        let (tx, _rx) = mpsc::channel(4);
-        let hook = InboxHook::new(Arc::clone(&inbox), tx, None);
-        followup::push(job, "question-1", "more details");
-        followup::request_yield(job, "card");
-        assert!(matches!(
-            hook.at_model_boundary(&[]).await,
-            CompletionCallAction::Stop(reason)
-                if reason == format!("{}card", followup::YIELD_STOP_PREFIX)
-        ));
-        assert!(inbox.take_messages().is_empty());
-        assert_eq!(followup::drain(job).len(), 1);
-    }
 }

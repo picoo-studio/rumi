@@ -212,6 +212,30 @@ pub struct TaskSource {
     pub kind: SourceKind,
     pub from: String,
     pub submission_id: String,
+    /// 开出这张卡的来源会话（对话 lane 的记忆键：房间或某场私信）。
+    /// 任务开场按它回读原会话上下文，不再把工具事件提炼成交接文字。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    /// 来源会话里开出这张卡的那一轮 job id。回程也按它把结果关联回原会话。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub anchor_job: String,
+}
+
+/// 会话 lane → 任务 lane 的交接来源标识。
+///
+/// `session` 是对话 lane 的记忆键（`room` / `dm-<a>-<b>`），`anchor_job` 是开出这张卡的
+/// 那一轮对话 job id。任务开场按它回读原会话原文，回程按它把结果关联回原会话。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskOrigin {
+    pub session: String,
+    pub anchor_job: String,
+}
+
+impl TaskOrigin {
+    pub fn is_empty(&self) -> bool {
+        self.session.trim().is_empty() && self.anchor_job.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,5 +783,6 @@ pub struct JobEvent<'a> {
     pub submission_id: &'a str,
     pub dispatch_id: &'a str,
     pub create_spec: Option<&'a rumi_core::protocol::TaskDispatchSpec>,
+    pub origin: Option<&'a TaskOrigin>,
     pub ts: u64,
 }

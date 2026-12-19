@@ -408,9 +408,6 @@ pub(crate) async fn run(
                         (!batch.ids.is_empty())
                             .then(crate::ledger::task::session_handoff_reply)
                     }),
-                    Some(SessionStop::Yield(_)) => {
-                        Some("这件事转后台继续，结论会回到这里".into())
-                    }
                     None => None,
                 };
                 if let Some(receipt) = receipt {
@@ -458,22 +455,15 @@ pub(crate) async fn run(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum SessionStop<'a> {
+enum SessionStop {
     Handoff,
-    Yield(&'a str),
 }
 
-fn local_session_stop(error: &PromptError) -> Option<SessionStop<'_>> {
+fn local_session_stop(error: &PromptError) -> Option<SessionStop> {
     let PromptError::Cancelled { reason, .. } = error else {
         return None;
     };
-    if reason == super::rig_hook::HANDOFF_STOP {
-        return Some(SessionStop::Handoff);
-    }
-    reason
-        .strip_prefix(crate::agent::followup::YIELD_STOP_PREFIX)
-        .filter(|id| crate::ledger::task::safe(id))
-        .map(SessionStop::Yield)
+    (reason == super::rig_hook::HANDOFF_STOP).then_some(SessionStop::Handoff)
 }
 
 /// 估算用的工具编码：按这一轮真正下发的 schema 序列化，含 MCP 工具。
@@ -1364,26 +1354,6 @@ mod tests {
         assert!(!created.iter().any(|id| id == "read-card"));
     }
 
-    #[test]
-    fn session_stop_ignores_embedded_markers_and_invalid_card_ids() {
-        let cancelled = |reason: &str| PromptError::Cancelled {
-            chat_history: Vec::new(),
-            reason: reason.into(),
-        };
-        let prefix = crate::agent::followup::YIELD_STOP_PREFIX;
-        assert_eq!(
-            local_session_stop(&cancelled(&format!("{prefix}card-1"))),
-            Some(SessionStop::Yield("card-1"))
-        );
-        for reason in [
-            format!("unexpected {}", super::super::rig_hook::HANDOFF_STOP),
-            format!("unexpected {prefix}card-1"),
-            format!("{prefix}card-1 extra"),
-            format!("{prefix}../card-1"),
-        ] {
-            assert_eq!(local_session_stop(&cancelled(&reason)), None, "{reason}");
-        }
-    }
 
     fn temp_notes(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);

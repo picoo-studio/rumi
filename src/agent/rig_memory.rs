@@ -116,12 +116,15 @@ impl MemorySettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HistoryTurn {
     pub id: String,
     pub ts: u64,
     pub from: String,
     pub text: String,
+    /// 结构化任务关联：回程结果行自带卡号与结果标记，续问据此接上原卡。
+    pub task_id: String,
+    pub tag: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -281,14 +284,95 @@ pub(crate) fn load_turns(
         }
     };
     let data = hist_path.parent();
-    turns_from_hist(&items, runner, &|job_id, text| {
-        data.and_then(|dir| task_result_line(dir, job_id, text))
+    turns_from_hist(&items, runner, &|job_id, task_id, text| {
+        data.and_then(|dir| task_result_line(dir, job_id, task_id, text))
     })
 }
 
+/// 任务开场回读来源会话：按卡上记的会话键（`room` / `dm-<a>-<b>`）直接取那段对话原文，
+/// 不靠工具事件提炼成文字。取建卡前的最近若干轮；有 `anchor_job` 时截到锚点那一轮。
+pub(crate) fn origin_session_turns(
+    data: &Path,
+    session_key: &str,
+    anchor_job: &str,
+    before_ms: u64,
+) -> Vec<HistoryTurn> {
+    const LIMIT: usize = 12;
+    const CLIP: usize = 1_200;
+    let key = session_key.trim();
+    if key.is_empty() || key.starts_with("task-") || key.starts_with("bg-") {
+        return Vec::new();
+    }
+    let raw = match std::fs::read_to_string(data.join("hist.json")) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            eprintln!("读来源会话历史：{error}");
+            return Vec::new();
+        }
+    };
+    let items = match origin_session_items(&raw, key) {
+        Ok(items) => items,
+        Err(error) => {
+            eprintln!("解析来源会话历史：{error}");
+            return Vec::new();
+        }
+    };
+    let mut turns: Vec<HistoryTurn> = turns_from_hist(&items, RUMI, &|job_id, task_id, text| {
+        task_result_line(data, job_id, task_id, text)
+    })
+    .into_iter()
+    .filter(|turn| before_ms == 0 || turn.ts <= before_ms)
+    .collect();
+    let anchor = anchor_job.trim();
+    if let Some(index) = turns
+        .iter()
+        .rposition(|turn| !anchor.is_empty() && turn.id == anchor)
+    {
+        turns.truncate(index + 1);
+    }
+    if turns.len() > LIMIT {
+        turns.drain(..turns.len() - LIMIT);
+    }
+    for turn in &mut turns {
+        turn.id = format!("origin#{}", turn.id);
+        turn.text = crate::clip_head(&turn.text, CLIP);
+    }
+    turns
+}
+
+fn origin_session_items(raw: &str, key: &str) -> serde_json::Result<Vec<Hist>> {
+    if key == "room" {
+        return decode_history(raw, "", None);
+    }
+    let Some(_) = key.strip_prefix("dm-") else {
+        return Ok(Vec::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let Some(dms) = value.get("dms").and_then(|dms| dms.as_array()) else {
+        return Ok(Vec::new());
+    };
+    for dm in dms {
+        let a = dm.get("a").and_then(|v| v.as_str()).unwrap_or("");
+        let b = dm.get("b").and_then(|v| v.as_str()).unwrap_or("");
+        if history_key(Scope::Dm, a, Some(b), "") != key {
+            continue;
+        }
+        let Some(log) = dm.get("log") else {
+            return Ok(Vec::new());
+        };
+        return serde_json::from_value(log.clone());
+    }
+    Ok(Vec::new())
+}
+
 /// 聊天线里任务结果只留一行摘要：全文在任务线里，不灌进聊天上下文。
-fn task_result_line(data: &Path, job_id: &str, text: &str) -> Option<String> {
-    let task_id = crate::ledger::task::owner(data, job_id)?;
+fn task_result_line(data: &Path, job_id: &str, task_id: &str, text: &str) -> Option<String> {
+    let task_id = if task_id.trim().is_empty() {
+        crate::ledger::task::owner(data, job_id)?
+    } else {
+        task_id.to_string()
+    };
     let title = crate::ledger::task::load(data, &task_id)
         .map(|record| record.title)
         .filter(|title| !title.trim().is_empty())
@@ -305,7 +389,7 @@ fn same_pair(a: &str, b: &str, c: &str, d: &str) -> bool {
 fn turns_from_hist(
     items: &[Hist],
     runner: &str,
-    task_line: &dyn Fn(&str, &str) -> Option<String>,
+    task_line: &dyn Fn(&str, &str, &str) -> Option<String>,
 ) -> Vec<HistoryTurn> {
     items
         .iter()
@@ -316,6 +400,7 @@ fn turns_from_hist(
                 text,
                 ts,
                 tag,
+                task_id,
                 ..
             } if !rumi_core::protocol::is_session_update_tag(tag) && !text.trim().is_empty() => {
                 Some(HistoryTurn {
@@ -323,6 +408,8 @@ fn turns_from_hist(
                     ts: *ts,
                     from: from.clone(),
                     text: text.clone(),
+                    task_id: task_id.clone(),
+                    tag: tag.clone(),
                 })
             }
             Hist::Prog {
@@ -332,6 +419,8 @@ fn turns_from_hist(
                 text,
                 ts,
                 turn,
+                tag,
+                task_id,
                 ..
             } if matches!(phase, Phase::Done | Phase::Error) && !text.trim().is_empty() => {
                 let from = if job_runner.is_empty() {
@@ -341,7 +430,7 @@ fn turns_from_hist(
                 };
                 let body = turn.map_or(text.as_str(), |stats| stats.without_legacy_suffix(text));
                 let text = if *phase == Phase::Done {
-                    task_line(job_id, body).unwrap_or_else(|| body.to_string())
+                    task_line(job_id, task_id, body).unwrap_or_else(|| body.to_string())
                 } else {
                     body.to_string()
                 };
@@ -350,6 +439,8 @@ fn turns_from_hist(
                     ts: *ts,
                     from,
                     text,
+                    task_id: task_id.clone(),
+                    tag: tag.clone(),
                 })
             }
             _ => None,
@@ -942,6 +1033,7 @@ mod tests {
             ts: index as u64,
             from: from.into(),
             text: text.into(),
+            ..Default::default()
         })
         .collect::<Vec<_>>();
         let settings = MemorySettings {
@@ -1062,6 +1154,7 @@ mod tests {
             ts: index as u64,
             from: from.into(),
             text: text.into(),
+            ..Default::default()
         })
         .collect::<Vec<_>>();
         let head_budget = message_tokens(&turn_message(&turns[0], "user", "runner"))
@@ -1143,12 +1236,14 @@ mod tests {
             ts: 6,
             from: "user".into(),
             text: "最近的追问。".into(),
+            ..Default::default()
         });
         more.push(HistoryTurn {
             id: "current2".into(),
             ts: 7,
             from: "user".into(),
             text: "继续推进。".into(),
+            ..Default::default()
         });
         let mut again = plan_context(
             settings,

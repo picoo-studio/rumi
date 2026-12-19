@@ -1,5 +1,6 @@
-//! 任务线：每个任务自己的一条上下文。只由任务卡、该任务的执行过程、结果和对它的追问组成，
-//! 不读房间聊天，也不读其他任务。执行与追问都从这里取历史。
+//! 任务线：每个任务自己的一条上下文。由任务卡、卡上记的来源会话那段上下文、该任务的执行过程、
+//! 结果和对它的追问组成；不读其他任务。来源会话按卡上的结构化标识直接回读原文，
+//! 不再由工具事件提炼成文字。
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -72,13 +73,20 @@ pub(crate) fn load_turns(
             }
         })
         .collect();
-    build(
+    let mut turns = crate::agent::rig_memory::origin_session_turns(
+        data,
+        &record.source.session,
+        &record.source.anchor_job,
+        record.created_ms,
+    );
+    turns.extend(build(
         &record,
         &logs,
         |ids| crate::ledger::job_results(data, ids),
         asker,
         current_job,
-    )
+    ));
+    turns
 }
 
 #[derive(Deserialize)]
@@ -276,6 +284,7 @@ impl<'a> Thread<'a> {
             ts,
             from: from.to_string(),
             text,
+            ..Default::default()
         });
     }
 
@@ -488,5 +497,51 @@ mod tests {
                 "已回执"
             ]
         );
+    }
+    #[test]
+    fn opening_reads_origin_session_conversation_from_card_source() {
+        let data = std::env::temp_dir().join(format!("rumi-task-origin-{}", rumi_core::protocol::nid()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let msg = |id: &str, from: &str, text: &str, ts: u64| rumi_core::protocol::Hist::Msg {
+            id: id.into(),
+            scope: rumi_core::protocol::Scope::Room,
+            from: from.into(),
+            to: None,
+            text: text.into(),
+            ts,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let hist = serde_json::json!({
+            "room": [
+                msg("turn-1", "smc", "把导出改成 CSV，别动其他列。", 10),
+                msg("turn-2", RUMI, "收到，这就安排。", 15),
+            ]
+        });
+        std::fs::write(data.join("hist.json"), serde_json::to_vec(&hist).unwrap()).unwrap();
+        let card = task::TaskRecord {
+            id: "1a28abc1234-1".into(),
+            title: "导出改 CSV".into(),
+            goal: "导出改 CSV".into(),
+            original_request: "导出改 CSV".into(),
+            created_ms: 20,
+            source: task::TaskSource {
+                from: "smc".into(),
+                session: "room".into(),
+                anchor_job: "turn-2".into(),
+                ..task::TaskSource::default()
+            },
+            ..task::TaskRecord::default()
+        };
+        task::save(&data, &card).unwrap();
+        let turns = load_turns(&data, &card.id, "smc", None);
+        std::fs::remove_dir_all(&data).unwrap();
+        let texts: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+        assert!(texts.len() >= 2, "{texts:?}");
+        assert_eq!(texts[0], "把导出改成 CSV，别动其他列。");
+        assert!(texts[1].contains("收到"), "{texts:?}");
+        assert!(turns[0].id.starts_with("origin#"));
+        assert!(texts.last().unwrap().contains("任务卡 1a28abc1234-1"));
     }
 }

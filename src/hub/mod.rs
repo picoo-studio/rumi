@@ -469,7 +469,6 @@ mod editors;
 mod history;
 mod jobs;
 mod join;
-mod lane_yield;
 mod link_mcp;
 mod outbox;
 mod presence;
