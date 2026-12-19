@@ -1723,6 +1723,9 @@ pub const TAG_RESULT: &str = "result";
 /// 卡收尾的系统结论行，但该卡已由来源会话的唤醒轮接手汇报：
 /// 不写进对话历史，客户端收到也不画。一张卡在对话里只留唤醒后 rumi 的那一条。
 pub const TAG_RESULT_WAKE: &str = "result-wake";
+/// 停止的终态回报，但停止确认「job <id> 已停止」已回给用户：
+/// 不写进对话历史，客户端收到只收掉进行中的气泡、不再画这一行。一次停止只留确认那一条。
+pub const TAG_STOP_ACKED: &str = "stop-acked";
 /// 追问回执：卡收到追问后的那行回执（`任务 <卡号> 正在执行：追问会…`）。
 /// 写入端不改，显示端按正文特征认；折叠行的类别词是「追问」，与派发分开。
 pub const TAG_FOLLOWUP: &str = "followup";

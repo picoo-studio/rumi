@@ -2145,7 +2145,13 @@ impl Inner {
         MergeOutcome::Merged(record.id)
     }
 
-    pub(super) fn cancel_job(&mut self, who: &str, id: &str) -> Result<bool, String> {
+    /// ack_in_chat：调用方会把停止确认回给对话里的用户。
+    pub(super) fn cancel_job(
+        &mut self,
+        who: &str,
+        id: &str,
+        ack_in_chat: bool,
+    ) -> Result<bool, String> {
         let row = crate::ledger::query(
             &self.data,
             &crate::ledger::JobQuery {
@@ -2207,10 +2213,12 @@ impl Inner {
         }
         if let Some(job) = self.jobs.get_mut(id) {
             job.isolated_stop = true;
+            job.stop_acked = ack_in_chat;
             let host = job_host(job).to_string();
             self.send_job_cancel(&host, id.into());
         } else if let Some(mut job) = queued {
             job.isolated_stop = true;
+            job.stop_acked = ack_in_chat;
             self.emit_terminal(&job, Phase::Error, STOPPED.into());
         } else {
             crate::ledger::persist_meta(
@@ -2231,6 +2239,52 @@ impl Inner {
         self.schedule();
         self.publish_tasks();
         Ok(true)
+    }
+
+    /// 停止确认原本只发给点停止的那个连接，不落历史；终态「已停止」不再进对话后，
+    /// 重开会话就看不到停止了。这里把同一条确认写进这段对话的历史。
+    pub(super) fn record_stop_ack(&mut self, id: &str, msg: &ServerMsg) {
+        let ServerMsg::Sys { text, ts, tag, task_id } = msg else {
+            return;
+        };
+        let route = self
+            .jobs
+            .get(id)
+            .map(|job| (job.scope, job.asker.clone(), job.to.clone()))
+            .map(|own| {
+                let record = crate::ledger::task::owner(&self.data, id)
+                    .and_then(|card| crate::ledger::task::load(&self.data, &card));
+                self.origin_route(record.as_ref()).unwrap_or(own)
+            });
+        let Some((scope, asker, to)) = route.or_else(|| {
+            crate::ledger::query(
+                &self.data,
+                &crate::ledger::JobQuery {
+                    id: Some(id.into()),
+                    limit: 1,
+                },
+            )
+            .into_iter()
+            .next()
+            .map(|row| {
+                let scope = if row.scope == "room" { Scope::Room } else { Scope::Dm };
+                let to = (scope == Scope::Dm).then(|| row.runner.clone());
+                (scope, row.from, to)
+            })
+        }) else {
+            return;
+        };
+        let hist = Hist::Sys {
+            text: text.clone(),
+            ts: *ts,
+            tag: tag.clone(),
+            task_id: task_id.clone(),
+        };
+        if scope == Scope::Room {
+            self.push_room(hist);
+        } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
+            self.push_dm(&asker, other, hist);
+        }
     }
 
     pub(super) fn control_task(
@@ -3028,6 +3082,7 @@ impl Inner {
                 chat: flags.chat,
                 mention: flags.mention,
                 isolated_stop: false,
+                stop_acked: false,
                 managed: flags.managed,
                 cron: flags.cron,
                 submission_id: flags.submission_id,
@@ -3497,6 +3552,13 @@ impl Inner {
         {
             lane = Some(true);
             tag = rumi_core::protocol::TAG_RESULT_WAKE.to_string();
+        }
+        // 用户停止且停止确认已回给对话：终态「已停止」不再进对话，一次停止只留确认那一条。
+        // 线上仍推这一帧，客户端据此收掉进行中的气泡、停止跟踪。
+        // 没有确认回执的停止（任务卡停止、静默调用）照旧直出。断线取消、失败不在此列。
+        if job.stop_acked && phase == Phase::Error && text.trim() == STOPPED {
+            lane = Some(true);
+            tag = rumi_core::protocol::TAG_STOP_ACKED.to_string();
         }
         // 回程按卡上的来源会话送回那段对话：结构化关联（result 标记 + 卡号）随行，
         // 续问在原会话里能直接接上原卡。
@@ -4133,6 +4195,11 @@ impl Inner {
         let head = if head.is_empty() { STOPPED } else { head };
         let card =
             crate::ledger::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone());
+        // 停止时 job.status 还是停下那一刻的进行中状态（如「正在思考中」），不是失败原因，不贴上去。
+        // 空正文仍按原样带原因。
+        if text.trim() == STOPPED {
+            return format!("{head}：{card}");
+        }
         let reason = crate::agent::llm::one_line(job.status.trim());
         let reason = if reason.is_empty() {
             "执行者没给失败原因".to_string()

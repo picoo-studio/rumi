@@ -146,6 +146,9 @@ pub(super) struct Job {
     #[serde(default)]
     pub(super) mention: bool,
     pub(super) isolated_stop: bool,
+    /// 停止确认「job <id> 已停止」已回给对话里的用户：终态「已停止」不再进对话。
+    #[serde(default)]
+    pub(super) stop_acked: bool,
     pub(super) managed: bool,
     pub(super) submission_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

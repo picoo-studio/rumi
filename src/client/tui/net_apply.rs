@@ -343,6 +343,24 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             };
             let _ = to;
             super::activity::settle_submission(ui, &job_id, scope, peer.as_deref(), phase);
+            // 停止确认已回给用户：终态「已停止」不再画。进行中的气泡照旧按停止收掉：
+            // 有半截正文的留下，空的撤掉。
+            if tag == rumi_core::protocol::TAG_STOP_ACKED {
+                if let Some(i) = ui.bubbles.iter().rposition(|b| {
+                    b.kind == Kind::Llm
+                        && b.job_id.as_deref() == Some(job_id.as_str())
+                        && !matches!(b.phase, Phase::Done | Phase::Error)
+                }) {
+                    let mut bubble = ui.bubbles.remove(i);
+                    if !bubble.text.is_empty() {
+                        bubble.phase = Phase::Done;
+                        bubble.status.clear();
+                        bubble.ts = ts;
+                        park_above_live(ui, bubble);
+                    }
+                }
+                return;
+            }
             // 卡收尾的系统结论行已由唤醒轮接手汇报：不画进对话。
             // 若这张 job 还挂着进行中的气泡，一并撤掉，别留在那里。
             if tag == rumi_core::protocol::TAG_RESULT_WAKE {

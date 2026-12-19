@@ -318,9 +318,16 @@ impl Inner {
                     silent.then(|| sys_reply(format!("任务 {id} 调度信息已更新")))
                 }),
             ClientMsg::JobCancel { id, from } => request_actor(connected, from.as_deref())
-                .and_then(|who| self.cancel_job(who, &id))
+                // 静默调用方的确认只回到那条连接，不进对话，不算对话里已有停止确认。
+                .and_then(|who| self.cancel_job(who, &id, !silent))
                 // 重复点停止不重复回执；静默调用方仍需一条确认。
-                .map(|stopped| (silent || stopped).then(|| sys_reply(format!("job {id} 已停止")))),
+                .map(|stopped| {
+                    let reply = (silent || stopped).then(|| sys_reply(format!("job {id} 已停止")));
+                    if let (false, true, Some(msg)) = (silent, stopped, reply.as_ref()) {
+                        self.record_stop_ack(&id, msg);
+                    }
+                    reply
+                }),
             ClientMsg::TaskControl {
                 id,
                 action,
