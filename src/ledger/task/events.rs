@@ -334,10 +334,6 @@ pub(crate) fn raw_tool_is_write(action: &str) -> bool {
     raw_tool_kind(action) == Some("write")
 }
 
-fn raw_tool_is_read(action: &str) -> bool {
-    raw_tool_kind(action) == Some("read")
-}
-
 impl ToolEvent {
     pub(super) fn succeeded(&self) -> bool {
         tool_event_succeeded(&self.result)
@@ -352,14 +348,6 @@ impl ToolEvent {
 
     fn operation(&self) -> &str {
         self.target.split_whitespace().next().unwrap_or_default()
-    }
-
-    pub(super) fn is_readback(&self) -> bool {
-        matches!(
-            (self.action.as_str(), self.operation()),
-            ("管理笔记", "get") | ("管理任务" | "管理定时", "show")
-        ) || self.action == "读取文件"
-            || raw_tool_is_read(&self.action)
     }
 
     /// 系统记下的写入类动作：文件写入/修改与笔记写入/编辑。
@@ -412,6 +400,8 @@ pub(crate) fn cron_note_write_receipt(data: &Path, job_id: &str, note: &str) -> 
 }
 
 /// 本轮核实状态：只认工具事件里的结构化成功回执，不扫模型正文。
+// 目前只有单元测试引用；非测试构建下无调用方，保留实现并压掉 dead_code。
+#[allow(dead_code)]
 pub(crate) fn turn_receipt_status(data: &Path, job_id: &str) -> String {
     let events = read_tool_events(data, job_id);
     let mut parts = Vec::new();
@@ -508,6 +498,8 @@ pub(crate) fn result_near_duplicate(result: &str, delivery: &str) -> bool {
 }
 
 /// 会话转后台的统一口径：不露卡号与建卡仪式，结论回到对话里。
+// 目前只有单元测试引用；非测试构建下无调用方，保留实现并压掉 dead_code。
+#[allow(dead_code)]
 pub(crate) fn session_handoff_reply() -> String {
     "已接手，完成后把结果交到这里。".into()
 }
@@ -561,6 +553,8 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
 }
 
 /// 已废弃：完成态不得靠扫正文词表。保留空实现以免旧调用方编译失败；请改用 turn_receipt_status；面向用户的正文不要再附核实行。
+// 目前只有单元测试引用；非测试构建下无调用方，保留实现并压掉 dead_code。
+#[allow(dead_code)]
 pub(crate) fn unsupported_completion(
     _data: &Path,
     _job_id: &str,
