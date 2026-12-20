@@ -1032,8 +1032,8 @@ fn build_top_bar(
 
     // 弱化类型微标 + 强对比粗体主标题，主次一眼分明。
     let mut title_budget = total_title_budget;
-    // 任务详情顶栏不再印「任务 ·」类型前缀，标题直接从目标句开始。
-    if !kind_tag.is_empty() && kind_tag != "任务" {
+    // 任务详情与清单顶栏不再印「任务 ·」「清单 ·」类型前缀，标题直接从名字开始。
+    if !kind_tag.is_empty() && kind_tag != "任务" && kind_tag != "清单" {
         let prefix = format!("{kind_tag} · ");
         let prefix_w = UnicodeWidthStr::width(prefix.as_str());
         if total_title_budget > prefix_w + 4 {
@@ -1543,6 +1543,33 @@ fn push_cron_run(rows: &mut Vec<BodyRow>, ui: &UiState, run: &CronRunItem, width
     }
 }
 
+/// 清单阅读宽度上限：与对话页 rumi 回复的宽屏上限一致。
+const LIST_READ_WIDTH: usize = 96;
+
+/// 清单条目标题：收成一行干净短标题。
+/// 开头若是一段带引号的路径，路径只是素材，真正要做的事在引号之后，就改用后面那句；
+/// 再取第一个句末标点前的那句，并去掉外层引号。是否超宽由调用方按行宽截断。
+fn list_item_title(title: &str) -> String {
+    let mut s = first_line(title).trim().to_string();
+    let quotes = [('"', '"'), ('“', '”'), ('「', '」'), ('\'', '\'')];
+    for (open, close) in quotes {
+        if let Some(rest) = s.strip_prefix(open) {
+            if let Some(close_at) = rest.find(close) {
+                let quoted = &rest[..close_at];
+                let tail = rest[close_at + close.len_utf8()..].trim();
+                if quoted.contains('/') && !tail.is_empty() {
+                    s = tail.to_string();
+                }
+                break;
+            }
+        }
+    }
+    let s = short_title_sentence(&s);
+    s.trim_matches(|c| matches!(c, '"' | '“' | '”' | '「' | '」' | '\''))
+        .trim()
+        .to_string()
+}
+
 fn build_active_tasks_view(
     ui: &UiState,
     focus: super::StatusBadgeKind,
@@ -1592,13 +1619,15 @@ fn build_active_tasks_view(
     }
     if summary_spans.is_empty() {
         summary_spans.push(Span::styled("当前无在途任务", dim_style(ui)));
-    } else {
-        summary_spans.push(Span::styled(" · 点击条目查看详情", dim_style(ui)));
     }
     let summary = Some(Line::from(summary_spans));
 
+    // 阅读宽度与对话页 rumi 回复同一上限：宽屏下不横拉满屏。
+    let width = width.min(LIST_READ_WIDTH);
+
     let mut rows = Vec::new();
-    let push_list = |rows: &mut Vec<BodyRow>, items: &[&Task]| {
+    // group 是本组分组头的名字：次级信息行不再复读它。
+    let push_list = |rows: &mut Vec<BodyRow>, items: &[&Task], group: &str| {
         for (idx, task) in items.iter().enumerate() {
             if idx > 0 {
                 rows.push(BodyRow::plain(RenderedLine::empty()));
@@ -1610,49 +1639,66 @@ fn build_active_tasks_view(
             } else {
                 task.id.as_str()
             };
-            let item_title = clean_task_title(raw_title);
+            // 与任务详情页同一套短标题：取目标句、去冗余前缀，再收成单行。
+            let mut item_title = list_item_title(&task_goal_title(raw_title, task.goal.trim()));
+            if item_title.is_empty() {
+                item_title = task.id.clone();
+            }
             let link = Some(DictLink {
                 kind: LinkKind::Task,
                 target: task.id.clone(),
             });
-            let title_link_style = Style::default()
-                .fg(ui.palette.accent)
-                .add_modifier(Modifier::UNDERLINED);
-            for wrapped in wrap_spans_links_hanging(
+            // 高对比标题色的单行标题，不加下划线；点击仍靠标题上的任务链接跳详情。
+            let (title_spans, title_links) = fit_spans_links_one_line(
                 vec![
                     Span::styled("• ".to_string(), dim_style(ui)),
-                    Span::styled(item_title.clone(), title_link_style),
+                    Span::styled(item_title, title_style(ui)),
                 ],
                 vec![None, link],
                 width.max(1),
-                2,
-            ) {
-                rows.push(BodyRow::plain(RenderedLine::from_spans_links(
-                    wrapped.spans,
-                    wrapped.links,
-                )));
-            }
+            );
+            rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                title_spans,
+                title_links,
+            )));
 
+            // 次级信息行紧贴标题：耗时 · 当前进展（异常分组再附一行原因），单行截断。
             let (state_label, state_color) = task_state(ui, task);
-            let elapsed = active_task_elapsed(task);
-            let mut meta_spans = vec![
-                Span::raw("  ".to_string()),
-                Span::styled(state_label, Style::default().fg(state_color)),
-            ];
-            if let Some(dur) = elapsed {
-                meta_spans.push(Span::styled(format!(" · {dur}"), dim_style(ui)));
+            let mut meta_spans = vec![Span::raw("  ".to_string())];
+            let mut meta_styles_used = false;
+            let mut push_meta = |text: String, style: Style| {
+                if meta_styles_used {
+                    meta_spans.push(Span::styled(" · ".to_string(), dim_style(ui)));
+                }
+                meta_spans.push(Span::styled(text, style));
+                meta_styles_used = true;
+            };
+            // 只有与分组名不同的状态才值得单列（如待拍板组里的「等你拍板」）。
+            if state_label != group {
+                push_meta(state_label, Style::default().fg(state_color));
             }
-            if !task.execution_device.is_empty() {
-                meta_spans.push(Span::styled(
-                    format!(" · {}", short_device_label(&task.execution_device)),
-                    dim_style(ui),
-                ));
+            if let Some(dur) = active_task_elapsed(task) {
+                push_meta(dur, dim_style(ui));
             }
-            let meta_links = vec![None; meta_spans.len()];
-            for wrapped in wrap_spans_links_hanging(meta_spans, meta_links, width.max(1), 2) {
+            if !task.steps.is_empty() || !task.todos.is_empty() {
+                let progress = first_line(&task_progress_summary(task)).to_string();
+                if !progress.is_empty() {
+                    push_meta(progress, dim_style(ui));
+                }
+            }
+            if group == "异常" {
+                let reason = first_line(&task.result).to_string();
+                if !reason.is_empty() {
+                    push_meta(reason, Style::default().fg(ui.palette.err));
+                }
+            }
+            if meta_styles_used {
+                let meta_links = vec![None; meta_spans.len()];
+                let (meta_spans, meta_links) =
+                    fit_spans_links_one_line(meta_spans, meta_links, width.max(1));
                 rows.push(BodyRow::plain(RenderedLine::from_spans_links(
-                    wrapped.spans,
-                    wrapped.links,
+                    meta_spans,
+                    meta_links,
                 )));
             }
         }
@@ -1668,15 +1714,15 @@ fn build_active_tasks_view(
     } else {
         if !pending.is_empty() {
             push_section(&mut rows, "待拍板", ui);
-            push_list(&mut rows, &pending);
+            push_list(&mut rows, &pending, "待拍板");
         }
         if !anomalies.is_empty() {
             push_section(&mut rows, "异常", ui);
-            push_list(&mut rows, &anomalies);
+            push_list(&mut rows, &anomalies, "异常");
         }
         if !doing.is_empty() {
             push_section(&mut rows, "在做", ui);
-            push_list(&mut rows, &doing);
+            push_list(&mut rows, &doing, "在做");
         }
     }
 
