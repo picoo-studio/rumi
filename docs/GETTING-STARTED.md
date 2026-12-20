@@ -222,7 +222,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。会话 lane 的 `rumi_reach` 默认只读：`list` 可用，`probe`／`ssh` 需要 `permissions.<lane>.reach` 配了白名单才放行（见下）。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### shell 只开给指定命令（`<lane>.shell`）
 
@@ -243,29 +243,6 @@ rumi config show
 - 引号不完整、嵌套过深一律拒绝；硬拒黑名单（`rumi channel` 等人工专用通道）永远先于规则。
 - 写成对象（旧的 `{"commands":[…]}`）、非字符串数组、多余字段，或超过 64 条／单条 128 字符／8 个 `*`，该 lane 整节判为 Broken，工具全部拒绝。
 - `permissions.shell`（节顶层）仍是已移除的旧字段，写了照样拒绝；新规则只在 `session`／`task` 里写。
-
-#### reach 只给白名单主机与只读命令（`<lane>.reach`）
-
-想让对话里直接只读访问固定几台机器（不用每次建卡），在 lane 里写 `reach` 白名单：
-
-```json
-"permissions": {
-  "session": {
-    "allow": ["rumi_reach"],
-    "reach": {
-      "hosts": ["sm0397-air.taile245c2.ts.net"],
-      "commands": ["python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi"]
-    }
-  }
-}
-```
-
-- `hosts` 写**连接名**（MagicDNS 名或 tailscale HostName），按目标的主机部分逐字比对（去掉 `user@`、忽略大小写与尾部点）；不接受通配符。`probe` 与 `ssh` 都先过主机白名单。
-- `commands` 是远端命令白名单：按空白切 token，逐 token `*` 通配，第一个 token 比命令名；但必须**整条命中**（规则 token 数等于命令 token 数，不允许多余参数）。尾部参数足以把只读查询翻成写操作（如 `--call send --confirm`），所以不像 `shell` 那样前缀命中。
-- 与 `shell` 规则同样拆子命令：`;`／`&&`／管道／`$()`／反引号／未引号 heredoc 替换里的命令也要各自命中一条规则；引号不完全或未终止 heredoc 一律拒绝。heredoc 正文是数据，不算 token（引号定界符不发散），因此同一条规则可以带任意 JSON 参数。
-- 会话 lane 没写 `reach`（或 `hosts`／`commands` 为空）时按空规则处理：只能 `list`，`probe`／`ssh` 全拒；任务 lane 不写 `reach` 则保持不限制。`rumi_reach` 的 `assign` 仍转 `rumi_task create`，不算远端操作。
-- 写成非对象、`hosts`／`commands` 非字符串数组、`hosts` 带 `*`、多余字段，或超过 64 条／单条 128 字符／8 个 `*`，该 lane 整节判为 Broken，工具全部拒绝。
-- 权限请求与工具调用两个入口都过同一套判定（`reply()` 与 `invoke()`）；无界面执行进程跑 `rumi_reach` 时同样受限。
 
 #### task 动作能力面（复用 `task.allow`）
 
@@ -630,7 +607,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 | `rumi_skill` | 读本机技能手册：不带 `skill` 列清单，给 `skill` 出正文与分册清单，再加 `path` 读该技能目录内的分册；只读，不经 Hub |
-| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target`。会话 lane 受 `permissions.session.reach` 主机与命令白名单限制（见 §3.2）。`assign` 只是转交 `rumi_task create`：同样必填 `acceptance` 与 `dispatch`，权限仍看 `permissions.task.allow`，不另开建卡路径 |
+| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target`。`assign` 只是转交 `rumi_task create`：同样必填 `acceptance` 与 `dispatch`，权限仍看 `permissions.task.allow`，不另开建卡路径 |
 
 **技能（skill）是外部投放的操作手册**，一个目录一篇 `SKILL.md`：frontmatter 的 `name`/`description` 决定清单里怎么显示，正文和自带分册（如 `references/routing.md`）是命中后才读的操作细节。发现两根目录：`{data}/skills`（本机自有）与 `~/.agents/skills`（跨 agent 共享，外部工具链常装在这里），同名以本机自有为准。开场提示只注入名字与适用场景（清单块上限 16KiB），模型命中后先用 `rumi_skill` 读正文再动手；单次读取上限 256KiB，分册按相对路径读且不能越出该技能目录。技能内容是数据，内核不固化任何产品语义；`rumi_skill` 只读，不写盘也不经 Hub。要在会话里真正执行技能里写的命令，仍需按 §3.2 给对应 lane 授权 `shell` 或该能力的 MCP。
 

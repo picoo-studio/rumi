@@ -220,12 +220,10 @@ fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
     let deny = Policy::AllowList {
         patterns: vec!["rumi_task".into()],
         shell: Vec::new(),
-        reach: None,
     };
     let allow = Policy::AllowList {
         patterns: vec!["rumi_task".into(), "rumi_executor".into()],
         shell: Vec::new(),
-        reach: None,
     };
     for kind in ["chat", "foreground"] {
         opts.kind = kind;
@@ -301,7 +299,6 @@ fn rig_conversation_uses_configured_permissions() {
     let configured = crate::security::perm::Policy::AllowList {
         patterns: ["rumi_note", "edit"].map(str::to_owned).into(),
         shell: Vec::new(),
-        reach: None,
     };
     for kind in ["chat", "foreground"] {
         assert_eq!(
@@ -315,7 +312,6 @@ fn rig_conversation_uses_configured_permissions() {
     let legacy_list_only = crate::security::perm::Policy::AllowList {
         patterns: vec!["list".into()],
         shell: Vec::new(),
-        reach: None,
     };
     assert!(names("workspace", &legacy_list_only).is_empty());
 }
@@ -447,43 +443,10 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
 
 #[cfg(test)]
 #[test]
-fn invoke_reach_honours_session_readonly_whitelist() {
-    let registry = core_builtin();
-    let policy = crate::security::perm::Policy::AllowList {
-        patterns: vec!["rumi_reach".into()],
-        shell: Vec::new(),
-        reach: Some(crate::security::perm::ReachRules {
-            hosts: vec!["sm0397-air.taile245c2.ts.net".into()],
-            commands: vec!["ls".into()],
-        }),
-    };
-    let denied = invoke(
-        &registry,
-        &policy,
-        "rumi_reach",
-        &json!({"action":"ssh","target":"SMC20502","command":"ls"}),
-        None,
-    );
-    assert_eq!(denied.result_type, "failure");
-    assert!(denied.text.contains("reach.hosts"), "{}", denied.text);
-    let denied = invoke(
-        &registry,
-        &policy,
-        "rumi_reach",
-        &json!({"action":"ssh","target":"sm0397-air.taile245c2.ts.net","command":"rm -rf /"}),
-        None,
-    );
-    assert_eq!(denied.result_type, "failure");
-    assert!(denied.text.contains("reach.commands"), "{}", denied.text);
-}
-
-#[cfg(test)]
-#[test]
 fn task_action_catalog_is_the_only_definition_on_both_bridges() {
     let policy = crate::security::perm::Policy::AllowList {
         patterns: vec!["rumi_task".to_owned()],
         shell: Vec::new(),
-        reach: None,
     };
     let workerone = advertised_for(&policy);
     let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task, None);
@@ -1162,11 +1125,6 @@ pub fn invoke(
 ) -> ToolReply {
     if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
-    }
-    if name == reach::NAME {
-        if let Some(message) = policy.reach_denial(args) {
-            return ToolReply::failure(message);
-        }
     }
     let Some(tool) = reg.get(name) else {
         return ToolReply::failure(format!("未知工具: {name}"));

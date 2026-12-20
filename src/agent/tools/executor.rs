@@ -320,7 +320,7 @@ mod tests {
     fn allow(extra: &[&str]) -> Policy {
         let mut patterns = vec![NAME.to_string()];
         patterns.extend(extra.iter().map(|item| item.to_string()));
-        Policy::AllowList { patterns, shell: Vec::new(), reach: None }
+        Policy::AllowList { patterns, shell: Vec::new() }
     }
 
     #[test]

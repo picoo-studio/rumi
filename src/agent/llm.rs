@@ -4017,12 +4017,10 @@ while True:
         let denied = crate::security::perm::Policy::AllowList {
             patterns: vec![],
             shell: Vec::new(),
-            reach: None,
         };
         let allowed = crate::security::perm::Policy::AllowList {
             patterns: vec!["rumi_note".into(), "rumi_executor".into()],
             shell: Vec::new(),
-            reach: None,
         };
         for kind in ["chat", "foreground"] {
             opts.kind = kind;

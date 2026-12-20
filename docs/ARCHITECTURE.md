@@ -2,7 +2,7 @@
 
 本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 178 个：`src/` 173 + `crates/` 5，合计 102223 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。P1 侧车抽离轮：新增 `src/ledger/task/spill.rs`，重测 ledger/task 的 mod/record/store/tests 行数与总文件数/行数（在含 task_publication 的 origin/main 上实测），其余条目沿用上一轮实测。reach 工具面轮：新增 `src/reach.rs`、`src/agent/tools/reach.rs`，重测 tools/mod、prompts/tools、security/perm、integrations/tailscale、cli/channel/mod、lib 的行数与总文件数/行数（device_rpc 未改）；本轮（task 1a2843f6fee-1f0）全量重测全部条目行数并对账到当前代码：补登 `src/ledger/task/finalize.rs` 与 `src/ledger/task/perf_bench.rs`，移除已删的旧验收回执与旧提示词复核模块的条目。行数对账与二轮压缩轮（task 1a28bd3cfaf-22e8）：全量重测全部条目行数并对账到当前代码（178 文件／102223 行），补登 `src/agent/tools/hub_link.rs`、`src/agent/tools/search/guard.rs`、`src/client/tui/detail_doc.rs`、`src/hub/dispatch/task_queries.rs`，并移除已删的 mull／loop_intents 模块与 TUI 的 tasks／task_view／task_followup／mull／cron 面板文件条目。reach 会话 lane 只读白名单轮（task 1a29438bdaf-ddb）：`security/perm` 增 `ReachRules` 与 `permissions.<lane>.reach` 主机/命令白名单（`reply()`、`tools::invoke` 同判），重测 `src/security/perm.rs`（2258 行，分册 07 该节同步重写）与 `src/agent/tools/mod.rs`（1406 行）；其余条目行数沿用上一轮，仍可能有漂移。
+- 实测基线：技能发现改动所在 worktree（`feat/skills-discovery`，父提交 `1936d6c9`）；文档深读起始基线 `53be5991`、上一轮实测基线 `94d8963d`。本轮只重测并更新受改动影响的条目（新增 `src/agent/skills.rs`、`src/agent/tools/skill.rs`，以及 tools/mod、prompts/system、prompts/tools、agent/mod、security/perm 的行数），其余条目沿用上一轮实测，行数可能与当前源码有漂移。P1 任务发布投影下沉轮：新增 `src/hub/task_publication.rs`，重测 jobs.rs/mod.rs 行数与总文件数/行数，其余条目沿用上一轮实测。P1 侧车抽离轮：新增 `src/ledger/task/spill.rs`，重测 ledger/task 的 mod/record/store/tests 行数与总文件数/行数（在含 task_publication 的 origin/main 上实测），其余条目沿用上一轮实测。reach 工具面轮：新增 `src/reach.rs`、`src/agent/tools/reach.rs`，重测 tools/mod、prompts/tools、security/perm、integrations/tailscale、cli/channel/mod、lib 的行数与总文件数/行数（device_rpc 未改）；本轮（task 1a2843f6fee-1f0）全量重测全部条目行数并对账到当前代码：补登 `src/ledger/task/finalize.rs` 与 `src/ledger/task/perf_bench.rs`，移除已删的旧验收回执与旧提示词复核模块的条目。行数对账与二轮压缩轮（task 1a28bd3cfaf-22e8）：全量重测全部条目行数并对账到当前代码（178 文件／102223 行），补登 `src/agent/tools/hub_link.rs`、`src/agent/tools/search/guard.rs`、`src/client/tui/detail_doc.rs`、`src/hub/dispatch/task_queries.rs`，并移除已删的 mull／loop_intents 模块与 TUI 的 tasks／task_view／task_followup／mull／cron 面板文件条目。
 - 文件数与行数取值命令：`find src crates -name '*.rs' | wc -l` → 178；`find src -name '*.rs' | wc -l` → 173；`find crates -name '*.rs' | wc -l` → 5；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 102223 total。
 - 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 178 个文件的条目位置与读取深度见文末覆盖率核对表。
 
@@ -153,7 +153,7 @@ src/（rumi 应用）
 | `src/agent/tools/cron.rs` | 370 | 03-agent-tools-and-prompts.md §`src/agent/tools/cron.rs` | 全文读取（1–246 行） |
 | `src/agent/tools/executor.rs` | 427 | 03-agent-tools-and-prompts.md §`src/agent/tools/executor.rs` | 全文读取（1–504 行） |
 | `src/agent/tools/hub_link.rs` | 35 | 03-agent-tools-and-prompts.md §`src/agent/tools/hub_link.rs` | 全文读取（1–35 行）。 |
-| `src/agent/tools/mod.rs` | 1406 | 03-agent-tools-and-prompts.md §`src/agent/tools/mod.rs` | 部分读取（注册表、广告面与描述预算段；其余沿用上一轮） |
+| `src/agent/tools/mod.rs` | 1330 | 03-agent-tools-and-prompts.md §`src/agent/tools/mod.rs` | 部分读取（注册表、广告面与描述预算段；其余沿用上一轮） |
 | `src/agent/tools/note.rs` | 1616 | 03-agent-tools-and-prompts.md §`src/agent/tools/note.rs` | 全文读取（1–2115 行） |
 | `src/agent/tools/reach.rs` | 211 | 03-agent-tools-and-prompts.md §`src/agent/tools/reach.rs` | 全文读取（1–236 行） |
 | `src/agent/tools/search.rs` | 393 | 03-agent-tools-and-prompts.md §`src/agent/tools/search.rs` | 全文读取（1–377 行） |
@@ -304,7 +304,7 @@ src/（rumi 应用）
 | `src/result_page.rs` | 19 | 01-core-and-foundation.md §`src/result_page.rs` | 全文读取（1–19 行） |
 | `src/security/log_redaction.rs` | 253 | 07-cli-presentation-security.md §`src/security/log_redaction.rs` | 全文读取（1–253 行）。 |
 | `src/security/mod.rs` | 2 | 07-cli-presentation-security.md §`src/security/mod.rs` | 全文读取（1–2 行）。 |
-| `src/security/perm.rs` | 2258 | 07-cli-presentation-security.md §`src/security/perm.rs` | 部分读取（L184–202 默认名单；其余沿用上一轮） |
+| `src/security/perm.rs` | 1858 | 07-cli-presentation-security.md §`src/security/perm.rs` | 部分读取（L184–202 默认名单；其余沿用上一轮） |
 | `src/task_ops.rs` | 331 | 01-core-and-foundation.md §`src/task_ops.rs` | 全文读取（1–341 行） |
 | `src/update.rs` | 916 | 01-core-and-foundation.md §`src/update.rs` | 全文读取（1–916 行） |
 

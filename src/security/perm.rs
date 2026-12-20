@@ -11,8 +11,6 @@ use serde_json::{json, Value};
 
 const TOOL_ROOTS_SECTION: &str = crate::config::TOOL_ROOTS.0;
 pub(crate) const TASK_ENV: &str = "RUMI_TASK_EXECUTION";
-/// `rumi_reach` 工具名；权限请求与工具调用两处都按它认参数面。
-const REACH_TOOL: &str = "rumi_reach";
 
 pub(crate) fn in_task_process() -> bool {
     std::env::var_os(TASK_ENV).is_some()
@@ -54,26 +52,8 @@ impl Lane {
 }
 
 /// 某次工具调用是否放行。自定义工具可以只问名字；执行端批准路径用 [`reply`]。
-/// `rumi_reach` 的参数面另由 [`PermissionPolicy::reach_denial`] 核对白名单。
 pub trait PermissionPolicy {
     fn allow(&self, tool: &str) -> bool;
-
-    /// `rumi_reach` 的主机与远端命令核对：只读访问白名单主机。
-    /// 返回 `Some(拒绝理由)` 时工具不执行；任务 lane 与全放行默认不拦。
-    fn reach_denial(&self, _args: &Value) -> Option<String> {
-        None
-    }
-}
-
-/// `permissions.<lane>.reach`：`rumi_reach` 只读访问的白名单。
-/// `hosts` 是允许的主机（写 MagicDNS 名或 tailscale HostName，按目标主机部分逐字比对）；
-/// `commands` 是允许的远端命令（整条命中，逐 token `*` 通配，不允许多余参数——
-/// 尾部参数足以把只读查询变成写操作）。会话 lane 没写这一节时按空规则处理：
-/// 只能列名册，`probe`／`ssh` 一律拒绝。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReachRules {
-    pub hosts: Vec<String>,
-    pub commands: Vec<String>,
 }
 
 /// 脚手架默认策略：全部允许。没有配置文件时就是它。
@@ -85,8 +65,6 @@ pub enum Policy {
         /// `permissions.<lane>.shell` 的命令前缀规则；非空时 shell 工具照常广告，
         /// 但每次执行前整条命令（拆出的每个子命令）都必须命中其中一条。
         shell: Vec<String>,
-        /// `permissions.<lane>.reach`；`None` 表示这一 lane 不限制 reach。
-        reach: Option<ReachRules>,
     },
     /// 文件在，但读不了或不是约定的形状。拒绝全部。
     Broken {
@@ -99,7 +77,7 @@ impl PermissionPolicy for Policy {
         match self {
             Policy::AllowAll => true,
             Policy::Broken { .. } => false,
-            Policy::AllowList { patterns, shell, .. } => {
+            Policy::AllowList { patterns, shell } => {
                 if patterns.is_empty() {
                     return false;
                 }
@@ -112,16 +90,6 @@ impl PermissionPolicy for Policy {
                         .iter()
                         .any(|key| matches!(key.as_str(), "shell" | "bash"))
             }
-        }
-    }
-
-    fn reach_denial(&self, args: &Value) -> Option<String> {
-        match self {
-            Policy::AllowList {
-                reach: Some(rules),
-                ..
-            } => rules.denial(args),
-            _ => None,
         }
     }
 }
@@ -224,8 +192,6 @@ fn default_for_lane(lane: Lane) -> Policy {
             .map(str::to_owned)
             .into(),
             shell: Vec::new(),
-            // 会话 lane 的 reach 默认只读：能列名册，没白名单不能 probe／ssh。
-            reach: Some(ReachRules::default()),
         },
     }
 }
@@ -237,21 +203,10 @@ pub fn describe(policy: &Policy) -> String {
         Policy::AllowList { patterns, .. } if patterns.is_empty() => {
             "permissions 允许名单是空的，工具调用全部拒绝".into()
         }
-        Policy::AllowList { patterns, shell, reach } => {
+        Policy::AllowList { patterns, shell } => {
             let mut line = format!("工具允许名单：{}", patterns.join("、"));
             if !shell.is_empty() {
                 line.push_str(&format!("；shell 仅限命令：{}", shell.join("、")));
-            }
-            if let Some(rules) = reach {
-                if rules.hosts.is_empty() || rules.commands.is_empty() {
-                    line.push_str("；reach 未配主机或命令白名单（只能列名册）");
-                } else {
-                    line.push_str(&format!(
-                        "；reach 仅限：{}（远端命令：{}）",
-                        rules.hosts.join("、"),
-                        rules.commands.join("；")
-                    ));
-                }
             }
             line
         }
@@ -333,7 +288,7 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
         return policy;
     }
     let Some(root) = value.as_object() else {
-        return lane_reach_default(parse_value(value), lane);
+        return parse_value(value);
     };
     if let Some(key) = root.keys().find(|key| {
         !matches!(key.as_str(), "allow" | "session" | "task")
@@ -349,16 +304,16 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
                 message: format!("缺少 {key}.allow 或共享 allow 字符串数组"),
             };
         }
-        return lane_reach_default(parse_value(value), lane);
+        return parse_value(value);
     };
     let Some(config) = config.as_object() else {
         return Policy::Broken {
-            message: format!("{key} 必须是仅含 allow 与可选 shell、reach 的对象"),
+            message: format!("{key} 必须是仅含 allow 与可选 shell 的对象"),
         };
     };
     if let Some(unknown) = config
         .keys()
-        .find(|name| !matches!(name.as_str(), "allow" | "shell" | "reach"))
+        .find(|name| !matches!(name.as_str(), "allow" | "shell"))
     {
         return Policy::Broken {
             message: format!("{key} 有未知字段 {unknown}"),
@@ -380,87 +335,7 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
             }
         },
     };
-    let reach = match config.get("reach") {
-        None => None,
-        Some(value) => match parse_reach_rules(value) {
-            Ok(rules) => Some(rules),
-            Err(message) => {
-                return Policy::Broken {
-                    message: format!("{key}.reach：{message}"),
-                }
-            }
-        },
-    };
-    lane_reach_default(parse_allow_with(allow, shell, reach), lane)
-}
-
-/// 会话 lane 没写 `reach` 时按空规则处理：只能列名册，probe／ssh 没白名单全拒。
-/// 任务 lane 不写就不限制（保留原先行为）。
-fn lane_reach_default(policy: Policy, lane: Lane) -> Policy {
-    match policy {
-        Policy::AllowList {
-            patterns,
-            shell,
-            reach: None,
-        } if lane == Lane::Session => Policy::AllowList {
-            patterns,
-            shell,
-            reach: Some(ReachRules::default()),
-        },
-        policy => policy,
-    }
-}
-
-/// `permissions.<lane>.reach`：`{"hosts":[...],"commands":[...]}`。写坏就整节拒绝。
-fn parse_reach_rules(value: &Value) -> Result<ReachRules, String> {
-    let Some(map) = value.as_object() else {
-        return Err("必须是 {\"hosts\":[...],\"commands\":[...]} 对象".into());
-    };
-    if let Some(unknown) = map
-        .keys()
-        .find(|key| !matches!(key.as_str(), "hosts" | "commands"))
-    {
-        return Err(format!("未知字段 {unknown}"));
-    }
-    let hosts = match map.get("hosts") {
-        None => Vec::new(),
-        Some(value) => parse_reach_list(value, "hosts", false)?,
-    };
-    let commands = match map.get("commands") {
-        None => Vec::new(),
-        Some(value) => parse_reach_list(value, "commands", true)?,
-    };
-    Ok(ReachRules { hosts, commands })
-}
-
-fn parse_reach_list(value: &Value, key: &str, wildcards: bool) -> Result<Vec<String>, String> {
-    let Some(items) = value.as_array() else {
-        return Err(format!("{key} 必须是字符串数组"));
-    };
-    let mut rules = Vec::new();
-    for item in items {
-        let Some(text) = item.as_str() else {
-            return Err(format!("{key} 里只能写字符串"));
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        if text.chars().count() > MAX_RULE_CHARS {
-            return Err("单条规则超过 128 个字符".into());
-        }
-        if !wildcards && text.contains('*') {
-            return Err(format!("{key} 不接受通配符，写主机名本身"));
-        }
-        if text.chars().filter(|c| *c == '*').count() > MAX_STARS {
-            return Err("单条规则里的 * 太多".into());
-        }
-        rules.push(text.to_string());
-    }
-    if rules.len() > MAX_RULES {
-        return Err(format!("{key} 超过 64 条"));
-    }
-    Ok(rules)
+    parse_allow_with(allow, shell)
 }
 
 /// `permissions.<lane>.shell`：命令前缀规则数组。规则按空白切成 token，逐 token
@@ -515,20 +390,13 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
             let seen = inspect(request);
             Reply::deny(&empty_line(seen.label.as_deref()))
         }
-        Policy::AllowList { shell, reach, .. } => {
+        Policy::AllowList { shell, .. } => {
             let seen = inspect(request);
             if seen.keys.is_empty() {
                 return Reply::deny("已拒绝未识别的工具调用：不在 permissions 允许名单里");
             }
             if !seen.keys.iter().any(|key| policy.allow(key)) {
                 return Reply::deny(&not_listed(seen.label.as_deref().unwrap_or("工具调用")));
-            }
-            if let Some(rules) = reach {
-                if let Some(args) = reach_arguments(request) {
-                    if let Some(message) = rules.denial(&args) {
-                        return Reply::deny(&message);
-                    }
-                }
             }
             if !shell.is_empty() {
                 if let Some(message) = shell_rule_denial(request, shell) {
@@ -1137,10 +1005,10 @@ fn obsolete_shell_policy(value: &Value) -> Option<Policy> {
 }
 
 fn parse_allow(allow: &[Value]) -> Policy {
-    parse_allow_with(allow, Vec::new(), None)
+    parse_allow_with(allow, Vec::new())
 }
 
-fn parse_allow_with(allow: &[Value], shell: Vec<String>, reach: Option<ReachRules>) -> Policy {
+fn parse_allow_with(allow: &[Value], shell: Vec<String>) -> Policy {
     let mut patterns = Vec::new();
     for item in allow {
         let Some(s) = item.as_str() else {
@@ -1169,122 +1037,7 @@ fn parse_allow_with(allow: &[Value], shell: Vec<String>, reach: Option<ReachRule
             message: "allow 超过 64 条".into(),
         };
     }
-    Policy::AllowList {
-        patterns,
-        shell,
-        reach,
-    }
-}
-
-impl ReachRules {
-    fn denial(&self, args: &Value) -> Option<String> {
-        let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
-        match action {
-            "ssh" => {
-                let target = args.get("target").and_then(Value::as_str).unwrap_or_default();
-                let command = args.get("command").and_then(Value::as_str).unwrap_or_default();
-                self.host_denial(target)
-                    .or_else(|| self.command_denial(command))
-            }
-            "probe" => self.host_denial(
-                args.get("target").and_then(Value::as_str).unwrap_or_default(),
-            ),
-            _ => None,
-        }
-    }
-
-    fn host_denial(&self, target: &str) -> Option<String> {
-        let host = reach_host(target);
-        if self.hosts.is_empty() {
-            return Some(
-                "已拒绝 rumi_reach：当前 lane 未配置 permissions 的 reach.hosts 主机白名单；只读访问白名单主机请先补齐配置，改远端请走建卡或 AIDE 会话".into(),
-            );
-        }
-        if !host.is_empty()
-            && self
-                .hosts
-                .iter()
-                .any(|allowed| reach_host(allowed) == host)
-        {
-            return None;
-        }
-        Some(format!(
-            "已拒绝 rumi_reach：主机 {} 不在 permissions 的 reach.hosts 白名单里（允许：{}）",
-            if host.is_empty() { "（空）" } else { &host },
-            self.hosts.join("、"),
-        ))
-    }
-
-    fn command_denial(&self, command: &str) -> Option<String> {
-        if self.commands.is_empty() {
-            return Some(
-                "已拒绝 rumi_reach ssh：当前 lane 未配置 permissions 的 reach.commands 远端命令白名单；改远端请走建卡或 AIDE 会话".into(),
-            );
-        }
-        let Some(commands) = shell_tokens(command) else {
-            return Some(
-                "已拒绝 rumi_reach ssh：远端命令引号或转义不完整，无法核对 reach.commands".into(),
-            );
-        };
-        if commands.is_empty() {
-            return Some("已拒绝 rumi_reach ssh：远端命令为空".into());
-        }
-        for tokens in commands {
-            let tokens = unwrapped_command(&tokens);
-            // heredoc 操作符会让拆词留下一个尾部空 token，比对前去掉。
-            let mut end = tokens.len();
-            while end > 0 && tokens[end - 1].is_empty() {
-                end -= 1;
-            }
-            let tokens = &tokens[..end];
-            if self
-                .commands
-                .iter()
-                .any(|rule| reach_rule_matches(rule, tokens))
-            {
-                continue;
-            }
-            let listed = self
-                .commands
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("；");
-            return Some(format!(
-                "已拒绝 rumi_reach ssh：远端命令 `{}` 不在 permissions 的 reach.commands 白名单里（允许：{listed}{}）",
-                tokens.join(" "),
-                if self.commands.len() > 3 { "…" } else { "" }
-            ));
-        }
-        None
-    }
-}
-
-/// 目标里的主机部分：去掉 `user@`，忽略大小写、尾部点和 `.local`。
-fn reach_host(target: &str) -> String {
-    let host = target.rsplit_once('@').map_or(target, |(_, host)| host);
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    host.strip_suffix(".local")
-        .map(str::to_string)
-        .unwrap_or(host)
-}
-
-/// reach 的远端命令规则：和 shell 前缀规则一样的逐 token `*` 通配，
-/// 但要求整条命中（规则 token 数等于命令 token 数），不允许多余参数。
-fn reach_rule_matches(rule: &str, tokens: &[String]) -> bool {
-    let parts: Vec<&str> = rule.split_whitespace().collect();
-    if parts.is_empty() || parts.len() != tokens.len() {
-        return false;
-    }
-    parts.iter().enumerate().all(|(index, part)| {
-        let token = if index == 0 {
-            command_name(&tokens[0])
-        } else {
-            tokens[index].as_str()
-        };
-        glob_match(part, token)
-    })
+    Policy::AllowList { patterns, shell }
 }
 
 /// 配了 `permissions.<lane>.shell` 时的命令核对：整条命令拆出的每个子命令
@@ -1396,19 +1149,6 @@ fn request_objects(value: &Value) -> Vec<&Value> {
     let mut out = Vec::new();
     collect_objects(value, 0, &mut out);
     out
-}
-
-/// 权限请求里的 `rumi_reach` 参数对象；没点名 rumi_reach 或没带参数就不算。
-fn reach_arguments(request: &Value) -> Option<Value> {
-    request_objects(request).into_iter().find_map(|value| {
-        let map = value.as_object()?;
-        let name = field(map, "toolName").or_else(|| field(map, "tool"))?;
-        if name != REACH_TOOL {
-            return None;
-        }
-        let arguments = map.get("arguments")?;
-        arguments.is_object().then(|| arguments.clone())
-    })
 }
 
 pub(crate) fn custom_tool_name(request: &Value) -> Option<&str> {
@@ -2052,146 +1792,6 @@ mod tests {
             Lane::Task,
         );
         assert!(reply(&task, &shell_request("git push")).denial.is_none());
-    }
-
-    /// `permissions.<lane>.reach`：会话 lane 的 reach 只读白名单——主机与远端命令都要整条命中。
-    #[test]
-    fn session_reach_rules_confine_hosts_and_commands() {
-        let session = resolve_lane_policy(
-            &json!({"session":{"allow":["rumi_reach"],"reach":{
-                "hosts":["sm0397-air.taile245c2.ts.net"],
-                "commands":["python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi"]
-            }}}),
-            Lane::Session,
-        );
-        assert!(session.allow("rumi_reach"));
-        let push = |target: &str, command: &str| {
-            json!({"action":"ssh","target":target,"command":command})
-        };
-        let list_issues = "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi <<'EOF'\n{\"executor_id\":\"63451\",\"statuses\":[\"PENDING\",\"IN_PROGRESS\"]}\nEOF";
-        assert!(session
-            .reach_denial(&push("sm0397-air.taile245c2.ts.net", list_issues))
-            .is_none());
-        assert!(session
-            .reach_denial(&push("sm0397@sm0397-air.taile245c2.ts.net", list_issues))
-            .is_none());
-        assert!(session.reach_denial(&json!({"action":"list"})).is_none());
-        assert!(session
-            .reach_denial(&json!({"action":"probe","target":"sm0397-air.taile245c2.ts.net"}))
-            .is_none());
-        for target in ["SMC20502", "100.112.144.127", "tui-dry", "evil.ts.net"] {
-            let denial = session
-                .reach_denial(&push(target, list_issues))
-                .unwrap();
-            assert!(denial.contains("reach.hosts"), "{target}: {denial}");
-        }
-        assert!(session
-            .reach_denial(&json!({"action":"probe","target":"SMC20502"}))
-            .unwrap()
-            .contains("reach.hosts"));
-        for command in [
-            // 尾参数能把只读工具翻成写操作，必须整条命中。
-            "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi --confirm --call send",
-            "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi; rm -rf ~/x",
-            "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi | cat",
-            "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi <<EOF\n$(rm -rf ~/x)\nEOF",
-            "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call send --data-dir /Users/sm0397/.rumi",
-        ] {
-            let denial = session
-                .reach_denial(&push("sm0397-air.taile245c2.ts.net", command))
-                .unwrap();
-            assert!(denial.contains("reach.commands"), "{command}: {denial}");
-        }
-        assert!(session
-            .reach_denial(&push(
-                "sm0397-air.taile245c2.ts.net",
-                "python3 -B /Users/sm0397/.rumi/executors/aide/mcp.py --call list_issues --data-dir /Users/sm0397/.rumi <<'EOF'\n\"x"
-            ))
-            .unwrap()
-            .contains("引号或转义不完整"));
-        // 规则只作用于本 lane：任务 lane 不写 reach 就不受限。
-        let task = resolve_lane_policy(
-            &json!({"session":{"allow":["rumi_reach"],"reach":{"hosts":["sm0397-air.taile245c2.ts.net"]}},"task":{"allow":["*"]}}),
-            Lane::Task,
-        );
-        assert!(task.reach_denial(&push("any-host", "rm -rf /")).is_none());
-    }
-
-    /// 会话 lane 没写 reach 白名单：只能列名册，probe／ssh 一律拒绝。
-    #[test]
-    fn session_lane_without_reach_rules_can_only_list() {
-        let none = default_for_lane(Lane::Session);
-        assert!(none.allow("rumi_reach"));
-        assert!(none.reach_denial(&json!({"action":"list"})).is_none());
-        assert!(none
-            .reach_denial(&json!({"action":"probe","target":"sm0397-air.taile245c2.ts.net"}))
-            .unwrap()
-            .contains("reach.hosts"));
-        assert!(none
-            .reach_denial(&json!({"action":"ssh","target":"sm0397-air.taile245c2.ts.net","command":"ls"}))
-            .unwrap()
-            .contains("reach.hosts"));
-        let configured = resolve_lane_policy(
-            &json!({"session":{"allow":["rumi_reach"]}}),
-            Lane::Session,
-        );
-        assert!(configured
-            .reach_denial(&json!({"action":"probe","target":"x"}))
-            .is_some());
-    }
-
-    /// 权限请求路径与工具调用入口共用同一套 reach 白名单判定。
-    #[test]
-    fn session_reach_rules_apply_to_permission_requests() {
-        let session = resolve_lane_policy(
-            &json!({"session":{"allow":["rumi_reach"],"reach":{
-                "hosts":["sm0397-air.taile245c2.ts.net"],
-                "commands":["ls"]
-            }}}),
-            Lane::Session,
-        );
-        let request = |args: Value| {
-            json!({"data":{"permissionRequest":{"kind":"custom-tool","toolName":"rumi_reach","arguments":args}}})
-        };
-        assert!(reply(&session, &request(json!({"action":"list"})))
-            .denial
-            .is_none());
-        assert!(reply(
-            &session,
-            &request(json!({"action":"ssh","target":"sm0397-air.taile245c2.ts.net","command":"ls"}))
-        )
-        .denial
-        .is_none());
-        assert!(reply(
-            &session,
-            &request(json!({"action":"ssh","target":"SMC20502","command":"ls"}))
-        )
-        .denial
-        .unwrap()
-        .contains("reach.hosts"));
-        assert!(reply(
-            &session,
-            &request(json!({"action":"ssh","target":"sm0397-air.taile245c2.ts.net","command":"rm -rf /"}))
-        )
-        .denial
-        .unwrap()
-        .contains("reach.commands"));
-    }
-
-    /// 写坏的 reach 配置整节拒绝，不放行成“无限制”。
-    #[test]
-    fn malformed_reach_rules_fail_closed() {
-        for bad in [
-            json!({"session":{"allow":["rumi_reach"],"reach":"sm0397-air"}}),
-            json!({"session":{"allow":["rumi_reach"],"reach":{"hosts":"sm0397-air.taile245c2.ts.net"}}}),
-            json!({"session":{"allow":["rumi_reach"],"reach":{"hosts":["*.ts.net"]}}}),
-            json!({"session":{"allow":["rumi_reach"],"reach":{"hosts":["x"],"extra":[]}}}),
-            json!({"session":{"allow":["rumi_reach"],"reach":{"commands":[1]}}}),
-        ] {
-            let policy = resolve_lane_policy(&bad, Lane::Session);
-            assert!(matches!(policy, Policy::Broken { .. }), "{bad}");
-            assert!(!policy.allow("rumi_reach"));
-        }
     }
 
     /// 通配 token 与写坏的 `shell` 规则。
