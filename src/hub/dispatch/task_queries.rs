@@ -552,6 +552,7 @@ mod tests {
         let denied = Policy::AllowList {
             patterns: vec![],
             shell: Vec::new(),
+            reach: None,
         };
         assert!(ensure_allowed(&denied).is_err());
         assert_eq!(task::list(&fixture.0).len(), 4);
@@ -687,6 +688,7 @@ mod tests {
         let denied = Policy::AllowList {
             patterns: vec!["rumi_executor".into()],
             shell: Vec::new(),
+            reach: None,
         };
         assert_eq!(
             ensure_allowed(&denied).unwrap_err(),
@@ -829,6 +831,7 @@ mod tests {
         let denied = Policy::AllowList {
             patterns: vec!["rumi_executor".into()],
             shell: Vec::new(),
+            reach: None,
         };
         assert!(ensure_allowed(&denied).unwrap_err().contains("未获授权"));
         for (args, expected) in [
