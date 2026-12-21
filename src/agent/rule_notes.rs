@@ -1,5 +1,5 @@
 //! 开场提示从磁盘现读规则笔记：注入哪些前缀、全文还是目录，由 `rumi.config.json`
-//! 的 `rules.inject` 决定；节缺失或非法时整表回退内建缺省（`Rule-` 全文，`A-`／`R-` 目录）。
+//! 的 `rules.inject` 决定；节缺失或非法时整表回退内建缺省（`Rule-` 全文，`A-` 目录）。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,12 +21,11 @@ enum Inject {
     Summary,
 }
 
-/// 内建缺省：`Rule-` 全文；`A-`（Areas 长期口径）与 `R-`（Resources 参考资料）只进目录。
-/// `P-`、`Archive-` 不在表内，永不注入。
+/// 内建缺省：`Rule-` 全文；`A-` 只进目录。`R-`（Resources 参考资料）、`P-`、`Archive-`
+/// 不在表内，永不注入。
 const DEFAULT_INJECT: &[(&str, Inject)] = &[
     ("Rule-", Inject::Full),
     ("A-", Inject::Summary),
-    ("R-", Inject::Summary),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +56,7 @@ pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderO
 }
 
 /// 与 `preamble_block_with` 同序，但总字节不得超过 `max_bytes`；
-/// 超限时先让常驻目录（`A-`／`R-`）截断，再截断规则正文，硬规矩优先。
+/// 超限时先让常驻目录（`A-`）截断，再截断规则正文，硬规矩优先。
 pub(crate) fn preamble_block_within(
     notes: &Path,
     max_chars: usize,
@@ -212,7 +211,7 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
         if is_retired_status(fields.get("status").map(String::as_str)) {
             continue;
         }
-        // 常驻口径目录是全局索引（所有 `A-`、`R-` 都列），不按执行器过滤；
+        // 常驻口径目录是全局索引（所有 `A-` 都列），不按执行器过滤；
         // 全文/大纲态才按执行器范围收窄。
         if kind != Inject::Summary && !scope_allows(stem, &fields, opts.scope.as_str()) {
             continue;
@@ -665,8 +664,7 @@ fn fit_full_blocks(blocks: &[Block], max_bytes: usize) -> String {
 }
 
 /// 常驻口径目录：一篇一行 `篇名：手写 summary`，没有 summary 的不出条目，
-/// 也不拿正文顶替。`A-` 与 `R-` 共用这一个目录段和同一份预算，预算与规则块
-/// 同一套逐条试放逻辑，放不下的篇名逐个点名。
+/// 也不拿正文顶替。预算与规则块同一套逐条试放逻辑，放不下的篇名逐个点名。
 fn render_index_within(notes: &[RuleNote], max_chars: usize, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
@@ -828,7 +826,7 @@ mod tests {
             ("Rule-Z.md", format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n")),
             ("Rule-Runner-规则.md", "别的执行器正文。".into()),
             ("Rule-废弃.md", "---\nstatus: retired\n---\n废弃正文。".into()),
-            ("R-参考.md", "---\nscope: global\nsummary: 参考资料定位\n---\n参考全文不该注入。".into()),
+            ("R-参考.md", "---\nscope: global\n---\n参考正文不该注入。".into()),
             ("P-项目.md", "项目正文。".into()),
         ] {
             std::fs::write(dir.join(name), content).expect("写笔记");
@@ -839,13 +837,7 @@ mod tests {
         assert!(prompt.contains(&format!("### Rule-Z\n{body}")));
         assert!(prompt.contains("### Rule-A\n另一篇没有摘要，也没有标题。"));
         assert!(prompt.find("### Rule-Z").unwrap() < prompt.find("### Rule-A").unwrap());
-        for absent in [
-            "priority:",
-            "别的执行器正文",
-            "废弃正文",
-            "参考全文不该注入",
-            "项目正文",
-        ] {
+        for absent in ["priority:", "别的执行器正文", "废弃正文", "参考正文不该注入", "项目正文"] {
             assert!(!prompt.contains(absent), "{absent}");
         }
         let dir = temp_notes();
@@ -891,7 +883,7 @@ mod tests {
         }
         for (name, content) in [
             ("Rule-硬规矩.md", "---\nscope: global\n---\n硬规矩全文判据。\n"),
-            ("R-旧规矩.md", "---\nscope: global\nsummary: 参考资料定位\n---\n旧参考资料全文不该注入。\n"),
+            ("R-旧规矩.md", "---\nscope: global\n---\n旧前缀全文判据。\n"),
             ("A-常驻口径.md", "---\nscope: global\nsummary: 常驻口径的一句话定位\n---\n口径正文不该进开场。\n"),
             ("P-项目.md", "---\nscope: global\n---\n项目正文。\n"),
             ("Archive-旧账.md", "---\nscope: global\n---\n归档正文。\n"),
@@ -915,13 +907,7 @@ mod tests {
         assert!(text.contains("### Rule-硬规矩\n硬规矩全文判据。"), "{text}");
         assert!(text.contains("- A-常驻口径：常驻口径的一句话定位"), "{text}");
         assert!(text.contains("索引不是口径，动手前用 rumi_note get 读全文"), "{text}");
-        for absent in [
-            "旧参考资料全文不该注入",
-            "R-旧规矩",
-            "口径正文不该进开场",
-            "项目正文",
-            "归档正文",
-        ] {
+        for absent in ["旧前缀全文判据", "R-旧规矩", "口径正文不该进开场", "项目正文", "归档正文"] {
             assert!(!text.contains(absent), "{absent}：{text}");
         }
         for config in [
@@ -935,10 +921,8 @@ mod tests {
             let base = temp_data(config);
             let text = render_data(&base);
             let _ = std::fs::remove_dir_all(&base);
-            assert!(text.contains("硬规矩全文判据"), "{config:?} → {text}");
+            assert!(text.contains("硬规矩全文判据") && !text.contains("旧前缀全文判据"), "{config:?} → {text}");
             assert!(text.contains("- A-常驻口径："), "{config:?} → {text}");
-            assert!(text.contains("- R-旧规矩：参考资料定位"), "{config:?} → {text}");
-            assert!(!text.contains("旧参考资料全文不该注入"), "{config:?} → {text}");
             assert!(!text.contains("项目正文") && !text.contains("归档正文"), "{text}");
         }
         let base = temp_data(Some(r#"{"rules":{"inject":[]}}"#));
@@ -959,8 +943,7 @@ mod tests {
         assert!(!text.contains('…') && !text.contains("正文首句不该被截来当摘要"), "{text}");
     }
 
-    /// 所有 `A-`／`R-` 都要进目录：缺 summary 、缺 scope、scope 标别家都不漏篇，
-    /// 且都只给索引摘要、不给全文。
+    /// 所有 `A-` 都要进目录：缺 summary 、缺 scope、scope 标别家都不漏篇。
     #[test]
     fn index_lists_every_area_note_regardless_of_summary_and_scope() {
         let dir = temp_notes();
@@ -968,9 +951,6 @@ mod tests {
             ("A-Rumi-有摘要.md", "---\nsummary: 手写定位\n---\n正文。\n"),
             ("A-Rumi-没摘要.md", "# 标题\n\n首段就是定位。\n"),
             ("A-餐饮模版-别家.md", "- 列表首条当定位。\n"),
-            ("R-Rumi-有摘要.md", "---\nsummary: 参考资料手写定位\n---\n参考资料正文不该进开场。\n"),
-            ("R-Rumi-没摘要.md", "# 标题\n\n参考首段就是定位。\n第二段正文不该进开场。\n"),
-            ("R-餐饮模版-别家.md", "- 参考列表首条当定位。\n"),
         ] {
             std::fs::write(dir.join(name), body).expect("写笔记");
         }
@@ -980,44 +960,8 @@ mod tests {
             "- A-Rumi-有摘要：手写定位",
             "- A-Rumi-没摘要：首段就是定位。",
             "- A-餐饮模版-别家：列表首条当定位。",
-            "- R-Rumi-有摘要：参考资料手写定位",
-            "- R-Rumi-没摘要：参考首段就是定位。",
-            "- R-餐饮模版-别家：参考列表首条当定位。",
         ] {
             assert!(text.contains(line), "缺 {line}：{text}");
         }
-        for absent in ["参考资料正文不该进开场", "第二段正文不该进开场"] {
-            assert!(!text.contains(absent), "R- 只进索引不进全文：{absent}");
-        }
-        let area = text.find("- A-Rumi-有摘要").unwrap();
-        let resource = text.find("- R-Rumi-有摘要").unwrap();
-        assert!(area < resource, "索引顺序按 priority 与篇名，A- 在前：{text}");
-    }
-
-    /// `R-` 与 `A-` 共用同一份索引预算：超限时同一套逐条试放＋点名策略，不放宽上限。
-    #[test]
-    fn resource_and_area_share_the_same_index_budget() {
-        let dir = temp_notes();
-        for (name, body) in [
-            ("A-甲.md", "---\nsummary: 口径一\n---\n正文。\n"),
-            ("R-乙.md", "---\nsummary: 这是一条很长的参考资料定位，专门用来把索引行撑长到预算放不下\n---\n正文。\n"),
-        ] {
-            std::fs::write(dir.join(name), body).expect("写笔记");
-        }
-        let opts = opts("rumi");
-        let full = preamble_block_with(&dir, 100_000, &opts);
-        assert!(full.contains("- A-甲：口径一") && full.contains("- R-乙：这是一条很长的参考资料定位"), "{full}");
-        let same = preamble_block_within(&dir, 100_000, full.len() + 100, &opts);
-        assert!(same == full, "full={full:?} same={same:?}");
-        let head = format!("{INDEX_HEADER}{INDEX_HINT}");
-        let a_line = "- A-甲：口径一\n";
-        let dropped = "另有 1 篇未展示：R-乙。\n";
-        let budget = head.len() + a_line.len() + dropped.len();
-        let tight = preamble_block_within(&dir, 100_000, budget, &opts);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(tight.len() <= budget, "{} > 上限", tight.len());
-        assert!(tight.contains(a_line), "按名序先放 A-：{tight}");
-        assert!(!tight.contains("- R-乙："), "预算不足就不能放宽：{tight}");
-        assert!(tight.contains(dropped), "丢掉的篇名要点名：{tight}");
     }
 }

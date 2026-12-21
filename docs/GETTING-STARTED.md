@@ -665,7 +665,7 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 - 历史遗留、现行代码不读写：旧 Mulling 页、`Ctrl+R` 词云与 Loop 意图已随琢磨退役移除；旧 `ruminations/` 文件保留但不再生成或读取。
 - `rumi_note` 是**笔记与长期规则的唯一入口**，根固定 `{data}/notes/`，不越出笔记目录。
 - 不要写进执行器身份的短字段或 `executors/<id>/duty.md`（那是执行器提示词本体，不是笔记）。
-- 五类前缀：`Rule-`（硬规矩，全文注入）、`R-`（参考资料，注入 summary 作索引）、`P-`（项目）、`A-`（长期口径，注入 summary 作索引）、`Archive-`（归档，不注入）。索引不是口径，动手前用 `rumi_note` 读全文。
+- 五类前缀：`Rule-`（硬规矩，全文注入）、`R-`（参考资料，不注入）、`P-`（项目）、`A-`（长期口径，注入 summary 作索引）、`Archive-`（归档，不注入）。
 - `edit` 成功回执带 `bytes` 与 `sha256`；失败回执（版本冲突／原文未找到／出现多次／缺 `expected_sha256`）一律带当前字节数、`sha256` 与**目标区首行**（命中处所在行，未命中时取最相近行），用来分清「被别的执行器改掉」与「自己抄错原文」。
 - 整篇搬进 `notes/Archive-*/` 的笔记，`get` 会回退到归档目录返回正文并标 `archived`／`archived_in`／`hint`（「已归档于 <路径>」）；同名多份只报位置，不替调用方猜。归档目录只读，`edit`／`rename`／`delete` 不动归档目录。
 - 单篇硬上限 32KB（超过即拒），篇数硬上限 500；规则笔记注入另受 `rule_notes_preamble_max_chars` 上限约束。

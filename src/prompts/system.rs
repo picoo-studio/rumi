@@ -11,13 +11,13 @@ pub(crate) const OPENING_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
 pub(crate) const RULE_NOTES_HINT: &str =
     "细节用 rumi_note 读全文。\n";
-/// 常驻口径（`A-`）与参考资料（`R-`）只注入目录：标题与提示都只在这里定义。
+/// 常驻口径（`A-`）只注入目录：标题与提示都只在这里定义。
 pub(crate) const RULE_INDEX_HEADER: &str = "## 常驻口径目录\n";
 pub(crate) const RULE_INDEX_HINT: &str = "索引不是口径，动手前用 rumi_note get 读全文。\n";
 /// 笔记前缀与 PARA 归类判据：固定进开场，不因规则库/目录为空而消失；
 /// 与 `A-Rumi-笔记命名`、`rumi_note` 工具说明同口径。
 pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
-- 五前缀：`Rule-`＝Rules 硬规矩，全文注入；`R-`＝Resources 参考资料、`A-`＝Areas 长期口径，注入 summary 作索引（索引不是口径，动手前读全文）；`P-`＝Projects 项目；`Archive-`＝Archives 归档，不注入。\n\
+- 五前缀：`Rule-`＝Rules 硬规矩，全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects 项目；`A-`＝Areas 长期口径，注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives 归档，不注入。\n\
 - 新建或改名前先 rumi_note list 对齐既有族；分类按「我现在和它的关系」不按学科主题。\n\
 - 命名 `<前缀>-<域>-<主题>`；同族合并，不无限增篇；新增域先问用户。";
 pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
@@ -321,8 +321,9 @@ mod tests {
         for text in [NOTE_PARA_BLOCK, description] {
             for part in [
                 "`Rule-`＝Rules 硬规矩",
-                "`R-`＝Resources 参考资料、`A-`＝Areas",
-                "注入 summary 作索引（索引不是口径，动手前读全文）",
+                "`R-`＝Resources 参考资料，不注入",
+                "`P-`＝Projects",
+                "`A-`＝Areas",
                 "索引不是口径，动手前读全文",
                 "`Archive-`＝Archives",
                 "新建或改名前先",
@@ -343,4 +344,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(empty, NOTE_PARA_BLOCK, "没有笔记也固定注入判据");
     }
+
+
 }

@@ -63,7 +63,7 @@ src/（rumi 应用）
 | `log/t/<ts:020>-<id>` | 轮次全文归档：头行 + `--- 节名` 分节 + `--- events`；prompt 只存 sha256/bytes/head/tail；超 256KiB 单条输出落 `log/out/<id>-<n>.txt`（留头尾各 2048B）；轮转 `log/t-archive/*.gz`（活跃 50MiB/归档 200MiB 默认线）；索引 `log/index` | agent/archive.rs（SPILL_BYTES L35、open_turn L175、enforce_turn_log_cap L587） |
 | `log/cron/<id>.json` | cron 定义（tmp+rename 写入）；运行记录追加 `log/cron/runs/<id>.jsonl` | integrations/cron/mod.rs:343–446 |
 | `log/room-results/` | 房间长回复分页结果（`PAGE_BYTES = 16 KiB`，result_page.rs:3） | hub/room_result.rs:11（`DIR`） |
-| `notes/` | 笔记 Markdown，五前缀：`Rule-` 硬规矩（全文注入）／`R-` 参考资料（注入 summary 作索引）／`P-` 项目／`A-` 长期口径（注入 summary 作索引）／`Archive-` 归档（不注入）；索引不是口径、动手续读全文；单篇硬上限 32KB、篇数上限 500 | agent/tools/note.rs:37–44；agent/rule_notes.rs:24 |
+| `notes/` | 笔记 Markdown，五前缀：`Rule-` 硬规矩（全文注入）／`R-` 参考资料（不注入）／`P-` 项目／`A-` 长期口径（注入 summary 作索引）／`Archive-` 归档（不注入）；单篇硬上限 32KB、篇数上限 500 | agent/tools/note.rs:37–44；agent/rule_notes.rs:24 |
 | `skills/<技能>/` | **只读外部数据**：技能手册 `SKILL.md`（frontmatter 的 name/description ＋正文）与自带分册；rumi 不写这里。另一根是 `~/.agents/skills`（跨 agent 共享），同名以 `{data}/skills` 为准 | agent/skills.rs:74（发现）、:121（读取）；开场清单由 prompts/system.rs:160 注入 |
 | `ruminations/` | 历史遗留、现行代码不读写：旧琢磨/循环意图产物目录，现行版本不再生成也不读取 | — |
 | `runtime/` | 进程注册表 `<pid>.json`（Role/pid/sha/lstart，退出即删）；`runtime/notify/outbox/`（通知外发队列）；`runtime/hub-tunnel/`（SSH 隧道）；`runtime/cargo-target/<sha256(git-common-dir)>`（主仓与 worktree 共享编译目录）；`runtime/*.update-ready`（更新标记） | device_state.rs:161；notify.rs:239；hub_tunnel.rs；update.rs:191–202 |
