@@ -124,26 +124,97 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
     match content {
         Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
-        Ok(clipboard::Content::Image(image)) => attach_image(ui, image),
+        Ok(clipboard::Content::Png(png)) => attach_image(ui, png),
         Err(e) => ui.toast = e,
     }
 }
 
-/// 剪贴板里只有图（截图）时，跟重放含图 Ask 走同一条路：挂在输入框上，Enter 时 submit_images 发送。
-fn attach_image(ui: &mut UiState, image: Image) {
+/// 剪贴板里的截图：落成临时文件，光标处插入临时文件路径当正文 token。
+/// 输入框里它就是一段带 [📷 名] 标签的文字，整块退格可删；Enter 时按路径读回图发送。
+fn attach_image(ui: &mut UiState, png: Vec<u8>) {
     reset_hint(ui);
-    // 多张图片的总大小由协议卡住，超了就当场退回，不留到发送时才被 Hub 拒收。
-    let mut images = ui.images.clone();
-    images.push(image);
-    let total = rumi_core::protocol::validate_images(&images);
-    ui.images = images;
-    match total {
-        Ok(()) => ui.toast = format!("已添加 {} 张图片，Enter 发送", ui.images.len()),
-        Err(e) => {
-            ui.images.pop();
-            ui.toast = e;
-        }
+    // 非法或超限的图当场拒收：不留占位，也不写临时文件。
+    if let Err(e) = Image::from_png(&png) {
+        ui.toast = e;
+        return;
     }
+    let path = match clipboard::save(&ui.clipboard_dir, &png) {
+        Ok(path) => path,
+        Err(e) => {
+            ui.toast = e;
+            return;
+        }
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    insert_path_token(ui, &path.to_string_lossy());
+    ui.toast = format!("已粘贴截图 {name}，Enter 发送");
+}
+
+/// 光标处插入一段文件路径 token：非空白边界处先补一个空格，token 后再补一个后置空格，
+/// 光标停在 token 末尾（这样一次退格/删除就整块吃掉它）。
+pub(super) fn insert_path_token(ui: &mut UiState, path: &str) {
+    let at = byte_at(&ui.input, ui.cursor);
+    let mut inserted = String::new();
+    if ui.input[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        inserted.push(' ');
+    }
+    let lead = inserted.chars().count();
+    inserted.push_str(path);
+    if !ui.input[at..].chars().next().is_some_and(char::is_whitespace) {
+        inserted.push(' ');
+    }
+    ui.input.insert_str(at, &inserted);
+    ui.cursor += lead + path.chars().count();
+    ui.cursor = attachments::snap_cursor(&ui.input, ui.cursor);
+    ui.comp_key.clear();
+}
+
+/// 输入框里的截图占位 token（指向临时剪贴板目录的图片路径）。
+pub(super) fn clipboard_placeholders(ui: &UiState) -> bool {
+    !attachments::clipboard_tags(&ui.input, &ui.clipboard_dir).is_empty()
+}
+
+/// 发送前把输入框里的截图占位读回图片，并从正文里剔除这些路径。
+/// 挂着的 `ui.images`（重放的含图消息）一并带上；文件读不到或超协议上限就整条拒发，
+/// 输入框原样不动，不留半成品消息。
+fn collect_images(ui: &UiState) -> Result<(Vec<Image>, String), String> {
+    let chars: Vec<char> = ui.input.chars().collect();
+    let tags = attachments::clipboard_tags(&ui.input, &ui.clipboard_dir);
+    let mut images = ui.images.clone();
+    let mut text = String::new();
+    let mut raw = 0;
+    for tag in &tags {
+        text.extend(&chars[raw..tag.range.start]);
+        raw = tag.range.end;
+        let path: String = chars[tag.range.clone()].iter().collect();
+        let path = path.trim_matches(|ch| ch == '\'' || ch == '"');
+        let bytes = std::fs::read(path).map_err(|e| format!("截图文件读不到: {e}"))?;
+        images.push(Image::from_png(&bytes)?);
+    }
+    text.extend(&chars[raw..]);
+    if !tags.is_empty() {
+        rumi_core::protocol::validate_images(&images)?;
+        text = tidy_text(&text);
+    }
+    Ok((images, text))
+}
+
+/// 剔占位路径后的文本收拾：每行压缩连续空白、去掉行首行尾空白，
+/// 免得占位被删掉后留一串空格，或者发出首尾带空的正文。
+fn tidy_text(text: &str) -> String {
+    text.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 pub(super) fn submit_images(
@@ -156,9 +227,16 @@ pub(super) fn submit_images(
         ui.toast = "还没连上，图片未发送".into();
         return false;
     };
-    let raw = ui.input.trim().to_string();
+    let (images, body) = match collect_images(ui) {
+        Ok(found) => found,
+        Err(e) => {
+            ui.toast = e;
+            return false;
+        }
+    };
+    let raw = body.trim().to_string();
     if raw.starts_with('/') && !attachments::starts_with_tag(&raw) {
-        ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
+        ui.toast = "图片不能随斜杠命令发送；删掉开头的 / 再发".into();
         return false;
     }
     let raw = super::detail::carry_note(ui, &raw);
@@ -184,7 +262,7 @@ pub(super) fn submit_images(
         text: text.clone(),
         to: None,
         runner,
-        images: ui.images.clone(),
+        images: images.clone(),
         id: id.clone(),
     };
     if let Err(e) = rumi_core::wire::frame_of(&msg) {
@@ -203,7 +281,7 @@ pub(super) fn submit_images(
     ui.cursor = 0;
     ui.comp_key.clear();
     ui.comp_i = 0;
-    ui.toast = "图片消息等待 Hub 确认".into();
+    ui.toast = format!("已发送 {} 张图片，等待 Hub 确认", images.len());
     false
 }
 
@@ -529,7 +607,8 @@ fn room_key_tracked(
             if ui.setup.is_some() {
                 return submit_setup(ui);
             }
-            if !ui.images.is_empty() {
+            // 含图发送：重放挂着的 ui.images，或输入框里有粘贴截图落成的路径占位。
+            if !ui.images.is_empty() || clipboard_placeholders(ui) {
                 return submit_images(ui, history, hist_pos, net_tx);
             }
             sync_comp(ui);
@@ -1149,29 +1228,107 @@ mod tests {
         assert_eq!(ui.cursor, 1);
     }
 
+    /// 剪贴板截图：1x1 PNG，颜色拿来区分两张图。
+    fn screenshot(pixel: [u8; 4]) -> Vec<u8> {
+        let image = arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: std::borrow::Cow::Borrowed(&pixel),
+        };
+        super::super::clipboard::encode_png(&image).unwrap()
+    }
+
+    /// 单测的截图临时目录：真临时目录 + 进程号去重，不碰 `~/.rumi`。
+    fn clipboard_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-tui-clip-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// 往输入框粘贴一张截图，返回落盘的临时路径（多张时取最后一个）。
+    fn paste_screenshot(ui: &mut UiState, pixel: [u8; 4]) -> String {
+        apply_paste(ui, Ok(clipboard::Content::Png(screenshot(pixel))));
+        ui.input
+            .split_whitespace()
+            .filter(|token| token.contains("clipboard-"))
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// 输入框里看到的文字（行内 span 拼回去，字符级着色会把标签拆碎）。
+    fn composer_text(ui: &UiState) -> Vec<String> {
+        composer::lines(ui, 80)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
     #[test]
-    fn pasted_screenshot_waits_in_the_composer_until_enter() {
+    fn pasted_screenshot_lands_in_the_input_as_a_path_placeholder() {
         let mut ui = bare("tester");
         ui.name = "tester".into();
-        let png = {
-            let pixels = [255u8, 0, 0, 255];
-            let image = arboard::ImageData {
-                width: 1,
-                height: 1,
-                bytes: std::borrow::Cow::Borrowed(&pixels),
-            };
-            super::super::clipboard::encode_png(&image).unwrap()
-        };
-        apply_paste(&mut ui, Ok(clipboard::Content::Image(Image::from_png(&png).unwrap())));
-        assert_eq!(ui.images.len(), 1);
-        assert!(ui.toast.contains("1 张图片"));
-        // 图挂在输入框上时 composer 要把它画成 [📷 ...] 标签，不是丢掉。
-        assert!(composer::lines(&ui, 80)
-            .iter()
-            .any(|line| line.spans.iter().any(|span| span.content.contains("clipboard-1.png"))));
-        // 空输入框敲一遍 Backspace 就把挂着的图摘掉。
+        let dir = clipboard_dir("placeholder");
+        ui.clipboard_dir = dir.clone();
+
+        let path = paste_screenshot(&mut ui, [255, 0, 0, 255]);
+
+        // 图落成递增编号的临时文件，输入框里是它的路径。
+        assert_eq!(PathBuf::from(&path), dir.join("clipboard-1.png"));
+        assert_eq!(std::fs::read(&path).unwrap(), screenshot([255, 0, 0, 255]));
+        assert_eq!(ui.input, format!("{path} "));
+        // 光标停在 token 后，可以接着打字的位置是 token 末尾。
+        assert_eq!(ui.cursor, path.chars().count());
+        // 粘贴的图不再往 ui.images 塞。
+        assert!(ui.images.is_empty());
+        assert!(ui.toast.contains("clipboard-1.png"));
+        // 输入框里就显示成 [📷 clipboard-1.png]，不是另起一行的图片行。
+        let lines = composer_text(&ui);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("[📷 clipboard-1.png]"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_pasted_screenshots_take_two_placeholders() {
+        let mut ui = bare("tester");
+        let dir = clipboard_dir("two");
+        ui.clipboard_dir = dir.clone();
+
+        let first = paste_screenshot(&mut ui, [255, 0, 0, 255]);
+        ui.cursor = ui.input.chars().count();
+        let second = paste_screenshot(&mut ui, [0, 255, 0, 255]);
+
+        assert_eq!(first, dir.join("clipboard-1.png").to_string_lossy());
+        assert_eq!(second, dir.join("clipboard-2.png").to_string_lossy());
+        assert_eq!(ui.images.len(), 0);
+        assert_eq!(ui.input.matches("clipboard-").count(), 2);
+        // 两张图各自独立，后一张不覆盖前一张。
+        assert_eq!(std::fs::read(&first).unwrap(), screenshot([255, 0, 0, 255]));
+        assert_eq!(
+            std::fs::read(&second).unwrap(),
+            screenshot([0, 255, 0, 255])
+        );
+        let shown = composer_text(&ui).join("");
+        assert!(shown.contains("[📷 clipboard-1.png]"));
+        assert!(shown.contains("[📷 clipboard-2.png]"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backspace_eats_the_whole_placeholder_at_once() {
+        let mut ui = bare("tester");
+        let dir = clipboard_dir("erase");
+        ui.clipboard_dir = dir.clone();
+        paste_screenshot(&mut ui, [255, 0, 0, 255]);
         let mut history = InputHist::default();
         let mut inflight = None;
+
         assert!(!handle_key(
             &mut ui,
             Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
@@ -1179,25 +1336,170 @@ mod tests {
             None,
             &mut inflight,
         ));
-        assert!(ui.images.is_empty());
-        assert_eq!(ui.toast, "图片已移除");
+
+        assert!(!ui.input.contains("clipboard-1.png"));
+        assert!(ui.input.trim().is_empty());
+        assert_eq!(ui.cursor, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn too_large_screenshot_is_refused_on_paste() {
+    fn placeholder_is_sent_as_an_image_and_dropped_from_the_text() {
         let mut ui = bare("tester");
-        // 用一份超限的 base64 直接构造图片：总大小超 10 MiB 时不该留在输入框里。
-        let big = vec![0u8; rumi_core::protocol::MAX_IMAGE_BYTES + 1];
-        let image = Image {
-            data: {
-                use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD.encode(&big)
-            },
-            mime_type: "image/png".into(),
+        ui.name = "tester".into();
+        let dir = clipboard_dir("send");
+        ui.clipboard_dir = dir.clone();
+        ui.input = "看看这个".into();
+        ui.cursor = ui.input.chars().count();
+        paste_screenshot(&mut ui, [255, 0, 0, 255]);
+        assert!(ui.input.contains("clipboard-1.png"));
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight,
+        ));
+
+        let sent = rx.try_recv().expect("含占位的输入要发出去");
+        let ClientMsg::Ask { text, images, .. } = &sent else {
+            panic!("应该发 Ask，实际 {sent:?}");
         };
-        apply_paste(&mut ui, Ok(clipboard::Content::Image(image)));
-        assert!(ui.images.is_empty());
+        assert_eq!(text, "看看这个");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].data, Image::from_png(&screenshot([255, 0, 0, 255])).unwrap().data);
+        assert!(ui.input.is_empty());
+        assert!(ui.toast.contains("1 张图片"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn placeholder_in_the_middle_of_the_text_leaves_clean_spacing() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        let dir = clipboard_dir("middle");
+        ui.clipboard_dir = dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-1.png");
+        std::fs::write(&path, screenshot([9, 9, 9, 255])).unwrap();
+        ui.input = format!("开头 {} 结尾", path.to_string_lossy());
+        ui.cursor = ui.input.chars().count();
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight,
+        ));
+
+        let ClientMsg::Ask { text, images, .. } = rx.try_recv().unwrap() else {
+            panic!("应该发含图 Ask");
+        };
+        assert_eq!(text, "开头 结尾");
+        assert_eq!(images.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_without_a_placeholder_still_sends_as_plain_chat() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        ui.clipboard_dir = clipboard_dir("plain");
+        ui.input = "没有图的普通消息".into();
+        ui.cursor = ui.input.chars().count();
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight,
+        ));
+
+        // 没有占位时走的还是纯文本这条：发 Say，不带图片。
+        match rx.try_recv() {
+            Ok(ClientMsg::Say { text, .. }) => assert_eq!(text, "没有图的普通消息"),
+            other => panic!("应该发 Say，实际 {other:?}"),
+        }
+        assert!(ui.input.is_empty());
+    }
+
+    #[test]
+    fn missing_or_oversized_screenshot_keeps_the_draft_and_warns() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        let dir = clipboard_dir("broken");
+        ui.clipboard_dir = dir.clone();
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+
+        // 文件被清掉了：告警、不发送、输入框原样留着。
+        ui.input = format!("{}/clipboard-1.png 还记得吗", dir.to_string_lossy());
+        ui.cursor = ui.input.chars().count();
+        let draft = ui.input.clone();
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight,
+        ));
+        assert_eq!(ui.input, draft);
+        assert!(ui.toast.contains("读不到"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // 一张超过 10 MiB 的合法 PNG：同样拒发，草稿不丢。
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = oversized_png();
+        assert!(big.len() > rumi_core::protocol::MAX_IMAGE_BYTES);
+        std::fs::write(dir.join("clipboard-1.png"), &big).unwrap();
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight,
+        ));
+        assert_eq!(ui.input, draft);
         assert!(ui.toast.contains("10 MiB"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 一张信封合法、总长超 10 MiB 的 PNG：1x1 图再拼一个巨大的附加块。
+    fn oversized_png() -> Vec<u8> {
+        let mut png = screenshot([1, 2, 3, 255]);
+        // 砍掉尾部 12 字节的 IEND，等会儿原样接回去。
+        let iend = png.split_off(png.len() - 12);
+        let body = vec![b'x'; rumi_core::protocol::MAX_IMAGE_BYTES + 1];
+        // CRC 盖的是「块类型 + 数据」，跟 PNG 信封校验用同一套 CRC32。
+        let mut crc = flate2::Crc::new();
+        crc.update(b"tEXt");
+        crc.update(&body);
+        png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"tEXt");
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc.sum().to_be_bytes());
+        png.extend_from_slice(&iend);
+        png
     }
 
     #[test]

@@ -79,7 +79,7 @@
   - 常量：`INPUT_HISTORY_LIMIT = 200`（L6，历史条数上限）；`EXIT_CONFIRM_WAIT = 3s`（L8，Ctrl-C 二次确认窗口）。
   - 历史与按键去重：`InputHist`（L11，items/pos/one_shot）、`OneShotKeys`（L18，iTerm key-release 场景按 held 集合去重，press/release L71/L75）；`load_persisted_history`（L27）/`save_persisted_history`（L42）读写数据目录 `input-history.json`（路径函数 L23）。
   - 事件入口：`is_paste_key`（L63，Ctrl/Cmd+V）、`input_note`（L71，粘贴键转 `Note::Clipboard`）、`spawn_keys`（L929，独立线程 200ms poll crossterm，注入 SUPER 修饰、过滤非滚动/左键鼠标事件后送 Note 通道）。
-  - 粘贴：`paste_text`（L91，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L124，剪贴板文字走 `paste_text`，只有图时走 `attach_image`，错误写 `ui.toast`）、`attach_image`（L133，截图挂进 `ui.images`，进场先按 `validate_images` 核总大小，超限当场退回）、`submit_images`（L149，含图 Ask 的发送：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。
+  - 粘贴：`paste_text`（L91，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L124，剪贴板文字走 `paste_text`，只有图时走 `attach_image`，错误写 `ui.toast`）、`attach_image`（L134，截图落成 `~/.rumi/cache/clipboard/clipboard-N.png` 临时文件，再 `insert_path_token` 把路径当正文 token 插到光标处，不往 `ui.images` 撑东西）、`insert_path_token`（L158，非空白边界先补空格、token 后加一个空格、光标停在 token 末尾）、`clipboard_placeholders`（L180，输入里有没有指向截图目录的图片 token）、`collect_images`（L187，把这类 token 按 `ui.clipboard_dir` 读回 `Image` 并从文本里剔除，读不到/超限就整条拒发＋输入框留稿）、`tidy_text`（L211，剔除后压空格）、`submit_images`（L220，含图 Ask 的发送：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。输入框里截图就是文字：`attachments::clipboard_tags`（L141）认出这些路径 token，显示成 `[📷 clipboard-N.png]`，退格一次整块删掉。
   - 退出确认：`is_ctrl_c`（L238）、`exit_confirm_wait`（L247）/`expire_exit_confirm`（L253）供主循环取 deadline；`handle_key`（L264–422）是总分发：Ctrl-R 切 Mull、Ctrl-C 先 request_stop 再二次确认退出、复制键、鼠标选择/点击/滚轮、Paste 分流；任何非 Ctrl-C 输入都清掉待确认退出。
   - 复制：`is_copy_key`（L409）、`copy_chat`（L442，优先级：选中文案 > 追问草稿 > 主输入）、`selected_chat_text`（先对话区选区、后详情面板选区）、`copy_text`（arboard 写系统剪贴板）。鼠标左键按下时按落点定归属（对话区 / 详情正文），拖选终点收敛在归属区内，松开只复制归属区的选区；详情里按下与抬起命中同一个链接标记时按点击处理（跟随链接、不复制），指针在链接命中区内抖动也算点击。
   - 房间/任务页键位：`room_key_tracked`（L483–805）：任务页 Tab/BackTab 切页并刷新（Tasks/Crons/DeletedTasks 请求）、列表导航与 n/o/空格/d/r/e/t/v/g 等控制键、笔记聊天模式；主输入 Enter 提交（补全命中先应用、断线留稿）、Tab/Ctrl-Space 补全、Shift-Enter 换行、Backspace 移除图片/按附件整体删除、Ctrl-U/W/K/A/E 编辑、Up/Down 走补全或历史 `recall`（L1042）、Esc 请求停止。
@@ -231,7 +231,7 @@
 ### `src/client/tui/composer.rs`（207 行）
 - 读取深度：全文读取（1–278 行）。
 - 职责：输入行的渲染：光标块、占位文案、补全 ghost 后缀、多行折行（向上撑开、超上限跟光标滚）；对话页与详情追问行共用同一份折行/光标实现，并把光标位置记入 thread-local 供终端光标定位。
-- 关键类型/函数/常量：`INPUT_MAX_ROWS=6`（L10）；`LAST_CURSOR` thread-local（L14）；`cursor_offset`（L17）、`followup_cursor_offset`（L23）；占位常量 `FOLLOWUP_HOLD="这张卡不能追问 · 换一张卡"`（L33）、`FOLLOWUP_FOCUSED_HOLD="回车提交追问 · Esc 退出输入"`（L35）；`lines`（L37，输入行＋图片标签行）、`input_lines`（L60，未起名占位 `/name`，经 `attachments::display` 换图片标签）；`followup_lines`（L76）、`followup_rows`（L95）、`followup_idle`（L111，未聚焦 dim 预览＋「i 继续」）、`followup_hold`（L124）；核心 `draw_lines`（L132，唯一折行实现：宽字符计宽、换行、光标块、ghost、超 6 行滚动窗口、首行 `❯`/续行 `↑` 标记）；`ghost_suffix`（L256，补全选中项未打完的后缀）。
+- 关键类型/函数/常量：`INPUT_MAX_ROWS=6`（L10）；`LAST_CURSOR` thread-local（L14）；`cursor_offset`（L17）、`followup_cursor_offset`（L23）；占位常量 `FOLLOWUP_HOLD="这张卡不能追问 · 换一张卡"`（L33）、`FOLLOWUP_FOCUSED_HOLD="回车提交追问 · Esc 退出输入"`（L35）；`lines`（L37，输入行；粘贴的截图不另起行，它们以路径占位在正文里，只有重放挂起含图消息时 `ui.images` 才会多出图片行）、`input_lines`（L60，未起名占位 `/name`，经 `attachments::display` 换图片标签）；`followup_lines`（L76）、`followup_rows`（L95）、`followup_idle`（L111，未聚焦 dim 预览＋「i 继续」）、`followup_hold`（L124）；核心 `draw_lines`（L132，唯一折行实现：宽字符计宽、换行、光标块、ghost、超 6 行滚动窗口、首行 `❯`/续行 `↑` 标记）；`ghost_suffix`（L256，补全选中项未打完的后缀）。
 - 上下游：依赖 `paint::PROMPT`、`attachments`（显示映射）、`selected`（补全选中）；被 `frame`（composer_bar/光标）、`task_followup`（draw/input_rows）调用。
 
 ### `src/client/tui/state.rs`（292 行）
@@ -279,10 +279,10 @@
 - 关键类型/函数/常量：`mouse_enabled()`（L17，`RUMI_NO_MOUSE=1` 时全部鼠标事件留给模拟器）；`command_down()`（L21，macOS 非 SSH 时经 CoreGraphics `CGEventSourceFlagsState` 查 Cmd 按下，SGR 鼠标报不带 Cmd）；`RawTerm{terminal,iterm_key_releases,_modes}`、`enter`（不等键盘增强探测，先进模式与首帧）、`spawn_keyboard_probe`（后台线程探测，结果经 `Note::Keyboard` 回主循环；已知不支持的 Apple Terminal 直接回 None）、`enable_keyboard_enhancement`（探测通过后推 flags）、`draw`（diff 后画帧并把光标移回输入位）；`keyboard_flags`、`iterm_key_releases`（仅本地 iTerm.app 且键盘增强开）；`TerminalModes`（六项模式布尔，`enter`/`restore` 逐项恢复取首错，`Drop` 兜底）。OSC 8 下发链（`links`/`LinkRun`/`link_cells`/`emit_links`）已删。
 - 上下游：依赖 crossterm/ratatui、`frame::draw`；被 TUI 主循环持有（唯一的终端句柄），键盘增强判定影响事件循环的按键处理。
 
-### `src/client/tui/attachments.rs`（237 行）
-- 读取深度：全文读取（1–237 行）。
+### `src/client/tui/attachments.rs`（268 行）
+- 读取深度：全文读取（1–268 行）。
 - 职责：输入框里文件路径的「标签化」：识别指向本机文件的路径 token（含引号、反斜杠转义、Finder 粘贴的带空格路径），图片显示为 `[📷 文件名]`，其余带 `/` 的路径显示为 `[📄 文件名]`，并提供光标在原始文本与显示文本间的映射、按标签整体移动/删除的原语。
-- 关键类型/函数/常量：`Tag{range,label}`（L6）；`IMAGE_EXTENSIONS`（L11，png/jpg/jpeg/gif/webp/bmp/tif/tiff/heic/avif）；`label`（L17，图片按白名单，非图片只认带 `/` 且有扩展名的路径，排除 URL 与换行）；`reference_start`（L33，`/ ~/ ./ ../` 开头判定）；`tags`（L43，核心扫描：引号/转义处理＋无引号带空格路径的逐词试探）；`starts_with_tag`（L131，首 token 即文件标签——`/` 开头文本不当斜杠命令的判据）、`starts_with_tag_path`（L135）；`snap_cursor`（L139）、`display`（L146，原文→显示文本＋光标映射）、`step`（L169，左右移动整标签跳过）、`erase`（L188）、`expand`（L195，删除范围扩到整标签）。
+- 关键类型/函数/常量：`Tag{range,label}`（L6）；`IMAGE_EXTENSIONS`（L11，png/jpg/jpeg/gif/webp/bmp/tif/tiff/heic/avif）；`label`（L17，图片按白名单，非图片只认带 `/` 且有扩展名的路径，排除 URL 与换行）；`reference_start`（L33，`/ ~/ ./ ../` 开头判定）；`tags`（L43，核心扫描：引号/转义处理＋无引号带空格路径的逐词试探）；`starts_with_tag`（L154，首 token 即文件标签——`/` 开头文本不当斜杠命令的判据）、`starts_with_tag_path`（L158）；`snap_cursor`（L162）、`display`（L169，原文→显示文本＋光标映射）、`step`（L192，左右移动整标签跳过）、`erase`（L211）、`expand`（L218，删除范围扩到整标签）、`clipboard_tags`（L141，按目录认出指向截图临时目录的图片 token，发送时读图并剔出正文）。
 - 上下游：依赖 `input::byte_at`（字符↔字节换算）；被 `composer`（显示）、`commands`（`/` 命令与图片路径区分）、`task_followup`（编辑原语）、事件循环（光标/删除、图片发送识别）使用。
 
 ### `src/client/tui/suggest.rs`（173 行）
@@ -303,11 +303,11 @@
 - 关键类型/函数/常量：`enum AgentRoute{Executor(String),Rumi,Bad(String)}`（L5）；`agent_route`（L11，`@名单` 群发须带正文→Rumi；`@rumi` 空正文报用法；含 `/` 的设备目标拒绝「须使用执行器名」；命中执行器且正文非空→Executor）；`executor_names`（L37，`ui.agents` 过滤 valid_runner 非 rumi、排序去重、RUMI 置顶）；`find_mention`（L48，名单加兼容名 "llm"、按名字长度降序交给 `locate_mention` 最长优先）。
 - 上下游：依赖 `crate::client::mention`（locate_mention/mention_body/room_mention_group）、rumi-core 协议校验；被 `commands::handle_cmd`/`send_chat`、outbound（提及段）、补全使用。
 
-### `src/client/tui/clipboard.rs`（113 行）
-- 读取深度：全文读取（1–113 行）。
-- 职责：系统剪贴板读取：有文字先当文字粘，剪贴板里只有图（截图）时编成 PNG 当图片附件粘；错误统一为中文文案字符串。
-- 关键类型/函数/常量：`Content`（Text/Image 两态）、`read()`、`encode_png()`（RGBA8 → filter 0 逐行 + zlib IDAT 的最小合法 PNG）、`push_chunk()`。
-- 上下游：依赖 arboard 的 `image-data` feature（已开启）与 flate2、`rumi_core::protocol::Image`；被事件循环粘贴处理（`Note::Clipboard`）消费。
+### `src/client/tui/clipboard.rs`（151 行）
+- 读取深度：全文读取（1–151 行）。
+- 职责：系统剪贴板读取：有文字先当文字粘，剪贴板里只有图（截图）时编成 PNG，落成 `cache/clipboard/clipboard-N.png` 临时文件后以路径占位进输入框；错误统一为中文文案字符串。
+- 关键类型/函数/常量：`Content`（Text/Png 两态）、`dir()`（L17，数据目录下的 `cache/clipboard`）、`save()`（L22，`create_new` 递增编号，从不覆盖旧截图）、`read()`（L40）、`encode_png()`（RGBA8 → filter 0 逐行 + zlib IDAT 的最小合法 PNG）、`push_chunk()`。
+- 上下游：依赖 arboard 的 `image-data` feature（已开启）与 flate2；`dir()` 被 `tui::run_client` 初始化 `UiState.clipboard_dir`，`save()` 被 `input::attach_image` 调用，发送时按同一个目录识别占位（`attachments::clipboard_tags`）。
 
 ## 本组要点 · 09e（供主文档）
 

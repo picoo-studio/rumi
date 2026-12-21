@@ -21,6 +21,8 @@ pub(super) fn cursor_offset(ui: &UiState, cols: usize) -> (usize, usize) {
 
 pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let mut rows = input_lines(ui, cols);
+    // 粘贴的截图不再在这里另起行：它们以临时路径占位落在 ui.input 里，
+    // 跟正文一起渲染。只有重放挂起含图消息时 ui.images 才有东西。
     for i in 0..ui.images.len() {
         let label = format!("[📷 clipboard-{}.png]", i + 1);
         let mut row = String::new();

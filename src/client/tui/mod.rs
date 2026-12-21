@@ -129,6 +129,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         packed_tasks: false,
         input: String::new(),
         images: Vec::new(),
+        clipboard_dir: clipboard::dir(&opts.data),
         cursor: 0,
         scroll: 0,
         follow: true,

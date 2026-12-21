@@ -1,11 +1,11 @@
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::input::byte_at;
 
 pub(super) struct Tag {
     pub(super) range: Range<usize>,
-    label: String,
+    pub(super) label: String,
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -134,6 +134,20 @@ pub(super) fn tags(input: &str) -> Vec<Tag> {
         }
     }
     tags
+}
+
+/// 输入里指向临时剪贴板目录的图片 token（粘贴截图落成的临时文件）。
+/// 这些 token 发送时读回文件成图片、并从正文里剔除；别的图片路径只是正文。
+pub(super) fn clipboard_tags(input: &str, dir: &Path) -> Vec<Tag> {
+    let chars: Vec<char> = input.chars().collect();
+    tags(input)
+        .into_iter()
+        .filter(|tag| {
+            let raw: String = chars[tag.range.clone()].iter().collect();
+            let raw = raw.trim_matches(|ch| ch == '\'' || ch == '"');
+            tag.label.starts_with("[📷") && Path::new(raw).starts_with(dir)
+        })
+        .collect()
 }
 
 /// 开头就是文件标签（图片或其他文件）。

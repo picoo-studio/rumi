@@ -1,14 +1,40 @@
-//! 系统剪贴板读取：文字按文本粘贴，剪贴板里只有图时按图片附件粘贴。
+//! 系统剪贴板读取：文字按文本粘贴，剪贴板里只有图时按 PNG 粘贴。
 
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use arboard::Clipboard;
-use rumi_core::protocol::Image;
 
 /// 一次粘贴拿到的东西。有可用文字就先粘文字，截图这类只有图的走图片。
 pub(super) enum Content {
     Text(String),
-    Image(Image),
+    /// 剪贴板里的图已编成 PNG：落临时文件后以路径占位进输入框。
+    Png(Vec<u8>),
+}
+
+/// 粘贴截图的临时文件目录：数据目录下的 `cache/clipboard`（默认 `~/.rumi/cache/clipboard`）。
+pub(super) fn dir(data: &Path) -> PathBuf {
+    data.join("cache/clipboard")
+}
+
+/// 把一张 PNG 写成递增编号的临时文件，永不覆盖已有文件。
+pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("截图目录建不了: {e}"))?;
+    for n in 1..=9999u32 {
+        let path = dir.join(format!("clipboard-{n}.png"));
+        // create_new：已被占用的编号直接跳过，不覆盖别人手里的截图。
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("截图存不了: {e}")),
+        };
+        file.write_all(png)
+            .and_then(|()| file.flush())
+            .map_err(|e| format!("截图写入失败: {e}"))?;
+        return Ok(path);
+    }
+    Err("截图临时文件已排满，先清理旧文件".into())
 }
 
 pub(super) fn read() -> Result<Content, String> {
@@ -19,8 +45,7 @@ pub(super) fn read() -> Result<Content, String> {
     let image = clipboard
         .get_image()
         .map_err(|_| "剪贴板没有可粘贴的文字或图片".to_string())?;
-    let png = encode_png(&image)?;
-    Image::from_png(&png).map(Content::Image)
+    encode_png(&image).map(Content::Png)
 }
 
 /// arboard 交出来的是紧密排列的 RGBA8，这里写成最小的合法 PNG：
@@ -76,9 +101,22 @@ mod tests {
             bytes: Cow::Borrowed(&pixels),
         };
         let png = encode_png(&image).unwrap();
-        let attached = Image::from_png(&png).unwrap();
+        let attached = rumi_core::protocol::Image::from_png(&png).unwrap();
         rumi_core::protocol::validate_images(&[attached]).unwrap();
         assert_eq!(inflate_idat(&png), vec![0, 255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn repeated_screenshots_take_the_next_free_number() {
+        let dir = std::env::temp_dir().join(format!("rumi-clip-{}-1", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save(&dir, b"one").unwrap();
+        let second = save(&dir, b"two").unwrap();
+        assert_eq!(first.file_name().unwrap(), "clipboard-1.png");
+        assert_eq!(second.file_name().unwrap(), "clipboard-2.png");
+        // 不覆盖：后一张写的是新编号，前一张内容原样在。
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

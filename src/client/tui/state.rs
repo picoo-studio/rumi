@@ -76,6 +76,9 @@ pub(super) struct UiState {
     pub(super) packed_tasks: bool,
     pub(super) input: String,
     pub(super) images: Vec<Image>,
+    /// 粘贴截图的临时文件目录（默认 `~/.rumi/cache/clipboard`）：
+    /// 输入框里的截图占位就是这里的图片路径，发送时按它读回图。
+    pub(super) clipboard_dir: std::path::PathBuf,
     pub(super) cursor: usize,
     pub(super) scroll: usize,
     pub(super) follow: bool,
@@ -176,6 +179,8 @@ pub(super) fn bare(name: &str) -> UiState {
         task_pool: Default::default(),
         packed_tasks: Default::default(),
         input: Default::default(),
+        // 占位判据按目录匹配：给个永不可能存在的前缀，真实路径不会误命中。
+        clipboard_dir: "/rumi-test-clipboard".into(),
         images: Default::default(),
         cursor: Default::default(),
         scroll: Default::default(),
