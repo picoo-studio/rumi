@@ -186,7 +186,7 @@ src/（rumi 应用）
 | `src/client/tui/activity.rs` | 428 | 09-tui.md §`src/client/tui/activity.rs` | 全文读取（1–831 行）。 |
 | `src/client/tui/agents.rs` | 46 | 09-tui.md §`src/client/tui/agents.rs` | 全文读取（1–97 行）。 |
 | `src/client/tui/attachments.rs` | 195 | 09-tui.md §`src/client/tui/attachments.rs` | 全文读取（1–195 行）。 |
-| `src/client/tui/clipboard.rs` | 8 | 09-tui.md §`src/client/tui/clipboard.rs` | 全文读取（1–8 行）。 |
+| `src/client/tui/clipboard.rs` | 113 | 09-tui.md §`src/client/tui/clipboard.rs` | 全文读取（1–113 行）。 |
 | `src/client/tui/commands.rs` | 733 | 09-tui.md §`src/client/tui/commands.rs` | 全文读取（1–707 行，分 1–360、361–707 两段）。 |
 | `src/client/tui/commands/executor.rs` | 110 | 09-tui.md §`src/client/tui/commands/executor.rs` | 全文读取（1–110 行）。 |
 | `src/client/tui/completion.rs` | 790 | 09-tui.md §`src/client/tui/completion.rs` | 全文读取（1–778 行）。 |

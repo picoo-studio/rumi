@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 rumi-core = { path = "crates/rumi-core" }
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 bytes = "1"
 base64 = "0.22"
 ratatui = "0.29"

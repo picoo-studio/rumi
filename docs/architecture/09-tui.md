@@ -79,9 +79,9 @@
   - 常量：`INPUT_HISTORY_LIMIT = 200`（L6，历史条数上限）；`EXIT_CONFIRM_WAIT = 3s`（L8，Ctrl-C 二次确认窗口）。
   - 历史与按键去重：`InputHist`（L11，items/pos/one_shot）、`OneShotKeys`（L18，iTerm key-release 场景按 held 集合去重，press/release L71/L75）；`load_persisted_history`（L27）/`save_persisted_history`（L42）读写数据目录 `input-history.json`（路径函数 L23）。
   - 事件入口：`is_paste_key`（L63，Ctrl/Cmd+V）、`input_note`（L71，粘贴键转 `Note::Clipboard`）、`spawn_keys`（L929，独立线程 200ms poll crossterm，注入 SUPER 修饰、过滤非滚动/左键鼠标事件后送 Note 通道）。
-  - 粘贴：`paste_text`（L91，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L124，仅接收剪贴板文本，错误写 `ui.toast`）、`submit_images`（L131，重放从 `pending_send` 恢复的含图 Ask：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。
+  - 粘贴：`paste_text`（L91，CRLF 归一、图片路径附件两侧补空格、光标吸附）、`apply_paste`（L124，剪贴板文字走 `paste_text`，只有图时走 `attach_image`，错误写 `ui.toast`）、`attach_image`（L133，截图挂进 `ui.images`，进场先按 `validate_images` 核总大小，超限当场退回）、`submit_images`（L149，含图 Ask 的发送：斜杠命令拒发、outbound 分段校验、`frame_of` 预检、track_chat 记账）。
   - 退出确认：`is_ctrl_c`（L238）、`exit_confirm_wait`（L247）/`expire_exit_confirm`（L253）供主循环取 deadline；`handle_key`（L264–422）是总分发：Ctrl-R 切 Mull、Ctrl-C 先 request_stop 再二次确认退出、复制键、鼠标选择/点击/滚轮、Paste 分流；任何非 Ctrl-C 输入都清掉待确认退出。
-  - 复制：`is_copy_key`（L424）、`copy_chat`（L446，优先级：选中文案 > 追问草稿 > 主输入）、`selected_chat_text`（先对话区选区、后详情面板选区）、`copy_text`（arboard 写系统剪贴板）。鼠标左键按下时按落点定归属（对话区 / 详情正文），拖选终点收敛在归属区内，松开只复制归属区的选区；详情里按下与抬起命中同一个链接标记时按点击处理（跟随链接、不复制），指针在链接命中区内抖动也算点击。
+  - 复制：`is_copy_key`（L409）、`copy_chat`（L442，优先级：选中文案 > 追问草稿 > 主输入）、`selected_chat_text`（先对话区选区、后详情面板选区）、`copy_text`（arboard 写系统剪贴板）。鼠标左键按下时按落点定归属（对话区 / 详情正文），拖选终点收敛在归属区内，松开只复制归属区的选区；详情里按下与抬起命中同一个链接标记时按点击处理（跟随链接、不复制），指针在链接命中区内抖动也算点击。
   - 房间/任务页键位：`room_key_tracked`（L483–805）：任务页 Tab/BackTab 切页并刷新（Tasks/Crons/DeletedTasks 请求）、列表导航与 n/o/空格/d/r/e/t/v/g 等控制键、笔记聊天模式；主输入 Enter 提交（补全命中先应用、断线留稿）、Tab/Ctrl-Space 补全、Shift-Enter 换行、Backspace 移除图片/按附件整体删除、Ctrl-U/W/K/A/E 编辑、Up/Down 走补全或历史 `recall`（L1042）、Esc 请求停止。
   - 点击动作：`click_notice`（L808，折叠通知展开/折回）、`click_link`（L825，词条链接跳卡/跳笔记，Note/Task 先切 Tasks 页）、`notice_key_event`（L852，Ctrl-O 全部展开/折回、t 跳选中通知的卡）、`click_reply`（L913，引用回复）与 `strip_reply`（L935）、`click_name`（L952）→`insert_mention`（L966）。
   - 编辑原语：`insert_at`（L1003）、`delete_word`（L1009，附件 tag 整体删）、`byte_at`（L1035，字符光标→字节偏移）、`wheel`（L1064）/`scroll_by`（L1078，上滚离底、下滚到底恢复 follow）。
@@ -303,11 +303,11 @@
 - 关键类型/函数/常量：`enum AgentRoute{Executor(String),Rumi,Bad(String)}`（L5）；`agent_route`（L11，`@名单` 群发须带正文→Rumi；`@rumi` 空正文报用法；含 `/` 的设备目标拒绝「须使用执行器名」；命中执行器且正文非空→Executor）；`executor_names`（L37，`ui.agents` 过滤 valid_runner 非 rumi、排序去重、RUMI 置顶）；`find_mention`（L48，名单加兼容名 "llm"、按名字长度降序交给 `locate_mention` 最长优先）。
 - 上下游：依赖 `crate::client::mention`（locate_mention/mention_body/room_mention_group）、rumi-core 协议校验；被 `commands::handle_cmd`/`send_chat`、outbound（提及段）、补全使用。
 
-### `src/client/tui/clipboard.rs`（8 行）
-- 读取深度：全文读取（1–8 行）。
-- 职责：系统剪贴板文本读取；错误统一为中文文案字符串。
-- 关键类型/函数/常量：`read()`（L3，arboard `get_text`）。
-- 上下游：依赖 arboard（关闭默认 `image-data` feature）；被事件循环粘贴处理（`Note::Clipboard`）消费，仅粘贴文本。
+### `src/client/tui/clipboard.rs`（113 行）
+- 读取深度：全文读取（1–113 行）。
+- 职责：系统剪贴板读取：有文字先当文字粘，剪贴板里只有图（截图）时编成 PNG 当图片附件粘；错误统一为中文文案字符串。
+- 关键类型/函数/常量：`Content`（Text/Image 两态）、`read()`、`encode_png()`（RGBA8 → filter 0 逐行 + zlib IDAT 的最小合法 PNG）、`push_chunk()`。
+- 上下游：依赖 arboard 的 `image-data` feature（已开启）与 flate2、`rumi_core::protocol::Image`；被事件循环粘贴处理（`Note::Clipboard`）消费。
 
 ## 本组要点 · 09e（供主文档）
 

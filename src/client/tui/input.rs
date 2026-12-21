@@ -70,7 +70,7 @@ pub(super) fn is_paste_key(key: &KeyEvent) -> bool {
 
 pub(super) fn input_note(
     ev: Event,
-    read_clipboard: impl FnOnce() -> Result<String, String>,
+    read_clipboard: impl FnOnce() -> Result<clipboard::Content, String>,
 ) -> Note {
     let clipboard_paste = match &ev {
         Event::Key(key) => is_paste_key(key),
@@ -121,10 +121,28 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     ui.comp_key.clear();
 }
 
-pub(super) fn apply_paste(ui: &mut UiState, content: Result<String, String>) {
+pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
     match content {
-        Ok(text) => paste_text(ui, &text),
+        Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
+        Ok(clipboard::Content::Image(image)) => attach_image(ui, image),
         Err(e) => ui.toast = e,
+    }
+}
+
+/// 剪贴板里只有图（截图）时，跟重放含图 Ask 走同一条路：挂在输入框上，Enter 时 submit_images 发送。
+fn attach_image(ui: &mut UiState, image: Image) {
+    reset_hint(ui);
+    // 多张图片的总大小由协议卡住，超了就当场退回，不留到发送时才被 Hub 拒收。
+    let mut images = ui.images.clone();
+    images.push(image);
+    let total = rumi_core::protocol::validate_images(&images);
+    ui.images = images;
+    match total {
+        Ok(()) => ui.toast = format!("已添加 {} 张图片，Enter 发送", ui.images.len()),
+        Err(e) => {
+            ui.images.pop();
+            ui.toast = e;
+        }
     }
 }
 
@@ -1132,11 +1150,62 @@ mod tests {
     }
 
     #[test]
+    fn pasted_screenshot_waits_in_the_composer_until_enter() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        let png = {
+            let pixels = [255u8, 0, 0, 255];
+            let image = arboard::ImageData {
+                width: 1,
+                height: 1,
+                bytes: std::borrow::Cow::Borrowed(&pixels),
+            };
+            super::super::clipboard::encode_png(&image).unwrap()
+        };
+        apply_paste(&mut ui, Ok(clipboard::Content::Image(Image::from_png(&png).unwrap())));
+        assert_eq!(ui.images.len(), 1);
+        assert!(ui.toast.contains("1 张图片"));
+        // 图挂在输入框上时 composer 要把它画成 [📷 ...] 标签，不是丢掉。
+        assert!(composer::lines(&ui, 80)
+            .iter()
+            .any(|line| line.spans.iter().any(|span| span.content.contains("clipboard-1.png"))));
+        // 空输入框敲一遍 Backspace 就把挂着的图摘掉。
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            &mut history,
+            None,
+            &mut inflight,
+        ));
+        assert!(ui.images.is_empty());
+        assert_eq!(ui.toast, "图片已移除");
+    }
+
+    #[test]
+    fn too_large_screenshot_is_refused_on_paste() {
+        let mut ui = bare("tester");
+        // 用一份超限的 base64 直接构造图片：总大小超 10 MiB 时不该留在输入框里。
+        let big = vec![0u8; rumi_core::protocol::MAX_IMAGE_BYTES + 1];
+        let image = Image {
+            data: {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(&big)
+            },
+            mime_type: "image/png".into(),
+        };
+        apply_paste(&mut ui, Ok(clipboard::Content::Image(image)));
+        assert!(ui.images.is_empty());
+        assert!(ui.toast.contains("10 MiB"));
+    }
+
+    #[test]
     fn chat_editing_and_paste_stay_in_the_composer() {
         let mut ui = bare("tester");
         let mut history = InputHist::default();
         let mut inflight = None;
-        apply_paste(&mut ui, Ok("first".into()));
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("first".into())));
         ui.cursor = 0;
         for event in [
             Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),

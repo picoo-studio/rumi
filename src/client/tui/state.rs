@@ -52,7 +52,7 @@ pub(super) enum Note {
     /// 键盘增强探测结果（None＝终端不支持，不启用）。
     Keyboard(Option<KeyboardEnhancementFlags>),
     TermOpen(crate::client::term_uri::Request),
-    Clipboard(Result<String, String>),
+    Clipboard(Result<super::clipboard::Content, String>),
     Boot(Result<(super::reconnect::Conn, usize), String>),
     Srv(ServerMsg),
     Down(String),
