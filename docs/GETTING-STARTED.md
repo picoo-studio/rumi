@@ -67,7 +67,7 @@ jobs = 4
 
 ### 2.1 先写两个文件（5 分钟）
 
-只求能跑，其余节留空也能用。最省事的是直接启动 `rumi`：TUI 会在启动时自动补齐最小 `rumi.config.json` 与 `rumi.key`（随机 `hub_token`）；若本机常用端口上探测到 OpenAI 兼容网关（如 3425 的 magpie），会自动写 `llm.json`；没有探测到网关时会在房间内一步步询问选择网关或本机 headless CLI。若本机还有清理前留下的旧 hub 占用端口，TUI 会识别并停掉它后用当前口令重启。也可以手动运行 `rumi config init`：它会写出下面两个文件并生成随机 `hub_token`（已有文件不覆盖），随后打印还缺哪些配置。
+只求能跑，其余节留空也能用。最省事的是直接启动 `rumi`：TUI 会在启动时自动补齐最小 `rumi.config.json` 与 `rumi.key`（随机 `hub_token`）；若本机常用端口上探测到 OpenAI 兼容网关（如 3425 的 magpie），会自动写 `llm.json`；没有探测到网关时会在房间内一步步询问选择网关或本机 headless CLI。同时会扫描本机常见客户端的 MCP 配置（Copilot、Claude、Cursor、Gemini、VS Code、Claude Desktop、Windsurf、Codex）把可用 server 写入 `mcp.json`（已有 `mcp.json` 不覆盖），并在权限仍是初始化默认白名单时自动追加 `mcp/<名称>/**`。若本机还有清理前留下的旧 hub 占用端口，TUI 会识别并停掉它后用当前口令重启。也可以手动运行 `rumi config init`：它会写出下面两个文件并生成随机 `hub_token`（已有文件不覆盖），随后打印还缺哪些配置。
 
 **`~/.rumi/rumi.config.json`**
 
@@ -500,7 +500,7 @@ rumi notify status                                 # 看最近投递结果
 
 Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找不到时读取旧根层 `tailscale.json`，缺省不猜本机用户名。笔记同步脚本同样首选 `~/.rumi/runtime/config/peer.json`，兼容旧根层 `peer.json`。
 
-`mcp.json` 覆盖顺序：`{data}/mcp.json` 已存在直接用；否则看 `RUMI_MCP_CONFIG`，命中即复制进来。所以 `RUMI_MCP_CONFIG` 只是**首次导入来源**，不是每次运行的覆盖。
+`mcp.json` 覆盖顺序：`{data}/mcp.json` 已存在直接用；否则看 `RUMI_MCP_CONFIG`，命中即复制进来。所以 `RUMI_MCP_CONFIG` 只是**首次导入来源**，不是每次运行的覆盖。首次初始化（TUI 启动或 `rumi config init`）在 `{data}/mcp.json` 不存在时还会自动扫描本机常见客户端配置里的 MCP server：Copilot（`~/.copilot/mcp-config.json`）、Claude（`~/.claude.json` 等）、Cursor、Gemini、VS Code、Claude Desktop、Windsurf、Codex（`~/.codex/config.toml`）；只保留命令/参数文件或 URL 可用的条目，按名称去重后写入。
 
 ### 3.10 每节怎么验
 

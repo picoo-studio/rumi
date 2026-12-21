@@ -28,7 +28,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       （llm／hub_token／github）各自由哪份文件在生效。
   rumi config init [--data DIR]
       首次配置：写出最小 rumi.config.json（权限白名单）和 rumi.key（生成 hub_token，0600）。
-      已存在的文件不覆盖；随后打印还缺哪些配置。
+      已存在的文件不覆盖；自动探测本机网关写入 llm.json、探测本机已有 MCP 写入 mcp.json，随后打印还缺哪些配置。
   rumi config llm [--data DIR]
       引导配置模型后端：可交互选择 OpenAI 兼容网关（写 llm.json + rumi.key 密钥）
       或本机 headless CLI（写 rumi.config.json 的 runtime.llm_bin）。
@@ -140,6 +140,97 @@ const DEFAULT_PERMISSIONS: [&str; 8] = [
     "rumi_executor/manage",
 ];
 
+/// 首次初始化时从本机其他客户端（Copilot／Claude／Cursor／Gemini／VS Code／Codex 等）
+/// 的 MCP 配置里发现可用 server，写入 `{data}/mcp.json`；已有 mcp.json 不覆盖。
+pub(crate) fn auto_import_mcp(data: &Path) -> Result<Option<Vec<String>>, String> {
+    let target = crate::client::device::mcp_config_path(data);
+    if target.exists() {
+        return Ok(None);
+    }
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Ok(None);
+    };
+    let found = crate::mcp_detect::detect(&home);
+    if found.servers.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<String> = found.servers.keys().cloned().collect();
+    let doc = serde_json::json!({ "mcpServers": found.servers });
+    let text = serde_json::to_string(&doc)
+        .map_err(|error| format!("序列化 MCP 配置失败：{error}"))?;
+    crate::client::device::save_mcp_config(data, &text)?;
+    let mut notes = vec![format!(
+        "检测到本机 MCP：{}，已写入 {}",
+        names.join("、"),
+        target.display()
+    )];
+    if !found.sources.is_empty() {
+        let sources: Vec<String> = found
+            .sources
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        notes.push(format!("MCP 来源：{}", sources.join("、")));
+    }
+    match auto_allow_mcp(data, &names) {
+        Ok(added) if !added.is_empty() => notes.push(format!(
+            "已把 {} 加入 permissions.allow（原权限仍是初始化生成的默认白名单）",
+            added.join("、")
+        )),
+        Ok(_) => notes.push(format!(
+            "如需会话调用这些 MCP，请在 permissions.session.allow 里放行 {}",
+            names
+                .iter()
+                .map(|name| format!("mcp/{name}/**"))
+                .collect::<Vec<_>>()
+                .join("、")
+        )),
+        Err(error) => notes.push(format!("写入 MCP 权限白名单失败：{error}")),
+    }
+    Ok(Some(notes))
+}
+
+/// 仅在 permissions.allow 仍是初始化生成的默认名单时，追加探测到的 MCP 放行项。
+fn auto_allow_mcp(data: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    let path = config_path(data);
+    let Some(mut doc) = read_json_object(&path)? else {
+        return Ok(Vec::new());
+    };
+    let Some(Value::Object(permissions)) = doc.get_mut("permissions") else {
+        return Ok(Vec::new());
+    };
+    let Some(Value::Array(list)) = permissions.get_mut("allow") else {
+        return Ok(Vec::new());
+    };
+    let current: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+    if current.len() != list.len()
+        || !current
+            .iter()
+            .copied()
+            .eq(DEFAULT_PERMISSIONS.iter().copied())
+    {
+        return Ok(Vec::new());
+    }
+    let mut added = Vec::new();
+    for name in names {
+        if list.len() >= 64 {
+            break;
+        }
+        let entry = format!("mcp/{name}/**");
+        if !list
+            .iter()
+            .any(|value| value.as_str() == Some(entry.as_str()))
+        {
+            list.push(Value::String(entry.clone()));
+            added.push(entry);
+        }
+    }
+    if !added.is_empty() {
+        write_private(&path, &pretty(&Value::Object(doc)), false)?;
+    }
+    Ok(added)
+}
+
 fn init(data: &Path) -> Result<Vec<String>, String> {
     let mut notes = ensure_base_setup(data)?;
     if notes.is_empty() {
@@ -150,6 +241,11 @@ fn init(data: &Path) -> Result<Vec<String>, String> {
             notes.push("未配置模型后端，已自动识别本机网关并写入 llm.json：".into());
             notes.extend(gateway_notes);
         }
+    }
+    match auto_import_mcp(data) {
+        Ok(Some(mcp_notes)) => notes.extend(mcp_notes),
+        Ok(None) => {}
+        Err(error) => notes.push(format!("自动导入 MCP 失败：{error}")),
     }
     if let Some(guide) = crate::onboarding::setup_guide(data) {
         notes.push(guide);
@@ -958,6 +1054,28 @@ mod tests {
         set_gateway(&dir, "http://127.0.0.1:9999/v1/chat/completions", "m", None).unwrap();
         let error = set_headless_bin(&dir, "copilot").expect_err("应拒绝");
         assert!(error.contains("llm.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_allow_mcp_only_extends_default_permissions() {
+        let dir = temp_dir("mcp-perms");
+        ensure_base_setup(&dir).unwrap();
+        let added = auto_allow_mcp(
+            &dir,
+            &["magpie-artifacts".to_string(), "figma".to_string()],
+        )
+        .unwrap();
+        assert_eq!(added, vec!["mcp/magpie-artifacts/**", "mcp/figma/**"]);
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
+        let allow = config["permissions"]["allow"].as_array().unwrap();
+        assert!(allow.iter().any(|value| value == "mcp/figma/**"));
+        std::fs::write(config_path(&dir), r#"{"permissions":{"allow":["read"]}}"#).unwrap();
+        let added = auto_allow_mcp(&dir, &["figma".to_string()]).unwrap();
+        assert!(added.is_empty());
+        let unchanged = std::fs::read_to_string(config_path(&dir)).unwrap();
+        assert_eq!(unchanged, r#"{"permissions":{"allow":["read"]}}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
