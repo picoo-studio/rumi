@@ -2627,6 +2627,105 @@ fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 单轮超过时间预算：强制收尾本轮，账本收尾结论写明超时与已到进度。
+#[test]
+fn cron_round_over_budget_is_force_closed_with_timeout_and_progress() {
+    use crate::integrations::cron::{self, RunStatus};
+    use rumi_core::protocol::CronAction;
+
+    let mut inner = scratch_inner("cron-budget-reap");
+    let mut def = cron_for_test(&mut inner, "budget-reap");
+    def.schedule.expr = "@every 10m".into();
+    def.on_fail.pause_after = 3;
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+
+    inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+    let run = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    assert_eq!(run.status, RunStatus::Started);
+
+    // 10 分钟节拍 → 默认预算 7 分钟；这一轮已实际跑了 8 分钟。
+    let now = now_ms() as i64;
+    let job = inner.jobs.get_mut(&run.job_id).unwrap();
+    job.life = Life::Inflight;
+    job.host = "test-runner".into();
+    job.started_ms = (now - 8 * 60_000) as u64;
+    job.status = "正在核对第 3 步：回读验收清单".into();
+
+    inner.cron_tick(now);
+
+    let saved = cron::load(&log, &def.id).unwrap();
+    let closed = saved
+        .runs
+        .iter()
+        .find(|item| item.run_id == run.run_id)
+        .unwrap();
+    assert_eq!(closed.status, RunStatus::Failed);
+    assert!(closed.reason.contains("单轮超时"), "{}", closed.reason);
+    assert!(closed.reason.contains("7 分钟"), "{}", closed.reason);
+    assert!(
+        closed
+            .reason
+            .contains("已到进度：正在核对第 3 步：回读验收清单"),
+        "{}",
+        closed.reason
+    );
+    assert_eq!(closed.ended_at, now);
+    assert!(!inner.jobs.contains_key(&run.job_id), "超时轮次应从执行队列摘除");
+    assert_eq!(saved.fail_streak, 1);
+    assert!(saved.enabled, "一次超时不至于立刻暂停");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+/// 超时强制收尾后 busy 归零：正点的下一轮照常触发，不被 on_overlap 连续跳过。
+#[test]
+fn cron_timeout_does_not_skip_the_next_due_round() {
+    use crate::integrations::cron::{self, RunStatus};
+    use rumi_core::protocol::CronAction;
+
+    let mut inner = scratch_inner("cron-budget-next");
+    let now = now_ms() as i64;
+    let mut def = cron_for_test(&mut inner, "budget-next");
+    def.schedule.expr = "@every 10m".into();
+    def.on_fail.pause_after = 3;
+    def.created_by.at = now - 30 * 60_000;
+    def.last_due = now - 10 * 60_000;
+    def.next_run = now;
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+
+    inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+    let first = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    assert_eq!(first.status, RunStatus::Started);
+    let job = inner.jobs.get_mut(&first.job_id).unwrap();
+    job.life = Life::Inflight;
+    job.host = "test-runner".into();
+    job.started_ms = (now - 8 * 60_000) as u64;
+    job.status = "正在核对第 3 步".into();
+
+    inner.cron_tick(now);
+
+    let saved = cron::load(&log, &def.id).unwrap();
+    let closed = saved
+        .runs
+        .iter()
+        .find(|item| item.run_id == first.run_id)
+        .unwrap();
+    assert_eq!(closed.status, RunStatus::Failed);
+    assert!(closed.reason.contains("单轮超时"), "{}", closed.reason);
+    let next = saved.last().unwrap();
+    assert_ne!(next.run_id, first.run_id);
+    assert_eq!(next.status, RunStatus::Started);
+    assert_eq!(next.due_at, now);
+    assert!(
+        saved.runs.iter().all(|item| item.status != RunStatus::Skipped),
+        "超时轮不得把下一轮 skip 掉"
+    );
+    assert!(!inner.jobs.contains_key(&first.job_id));
+    assert!(inner.jobs.contains_key(&next.job_id));
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[test]
 fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source() {
     use crate::integrations::cron::{self, RunStatus, Watch};
@@ -2928,6 +3027,8 @@ fn cron_zombie_started_round_is_reaped_and_next_round_fires() {
     let mut inner = scratch_inner("cron-zombie-reap");
     let mut def = cron_for_test(&mut inner, "zombie");
     def.schedule.expr = "@every 1m".into();
+    // 这里只验证僵尸轮兜底：把单轮时间预算放得足够宽，不让预算先收口。
+    def.time_budget_minutes = 30;
     def.on_fail.pause_after = 3;
     let t0: i64 = 1_797_514_800_000;
     def.created_by.at = t0 - 3_600_000;
@@ -2975,6 +3076,8 @@ fn cron_live_round_with_heartbeat_is_not_reaped() {
     let mut inner = scratch_inner("cron-live-heartbeat");
     let mut def = cron_for_test(&mut inner, "live");
     def.schedule.expr = "@every 1m".into();
+    // 只验证心跳续租不被误判僵尸；预算放得足够宽，不走预算收口。
+    def.time_budget_minutes = 30;
     def.on_fail.pause_after = 3;
     let t0: i64 = 1_797_514_800_000;
     def.created_by.at = t0 - 3_600_000;

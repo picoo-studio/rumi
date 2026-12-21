@@ -160,6 +160,9 @@ pub(super) struct Job {
     pub(super) origin: crate::ledger::task::TaskOrigin,
     #[serde(default)]
     pub(super) accepted_ms: u64,
+    /// 本轮实际开始执行的时间（ms）：定时单轮时间预算按它起算，排队等待不计入。
+    #[serde(default)]
+    pub(super) started_ms: u64,
     #[serde(default)]
     pub(super) heartbeat_ms: u64,
     /// 定时运行：占专用槽位，不与用户任务抢。

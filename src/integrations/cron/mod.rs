@@ -241,6 +241,8 @@ pub struct CronDef {
     pub on_miss: OnMiss,
     pub on_overlap: OnOverlap,
     pub on_fail: OnFail,
+    /// 单轮时间预算（分钟）；0 = 按节拍自动（相邻触发间隔的 70%）。到点强制收尾本轮。
+    pub time_budget_minutes: u32,
     pub enabled: bool,
     pub dry_run: bool,
     pub created_by: CreatedBy,
@@ -271,6 +273,7 @@ impl Default for CronDef {
             on_miss: OnMiss::default(),
             on_overlap: OnOverlap::default(),
             on_fail: OnFail::default(),
+            time_budget_minutes: 0,
             enabled: true,
             dry_run: false,
             created_by: CreatedBy::default(),
@@ -295,6 +298,34 @@ impl CronDef {
 
     pub(crate) fn retired(&self) -> bool {
         self.legacy_self_heal.is_some()
+    }
+
+    /// 单轮时间预算（ms）：显式 `time_budget_minutes` 优先；为 0 时取本轮节拍
+    /// （本轮应运行时刻到下一次应运行时刻）的 70%，给收尾与下一轮触发留出余量。
+    /// 节拍算不出来时返回 0（不设边界）。
+    pub fn round_budget_ms(&self, due_at: i64) -> i64 {
+        if self.time_budget_minutes > 0 {
+            return i64::from(self.time_budget_minutes) * 60_000;
+        }
+        let (Ok(spec), Ok(tz)) = (
+            expr::parse(&self.schedule.expr),
+            expr::tz_offset(&self.tz),
+        ) else {
+            return 0;
+        };
+        let due = if due_at > 0 {
+            due_at
+        } else {
+            self.last_due.max(self.next_run)
+        };
+        let Some(next) = expr::next_after(&spec, tz, due, self.created_by.at) else {
+            return 0;
+        };
+        let interval = next.saturating_sub(due);
+        if interval <= 0 {
+            return 0;
+        }
+        interval * AUTO_BUDGET_PERCENT / 100
     }
 
     pub fn last(&self) -> Option<&CronRun> {
@@ -331,6 +362,49 @@ impl CronDef {
             }
         });
     }
+}
+
+/// 单轮预算缺省取节拍的 70%（例如每 10 分钟一轮 → 7 分钟），其余留给收尾与下一轮触发。
+const AUTO_BUDGET_PERCENT: i64 = 70;
+
+/// 把毫秒写成短文案：`7 分钟`、`42 秒`、`1 小时 12 分钟`。
+pub fn human_duration(ms: i64) -> String {
+    let secs = (ms.max(0) + 500) / 1000;
+    if secs >= 3600 {
+        let hours = secs / 3600;
+        let minutes = (secs % 3600) / 60;
+        if minutes == 0 {
+            format!("{hours} 小时")
+        } else {
+            format!("{hours} 小时 {minutes} 分钟")
+        }
+    } else if secs >= 60 {
+        let minutes = secs / 60;
+        let rest = secs % 60;
+        if rest == 0 {
+            format!("{minutes} 分钟")
+        } else {
+            format!("{minutes} 分 {rest} 秒")
+        }
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
+/// 单轮超时强制收尾的结论：写明超时与已到进度。
+pub fn timeout_reason(budget_ms: i64, elapsed_ms: i64, progress: &str) -> String {
+    let progress = progress.trim();
+    let progress = if progress.is_empty() {
+        "无进展回报"
+    } else {
+        progress
+    };
+    format!(
+        "单轮超时：超出时间预算 {}（已运行 {}），强制收尾本轮；已到进度：{}",
+        human_duration(budget_ms),
+        human_duration(elapsed_ms),
+        progress.chars().take(160).collect::<String>()
+    )
 }
 
 fn safe_id(id: &str) -> bool {
@@ -488,5 +562,21 @@ mod tests {
         let saved = serde_json::to_string(&def).unwrap();
         assert!(!saved.contains("defer_when_busy"), "{saved}");
         std::fs::remove_dir_all(&log).unwrap();
+    }
+
+    /// 单轮预算：缺省取节拍的 70%（每 10 分钟 → 7 分钟），显式分钟数优先。
+    #[test]
+    fn round_budget_defaults_to_cadence_and_explicit_minutes_win() {
+        let due = 1_700_000_000_000i64;
+        let mut def = CronDef::default();
+        def.schedule.expr = "@every 10m".into();
+        def.created_by.at = due;
+        assert_eq!(def.round_budget_ms(due), 7 * 60_000);
+        def.schedule.expr = "@every 1m".into();
+        assert_eq!(def.round_budget_ms(due), 42_000);
+        def.time_budget_minutes = 3;
+        assert_eq!(def.round_budget_ms(due), 3 * 60_000);
+        assert_eq!(human_duration(7 * 60_000), "7 分钟");
+        assert_eq!(human_duration(42_000), "42 秒");
     }
 }

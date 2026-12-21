@@ -26,6 +26,13 @@ pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
         def.name, def.id, def.schedule.human, run.run_id
     ));
     out.push_str("本轮只记入 Cron，不为本轮建任务卡。没有业务变化不更新例行账本。\n");
+    let budget_ms = def.round_budget_ms(run.due_at);
+    if budget_ms > 0 {
+        out.push_str(&format!(
+            "单轮时间预算：{}；超时会强制收尾并记下已到进度，不阻塞后续轮次。\n",
+            crate::integrations::cron::human_duration(budget_ms)
+        ));
+    }
     if dry {
         out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
     }

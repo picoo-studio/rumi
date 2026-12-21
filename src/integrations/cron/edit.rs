@@ -107,7 +107,7 @@ const RUNTIME_KEYS: [&str; 7] = [
 ];
 
 /// 定义里允许 patch 的顶层字段（card 单独处理，见 `normalize_patch`）。
-const SAVE_KEYS: [&str; 10] = [
+const SAVE_KEYS: [&str; 11] = [
     "name",
     "schedule",
     "tz",
@@ -115,6 +115,7 @@ const SAVE_KEYS: [&str; 10] = [
     "on_miss",
     "on_overlap",
     "on_fail",
+    "time_budget_minutes",
     "enabled",
     "dry_run",
     "watch",

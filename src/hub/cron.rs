@@ -3,6 +3,8 @@
 //! 每 30 秒读一遍 `log/cron/*.json`：到点走现有执行队列，运行和结果只记在 Cron。
 //! 错过多个周期只补最近一次；触发前先原子写 `last_due`，
 //! 同一应运行时刻跨重启也只触发一次。上次运行未结束本次跳过并记录。
+//! 单轮超过时间预算（`time_budget_minutes` 或节拍的 70%）时强制收尾并写明超时与已到进度，
+//! 本轮不再卡着 busy，后续轮次照常触发。
 //! started 轮次的 job 仍在内存但超失联租约无心跳/执行痕迹时按僵尸轮收口（Failed），
 //! 后续轮次不再被永久 skip；活轮靠本地/远端执行的 30s 心跳续租，不受影响。
 //! 新建或更新后按计划直接运行，不再先放行。执行者是 rumi 或本地执行器 时由本进程拉起，
@@ -214,6 +216,28 @@ impl Inner {
         for mut run in pending {
             if !run.job_id.is_empty() {
                 if let Some(job) = self.jobs.get(&run.job_id) {
+                    // 单轮时间预算：Inflight 超过预算就强制收尾本轮，不等执行端自然结束；
+                    // 收尾结论写明超时与已到进度。job 摘掉后 busy() 归零，后续轮次照常触发。
+                    let budget_ms = def.round_budget_ms(run.due_at);
+                    let base_ms = if job.started_ms > 0 {
+                        job.started_ms as i64
+                    } else {
+                        run.fired_at
+                    };
+                    let elapsed_ms = now.saturating_sub(base_ms);
+                    if job.life == Life::Inflight && budget_ms > 0 && elapsed_ms >= budget_ms {
+                        let job = job.clone();
+                        let host = job.host.clone();
+                        self.send_job_cancel(&host, job.id.clone());
+                        self.jobs.remove(&job.id);
+                        self.local_job_cancels.remove(&job.id);
+                        run.status = RunStatus::Failed;
+                        run.reason = cron::timeout_reason(budget_ms, elapsed_ms, &job.status);
+                        run.ended_at = now;
+                        self.cron_record(def, run);
+                        changed = true;
+                        continue;
+                    }
                     // 僵尸轮兜底：job 还挂在内存里，但 Inflight 超过失联租约仍无
                     // 心跳/进度/受理痕迹——执行已丢失。不收口会永远 busy，后续每轮
                     // 被 on_overlap: skip 挡掉。活轮靠 30s 心跳续租，不受影响。

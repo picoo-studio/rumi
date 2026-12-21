@@ -789,7 +789,7 @@ impl Inner {
         self.relay_prog(&msg, watch.as_deref());
     }
 
-    fn send_job_cancel(&mut self, host: &str, job_id: String) {
+    pub(super) fn send_job_cancel(&mut self, host: &str, job_id: String) {
         if host == HUB_CHAT_HOST {
             if let Some(cancel) = self.local_job_cancels.get(&job_id) {
                 let _ = cancel.send(true);
@@ -3090,6 +3090,7 @@ impl Inner {
                 create_spec: flags.create_spec,
                 origin: flags.origin,
                 accepted_ms: now_ms(),
+                started_ms: 0,
                 heartbeat_ms: 0,
                 foreground: flags.foreground,
                 priority: flags.priority,
@@ -3185,6 +3186,7 @@ impl Inner {
         let local_device = self.local_execution_device().unwrap_or_default().to_owned();
         let job = self.jobs.get_mut(id).unwrap();
         job.life = Life::Inflight;
+        job.started_ms = now_ms();
         job.host = host.clone();
         job.execution_device = if host == HUB_CHAT_HOST {
             local_device
