@@ -1059,7 +1059,7 @@ mod tests {
                 .unwrap();
         };
         let rule =
-            r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"aide://session/$1"}"#;
+            r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"https://tracker.example.test/session/$1"}"#;
         write_manifest(
             "aaa",
             2,
@@ -1072,7 +1072,7 @@ mod tests {
         write_manifest(
             "zzz",
             1,
-            &[r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"aide://older/$1"}"#],
+            &[r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"https://older.example.test/session/$1"}"#],
         );
         let resolver = load_link_resolver(&data);
         write_manifest("aaa", 3, &[]);
@@ -1093,8 +1093,8 @@ mod tests {
             })
             .collect();
         assert_eq!(links.len(), 2);
-        assert_eq!(links[0].kind, LinkKind::External);
-        assert_eq!(links[0].target, "aide://session/123");
-        assert_eq!(links[1].target, "aide://session/456");
+        assert_eq!(links[0].kind, LinkKind::Url);
+        assert_eq!(links[0].target, "https://tracker.example.test/session/123");
+        assert_eq!(links[1].target, "https://tracker.example.test/session/456");
     }
 }

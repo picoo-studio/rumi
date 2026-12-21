@@ -162,7 +162,7 @@ fn current_health() -> Health {
         .unwrap_or_else(|_| state_path());
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut health = Health::parse(&text, now);
-    // 手工/任务即时标注：RUMI_CHANNEL_DOWN=aide,dingtalk（逗号分隔），优先于探测快照。
+    // 手工/任务即时标注：RUMI_CHANNEL_DOWN=dingtalk,chrome-script（逗号分隔），优先于探测快照。
     if let Ok(list) = std::env::var("RUMI_CHANNEL_DOWN") {
         for id in list.split(',').map(str::trim).filter(|id| !id.is_empty()) {
             health = health.mark_down(id, "marked_down", "RUMI_CHANNEL_DOWN 手工标注", 0);
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn contract_declares_all_required_channels_with_fallback() {
         let ids = contract().channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(ids, ["aide", "dingtalk", "max-bridge", "browser", "chrome-script"]);
+        assert_eq!(ids, ["dingtalk", "max-bridge", "browser", "chrome-script"]);
         for channel in &contract().channels {
             assert!(!channel.label.trim().is_empty(), "{} 缺 label", channel.id);
             assert!(!channel.fallback.is_empty(), "{} 缺降级路径", channel.id);
@@ -355,40 +355,45 @@ mod tests {
 
     #[test]
     fn tool_and_executor_names_map_to_declared_channels() {
-        assert_eq!(channel_for_tool("mcp_aide_get_session").map(|c| c.id.as_str()), Some("aide"));
-        assert_eq!(channel_for_tool("get_session").map(|c| c.id.as_str()), Some("aide"));
         assert_eq!(
             channel_for_tool("mcp_chrome_script_active_tab").map(|c| c.id.as_str()),
             Some("chrome-script")
         );
         assert_eq!(channel_for_tool("active_tab").map(|c| c.id.as_str()), Some("chrome-script"));
+        assert_eq!(
+            channel_for_tool("mcp_max_bridge_list_workspaces").map(|c| c.id.as_str()),
+            Some("max-bridge")
+        );
         assert!(channel_for_tool("mcp_figma_apply_paint_style").is_none());
-        assert_eq!(channel_for_mcp_server("aide").map(|c| c.id.as_str()), Some("aide"));
+        assert_eq!(
+            channel_for_mcp_server("chrome-script").map(|c| c.id.as_str()),
+            Some("chrome-script")
+        );
         assert_eq!(channel_for_executor("dws").map(|c| c.id.as_str()), Some("dingtalk"));
         assert_eq!(channel_for_executor("browser").map(|c| c.id.as_str()), Some("browser"));
         assert!(channel_for_executor("mac").is_none());
     }
 
     #[test]
-    fn aide_timeout_first_call_returns_unavailable_and_fallbacks() {
-        let health = snapshot_of(serde_json::json!({"channels": {"aide": {
-            "status": "down", "error_class": "timeout", "reason": "AIDE 传输超时（32 秒）",
+    fn chrome_script_timeout_first_call_returns_unavailable_and_fallbacks() {
+        let health = snapshot_of(serde_json::json!({"channels": {"chrome-script": {
+            "status": "down", "error_class": "timeout", "reason": "外部工具等待超时（180s）",
             "attempts": 2, "checked_ms": now()
         }}}));
         // 第一次调用就拿到「不可用 + 替代通道」，没有第二次尝试。
-        let text = tool_feedback_in(&health, "mcp_aide_get_session").expect("第 1 次必须直返不可用");
+        let text =
+            tool_feedback_in(&health, "mcp_chrome_script_active_tab").expect("第 1 次必须直返不可用");
         assert!(text.contains("不可用"), "{text}");
         assert!(text.contains("timeout"), "{text}");
         assert!(text.contains("不重试"), "{text}");
-        assert!(text.contains("max-bridge"), "{text}");
         assert!(text.contains("browser"), "{text}");
-        // 裸工具名（旧卡/旧提示词里的 send、get_session）同样第一步就命中。
-        assert_eq!(tool_feedback_in(&health, "get_session").as_deref(), Some(text.as_str()));
+        // 裸工具名（旧卡/旧提示词里的 active_tab）同样第一步就命中。
+        assert_eq!(tool_feedback_in(&health, "active_tab").as_deref(), Some(text.as_str()));
         // 同类名字但通道正常的工具不拦。
-        let up = snapshot_of(serde_json::json!({"channels": {"aide": {
+        let up = snapshot_of(serde_json::json!({"channels": {"chrome-script": {
             "status": "up", "checked_ms": now()
         }}}));
-        assert!(tool_feedback_in(&up, "mcp_aide_get_session").is_none());
+        assert!(tool_feedback_in(&up, "mcp_chrome_script_active_tab").is_none());
         // 不存在的通道不拦。
         assert!(tool_feedback_in(&up, "mcp_unknown_x").is_none());
     }
@@ -397,14 +402,14 @@ mod tests {
     fn stale_or_healthy_snapshot_does_not_block() {
         let ttl_ms = contract().health_ttl_secs * 1000;
         let old = now().saturating_sub(ttl_ms + 1000);
-        let stale = snapshot_of(serde_json::json!({"channels": {"aide": {
+        let stale = snapshot_of(serde_json::json!({"channels": {"chrome-script": {
             "status": "down", "error_class": "timeout", "attempts": 2, "checked_ms": old
         }}}));
-        assert!(tool_feedback_in(&stale, "mcp_aide_get_session").is_none());
+        assert!(tool_feedback_in(&stale, "mcp_chrome_script_active_tab").is_none());
         let missing = snapshot(r#"{"channels":{}}"#);
-        assert!(tool_feedback_in(&missing, "mcp_aide_get_session").is_none());
+        assert!(tool_feedback_in(&missing, "mcp_chrome_script_active_tab").is_none());
         let broken = Health::parse("not json", now());
-        assert!(tool_feedback_in(&broken, "mcp_aide_get_session").is_none());
+        assert!(tool_feedback_in(&broken, "mcp_chrome_script_active_tab").is_none());
     }
 
     #[test]
@@ -424,15 +429,17 @@ mod tests {
     #[test]
     fn mcp_server_gate_and_preamble_list_down_channels() {
         let health = snapshot_of(serde_json::json!({"channels": {
-            "aide": {"status": "down", "error_class": "timeout", "attempts": 2, "checked_ms": now()},
+            "dingtalk": {"status": "down", "error_class": "login_missing", "attempts": 1, "checked_ms": now()},
             "chrome-script": {"status": "down", "error_class": "no_readable_tab", "attempts": 1, "checked_ms": now()},
             "max-bridge": {"status": "up", "checked_ms": now()}
         }}));
-        let text = mcp_gate(&health, "aide").map(|(c, e)| feedback(c, e)).expect("aide 服务器应被拦下");
-        assert!(text.contains("max-bridge"), "{text}");
+        let text = mcp_gate(&health, "chrome-script")
+            .map(|(c, e)| feedback(c, e))
+            .expect("chrome-script 服务器应被拦下");
+        assert!(text.contains("browser"), "{text}");
         assert!(mcp_gate(&health, "max-bridge").is_none());
         let preamble = preamble_block_in(&health);
-        assert!(preamble.contains("aide"), "{preamble}");
+        assert!(preamble.contains("dingtalk"), "{preamble}");
         assert!(preamble.contains("chrome-script"), "{preamble}");
         assert!(preamble.contains("替代"), "{preamble}");
         assert!(!preamble.contains("max-bridge（"), "{preamble}");
@@ -440,15 +447,15 @@ mod tests {
     }
 
     #[test]
-    fn simulated_aide_timeout_probe_drives_first_call_gate() {
-        // 验收场景：故意让 AIDE 超时（不真调）→ 探测入口写状态快照 → 调用侧第 1 次就回「不可用 + 替代通道」。
+    fn simulated_chrome_script_timeout_probe_drives_first_call_gate() {
+        // 验收场景：故意让 chrome-script 超时（不真调）→ 探测入口写状态快照 → 调用侧第 1 次就回「不可用 + 替代通道」。
         let dir = std::env::temp_dir().join(format!("rumi-channel-accept-{}-{}", std::process::id(), now()));
         let _ = std::fs::create_dir_all(&dir);
         let state = dir.join("channel-health.json");
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let output = std::process::Command::new("python3")
             .arg(repo.join("scripts/channel-probe.py"))
-            .args(["--channel", "aide", "--simulate", "aide=timeout", "--retries", "1"])
+            .args(["--channel", "chrome-script", "--simulate", "chrome-script=timeout", "--retries", "1"])
             .arg("--state")
             .arg(&state)
             .arg("--json")
@@ -457,15 +464,15 @@ mod tests {
         assert_eq!(output.status.code(), Some(1), "模拟 down 时探测入口应退 1");
         let text = std::fs::read_to_string(&state).expect("探测入口应写出状态快照");
         let health = Health::parse(&text, now());
-        let entry = health.entries.get("aide").expect("快照里应有 aide");
+        let entry = health.entries.get("chrome-script").expect("快照里应有 chrome-script");
         assert_eq!(entry.status, "down");
         assert_eq!(entry.error_class, "timeout");
         assert!(entry.attempts <= 1 + 2, "失败重试不超过 2 次：attempts={}", entry.attempts);
         assert_eq!(entry.attempts, 2, "默认 retries=1 → 共 2 次尝试");
         // 调用侧第一次调用就拿到不可用 + 替代路径，不进多轮重试。
-        let feedback = tool_feedback_in(&health, "mcp_aide_get_session").expect("第 1 次必须直返不可用");
+        let feedback =
+            tool_feedback_in(&health, "mcp_chrome_script_active_tab").expect("第 1 次必须直返不可用");
         assert!(feedback.contains("不可用"), "{feedback}");
-        assert!(feedback.contains("max-bridge"), "{feedback}");
         assert!(feedback.contains("browser"), "{feedback}");
         assert!(feedback.contains("不重试"), "{feedback}");
         let _ = std::fs::remove_dir_all(&dir);

@@ -6,102 +6,6 @@
   "probe_max_retries": 2,
   "channels": [
     {
-      "id": "aide",
-      "label": "AIDE 会话（MCP aide）",
-      "kind": "mcp",
-      "match": {
-        "mcp_servers": [
-          "aide"
-        ],
-        "tool_prefixes": [
-          "mcp_aide_"
-        ],
-        "bare_tools": [
-          "create",
-          "send",
-          "answer",
-          "list_sessions",
-          "get_session",
-          "session_history",
-          "list_workspaces",
-          "switch_workspace",
-          "add_workspace",
-          "rename_workspace",
-          "delete_workspace",
-          "download_file",
-          "recover_workspace"
-        ],
-        "executors": []
-      },
-      "returns": {
-        "granularity": "按会话/消息粒度返回 JSON：list_sessions 是会话行；get_session 是一个会话的尾部事件 + last_ai_message；session_history 是分页消息。",
-        "truncated": true,
-        "detail": "session_history 每条消息默认 line_max_chars=200（clipped=true，total/shown/omitted/truncated 标明）；get_session 只保留最近增量事件（实测 events=24 条 8103 字节、events_omitted=256，events_note 提示用 since/last_seq 续读），last_ai_message 实测 2009 字；download_file 不做字符截断，但 >1 MiB 回执判无效。"
-      },
-      "timeout": {
-        "single_ms": 32000,
-        "write_ms": 180000,
-        "detail": "transport(): timeout = 32 秒（非写）/ 180 秒（写）；download_file 与 recover 的 HTTPS 请求 60 秒；recover 自身轮询最长 180 秒；Rumi 的 MCP 客户端另有 40 秒单次硬超时（src/agent/rig_rmcp.rs）。任务口述的「30 秒」以代码实际的 32 秒为准。"
-      },
-      "error_classes": [
-        {
-          "class": "timeout",
-          "meaning": "AIDE 传输超时（32/180 秒）；写操作结果未确认时不重试"
-        },
-        {
-          "class": "credential_missing",
-          "meaning": "config.json 或 key_file 缺少/不可读/凭据不完整"
-        },
-        {
-          "class": "transport_exit",
-          "meaning": "transport 进程退出（状态码 N）或无法启动"
-        },
-        {
-          "class": "invalid_receipt",
-          "meaning": "回执非 JSON、ok=false 或结构不符"
-        },
-        {
-          "class": "param_invalid",
-          "meaning": "参数缺失/含未知字段，或请求超过 1 MiB"
-        },
-        {
-          "class": "http_error",
-          "meaning": "download/recover/工作区查询的 HTTP 非 200 或响应不可读"
-        }
-      ],
-      "auth": {
-        "needs_login": true,
-        "state": "待探测",
-        "detail": "凭据来自 config.json 的 key_file（AIDE 工作区 token/app_key），登录态有效性由 AIDE 服务端与外部环境决定，代码里看不出来；每次探测现测。"
-      },
-      "fallback": [
-        {
-          "channel": "max-bridge",
-          "how": "POST /mcp/aide 的 AIDE 工具：list_aide_sessions / get_aide_session / send_aide_message / answer_aide_question"
-        },
-        {
-          "channel": "browser",
-          "how": "AIDE 网页端（https://aide.maxiot.com）用专用 Profile 打开会话人工读取"
-        }
-      ],
-      "pending_probe": [
-        {
-          "field": "auth.state",
-          "method": "探测入口跑一次只读 transport {\"action\":\"list\",\"size\":1}：ok 即登录态有效；凭据文件缺失/不完整或回执报鉴权错记 credential_missing/login_invalid。"
-        }
-      ],
-      "probe": {
-        "kind": "aide_transport",
-        "timeout_ms": 33000
-      },
-      "evidence": [
-        "~/.rumi/executors/aide/executor.json：mcp tools 清单与 mcp.py 入口",
-        "~/.rumi/executors/aide/mcp.py transport()：timeout = 32 if action not in WRITES else 180",
-        "实测 2026-12-19：transport history → line_max_chars=200、clipped=true；get → events=24/events_omitted=256/events_bytes=8103、last_ai_message=2009",
-        "src/agent/rig_rmcp.rs：MCP 单次调用硬超时 40s、connect/list_tools 默认 5s"
-      ]
-    },
-    {
       "id": "dingtalk",
       "label": "钉钉（dws 执行器 / dws CLI）",
       "kind": "executor",
@@ -198,7 +102,7 @@
         "executors": []
       },
       "returns": {
-        "granularity": "MCP Streamable HTTP：POST /mcp 返回 JSON-RPC tools/call 结果（tools/list 实测 82 个工具，/mcp/aide 是 AIDE 工具子集）。",
+        "granularity": "MCP Streamable HTTP：POST /mcp 返回 JSON-RPC tools/call 结果（tools/list 实测 82 个工具）。",
         "truncated": false,
         "detail": "正常回执不截断；服务端只把日志里的入参/报错截到 300 字符（src/mcp/server.ts:121-130），不影响回执内容。"
       },
@@ -251,10 +155,9 @@
         "timeout_ms": 5000
       },
       "evidence": [
-        "~/Public/max-bridge/README.md：路由表 GET /health、POST /mcp、POST /mcp/aide；凭据三级回退；ip-whitelist 403",
+        "~/Public/max-bridge/README.md：路由表 GET /health、POST /mcp；凭据三级回退；ip-whitelist 403",
         "~/Public/max-bridge/src/max/request.ts：fetch 无 AbortSignal；maxRead 最多重试 2 次（0.5s、1.5s）",
-        "~/Public/max-bridge/src/tools/aide.ts：list_aide_sessions / get_aide_session / send_aide_message 等 AIDE 工具",
-        "实测 2026-12-19 curl http://127.0.0.1:9412/health → 200 {ok:true,server:max-bridge,version:0.3.1-11-ge7b58b0,tools:82}"
+            "实测 2026-12-19 curl http://127.0.0.1:9412/health → 200 {ok:true,server:max-bridge,version:0.3.1-11-ge7b58b0,tools:82}"
       ]
     },
     {

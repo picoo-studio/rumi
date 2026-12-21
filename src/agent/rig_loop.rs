@@ -727,7 +727,7 @@ impl ToolFace {
     }
 
     /// 调用名 → 已装载的 MCP 工具名。先精确匹配；旧卡／旧提示词里的裸工具名
-    /// （`send` 而不是 `mcp_aide_send`）只在唯一命中时认，且不与本机工具抢名字。
+    /// （`send` 而不是 `mcp_demo_send`）只在唯一命中时认，且不与本机工具抢名字。
     fn canonical_mcp_name(&self, name: &str) -> Option<String> {
         if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
             return Some(name.to_owned());
@@ -955,27 +955,27 @@ mod tests {
         let mut deferred: Vec<_> = (0..DEFER_MCP_TOOLS_MIN)
             .map(|index| fixture(&format!("mcp_pad_tool{index}")))
             .collect();
-        deferred.push(fixture("mcp_aide_send"));
+        deferred.push(fixture("mcp_demo_send"));
         let mut face = ToolFace::new(Vec::new(), deferred, Lane::Task);
         assert!(face.prepare().unwrap().0.is_empty());
         assert!(matches!(
             face.correct_unknown("send", |_| panic!("MCP policy already checked")),
             ToolCorrection::Activated(text)
-                if text == crate::prompts::runtime::tool_activated_feedback("mcp_aide_send")
+                if text == crate::prompts::runtime::tool_activated_feedback("mcp_demo_send")
         ));
         let (tools, _) = face.prepare().unwrap();
-        assert_eq!(tools[0].name().as_str(), "mcp_aide_send");
+        assert_eq!(tools[0].name().as_str(), "mcp_demo_send");
         // 已装载后再用裸名：给规范名，不误报「不可用」。
         assert!(matches!(
             face.correct_unknown("send", |_| panic!("MCP policy already checked")),
             ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::renamed_tool_feedback("send", "mcp_aide_send")
+                if text == crate::prompts::runtime::renamed_tool_feedback("send", "mcp_demo_send")
         ));
 
         // 两个服务器都有同名工具时不猜，仍按缺失反馈。
         let mut ambiguous = ToolFace::new(
             Vec::new(),
-            vec![fixture("mcp_aide_send"), fixture("mcp_other_send")],
+            vec![fixture("mcp_demo_send"), fixture("mcp_other_send")],
             Lane::Task,
         );
         assert!(matches!(

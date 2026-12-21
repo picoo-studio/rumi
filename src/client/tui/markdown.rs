@@ -1336,7 +1336,7 @@ mod tests {
     #[test]
     fn table_cell_keeps_markdown_link() {
         let ui = table_ui();
-        let text = "| 会话 | 备注 |\n|---|---|\n| [下单](https://aide.maxiot.com/?a=1&sessionId=SES_000001) | 纯文本 |\n";
+        let text = "| 会话 | 备注 |\n|---|---|\n| [下单](https://tracker.example.test/?a=1&sessionId=SES_000001) | 纯文本 |\n";
         let lines = paint_markdown(&ui, text, Style::default(), 120);
         let pieces = linked_pieces(&lines);
         let hit = pieces
@@ -1347,7 +1347,7 @@ mod tests {
             hit.1,
             Some(DictLink {
                 kind: LinkKind::Url,
-                target: "https://aide.maxiot.com/?a=1&sessionId=SES_000001".to_string(),
+                target: "https://tracker.example.test/?a=1&sessionId=SES_000001".to_string(),
             })
         );
         assert!(

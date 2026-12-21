@@ -66,7 +66,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 ### 历史遗留字段
 
-- **`historical_fields`**：上一轮字段清理 retired 的 4 个只写内核键 `queue_seq`、`empty_continue_streak`、`technical_continue_streak`、`technical_continue_error` 由 `migrate_legacy` 清除，不再随保存原样保留。执行器注入的业务键（`aide_sessions`、`workflow_id`、`iteration`、`aide_execution_session` 等）**保留**：内核不固化也不删除执行器业务字段（见「执行器外部注入」原则）。
+- **`historical_fields`**：上一轮字段清理 retired 的 4 个只写内核键 `queue_seq`、`empty_continue_streak`、`technical_continue_streak`、`technical_continue_error` 由 `migrate_legacy` 清除，不再随保存原样保留。执行器注入的业务键（`workflow_id`、`iteration` 等）**保留**：内核不固化也不删除执行器业务字段（见「执行器外部注入」原则）。
 
 ### 恢复副本
 
@@ -81,12 +81,12 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 ```json
 {
   "link_rules": [
-    {"match": "regex", "pattern": "SES_(\\d+)", "url_template": "aide://session/$1"}
+    {"match": "regex", "pattern": "REQ_(\\d+)", "url_template": "https://tracker.example.test/req/$1"}
   ]
 }
 ```
 
-`match` 为 `regex` 或 `prefix`。正则模板用 `$1` 等引用捕获组，前缀模板用 `$1` 引用前缀之后的内容（裸引用到空白为止）；`$0` 是完整匹配。显式 Markdown 目标和行内代码须整段命中，裸引用在词边界匹配。产物 schema 白名单固定为 `http`、`https`、`rumi-note`、`rumi-task`、`aide`：模板必须以其中之一的固定 scheme 开头（`http`/`https`/`aide` 还须写成 `scheme://` 形式），展开后仍要通过同一白名单与 URL 校验（须有非空 host、不得带用户名或口令、不得含空白或控制字符）；白名单之外的 schema 一律不产出链接。规则是数据，不会求值或运行命令；`aide` 等外部协议由操作系统中已安装的处理器打开。
+`match` 为 `regex` 或 `prefix`。正则模板用 `$1` 等引用捕获组，前缀模板用 `$1` 引用前缀之后的内容（裸引用到空白为止）；`$0` 是完整匹配。显式 Markdown 目标和行内代码须整段命中，裸引用在词边界匹配。产物 schema 白名单固定为 `http`、`https`、`rumi-note`、`rumi-task`、`rumi-cron`：模板必须以其中之一的固定 scheme 开头（`http`/`https` 还须写成 `scheme://` 形式），展开后仍要通过同一白名单与 URL 校验（须有非空 host、不得带用户名或口令、不得含空白或控制字符）；白名单之外的 schema 一律不产出链接。规则是数据，不会求值或运行命令；外部协议由操作系统中已安装的处理器打开。
 
 Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便于阅读旧文档），不随执行器操作热更新。有效执行器规则优先于内置链接；同一清单中数组后项优先，跨清单以 `executor.json` 的修改时间为声明顺序，同时间以 ID 字典序靠后者优先。无效声明写入服务错误日志。
 

@@ -104,7 +104,7 @@ impl Policy {
     }
 
     /// 会话 MCP 的服务器门：服务器名必须被字面点名，工具段可以是 `*` 通配
-    /// （`mcp/aide/**`、`mcp/aide/read_*`）。服务器段也可以用非空字面前缀加 `*`
+    /// （`mcp/demo/**`、`mcp/demo/read_*`）。服务器段也可以用非空字面前缀加 `*`
     /// 点名（`mcp/mind_**` 放行 `mind_<任意后缀>`，工具段规则不变、可省略）。
     /// `mcp`、`mcp/*`、`mcp/**` 这类没点名服务器的条目不开门。
     pub(crate) fn explicitly_allows_mcp_server(&self, server: &str) -> bool {
@@ -1382,18 +1382,18 @@ mod tests {
     fn session_mcp_allow_accepts_server_wildcards_and_keeps_exact_entries() {
         let session = resolve_lane_policy(
             &json!({"session":{"allow":[
-                "mcp/aide/**",
+                "mcp/demo/**",
                 "mcp/copilot/**",
                 "mcp/chrome-script/active_tab",
                 "mcp/dws/**",
             ]}}),
             Lane::Session,
         );
-        for server in ["aide", "copilot", "chrome-script", "dws"] {
+        for server in ["demo", "copilot", "chrome-script", "dws"] {
             assert!(session.explicitly_allows_mcp_server(server), "{server}");
             assert!(session.may_allow_mcp_server(server), "{server}");
         }
-        assert!(session.allows_mcp_tool("aide", "list_sessions"));
+        assert!(session.allows_mcp_tool("demo", "list_sessions"));
         assert!(session.allows_mcp_tool("copilot", "ask"));
         assert!(session.allows_mcp_tool("dws", "send_message"));
         assert!(session.allows_mcp_tool("chrome-script", "active_tab"));
@@ -1401,7 +1401,7 @@ mod tests {
         assert!(!session.explicitly_allows_mcp_server("mind"));
         assert!(!session.allows_mcp_tool("mind", "search_knowledge"));
         // 透出与执行期判定共用同一份名单。
-        assert!(session.allow("mcp/aide/list_sessions"));
+        assert!(session.allow("mcp/demo/list_sessions"));
         assert!(!session.allow("mcp/chrome-script/evaluate"));
     }
 
@@ -1410,23 +1410,23 @@ mod tests {
         for entry in ["mcp", "mcp/*", "mcp/**", "mcp/*/read_doc"] {
             let session =
                 resolve_lane_policy(&json!({"session":{"allow":[entry]}}), Lane::Session);
-            assert!(!session.explicitly_allows_mcp_server("aide"), "{entry}");
-            assert!(!session.allows_mcp_tool("aide", "read_doc"), "{entry}");
+            assert!(!session.explicitly_allows_mcp_server("demo"), "{entry}");
+            assert!(!session.allows_mcp_tool("demo", "read_doc"), "{entry}");
         }
         let session = resolve_lane_policy(
-            &json!({"session":{"allow":[" mcp/AIDE/read_* "]}}),
+            &json!({"session":{"allow":[" mcp/DEMO/read_* "]}}),
             Lane::Session,
         );
-        assert!(session.explicitly_allows_mcp_server("aide"));
-        assert!(session.allows_mcp_tool("aide", "read_doc"));
-        assert!(!session.allows_mcp_tool("aide", "write_doc"));
+        assert!(session.explicitly_allows_mcp_server("demo"));
+        assert!(session.allows_mcp_tool("demo", "read_doc"));
+        assert!(!session.allows_mcp_tool("demo", "write_doc"));
         assert!(!session.allows_mcp_tool("other", "read_doc"));
-        assert!(!default_for_lane(Lane::Session).allows_mcp_tool("aide", "read_doc"));
-        assert!(!Policy::AllowAll.allows_mcp_tool("aide", "read_doc"));
+        assert!(!default_for_lane(Lane::Session).allows_mcp_tool("demo", "read_doc"));
+        assert!(!Policy::AllowAll.allows_mcp_tool("demo", "read_doc"));
         assert!(!Policy::Broken {
             message: "写坏了".into()
         }
-        .allows_mcp_tool("aide", "read_doc"));
+        .allows_mcp_tool("demo", "read_doc"));
     }
 
     #[test]
@@ -1439,7 +1439,7 @@ mod tests {
         assert!(session.allows_mcp_tool(server, "search_knowledge"));
         // 透出与执行期判定共用同一份名单。
         assert!(session.allow(&format!("mcp/{server}/search_knowledge")));
-        for other in ["mind", "aide", "other_7e561e46"] {
+        for other in ["mind", "demo", "other_7e561e46"] {
             assert!(!session.explicitly_allows_mcp_server(other), "{other}");
             assert!(!session.allows_mcp_tool(other, "search_knowledge"), "{other}");
         }

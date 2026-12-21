@@ -366,7 +366,7 @@ mod tests {
         assert!(attachment_like("/Users/a/b.png"));
         assert!(attachment_like("  /Users/a/My Doc.pdf  "));
         assert!(attachment_like("file:///Users/a/b.pdf"));
-        assert!(attachment_like("https://code.maxiot-inc.com/solution/rumi-executor-aide"));
+        assert!(attachment_like("https://code.example.test/solution/rumi-demo"));
         // 普通的话、带路径的句子都不是“整段一个附件”。
         assert!(!attachment_like("帮我看看 /Users/a/b.png"));
         assert!(!attachment_like("看看 https://x.com/a"));

@@ -962,10 +962,10 @@ mod tests {
     fn collapses_long_bare_url_while_keeping_full_target() {
         let mut ui = state::bare("tester");
         ui.note_links = true;
-        let url = "https://aide.maxiot.com/?tenantCode=TNT221031&portfolioCode=POC250807&sessionId=SES_123456";
+        let url = "https://tracker.example.test/?tenantCode=TNT221031&portfolioCode=POC250807&sessionId=SES_123456";
         let doc = render_note_doc(&ui, "P-测试", &format!("会话：{url}"), 80);
         let line = doc.lines.first().expect("line");
-        assert!(line.plain.contains("aide.maxiot.com ↗"), "{}", line.plain);
+        assert!(line.plain.contains("tracker.example.test ↗"), "{}", line.plain);
         assert!(!line.plain.contains("tenantCode"), "{}", line.plain);
         let found = line.links.iter().flatten().find(|l| l.kind == LinkKind::Url);
         assert_eq!(found.map(|l| l.target.as_str()), Some(url));

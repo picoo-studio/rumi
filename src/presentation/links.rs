@@ -78,7 +78,7 @@ impl LinkResolver {
                 ALLOWED_SCHEMES.join(" / ")
             ));
         };
-        if matches!(scheme, "http" | "https" | "aide")
+        if matches!(scheme, "http" | "https")
             && !rule.url_template.starts_with(&format!("{scheme}://"))
         {
             return Err(format!("URL 模板的 {scheme} 产物必须写成 {scheme}://…"));
@@ -135,8 +135,8 @@ fn is_ascii_ref_word(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
 }
 
-/// 规则产物只允许这六种 schema：白名单之外的协议一律不产出链接。
-const ALLOWED_SCHEMES: [&str; 6] = ["http", "https", "rumi-note", "rumi-task", "rumi-cron", "aide"];
+/// 规则产物只允许这五种 schema：白名单之外的协议一律不产出链接。
+const ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "rumi-note", "rumi-task", "rumi-cron"];
 
 fn allowed_scheme(value: &str) -> Option<&str> {
     let (scheme, _) = value.split_once(':')?;
@@ -163,11 +163,7 @@ fn link_from_rule_url(value: &str) -> Option<DictLink> {
                 return None;
             }
             Some(DictLink {
-                kind: if matches!(scheme, "http" | "https") {
-                    LinkKind::Url
-                } else {
-                    LinkKind::External
-                },
+                kind: LinkKind::Url,
                 target: parsed.into(),
             })
         }
@@ -456,8 +452,8 @@ mod tests {
             "data:$1",
             "vbscript:$1",
             "cmd:$1",
-            "AIDE://session/$1",
-            "aide:session/$1",
+            "mailto:$1",
+            "ssh:$1",
         ] {
             assert!(
                 resolver
@@ -467,25 +463,25 @@ mod tests {
             );
         }
         assert!(resolver
-            .add(rule(MatchKind::Regex, "(", "aide://session/$1"))
+            .add(rule(MatchKind::Regex, "(", "https://example.test/$1"))
             .is_err());
         resolver
-            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "aide://$1"))
+            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "https://$1"))
             .unwrap();
         assert!(resolver.dest("SESSION:/").is_none());
         assert!(resolver.dest("SESSION:host/\u{1b}").is_none());
         assert!(resolver.dest("SESSION:host/1 2").is_none());
         assert_eq!(
             resolver.dest("SESSION:host/1").unwrap().target,
-            "aide://host/1"
+            "https://host/1"
         );
         assert_eq!(
             resolver.dest("SESSION:host/1").unwrap().kind,
-            LinkKind::External
+            LinkKind::Url
         );
     }
 
-    /// 负对照：白名单（http/https/rumi-note/rumi-task/rumi-cron/aide）之外的 schema 一律不产出链接。
+    /// 负对照：白名单（http/https/rumi-note/rumi-task/rumi-cron）之外的 schema 一律不产出链接。
     #[test]
     fn schemes_outside_the_whitelist_never_produce_links() {
         for value in [
@@ -495,8 +491,8 @@ mod tests {
             "data:text/html,x",
             "vbscript:x",
             "cmd:ls",
-            "AIDE://session/1",
-            "aide:session/1",
+            "ftp://ref/1",
+            "mailto:x@example.test",
         ] {
             assert!(link_from_rule_url(value).is_none(), "{value} 不该产出链接");
         }
@@ -504,7 +500,7 @@ mod tests {
             ("http://example.test/1", LinkKind::Url),
             ("https://example.test/1", LinkKind::Url),
             ("rumi-cron:每日巡检", LinkKind::Cron),
-            ("aide://session/1", LinkKind::External),
+            ("rumi-note:P-旧笔记", LinkKind::Note),
         ] {
             let link = link_from_rule_url(value).unwrap_or_else(|| panic!("{value} 应产出链接"));
             assert_eq!(link.kind, kind);
@@ -516,37 +512,37 @@ mod tests {
                 target: "1a23fc527d1-5b3".into(),
             }
         );
-        assert!(link_from_rule_url("aide://user:pw@session/1").is_none());
-        assert!(link_from_rule_url("aide:///1").is_none());
+        assert!(link_from_rule_url("https://user:pw@example.test/1").is_none());
+        assert!(link_from_rule_url("https://").is_none());
     }
 
-    /// 运行时规则把 `SES_<数字>` 转成 `aide://session/<数字>`，历史文档任意时刻都能命中。
+    /// 运行时规则把 `REQ_<数字>` 转成 `https://tracker.example.test/req/<数字>`，历史文档任意时刻都能命中。
     #[test]
-    fn runtime_rule_resolves_session_ids_into_aide_links() {
+    fn runtime_rule_resolves_ids_into_links() {
         let mut resolver = LinkResolver::default();
         resolver
             .add(rule(
                 MatchKind::Regex,
-                r"SES_(\d+)",
-                "aide://session/$1",
+                r"REQ_(\d+)",
+                "https://tracker.example.test/req/$1",
             ))
             .unwrap();
         assert_eq!(
-            resolver.dest("SES_123456"),
+            resolver.dest("REQ_123456"),
             Some(DictLink {
-                kind: LinkKind::External,
-                target: "aide://session/123456".into(),
+                kind: LinkKind::Url,
+                target: "https://tracker.example.test/req/123456".into(),
             })
         );
-        let text = "历史文档：见 SES_987654 的记录。";
-        let at = text.find("SES_").unwrap();
+        let text = "历史文档：见 REQ_987654 的记录。";
+        let at = text.find("REQ_").unwrap();
         assert_eq!(
             resolver.rule_at(text, at),
             Some((
-                at + "SES_987654".len(),
+                at + "REQ_987654".len(),
                 DictLink {
-                    kind: LinkKind::External,
-                    target: "aide://session/987654".into(),
+                    kind: LinkKind::Url,
+                    target: "https://tracker.example.test/req/987654".into(),
                 }
             ))
         );
@@ -560,8 +556,8 @@ mod tests {
             LinkKind::Url
         );
         assert!(resolver.dest("rumi-task:1a23fc527d1-5b3").is_some());
-        assert!(resolver.dest("SES_").is_none());
-        assert!(resolver.dest("SES_abc").is_none());
+        assert!(resolver.dest("REQ_").is_none());
+        assert!(resolver.dest("REQ_abc").is_none());
     }
 
     /// 同一文本命中多条执行器规则时，以最晚声明的为准。
@@ -569,14 +565,14 @@ mod tests {
     fn latest_declared_rule_wins_for_the_same_text() {
         let mut resolver = LinkResolver::default();
         resolver
-            .add(rule(MatchKind::Regex, r"SES_(\d+)", "aide://older/$1"))
+            .add(rule(MatchKind::Regex, r"REQ_(\d+)", "https://older.example.test/$1"))
             .unwrap();
         resolver
-            .add(rule(MatchKind::Regex, r"SES_(\d+)", "aide://newer/$1"))
+            .add(rule(MatchKind::Regex, r"REQ_(\d+)", "https://newer.example.test/$1"))
             .unwrap();
         assert_eq!(
-            resolver.dest("SES_42").unwrap().target,
-            "aide://newer/42"
+            resolver.dest("REQ_42").unwrap().target,
+            "https://newer.example.test/42"
         );
     }
 

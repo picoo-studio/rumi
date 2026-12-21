@@ -251,7 +251,7 @@
 
 - 读取深度：全文读取（1–1385 行）；40 个 `#[test]`，行号经 grep 复核。
 - 职责：任务账本回归测试，全部用临时数据目录（`std::env::temp_dir`），不碰真实 `~/.rumi`。按测试行为分组概述：
-  - **旧数据兼容与迁移**（L6–138）：checkpoint 旧形态往返、retired dispatch 字段（store_session）可读不可写、4 个 retired 内核键被清而执行器业务键（aide_sessions/workflow_id）保留、auto/done·auto/cancelled 标记迁移不改可见性、归档路径不被误判。
+  - **旧数据兼容与迁移**（L6–138）：checkpoint 旧形态往返、retired dispatch 字段（store_session）可读不可写、4 个 retired 内核键被清而执行器业务键（workflow_id 等）保留、auto/done·auto/cancelled 标记迁移不改可见性、归档路径不被误判。
   - **需求合并**（`requirement_merge_tests` L141）：追问以「新增要求（来源 …）」落卡正文、原目标不动、同文重复提交幂等、跨来源按空白归一去重。
   - **完成声明门禁**（`completion_claim_guard_tests` L259）：引号例句/问句/快照转述不算声明、表格「示例」列豁免但结果列仍核对、缺工具证据的完成声明被挡。
   - **控制动作与待拍板**（L361–465）：start 重新入队并清零 finalize_failures、待拍板卡 stop＝结案到 Done、待拍板卡 start＝继续（清 owner_decision）。

@@ -669,7 +669,7 @@ pub(super) fn sync_auto_archive(rec: &mut TaskRecord) {
 }
 
 /// 上一轮字段清理 retired 的只写内核键：读盘/落盘时清掉，不再随保存原样保留。
-/// 执行器注入的业务键（aide_sessions、workflow_id、iteration、aide_execution_session 等）
+/// 执行器注入的业务键（如 `executor_sessions`、`workflow_id`、`iteration` 等）
 /// 不在此列——内核不固化也不删除执行器业务字段，一律原样保留。
 const RETIRED_KERNEL_FIELDS: [&str; 4] = [
     "queue_seq",

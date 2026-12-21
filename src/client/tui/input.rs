@@ -1628,14 +1628,14 @@ mod tests {
         apply_paste(
             &mut ui,
             Ok(clipboard::Content::Text(
-                "https://code.maxiot-inc.com/solution/rumi-executor-aide".into(),
+                "https://code.example.test/solution/rumi-demo".into(),
             )),
         );
         let lines = composer_text(&ui);
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[2].trim(),
-            "https://code.maxiot-inc.com/solution/rumi-executor-aide"
+            "https://code.example.test/solution/rumi-demo"
         );
         assert!(ui.input.starts_with("看看这个\n"), "已输入的字不能被覆盖");
     }

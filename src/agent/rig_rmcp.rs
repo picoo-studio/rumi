@@ -549,7 +549,7 @@ async fn fetch_catalog(server: &str, cfg: &ServerConfig) -> Result<Catalog, Stri
 }
 
 /// provider 会校验工具 schema，外部 MCP server 下发的一个坏 `pattern` 就能让整份请求
-/// 400（实测 AIDE 的 `^(default|[a-z0-9][a-z0-9-]{0,31}$` 括号不配对）。这里在目录
+/// 400（实测外部 MCP server 的 `^(default|[a-z0-9][a-z0-9-]{0,31}$` 括号不配对）。这里在目录
 /// 落地前递归剔除编译不过的 `pattern`，其余约束原样保留，工具照常注册。
 fn sanitize_tool_schema(mut tool: Tool) -> (Tool, Vec<String>) {
     let mut dropped = Vec::new();
@@ -625,7 +625,7 @@ impl Loaded {
             }
             let mut tool = tool.clone();
             // 两条 lane 同一套名字：会话里写的 `mcp_<服务器>_<工具>` 在任务／cron lane 同样成立，
-            // 不再出现「会话有 mcp_aide_send、cron 只有 send」这种同能力两个名字。
+            // 不再出现「会话有 mcp_demo_send、cron 只有 send」这种同能力两个名字。
             let name = unique_name(
                 used_names,
                 sanitize_name(server, mcp_name, false),

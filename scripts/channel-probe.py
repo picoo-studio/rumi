@@ -10,10 +10,10 @@
 
 用法：
   scripts/channel-probe.py                    # 探测全部通道并写状态
-  scripts/channel-probe.py --channel aide     # 只探指定通道（逗号分隔可多个）
+  scripts/channel-probe.py --channel dingtalk # 只探指定通道（逗号分隔可多个）
   scripts/channel-probe.py --json             # 机读输出
   scripts/channel-probe.py --dry-run          # 只列声明与探测方式，不探测不写
-  scripts/channel-probe.py --simulate aide=timeout   # 不真调，按给定错误类记 down（验收用，可重复）
+  scripts/channel-probe.py --simulate chrome-script=timeout   # 不真调，按给定错误类记 down（验收用，可重复）
   scripts/channel-probe.py --verify           # 核对能力表与代码实际行为逐条是否一致
   scripts/channel-probe.py --state /tmp/x.json --timeout-ms 300  # 换状态文件/缩探测超时
 退出码：0 全部 up（或核对全 OK）；1 有通道 down（或核对有差异）；2 用法错。
@@ -69,47 +69,6 @@ def tail(text: str, limit: int = 160) -> str:
 
 
 # ---------------------------------------------------------------- 各通道探测
-
-def probe_aide(channel: dict, timeout: float) -> tuple[bool, str, str]:
-    base = EXECUTORS / "aide"
-    config = base / "config.json"
-    if not config.is_file():
-        return False, "credential_missing", "config.json 不存在"
-    try:
-        spec = json.loads(config.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False, "credential_missing", "config.json 不可读"
-    key_file = spec.get("key_file") if isinstance(spec, dict) else None
-    if not isinstance(key_file, str) or not key_file.strip():
-        return False, "credential_missing", "config.json 缺 key_file"
-    if not (base / key_file).is_file():
-        return False, "credential_missing", f"凭据文件 {key_file} 不存在"
-    binary = base / "transport"
-    if not binary.is_file():
-        return False, "transport_exit", "transport 可执行文件不存在"
-    payload = json.dumps({"action": "list", "size": 1}).encode()
-    try:
-        proc = subprocess.run([str(binary), str(config), "call"], input=payload,
-                              capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False, "timeout", f"AIDE 传输超时（{int(timeout * 1000)}ms）"
-    except OSError as exc:
-        return False, "transport_exit", f"transport 无法启动（errno {exc.errno}）"
-    if proc.returncode != 0:
-        detail = tail(proc.stderr.decode("utf-8", "replace")) or tail(proc.stdout.decode("utf-8", "replace"))
-        return False, "transport_exit", f"transport 退出（状态码 {proc.returncode}）：{detail}"
-    text = proc.stdout.decode("utf-8", "replace").strip()
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return False, "invalid_receipt", f"回执非 JSON：{tail(text)}"
-    if isinstance(data, dict) and (data.get("ok") is False or data.get("error") or data.get("success") is False):
-        detail = str(data.get("error") or data.get("message") or tail(text))
-        low = detail.lower()
-        klass = "login_invalid" if any(word in low for word in ("401", "403", "login", "unauthorized", "token", "auth")) else "invalid_receipt"
-        return False, klass, detail[:160]
-    return True, "", ""
-
 
 def probe_dws(channel: dict, timeout: float) -> tuple[bool, str, str]:
     program = "dws"
@@ -220,7 +179,6 @@ def probe_chrome_script(channel: dict, timeout: float) -> tuple[bool, str, str]:
 
 
 PROBES = {
-    "aide_transport": probe_aide,
     "dws_auth_status": probe_dws,
     "http_health": probe_max_bridge,
     "browser_env": probe_browser,
@@ -263,7 +221,7 @@ def simulate_map(items: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items or []:
         if "=" not in item:
-            raise ValueError(f"--simulate 需形如 aide=timeout：{item!r}")
+            raise ValueError(f"--simulate 需形如 channel=timeout：{item!r}")
         name, klass = item.split("=", 1)
         out[name.strip()] = klass.strip() or "timeout"
     return out
@@ -396,20 +354,6 @@ def verify(contract: dict) -> int:
             return path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
-
-    # AIDE：代码里的读/写超时与声明一致
-    code = read(EXECUTORS / "aide" / "mcp.py")
-    match = re.search(r"timeout\s*=\s*(\d+)\s+if action not in WRITES else\s+(\d+)", code)
-    declared = by_id.get("aide", {}).get("timeout") or {}
-    if match:
-        declared_read = declared.get("single_ms")
-        declared_write = declared.get("write_ms")
-        add("aide.timeout.single_ms", declared_read == int(match.group(1)) * 1000,
-            f"表={declared_read} 代码={int(match.group(1)) * 1000}")
-        add("aide.timeout.write_ms", declared_write == int(match.group(2)) * 1000,
-            f"表={declared_write} 代码={int(match.group(2)) * 1000}")
-    else:
-        add("aide.timeout", False, "mcp.py 里找不到 timeout 表达式，表可能过期")
 
     # chrome-script：TIMEOUT 与 LIMIT
     code = read(EXECUTORS / "_session_tools" / "mcp.py")

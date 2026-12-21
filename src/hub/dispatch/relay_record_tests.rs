@@ -2415,9 +2415,9 @@ fn cron_create_checks_executor_registry_and_backend() {
     assert!(error.contains("仅用于会话操作"), "{error}");
     assert!(cron::load_all(&log).is_empty());
     // 外部执行器已登记但 adapter 文件缺失：创建期就失败，不留跑不动的定义。
-    register("aide", json!({"id":"aide","adapter":"adapter.py"}));
+    register("demo", json!({"id":"demo","adapter":"adapter.py"}));
     let error = inner
-        .cron_put("smc", &def("aide", "探针卡").to_string())
+        .cron_put("smc", &def("demo", "探针卡").to_string())
         .unwrap_err();
     assert!(error.contains("后端不可用"), "{error}");
     assert!(cron::load_all(&log).is_empty());
@@ -5587,38 +5587,38 @@ fn device_declared_executors_route_and_supply_duty() {
     hub.set_executors(
         "mac",
         vec![ExecutorCard {
-            id: "aide".into(),
+            id: "demo".into(),
             duty: "设备职责".into(),
             usage: "会话直达".into(),
             ..Default::default()
         }],
-        vec!["Aide".into()],
+        vec!["Demo".into()],
     );
-    assert_eq!(hub.runner_host("aide").as_deref(), Some("mac"));
-    assert_eq!(hub.runner_host("mac/laptop/aide").as_deref(), Some("mac"));
-    assert!(hub.runner_host("other/laptop/aide").is_none());
-    assert_eq!(hub.executor_prompt("aide").0, "设备职责");
-    assert_eq!(hub.executor_usage("aide").as_deref(), Some("会话直达"));
-    assert!(hub.executor_names().contains(&"aide".to_string()));
+    assert_eq!(hub.runner_host("demo").as_deref(), Some("mac"));
+    assert_eq!(hub.runner_host("mac/laptop/demo").as_deref(), Some("mac"));
+    assert!(hub.runner_host("other/laptop/demo").is_none());
+    assert_eq!(hub.executor_prompt("demo").0, "设备职责");
+    assert_eq!(hub.executor_usage("demo").as_deref(), Some("会话直达"));
+    assert!(hub.executor_names().contains(&"demo".to_string()));
     assert_eq!(
         hub.online_mcp_servers()
             .get("laptop")
             .cloned()
             .unwrap_or_default(),
-        vec!["aide".to_string()]
+        vec!["demo".to_string()]
     );
-    assert!(hub.assignee_rejection("aide").is_none());
+    assert!(hub.assignee_rejection("demo").is_none());
 
     let mut flags = AskFlags::task(None);
     flags.task = true;
     let id = hub
-        .assign_checked("aide", Scope::Room, "smc", None, "跑一下".into(), flags)
+        .assign_checked("demo", Scope::Room, "smc", None, "跑一下".into(), flags)
         .unwrap();
     let (host, request) = hub.job_request(&id).unwrap().unwrap();
     assert_eq!(host, "mac");
     let request = request.expect("task job request");
     let value = serde_json::to_value(&request).unwrap();
-    assert_eq!(value["voice"], json!("aide"));
+    assert_eq!(value["voice"], json!("demo"));
     assert!(value.get("duty").is_none());
     assert!(value.get("rules_scope").is_none());
     assert!(value.get("mcp_config").is_none());
@@ -5630,34 +5630,34 @@ fn device_declared_executors_route_and_supply_duty() {
     hub.set_executors(
         "/mac/other",
         vec![ExecutorCard {
-            id: "aide".into(),
+            id: "demo".into(),
             ..Default::default()
         }],
         Vec::new(),
     );
-    assert!(hub.assignee_rejection("aide").is_none());
-    assert!(hub.runner_host("aide").is_some());
-    assert_eq!(hub.runner_host("mac/laptop/aide").as_deref(), Some("mac"));
+    assert!(hub.assignee_rejection("demo").is_none());
+    assert!(hub.runner_host("demo").is_some());
+    assert_eq!(hub.runner_host("mac/laptop/demo").as_deref(), Some("mac"));
 
     // 设备断线即从名单消失；归档按已归档拒绝。
     hub.clients.remove("/mac/other");
     hub.seats.remove("/mac/other");
-    assert_eq!(hub.runner_host("aide").as_deref(), Some("mac"));
+    assert_eq!(hub.runner_host("demo").as_deref(), Some("mac"));
     hub.set_executors(
         "mac",
         vec![ExecutorCard {
-            id: "aide".into(),
+            id: "demo".into(),
             archived: true,
             ..Default::default()
         }],
         Vec::new(),
     );
-    assert!(hub.assignee_missing("aide"));
+    assert!(hub.assignee_missing("demo"));
     assert!(hub
-        .assignee_rejection("aide")
+        .assignee_rejection("demo")
         .unwrap()
         .contains("已归档"));
-    assert!(hub.runner_host("aide").is_none());
+    assert!(hub.runner_host("demo").is_none());
     let _ = std::fs::remove_dir_all(&hub.data);
 }
 

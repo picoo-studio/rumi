@@ -441,21 +441,21 @@ mod tests {
     fn stops_after_three_identical_timeouts_and_wraps_up() {
         let (hook, state) = hook();
         let kind = EffectKind::ToolCall {
-            name: "mcp_aide_send".into(),
+            name: "mcp_demo_send".into(),
             args: r#"{"target":"dev","text":"ping"}"#.into(),
         };
         let timed_out = timeout_result();
 
         for turn in 1..=2 {
             let action = hook.on_tool_outcome(
-                "mcp_aide_send",
+                "mcp_demo_send",
                 r#"{"target":"dev","text":"ping"}"#,
                 &outcome(&kind, &timed_out, turn),
             );
             assert!(matches!(action, OutcomeAction::Proceed));
         }
         let action = hook.on_tool_outcome(
-            "mcp_aide_send",
+            "mcp_demo_send",
             r#"{"target":"dev","text":"ping"}"#,
             &outcome(&kind, &timed_out, 3),
         );
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(
             record.reason,
             BrakeReason::RepeatedCall {
-                tool: "mcp_aide_send".into(),
+                tool: "mcp_demo_send".into(),
                 error_kind: "timeout".into(),
                 count: 3,
             }
@@ -479,7 +479,7 @@ mod tests {
         assert!(text.contains("已有结论："), "{text}");
         assert!(text.contains("缺什么/阻塞项："), "{text}");
         assert!(text.contains("换哪条通道："), "{text}");
-        assert!(text.contains("mcp_aide_send"), "{text}");
+        assert!(text.contains("mcp_demo_send"), "{text}");
         assert!(text.contains("timeout"), "{text}");
         assert!(text.contains("3 次"), "{text}");
 
@@ -494,17 +494,17 @@ mod tests {
     fn same_error_kind_across_different_args_still_brakes_after_three() {
         let (hook, state) = hook();
         let kind_a = EffectKind::ToolCall {
-            name: "mcp_aide_send".into(),
+            name: "mcp_demo_send".into(),
             args: r#"{"target":"a"}"#.into(),
         };
         let kind_b = EffectKind::ToolCall {
-            name: "mcp_aide_send".into(),
+            name: "mcp_demo_send".into(),
             args: r#"{"target":"b"}"#.into(),
         };
         let timed_out = timeout_result();
         assert!(matches!(
             hook.on_tool_outcome(
-                "mcp_aide_send",
+                "mcp_demo_send",
                 r#"{"target":"a"}"#,
                 &outcome(&kind_a, &timed_out, 1)
             ),
@@ -512,14 +512,14 @@ mod tests {
         ));
         assert!(matches!(
             hook.on_tool_outcome(
-                "mcp_aide_send",
+                "mcp_demo_send",
                 r#"{"target":"b"}"#,
                 &outcome(&kind_b, &timed_out, 2)
             ),
             OutcomeAction::Proceed
         ));
         let action = hook.on_tool_outcome(
-            "mcp_aide_send",
+            "mcp_demo_send",
             r#"{"target":"a"}"#,
             &outcome(&kind_a, &timed_out, 3),
         );
@@ -543,26 +543,26 @@ mod tests {
     fn success_resets_failure_streak_and_new_results_keep_long_task_running() {
         let (hook, state) = hook();
         let kind = EffectKind::ToolCall {
-            name: "mcp_aide_send".into(),
+            name: "mcp_demo_send".into(),
             args: r#"{"target":"dev"}"#.into(),
         };
         let failed = timeout_result();
         let progressed = success_result("step 1");
         let args = r#"{"target":"dev"}"#;
         assert!(matches!(
-            hook.on_tool_outcome("mcp_aide_send", args, &outcome(&kind, &failed, 1)),
+            hook.on_tool_outcome("mcp_demo_send", args, &outcome(&kind, &failed, 1)),
             OutcomeAction::Proceed
         ));
         assert!(matches!(
-            hook.on_tool_outcome("mcp_aide_send", args, &outcome(&kind, &failed, 2)),
+            hook.on_tool_outcome("mcp_demo_send", args, &outcome(&kind, &failed, 2)),
             OutcomeAction::Proceed
         ));
         assert!(matches!(
-            hook.on_tool_outcome("mcp_aide_send", args, &outcome(&kind, &progressed, 3)),
+            hook.on_tool_outcome("mcp_demo_send", args, &outcome(&kind, &progressed, 3)),
             OutcomeAction::Proceed
         ));
         assert!(matches!(
-            hook.on_tool_outcome("mcp_aide_send", args, &outcome(&kind, &failed, 4)),
+            hook.on_tool_outcome("mcp_demo_send", args, &outcome(&kind, &failed, 4)),
             OutcomeAction::Proceed
         ));
         assert!(state.lock().unwrap().record().is_none());
@@ -571,7 +571,7 @@ mod tests {
         for turn in 5..=7 {
             let ok = success_result(&format!("step {turn}"));
             assert!(matches!(
-                hook.on_tool_outcome("mcp_aide_send", args, &outcome(&kind, &ok, turn)),
+                hook.on_tool_outcome("mcp_demo_send", args, &outcome(&kind, &ok, turn)),
                 OutcomeAction::Proceed
             ));
         }

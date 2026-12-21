@@ -55,7 +55,7 @@ fn retired_kernel_fields_are_cleaned_but_executor_fields_survive() {
         "empty_continue_streak": 3,
         "technical_continue_streak": 2,
         "technical_continue_error": "旧技术错误",
-        "aide_sessions": [{"id": "SES_1"}],
+        "executor_sessions": [{"id": "SES_1"}],
         "workflow_id": "wf-1"
     });
     let mut record: TaskRecord = serde_json::from_value(legacy.clone()).unwrap();
@@ -74,7 +74,7 @@ fn retired_kernel_fields_are_cleaned_but_executor_fields_survive() {
         assert!(saved.get(key).is_none(), "{key} 应被清理");
     }
     // 执行器注入的业务键内核不删，原样保留。
-    assert_eq!(saved["aide_sessions"], legacy["aide_sessions"]);
+    assert_eq!(saved["executor_sessions"], legacy["executor_sessions"]);
     assert_eq!(saved["workflow_id"], legacy["workflow_id"]);
     let fresh: TaskRecord = serde_json::from_value(serde_json::json!({"id": "fresh"})).unwrap();
     let fresh = serde_json::to_value(fresh).unwrap();
