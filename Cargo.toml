@@ -22,6 +22,7 @@ path = "src/main.rs"
 rumi-core = { path = "crates/rumi-core" }
 arboard = { version = "3", default-features = false }
 bytes = "1"
+base64 = "0.22"
 ratatui = "0.29"
 crossterm = "0.28"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

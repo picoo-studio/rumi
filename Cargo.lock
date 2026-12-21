@@ -2173,6 +2173,7 @@ version = "0.3.0"
 dependencies = [
  "arboard",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "crossterm",
  "flate2",

@@ -14,6 +14,7 @@ pub(crate) mod task_read;
 pub(crate) mod note;
 pub(crate) mod cron;
 pub(crate) mod reach;
+mod read_url;
 mod search;
 pub(crate) mod task;
 
@@ -729,7 +730,12 @@ fn push_multi_root_coding_tool<T, F>(
             .collect()
     };
     let base = adapters[0].tool();
-    let description = scoped_tool_description_for_roots(&base.description(), &scope);
+    let base_description = if T::NAME == "read" {
+        format!("{}{}", base.description(), workspace_prompt::READ_URL_HINT)
+    } else {
+        base.description()
+    };
+    let description = scoped_tool_description_for_roots(&base_description, &scope);
     let parameters = base.parameters();
     let annotations = base.annotations();
     let tool =
@@ -738,6 +744,11 @@ fn push_multi_root_coding_tool<T, F>(
             let scope = scope.clone();
             Box::pin(async move {
                 let mut args = args;
+                if T::NAME == "read" {
+                    if let Some(url) = read_url::url_arg(&args) {
+                        return read_url::read(&args, url).await;
+                    }
+                }
                 let result = match select_root_for_path_arg(&mut args, &scope) {
                     Ok(index) => adapters[index].run_with(context, args).await,
                     Err(error) => Err(error),
@@ -1243,6 +1254,54 @@ mod outside_root_guidance_tests {
         for dir in [extra, conf, cwd] {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn read_tool_takes_file_url_outside_its_roots_and_still_confines_paths() {
+        let root = temp_dir("read-url-root");
+        let shot_dir = temp_dir("read-url-shot");
+        let shot = shot_dir.join("shot.png");
+        fs::write(&shot, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+        let other = shot_dir.join("other.txt");
+        fs::write(&other, "ok").unwrap();
+        let roots = CodingRoots {
+            primary: tool_root_from_base(&root),
+            readable_roots: vec![normalize_path(&root)],
+        };
+        let policy = crate::security::perm::Policy::AllowAll;
+        let mut tools = Vec::new();
+        push_multi_root_coding_tool(
+            &mut tools,
+            |root| rig_tools::Read {
+                root,
+                seen: rig_tools::Seen::default(),
+            },
+            &roots,
+            &policy,
+        );
+        assert_eq!(tools.len(), 1);
+        let read = &tools[0];
+        assert_eq!(read.name().as_str(), "read");
+        assert!(read.definition().description.contains("file://"));
+        let url = url::Url::from_file_path(&shot).unwrap().to_string();
+        let output = read
+            .run(json!({ "path": url.clone() }))
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            output
+                .as_content()
+                .iter()
+                .any(|block| matches!(block, rig_core::message::ToolResultContent::Image(_))),
+            "{output:?}"
+        );
+        let refused = read
+            .run(json!({ "path": other.display().to_string() }))
+            .await
+            .expect_err("本地路径仍限根目录内");
+        assert!(refused.message().contains("is outside"), "{}", refused.message());
+        let _ = fs::remove_dir_all(shot_dir);
+        let _ = fs::remove_dir_all(root);
     }
 }
 

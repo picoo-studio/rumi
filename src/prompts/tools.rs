@@ -43,6 +43,7 @@ pub(crate) mod workspace {
     use std::path::PathBuf;
 
     pub(crate) const NOTES_PATH_HINT: &str = "~/.rumi/notes 下路径请改用 rumi_note get/write。";
+    pub(crate) const READ_URL_HINT: &str = "；path 也可输 file:// 或 http(s):// URL：图片直接看图，文本按行读（offset/limit 照用）。";
     pub(crate) const OUTSIDE_ROOT_HINT: &str = "其余目录外路径请改用 shell。";
     pub(crate) const SHELL_OBJECT_REQUIRED: &str =
         "shell 参数必须是 JSON 对象，例如 {\"command\":\"git status\"}";
