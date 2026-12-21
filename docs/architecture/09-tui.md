@@ -311,7 +311,7 @@
 
 ## 本组要点 · 09e（供主文档）
 
-- **斜杠命令分发**：`commands.rs` 用注册表 `COMMANDS`（含中文别名）解析 10 个命令；未知 `/xxx` 在未起名时视为起名请求，图片路径开头（`attachments::starts_with_image`）不当命令；自由文本不经关键词推断，走 `mentions::agent_route` 的 @提及结构化路由，默认发给 rumi。停止请求三来源（Esc/Ctrl-C//stop）统一 `request_stop`：优先停活动提交→任务页选中可停卡→本地 inflight；提交未分配时挂 pending stop 等 job id 到位再发。
+- **斜杠命令分发**：`commands.rs` 用注册表 `COMMANDS`（含中文别名）解析 10 个命令；未知 `/xxx` 在未起名时视为起名请求，文件路径标签开头（`attachments::starts_with_tag`）不当命令；自由文本不经关键词推断，走 `mentions::agent_route` 的 @提及结构化路由，默认发给 rumi。停止请求三来源（Esc/Ctrl-C//stop）统一 `request_stop`：优先停活动提交→任务页选中可停卡→本地 inflight；提交未分配时挂 pending stop 等 job id 到位再发。
 - **出站防注入**：`outbound.rs` 是发送链的关卡——消息体必须等于「渠道＋步骤」来源清单的拼接，且清单等于提交时的意图；重连重放仅同 chat_epoch、同 owner、30 秒内且过 `replay_check` 的留存帧才重发，任何不符都出中文回执、原文退回输入框，不静默改写。
 - **绘制管线**：`terminal::RawTerm::draw`（模式管理＋OSC 8 链接＋输入法光标回位）→ `frame::draw`（整帧拼装：tasks::layout 分派页面、transcript 折行窗口、五类点击 marks 坐标、选择高亮、通栏底栏）→ `paint.rs` 共用原语（详情留白 10/9＋滚动条 1 列、保底 20 列逐级退化；ASCII 整词折行；链接随行折行）。详情页三页共用 `detail::Shell`（头部不滚＋正文滚＋5 行底留白＋footer 控件）。`composer::draw_lines` 是对话输入与追问行唯一的光标/折行实现（最多 6 行向上撑开）。
 - **队列与执行面板**：`jobs_queue`（纯队列逻辑：reissue 断线重放标记、cron 排队超 grace 跳过、admit 前台/侧线/排队决策）＋ `jobs_run`（起跑适配：主槽/侧线/后台/语音，TUI 身份注入，held_job_ids 每 30s 心跳防 hub 180s 失联误杀）。`progress.rs` 用 TaskIndex 把任务归属从线性扫改成查表，quiet 折叠任务管理的中间气泡；进展抽屉面板与恒假开关已删除。
