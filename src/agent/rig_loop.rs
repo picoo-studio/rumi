@@ -1378,6 +1378,7 @@ mod tests {
         let prompt = "把这件事从头到尾查清楚并修好";
         let captured = Arc::new(std::sync::Mutex::new(None));
         let seen = Arc::clone(&captured);
+        let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
         crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
             if let crate::agent::tools::task::TaskToolRequest::Create {
                 text,

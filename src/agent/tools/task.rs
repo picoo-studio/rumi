@@ -33,6 +33,13 @@ pub(crate) type HubDispatch = Arc<dyn Fn(TaskToolRequest) -> Result<Value, Strin
 static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
 static OWNER: Mutex<String> = Mutex::new(String::new());
 
+/// 测试里装/清全局 HUB_DISPATCH 时共用的串行锁（tokio Mutex 以便 rig_loop 异步测试跨 await 持有）。
+#[cfg(test)]
+pub(crate) fn hub_dispatch_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[derive(Clone)]
 pub(crate) enum TaskToolRequest {
     Create {
@@ -213,6 +220,8 @@ pub(crate) fn action_surface(dir: Option<&Path>) -> ActionSurface {
 pub(crate) struct TaskArgs {
     pub(crate) action: String,
     #[serde(default)]
+    pub(crate) confirm: bool,
+    #[serde(default)]
     pub(crate) handoff: bool,
     #[serde(default)]
     pub(crate) await_result: bool,
@@ -297,6 +306,7 @@ impl Task {
                     "description":prompt::action_description(&surface.usage_entries())
                 },
                 "task_id":{"type":"string"},
+                "confirm":{"type":"boolean","description":prompt::CONFIRM},
                 "handoff":{"type":"boolean","description":prompt::HANDOFF},
                 "await_result":{"type":"boolean","description":prompt::AWAIT_RESULT},
                 "text":{"type":"string"},
@@ -414,6 +424,7 @@ pub(crate) fn clear_hub_dispatch() {
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     match prepare_with_origin(data, args, task_ctx, None)? {
         PreparedTask::Wait(id) => wait_task_sync(data, &id),
+        PreparedTask::Notice(value) => Ok(value),
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating(data, req)?;
             if let Some(id) = reply.awaited_task_id(&value).map(str::to_owned) {
@@ -476,6 +487,7 @@ async fn execute_async_with_origin(
 ) -> Result<Value, String> {
     match prepare_with_origin(data, args, task_ctx, origin)? {
         PreparedTask::Wait(id) => wait_task(data, &id, WAIT).await,
+        PreparedTask::Notice(value) => Ok(value),
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating_async(data, req).await?;
             if origin.is_none() {
@@ -492,6 +504,8 @@ async fn execute_async_with_origin(
 
 enum PreparedTask {
     Wait(String),
+    /// 入口提醒：未落卡，直接把提示回执交回模型（缺三要素 / 撞在途卡）。
+    Notice(Value),
     Mutate(TaskToolRequest, TaskReply),
 }
 
@@ -573,6 +587,11 @@ fn prepare_with_origin(
             let dispatch = optional_dispatch(&args)?;
             let runner = resolve_assignee(&args)?;
             crate::agent::channels::executor_gate(&runner)?;
+            if !args.confirm {
+                if let Some(receipt) = create_entry_reminder(data, &text, task_ctx, verb) {
+                    return Ok(PreparedTask::Notice(receipt));
+                }
+            }
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
@@ -720,6 +739,127 @@ fn require_create_text(args: &TaskArgs, verb: &str) -> Result<String, String> {
         .filter(|text| !text.is_empty())
         .ok_or_else(|| format!("{verb} 需要非空 text"))?;
     Ok(text.to_string())
+}
+
+/// 建卡三要素：只做提醒，不是硬校验；语义相近的说法都收。
+const CREATE_ELEMENTS: [(&str, &[&str]); 3] = [
+    ("改什么", &["改什么", "做什么", "要做", "目标"]),
+    ("交付物", &["交付物", "交付", "产出"]),
+    ("怎么验收", &["怎么验收", "验收", "核对"]),
+];
+
+fn missing_create_elements(text: &str) -> Vec<&'static str> {
+    CREATE_ELEMENTS
+        .iter()
+        .filter(|(_, words)| !words.iter().any(|word| text.contains(word)))
+        .map(|(label, _)| *label)
+        .collect()
+}
+
+/// 相似判断前去掉三要素标签与固定措辞：否则两张正常卡会因共用「改什么/交付物/怎么验收」而误判相似。
+fn strip_create_labels(text: &str) -> String {
+    let mut out = text.to_string();
+    for token in [
+        "怎么验收",
+        "改什么",
+        "做什么",
+        "交付物",
+        "核对参考（原验收项）",
+        "验收",
+        "交付",
+        "目标",
+        "产出",
+        "要做",
+    ] {
+        out = out.replace(token, " ");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 在途卡里标题或目标与本次目标高度相似的，按台账顺序最多列 5 张。
+fn similar_open_tasks(data: &Path, text: &str, task_ctx: Option<&str>) -> Vec<Value> {
+    let stripped = strip_create_labels(text);
+    let first_line = strip_create_labels(text.lines().next().unwrap_or(text));
+    let hits = |other: &str| -> bool {
+        let other = strip_create_labels(other);
+        let other = other.trim();
+        !other.is_empty()
+            && (crate::ledger::task::similar_request(&stripped, other)
+                || (!first_line.is_empty()
+                    && crate::ledger::task::similar_request(&first_line, other)))
+    };
+    crate::ledger::task::list_open(data)
+        .into_iter()
+        .filter(|record| task_ctx != Some(record.id.as_str()))
+        .filter(|record| {
+            hits(&record.title) || hits(&record.goal) || hits(&record.original_request)
+        })
+        .take(5)
+        .map(|record| {
+            let title = if record.title.trim().is_empty() {
+                record
+                    .goal
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(60)
+                    .collect()
+            } else {
+                record.title.trim().to_string()
+            };
+            json!({
+                "task_id": record.id,
+                "title": title,
+                "status": record.status.as_str(),
+            })
+        })
+        .collect()
+}
+
+/// 建卡入口两道提醒：缺三要素、撞在途重复。命中任一又不带 confirm 时不落卡，回提示。
+fn create_entry_reminder(
+    data: &Path,
+    text: &str,
+    task_ctx: Option<&str>,
+    verb: &str,
+) -> Option<Value> {
+    let missing = missing_create_elements(text);
+    let similar = similar_open_tasks(data, text, task_ctx);
+    if missing.is_empty() && similar.is_empty() {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if !missing.is_empty() {
+        reasons.push(format!("目标正文缺「{}」", missing.join("、")));
+    }
+    if !similar.is_empty() {
+        let ids: Vec<String> = similar
+            .iter()
+            .map(|task| {
+                format!(
+                    "{}（{}）",
+                    task["task_id"].as_str().unwrap_or(""),
+                    task["status"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        reasons.push(format!("在途卡高度相似：{}", ids.join("、")));
+    }
+    let hint = format!(
+        "未落卡（{verb}）：{}。同事项优先改用 action=continue task_id=<在途卡号> 续到原卡；确认仍要新建，同参数加 confirm=true 重调一次即落卡。",
+        reasons.join("；")
+    );
+    Some(json!({
+        "phase": "needs_confirm",
+        "created": false,
+        "action": verb,
+        "hint": hint,
+        "missing": missing,
+        "similar_tasks": similar,
+        "confirm": "传 confirm=true 重调一次才落卡（例外路径，不硬拒）",
+    }))
 }
 
 fn resolve_assignee(args: &TaskArgs) -> Result<String, String> {
@@ -1567,7 +1707,7 @@ mod tests {
         let data = temp_data("promote-create-channel");
         let plan = "计划一条：核对只读取证链路并落报告";
         let make = |action: &str, await_result: bool| prepare(&data, &json!({
-            "action": action, "text": plan, "assignee": "workerone",
+            "action": action, "text": plan, "assignee": "workerone", "confirm": true,
             "depends_on": ["1a2843f5443-1de"], "await_result": await_result,
         }), None).unwrap();
         let PreparedTask::Mutate(req, reply) = make("promote", false) else { panic!("promote 应走建卡通道") };
@@ -1585,7 +1725,7 @@ mod tests {
         assert!(matches!(reply, TaskReply::Create { await_result: true }));
         let error = prepare(&data, &json!({"action":"promote","assignee":"workerone"}), None).err().unwrap();
         assert!(error.contains("promote 需要非空 text"), "{error}");
-        assert!(matches!(prepare(&data, &json!({"action":"promote","text":"x"}), None),
+        assert!(matches!(prepare(&data, &json!({"action":"promote","text":"x","confirm":true}), None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()));
         let error = prepare(&data, &json!({"action":"promote","text":"x","assignee":"workerone","await_result":true,"handoff":true}), None).err().unwrap();
         assert!(error.contains("await_result"), "{error}");
@@ -1652,16 +1792,16 @@ mod tests {
             assert!(error.contains("await_result"));
         }
         let PreparedTask::Mutate(req, _) =
-            prepare(&data, &json!({"action":"create","text":"只跑个命令","assignee":"workerone"}), None).unwrap()
+            prepare(&data, &json!({"action":"create","text":"只跑个命令","assignee":"workerone","confirm":true}), None).unwrap()
         else { panic!("create 应进入派单请求") };
         assert!(matches!(req, TaskToolRequest::Create { dispatch: None, .. }));
         assert!(crate::ledger::task::list(&data).is_empty(), "prepare 只做参数校验，落卡由 Hub 负责");
-        assert!(matches!(prepare(&data, &json!({"action":"create","text":"生成清单"}), None),
+        assert!(matches!(prepare(&data, &json!({"action":"create","text":"生成清单","confirm":true}), None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()));
-        assert!(matches!(prepare(&data, &json!({"action":"create","text":"生成清单","assignee":"workerone"}), None),
+        assert!(matches!(prepare(&data, &json!({"action":"create","text":"生成清单","assignee":"workerone","confirm":true}), None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner == "workerone"));
         let mut create = json!({
-            "action": "create", "text": "整理文件", "assignee": "workerone",
+            "action": "create", "text": "整理文件", "assignee": "workerone", "confirm": true,
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
                 "output": {"reference": "reports/orders.csv", "subject": "首行"}
@@ -1677,12 +1817,93 @@ mod tests {
         let duplicate = json!({"phase": "duplicate", "task_id": "matching-card",
             "duplicate_of": "matching-card", "duplicate_hint": "先 show 该卡判断续跑"});
         let created = json!({"phase":"created","task_id":"new-card"});
-        let make = || match prepare(&data, &json!({"action":"create","text":"[用户] 整理文件","assignee":"workerone"}), None).unwrap() {
+        let make = || match prepare(&data, &json!({"action":"create","text":"[用户] 整理文件","assignee":"workerone","confirm":true}), None).unwrap() {
             PreparedTask::Mutate(_, reply) => reply,
             _ => panic!("create must go to the Hub"),
         };
         assert_eq!(make().finish(duplicate.clone()), duplicate);
         assert_eq!(make().finish(created.clone()), created);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn create_entry_prints_reminder_and_normal_receipts() {
+        use crate::ledger::task::{save, TaskRecord, TaskSource, TaskStatus};
+        let data = temp_data("create-entry-reminders");
+        let complete = "改什么：给报表加导出按钮\n交付物：导出入口与提交\n怎么验收：实机点一次导出成功";
+
+        // 路径一：缺三要素（不传新参数的旧调用）→ 回提示、不落卡。
+        let missing = json!({"action": "create", "text": "只跑个命令", "assignee": "workerone"});
+        let receipt = match prepare(&data, &missing, None).unwrap() {
+            PreparedTask::Notice(value) => value,
+            _ => panic!("缺三要素应先回提示、不落卡"),
+        };
+        println!("[路径一 缺三要素] {}", serde_json::to_string(&receipt).unwrap());
+        assert_eq!(receipt["phase"], "needs_confirm");
+        assert_eq!(receipt["created"], json!(false));
+        assert_eq!(receipt["missing"], json!(["改什么", "交付物", "怎么验收"]));
+        assert!(crate::ledger::task::list(&data).is_empty());
+
+        // 路径二：在途卡标题/目标高度相似 → 列出这些卡并提示续卡。
+        let dup_id = "1a29existdup-001";
+        save(&data, &TaskRecord {
+            id: dup_id.into(),
+            source: TaskSource { from: "mac".into(), ..Default::default() },
+            runner: "workerone".into(),
+            title: "给报表加导出按钮".into(),
+            goal: complete.into(),
+            status: TaskStatus::Doing,
+            ..Default::default()
+        }).expect("写重复在途卡");
+        let duplicate = json!({"action": "create", "text": complete, "assignee": "workerone"});
+        let receipt = match prepare(&data, &duplicate, None).unwrap() {
+            PreparedTask::Notice(value) => value,
+            _ => panic!("撞在途卡应先回提示、不落卡"),
+        };
+        println!("[路径二 重复在途] {}", serde_json::to_string(&receipt).unwrap());
+        assert_eq!(receipt["phase"], "needs_confirm");
+        assert_eq!(receipt["missing"], json!([]));
+        assert!(receipt["similar_tasks"].as_array().unwrap().iter().any(|task|
+            task["task_id"] == dup_id && task["status"] == "doing"));
+
+        // 显式确认参数（例外路径）不硬拒：带 confirm=true 同参数直接走建卡通道。
+        let confirmed = json!({"action": "create", "text": "只跑个命令",
+            "assignee": "workerone", "confirm": true});
+        assert!(matches!(prepare(&data, &confirmed, None).unwrap(),
+            PreparedTask::Mutate(TaskToolRequest::Create { .. }, _)));
+
+        // 路径三：正常建卡——不传 confirm 的旧调用直接走 Hub 建卡，回执仍是 created。
+        let normal_text = "改什么：修复 cron 定时任务漏触发\n交付物：调度修复与提交\n怎么验收：到点触发一次并核对日志";
+        let normal = json!({"action": "create", "text": normal_text, "assignee": "workerone"});
+        struct ResetHubDispatch;
+        impl Drop for ResetHubDispatch {
+            fn drop(&mut self) { clear_hub_dispatch(); }
+        }
+        let _reset_dispatch = ResetHubDispatch;
+        let sent = Arc::new(Mutex::new(0usize));
+        let counter = Arc::clone(&sent);
+        let _dispatch = hub_dispatch_test_lock().blocking_lock();
+        install_hub_dispatch(Arc::new(move |request| {
+            *counter.lock().unwrap() += 1;
+            match request {
+                TaskToolRequest::Create { text, .. } => Ok(json!({
+                    "phase": "created",
+                    "task_id": "1a29normal-001",
+                    "runner": "workerone",
+                    "status": "todo",
+                    "title": text.lines().next().unwrap_or(""),
+                })),
+                _ => Err("意外请求".into()),
+            }
+        }));
+        let reminder = execute(&data, &missing, None).unwrap();
+        let receipt = execute(&data, &normal, None).unwrap();
+        let sent_count = *sent.lock().unwrap();
+        clear_hub_dispatch();
+        println!("[路径三 正常建卡] {}", serde_json::to_string(&receipt).unwrap());
+        assert_eq!(reminder["phase"], "needs_confirm");
+        assert_eq!(sent_count, 1, "提示路径不落卡，正常建卡只发一次 Hub 请求");
+        assert_eq!(receipt["phase"], "created");
         std::fs::remove_dir_all(&data).unwrap();
     }
 

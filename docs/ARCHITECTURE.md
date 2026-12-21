@@ -1,8 +1,8 @@
 # Rumi 架构文档
 
-本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 182 个：`src/` 177 + `crates/` 5，合计 109588 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
+本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 182 个：`src/` 177 + `crates/` 5，合计 109818 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 基线：以当前 `main` 提交为基线实测；`find src crates -name '*.rs' | wc -l` → 182（`find src -name '*.rs' | wc -l` → 177，`find crates -name '*.rs' | wc -l` → 5）；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 109588 total。
+- 基线：以当前 `main` 提交为基线实测；`find src crates -name '*.rs' | wc -l` → 182（`find src -name '*.rs' | wc -l` → 177，`find crates -name '*.rs' | wc -l` → 5）；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 109818 total。
 - 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 182 个文件的条目位置与读取深度见文末覆盖率核对表。
 
 ## 1. 整体形状：一个 Hub，四种姿态
@@ -144,7 +144,7 @@ src/（rumi 应用）
 | `src/agent/repeat_guard.rs` | 620 | 02-agent-runtime.md §`src/agent/repeat_guard.rs` | 部分读取（模块头、阈值常量、钩子骨架与测试入口；其余未逐行） |
 | `src/agent/rig_hook.rs` | 1180 | 02-agent-runtime.md §`src/agent/rig_hook.rs` | 全文读取（当前 1–1180 行） |
 | `src/agent/rig_inbox.rs` | 193 | 02-agent-runtime.md §`src/agent/rig_inbox.rs` | 全文读取（当前 1–193 行） |
-| `src/agent/rig_loop.rs` | 1895 | 02-agent-runtime.md §`src/agent/rig_loop.rs` | 全文读取（当前 1–1895 行） |
+| `src/agent/rig_loop.rs` | 1896 | 02-agent-runtime.md §`src/agent/rig_loop.rs` | 全文读取（当前 1–1896 行） |
 | `src/agent/rig_memory.rs` | 1356 | 02-agent-runtime.md §`src/agent/rig_memory.rs` | 全文读取（当前 1–1356 行） |
 | `src/agent/rig_rmcp.rs` | 1310 | 02-agent-runtime.md §`src/agent/rig_rmcp.rs` | 全文读取（当前 1–1310 行） |
 | `src/agent/rule_notes.rs` | 967 | 02-agent-runtime.md §`src/agent/rule_notes.rs` | 全文读取（当前 1–967 行） |
@@ -161,7 +161,7 @@ src/（rumi 应用）
 | `src/agent/tools/search.rs` | 393 | 03-agent-tools-and-prompts.md §`src/agent/tools/search.rs` | 全文读取（当前 1–393 行） |
 | `src/agent/tools/search/guard.rs` | 214 | 03-agent-tools-and-prompts.md §`src/agent/tools/search/guard.rs` | 全文读取（当前 1–214 行） |
 | `src/agent/tools/skill.rs` | 97 | 03-agent-tools-and-prompts.md §`src/agent/tools/skill.rs` | 全文读取（当前 1–97 行） |
-| `src/agent/tools/task.rs` | 1897 | 03-agent-tools-and-prompts.md §`src/agent/tools/task.rs` | 全文读取（当前 1–1897 行） |
+| `src/agent/tools/task.rs` | 2118 | 03-agent-tools-and-prompts.md §`src/agent/tools/task.rs` | 全文读取（当前 1–2118 行） |
 | `src/agent/tools/task_read.rs` | 196 | 03-agent-tools-and-prompts.md §`src/agent/tools/task_read.rs` | 全文读取（当前 1–196 行） |
 | `src/agent/tools/task_read/tasks.rs` | 77 | 03-agent-tools-and-prompts.md §`src/agent/tools/task_read/tasks.rs` | 全文读取（当前 1–77 行） |
 | `src/backups.rs` | 91 | 01-core-and-foundation.md §`src/backups.rs` | 全文读取（当前 1–91 行） |
@@ -300,7 +300,7 @@ src/（rumi 应用）
 | `src/prompts/mod.rs` | 21 | 03-agent-tools-and-prompts.md §`src/prompts/mod.rs` | 全文读取（当前 1–21 行） |
 | `src/prompts/runtime.rs` | 76 | 03-agent-tools-and-prompts.md §`src/prompts/runtime.rs` | 全文读取（当前 1–76 行） |
 | `src/prompts/system.rs` | 349 | 03-agent-tools-and-prompts.md §`src/prompts/system.rs` | 全文读取（当前 1–349 行） |
-| `src/prompts/task.rs` | 232 | 03-agent-tools-and-prompts.md §`src/prompts/task.rs` | 全文读取（当前 1–232 行） |
+| `src/prompts/task.rs` | 240 | 03-agent-tools-and-prompts.md §`src/prompts/task.rs` | 全文读取（当前 1–240 行） |
 | `src/prompts/task_history.rs` | 49 | 03-agent-tools-and-prompts.md §`src/prompts/task_history.rs` | 全文读取（当前 1–49 行） |
 | `src/prompts/tools.rs` | 75 | 03-agent-tools-and-prompts.md §`src/prompts/tools.rs` | 全文读取（当前 1–75 行） |
 | `src/reach.rs` | 30 | 01-core-and-foundation.md §`src/reach.rs` | 全文读取（当前 1–30 行） |

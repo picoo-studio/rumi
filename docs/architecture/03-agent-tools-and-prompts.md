@@ -146,7 +146,7 @@
 - 关键类型/函数/常量：`TaskLookup`＝`Arc<dyn Fn(Option<String>) -> Future<Result<Vec<ExecutorTask>,String>>>`（L7）；`ExecutorTask{task_id,title,executor,runner}`（L16）；`list`（L23）：`page>=1、1<=size<=100` 否则报「执行器分页要求…」；无 lookup 报「当前会话没有 Hub 在途任务查询能力」；返回 (页内行, total)。
 - 上下游：use `ledger::task::TaskRecord`；lookup 由 `agent::llm::Opts.executor_task_lookup` 注入（Hub 提供）；被 task_read.rs `list_tasks` 调用。
 
-### `src/agent/tools/task.rs`（1897 行）
+### `src/agent/tools/task.rs`（2118 行）
 - 读取深度：全文读取（1–2280 行）
 - 职责：`rumi_task` 完整任务工具：action 目录单一来源、参数校验（建卡门禁）、读侧本地投影（list/board/show/wait）、写侧编码为 `ClientMsg` 经三路由发 Hub；wait 用订阅+轮询观察落盘状态，超时不判失败不重派。
 - 关键类型/函数/常量：
@@ -154,8 +154,9 @@
   - `Action` 枚举（L77）15 个：Create/Promote/List/Board/Show/Wait/Reassign/Update/Link/Stop/Pause/Cancel/Delete/Resume/Start。**`ACTION_CATALOG`（L104）是 action 名字/标签/参数提示的唯一表**：create(text/assignee)、promote(text/assignee，会话内一条计划升成卡，与 create 同一条建卡通道、不新增卡状态；L107)、list(可选 status/limit)、board(可选 done_limit)、show(task_id)、wait(task_id)、reassign(task_id/assignee)、update(task_id+要改字段)、link(task_id/kind/reference)、stop(task_id 他卡)、pause(task_id)、cancel(task_id 他卡)、delete(task_id)、resume(task_id)、start(task_id)。旧 answer／verify 动作已随验收链路删除。parse、schema enum、报错、描述均由此派生。
   - 动作面权限 `action_surface(dir)`（L180）：按 task lane allow-list 对 `rumi_task`（整工具）或 `rumi_task/<动作>` 做 glob 匹配；默认 AllowAll 全开；配置写坏（Broken）全拒。`prepare`（L444）运行时再查 `surface.allows(action)`，未开放报「action X 未在 permissions.task.allow 开放；当前允许：…」。
   - `TaskArgs`（L192，deny_unknown_fields）：runner/to/priority/resources 等旧字段只兼容解析不下发 schema；旧 acceptance 字段兼容解析后并入目标正文（不再结构化门禁）。`ShowDetail`（L248）9 个字段：title/goal/steps/events/links/delivery_state/delivery_result/dispatch/result（旧 acceptance/acceptance_result/verification_return/pending_confirmation/completion 已移除）。
-  - `parameters_for`（L269）：schema 只收 action/task_id/handoff/await_result/text/assignee/depends_on/dispatch/detail/offset，additionalProperties=false；dispatch 对象内 input{reference,version}+output{reference,subject} 必填（`store_session`、`executor` 等退役字段被拒）。旧 acceptance（minItems=1）、acceptance_result（result enum pass/fail/unverified）、receipt（dispatch_id/receipt_id）字段已随验收链路删除；入参仍兼容解析旧 acceptance，并入目标正文。
+  - `parameters_for`（L269）：schema 只收 action/task_id/confirm/handoff/await_result/text/assignee/depends_on/dispatch/detail/offset，additionalProperties=false；dispatch 对象内 input{reference,version}+output{reference,subject} 必填（`store_session`、`executor` 等退役字段被拒）。旧 acceptance（minItems=1）、acceptance_result（result enum pass/fail/unverified）、receipt（dispatch_id/receipt_id）字段已随验收链路删除；入参仍兼容解析旧 acceptance，并入目标正文。
   - 建卡校验（prepare 内）：`require_create_text`（L590，非空 text；旧验收项非空时并入正文作「核对参考（原验收项）」，供交付对照，不再作建卡门禁）→ `optional_dispatch`（L570，dispatch 可选，有则校验结构）→ `resolve_assignee`（L600：必须显式 assignee，`valid_runner` 或 `owner/device/agent` 设备目标）。priority 缺省 `ledger::task::AUTO_PRIORITY`。`await_result` 只能用于 create/promote 且不与 handoff 同用（L456–457）。旧 `require_create_acceptance`/`require_dispatch` 强制门禁已移除。
+  - 建卡入口两道提醒：`missing_create_elements` 检测目标正文缺「改什么／交付物／怎么验收」（`CREATE_ELEMENTS` 同义说法），`similar_open_tasks` 拿 `ledger::task::list_open` 的在途卡比标题/目标（先经 `strip_create_labels` 去掉三要素标签和固定措辞，避免正常卡误撞），`create_entry_reminder` 命中且未带 `confirm=true` 时返回 `PreparedTask::Notice` 的 `phase=needs_confirm` 回执（`created:false`、`hint`、`missing`、`similar_tasks`，提示 `continue` 续卡）；不硬拒，`TaskArgs.confirm`（schema `confirm`，`prompt::CONFIRM`）同参数重调即落卡，旧调用不传 confirm 在无提醒时照常建卡。
   - 自操作防护：reassign/stop/cancel 不能作用于本卡执行轮（`is_current_task` L998 含 owner 链）；wait 不能等自己（`wait_target` L1006）。旧 `reject_self_verify`（执行者自验拦截）已随验收链路移除。
   - from 解析：`resolve_from`（显式→卡 source.from→连接 owner，`valid_source` 1–24 且不含 `/`）；`resolve_control_from`（L667：显式→task_ctx 卡的 runner（设备目标取 agent 段）→resolve_from）；`resolve_reassign_from`（from 是 rumi 时改取人类发起人/owner）。`resolve_reassign_from` 在 L705。旧 answer 的 `ensure_answer_owner`/`build_answer`（撤回/已答/question_id+version 校验）已随验收链路移除。
   - 读侧：`SHOW_MAX_BYTES = 8*1024`（L827）、`SHOW_FIELD_BYTES = 1536`（L828）、`SHOW_DETAIL_PAGE_BYTES = 1024`（L830，源字节页大小，JSON 转义最多 6 倍膨胀）。`show_summary`（L856）按优先级装字段（delivery_state/dispatch 不封顶，其余每字段 ≤1536），超预算列 truncated_fields；detail 分页 offset 须落在 char boundary，回 next_offset。`observed_task`（L1085）结果预览 `PREVIEW_CHARS = 512`（L1086）。
@@ -216,12 +217,12 @@
 - 关键类型/函数/常量：`card(record)`（L3）：「任务卡 {id}」+标题/目标/原始需求（与 goal 不同才写）/逐条需求更新；`followup`（L23）「追问：…」；`confirmation_answer`（L27）；`incomplete`（L31）「（这一轮未完成：{phase}）」；`conclusion`（L35）「当前结论：…」；`tool_batch`（L39）「执行记录：」+可省略前 N 条+逐工具行。
 - 上下游：use `ledger::task::TaskRecord`；被聊天/执行归档回放（agent::archive、Hub 回放）调用。
 
-### `src/prompts/task.rs`（232 行）
+### `src/prompts/task.rs`（240 行）
 - 读取深度：全文读取（1–180 行）
 - 职责：task 相关提示词单一入口：工具描述/action 说明/字段提示、刹车出口、交付拼装（task_acceptance_assemble）、追问/续跑包装、读侧（task_read）描述。action 名单不复制，由 tools/task.rs 的 ACTION_CATALOG 派生传入。
 - **执行器收工提示的两条协议**——(1) TODO 写回二选一：勾选完成＋摘要，或登记 `no_change`＋具体理由＋依据（文件:行/测试名/命令输出），消除「自由文本说无新改动而 TODO 仍空」；写回通道有二：有计划上报工具走计划上报，**命令式执行器（无计划上报工具）走回执 `RUMI_SELFCHECK.todos` 字段**（按 n/title 匹配已有步骤，completed/skipped 须带 summary、no_change 须带依据，不新建不删除步骤）；(2) 交付前固定自验阶段（跑相关测试、`git stash` 实测基线、核对交付物在盘且与目标一致），结果以 `RUMI_SELFCHECK {json}` 结构化标记进入回执（tests_passed/baseline_passed/diff_note/artifacts/commit/command/no_change/todos），供 Hub 收尾与追溯直接读取，基线以实测为准、不引用历史报告数字。旧验收/确认链路描述已移除或标注为历史遗留。
 - 关键类型/函数/常量：
-  - 字段提示常量（内核策略）：`DETAIL`（L7）、`HANDOFF`（L8「只回卡号时 true」）、`AWAIT_RESULT`（L9）、`ASSIGNEE`（L10）、`DEPENDS_ON`（L12）、`OUTPUT_REFERENCE`（L13「worktree:相对路径（本卡 worktree 内的产物坐标）」）、`OFFSET`（L14）。旧 `ACCEPTANCE`/`RECEIPT`/`ACCEPTANCE_RESULT` 字段提示已随验收链路移除。
+  - 字段提示常量（内核策略）：`DETAIL`（L7）、`HANDOFF`（L8「只回卡号时 true」）、`AWAIT_RESULT`（L9）、`ASSIGNEE`（L10）、`DEPENDS_ON`（L12）、`OUTPUT_REFERENCE`（L13「worktree:相对路径（本卡 worktree 内的产物坐标）」）、`OFFSET`（L14）、`CONFIRM`（建卡确认参数 `confirm=true` 的字段提示：回执提示缺三要素或撞在途卡时同参数重调才落卡，例外路径不硬拒）；`SELF_REPO_CARD_RULE` 建卡改 Rumi 本仓库读 `AGENTS.md`，`CREATE_CONFIRM_RULE` 是描述里的「缺三要素/重复需confirm」短句。旧 `ACCEPTANCE`/`RECEIPT`/`ACCEPTANCE_RESULT` 字段提示已随验收链路移除。
   - `tool_description(labels, wait_included)`（L17）：标签拼接＋「wait 超时不判失败、不重派。」；`action_description(entries)`（L30）：同参数提示的动作合并成组（如 show/wait: task_id）。
   - `mod task_read`（L47）：读侧 DESCRIPTION/QUERY/STATUSES（三态 todo/doing/done，旧状态名按映射归入；未指定 query/statuses 不列 done）/DELIVERY（delivered/awaiting/none）/COMPLETION（true 已收尾/false 未完成）/CHANNEL（不查询操作系统进程）。旧 NEEDS_CONFIRMATION/ACCEPTANCE 已移除。
   - `HANDOFF_CONTINUATION`（L60）：按原目标续交不从头重跑。

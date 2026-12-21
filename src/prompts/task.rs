@@ -14,8 +14,12 @@ pub(crate) const ASSIGNEE: &str =
 pub(crate) const DEPENDS_ON: &str = "前置卡号";
 pub(crate) const OUTPUT_REFERENCE: &str = "worktree:相对路径（本卡 worktree 内的产物坐标）";
 pub(crate) const OFFSET: &str = "show 续页用 next_offset";
+pub(crate) const CONFIRM: &str =
+    "仅 create/promote；回执提示缺三要素或撞在途卡时，同参数加 confirm=true 重调一次才落卡（例外路径；不传则停在提示，不硬拒）";
 /// 建卡调整 Rumi 本仓库前必读的入口：挂在 `rumi_task` 描述上，各 lane 与动作面同一份。
-pub(crate) const SELF_REPO_CARD_RULE: &str = "建卡改 Rumi 本仓库前先读仓库根 AGENTS.md。";
+pub(crate) const SELF_REPO_CARD_RULE: &str = "建卡改 Rumi 本仓库读 AGENTS.md。";
+/// 建卡入口两道提醒（缺三要素/撞在途卡）：描述里只留一句，细节在 schema 字段上。
+pub(crate) const CREATE_CONFIRM_RULE: &str = "缺三要素/重复需confirm。";
 
 /// 工具描述从当前动作面的标签派生；labels 为空时给最小兜底。
 pub(crate) fn tool_description(labels: &[&str], wait_included: bool) -> String {
@@ -27,6 +31,7 @@ pub(crate) fn tool_description(labels: &[&str], wait_included: bool) -> String {
     if wait_included {
         text.push_str("wait 超时不判失败、不重派。");
     }
+    text.push_str(CREATE_CONFIRM_RULE);
     text.push_str(SELF_REPO_CARD_RULE);
     text
 }
@@ -173,9 +178,12 @@ pub(crate) fn merged_followup(text: &str, goal: &str) -> String {
 fn default_tool_description_matches_the_legacy_text() {
     assert_eq!(
         tool_description(&["建卡", "查卡", "等结果"], true),
-        format!("建卡、查卡、等结果。wait 超时不判失败、不重派。{SELF_REPO_CARD_RULE}")
+        format!("建卡、查卡、等结果。wait 超时不判失败、不重派。{CREATE_CONFIRM_RULE}{SELF_REPO_CARD_RULE}")
     );
-    assert_eq!(tool_description(&["查卡"], false), format!("查卡。{SELF_REPO_CARD_RULE}"));
+    assert_eq!(
+        tool_description(&["查卡"], false),
+        format!("查卡。{CREATE_CONFIRM_RULE}{SELF_REPO_CARD_RULE}")
+    );
 }
 
 /// 建卡调整 Rumi 自身前必读 AGENTS.md：动作面变化、wait 不带入时也都在描述里。

@@ -66,7 +66,7 @@
 
 本文件按当前源码全文重读 `src/agent/rig_loop.rs` 与 `src/agent/rig_hook.rs`，替换旧文档中这两个文件的条目。rig_loop 是 Rig agent 的执行驱动：一次性补全、主循环（上下文规划/压缩、工具面两级加载、前台预算、cancel/handoff/溢出重试）；rig_hook 是挂在循环上的可观测性钩子：轮次日志、房间事件、handoff 批次收口。
 
-### `src/agent/rig_loop.rs`（1895 行）
+### `src/agent/rig_loop.rs`（1896 行）
 - 读取深度：全文读取（1–1333 行，分三段：1–539、539–1000、1001–1333）。
 - 职责：Rig 执行循环的唯一入口。对外提供极短一次性补全（`complete_once`）与主执行 `run()`：组装模型客户端、权限与 MCP 工具面、历史/checkpoint 上下文，流式驱动 agent 并处理压缩重试、未知工具纠正、交互线预算、cancel 与会话级 handoff/yield 收口。任务线不设硬轮次上限，另由 `repeat_guard` 做基于结构化数据（工具名＋规范化参数键／错误类别／重复次数）的重复失败保护，达阈值经既有 `Ev::Replace` 收口。
 - 关键类型/函数/常量（按功能块）：

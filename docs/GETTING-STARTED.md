@@ -522,7 +522,7 @@ Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找
 
 ## 四、功能说明
 
-**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、记账、收尾与判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。任务卡＝目标＋TODO，三态 `todo`/`doing`/`done`。建卡只要求目标正文，`dispatch` 坐标可选（传了就校验结构）；旧 `acceptance` 仍可传但不再作门禁，只并入正文作「核对参考（原验收项）」。执行结束 ≠ 结案：TODO 全了结或回执结构化声明无事可做时 Hub 直接结案。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
+**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、记账、收尾与判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。任务卡＝目标＋TODO，三态 `todo`/`doing`/`done`。建卡只要求目标正文，`dispatch` 坐标可选（传了就校验结构）；建卡入口有两道提醒：目标正文缺「改什么／交付物／怎么验收」或与在途卡标题/目标高度相似时，先回 `phase=needs_confirm` 提示不落卡（列缺失项与相似在途卡），同参数加 `confirm=true` 再调一次才落卡（不硬拒，旧调用不传 `confirm` 照常建卡）；旧 `acceptance` 仍可传但不再作门禁，只并入正文作「核对参考（原验收项）」。执行结束 ≠ 结案：TODO 全了结或回执结构化声明无事可做时 Hub 直接结案。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → 旧任务迁移 → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
@@ -542,7 +542,7 @@ Hub（`rumi serve`）、桌面端（`rumi --edit`）、runner（`rumi runner`）
 
 | 阶段 | 谁做 | 关键点 |
 |---|---|---|
-| 建卡 | `rumi_task create` | 只要求目标正文（`text`）；`assignee` 指定执行器或设备目标；`dispatch` 坐标可选（传了就按账本口径校验） |
+| 建卡 | `rumi_task create` | 只要求目标正文（`text`）；`assignee` 指定执行器或设备目标；`dispatch` 坐标可选（传了就按账本口径校验）。目标正文缺「改什么／交付物／怎么验收」或标题/目标与在途卡高度相似时，回执返回 `needs_confirm` 提示并列出相似在途卡，同参数加 `confirm=true` 重调才落卡（不硬拒；同事项优先 `action=continue` 续原卡） |
 | 执行 | 认领任务的执行器 | 按任务卡交付并回执；代码任务一任务一 worktree，改动只落在 worktree 内；收工前把每条 TODO 写回：`completed` 带摘要，或 `no_change` 附理由和依据 |
 | 收尾 | Hub | job 终态只代表本轮执行结束，卡停在 `doing` 等收尾条件：TODO 全了结，或回执结构化声明无事可做（`RUMI_SELFCHECK.no_change`）；满足即直接结案（`done`），不另起推理、不补差续派；未了结的卡可继续、改派或追加要求 |
 | 待拍板 | 提出人 | 执行端失联且自动重试未恢复时卡落 `todo` 并置 `owner_decision`：`stop` 结案，`start`／`resume`／改派／追加要求继续 |
@@ -598,7 +598,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 | 工具 | 管什么 |
 |---|---|
-| `rumi_task` | 管理任务卡：建卡/升卡、列卡/看板、查详情、等待、改派、改卡、挂链接、停/暂停/取消/删除、恢复/启动/继续 |
+| `rumi_task` | 管理任务卡：建卡/升卡、列卡/看板、查详情、等待、改派、改卡、挂链接、停/暂停/取消/删除、恢复/启动/继续；建卡/升卡缺三要素或撞在途卡先回提示，`confirm=true` 才落卡 |
 | `rumi_executor` | 查登记身份、职责和规则范围；不查任务状态或在线席位 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
