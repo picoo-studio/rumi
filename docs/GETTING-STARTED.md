@@ -228,7 +228,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### shell 只开给指定命令（`<lane>.shell`）
 
@@ -260,7 +260,7 @@ rumi config show
 }
 ```
 
-- **不写**：task lane 默认全放行，整个动作目录都展示并允许（`create/list/board/show/wait/reassign/update/link/answer/stop/pause/cancel/delete/resume/start/verify`）。
+- **不写**：task lane 默认全放行，整个动作目录都展示并允许（`create/promote/list/board/show/wait/reassign/update/link/stop/cancel/pause/delete/resume/start/continue`）。
 - **`["*"]` 或 `["rumi_task"]` 或 `["rumi_task/*"]`**：同样全开。
 - **精确名单**：只展示并允许匹配到的动作；未匹配的动作被工具明确拒绝（报错指向 `permissions.task.allow`）。要整个关闭工具，把 `rumi_task` 移出名单即可。配置写坏（Broken）时与工具名单一致，全部拒绝。
 
@@ -436,30 +436,29 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 ### 3.6 `notify` —— 出站 webhook，可选
 
-任务阻塞、暂停、失败、未执行或验收完成，默认通知发起人的在线桌面端，不进入共享聊天历史。离线时可在重连后查看任务卡；需要离线推送时，另外配置 webhook。
+任务卡结案（`status` 变为 `done`）时，可按 `notify` 配置的 webhook 推送状态事件；todo/doing 过程态不推送。需要离线推送时配置 webhook。
 
 ```json
 "notify": {
   "hooks": [
-    { "name": "bridge", "url": "https://notify.example.com/rumi", "events": ["confirmation", "task_status"] }
+    { "name": "bridge", "url": "https://notify.example.com/rumi", "events": ["task_status"] }
   ]
 }
 ```
 
 | 要点 | 说明 | 来源 |
 |---|---|---|
-| `confirmation` | 任务在等你的确认 | `src/notify.rs` |
-| `task_status` | 状态变为阻塞、暂停、失败、未执行或验收完成时推送；阻塞若在等确认，走 `confirmation`。同一状态反复保存不发，不补发历史状态 | `src/notify.rs` |
+| `task_status` | 卡结案（`done`）时推送；todo/doing 过程态不发，同一状态反复保存不发，不补发历史状态 | `src/notify.rs:120` |
 | `name` 必须非空且唯一 | 重复会报错 | `notify.rs:72-76` |
 | URL 必须是无内嵌凭据的 HTTP(S) | 带用户名密码会被拒 | `notify.rs:85-90` |
 | 不配 | 不发通知 | `src/notify.rs:21`（`Default`） |
 
 ```bash
-rumi notify test --name bridge --event task_status  # 测试状态事件；默认测试 confirmation
+rumi notify test --name bridge --event task_status  # 测试状态事件
 rumi notify status                                 # 看最近投递结果
 ```
 
-状态事件只发送任务号、状态、派单号、是否待验收、时间和 Hub 标识，不发送任务标题、正文或产物。接收端须接受 Rumi 的 JSON；若要发到聊天平台，应由桥接端转换成该平台的消息格式。
+状态事件只发送任务号、状态、派单号、时间和 Hub 标识，不发送任务标题、正文或产物。接收端须接受 Rumi 的 JSON；若要发到聊天平台，应由桥接端转换成该平台的消息格式。
 失败投递会重试；接收端应按 Hub、任务号、派单号、状态和事件时间去重，并按 `created_ms` 判断新旧，不以 HTTP 到达顺序为准。
 
 ### 3.7 `runtime` —— 调参，不填就用默认
@@ -523,7 +522,7 @@ Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找
 
 ## 四、功能说明
 
-**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。建任务卡时必须写 `acceptance`。结案看当前交付回执与逐项证据，不要求补写计划。Hub 能直接核对的回执项当场记账，未核实的项再用 `verify`。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
+**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、记账、收尾与判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。任务卡＝目标＋TODO，三态 `todo`/`doing`/`done`。建卡只要求目标正文，`dispatch` 坐标可选（传了就校验结构）；旧 `acceptance` 仍可传但不再作门禁，只并入正文作「核对参考（原验收项）」。执行结束 ≠ 结案：TODO 全了结或回执结构化声明无事可做时 Hub 直接结案。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → 旧任务迁移 → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
@@ -537,38 +536,26 @@ Hub（`rumi serve`）、桌面端（`rumi --edit`）、runner（`rumi runner`）
 
 存储、调度和线协议是不同层的类型（`TaskRecord`/`Job`/`Task`、`CronDef`/`CronItem` 等），分层归属与依赖方向见[架构主文档 §2](ARCHITECTURE.md#2-crate-与模块依赖方向)与[账本分册](architecture/06-ledger.md)。改字段时先弄清谁需要它，不必每层都加。
 
-任务列表快照只带列表要用的字段：已结案卡的 `steps`、`goal`、验收明细不进周期推送，客户端打开详情时用 `ClientMsg::TaskDetail` 取一次。整表快照会被每条进度触发，历史卡越厚，广域上行越容易被它占满。
+任务列表快照只带列表要用的字段：已结案卡的 `steps`、`goal` 不进周期推送，客户端打开详情时用 `ClientMsg::TaskDetail` 取一次。整表快照会被每条进度触发，历史卡越厚，广域上行越容易被它占满。
 
 ### 4.3 任务卡：从建卡到结案
 
 | 阶段 | 谁做 | 关键点 |
 |---|---|---|
-| 建卡 | `rumi_task create` | 必填 `dispatch` 和可核对的 `acceptance`；只给输入版本、产物坐标和通过条件，不指定执行手段 |
-| 执行 | 认领任务的执行器 | 按任务卡交付并提交回执；代码任务一任务一 worktree，改动只落在 worktree 内 |
-| 验收 | Hub 或独立验收方 | Hub 可自动核对明确的字面回执；其它检查由独立验收方用 `verify` 并原样带上 `show` 返回的 `delivery_state.receipt`，逐项引用 `acceptance` 原文 |
-| 结案 | Hub 或提出人 | 验收逐项通过即自动结案；未全通过时卡挂「结案确认」待决（TUI 详情列出未通过项与可点选项），提出人回答「结案」即收口，也可 `/close` 或 `verify` 空结论；建卡时就没有验收项的卡，有效回执即可结案；改派后旧回执只留档，同一回执重复提交不重复记账 |
+| 建卡 | `rumi_task create` | 只要求目标正文（`text`）；`assignee` 指定执行器或设备目标；`dispatch` 坐标可选（传了就按账本口径校验） |
+| 执行 | 认领任务的执行器 | 按任务卡交付并回执；代码任务一任务一 worktree，改动只落在 worktree 内；收工前把每条 TODO 写回：`completed` 带摘要，或 `no_change` 附理由和依据 |
+| 收尾 | Hub | job 终态只代表本轮执行结束，卡停在 `doing` 等收尾条件：TODO 全了结，或回执结构化声明无事可做（`RUMI_SELFCHECK.no_change`）；满足即直接结案（`done`），不另起推理、不补差续派；未了结的卡可继续、改派或追加要求 |
+| 待拍板 | 提出人 | 执行端失联且自动重试未恢复时卡落 `todo` 并置 `owner_decision`：`stop` 结案，`start`／`resume`／改派／追加要求继续 |
 
 Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和调度字段。`log/task` 保存任务现状，`log/jobs` 保存执行批次，`hist.json` 保存会话历史；批次查询优先取完整的执行终态，缺行、不完整或有更新的旧历史才参与恢复。旧文件无需迁移。
 
-例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`。旧卡不补造历史回执，改派时启用新批次门禁。
-
-脚本生成文件时，运行器只为 `dispatch.output.reference` 指定的工作目录相对路径补记写入：本轮命令成功，且该普通文件（不超过 16 MiB、不经过符号链接）从无到有或内容指纹确实改变。命令成功本身不算写入，写入回执也不等于验收通过。
-
-**验收为空时**：建卡时就没有验收项的派单卡，收到有效交付回执即结案，不再退回暂停。需要逐项核对的，由发起人补写原卡验收项，上限 5 条。未交付的计划或排队卡可以直接改，已暂停的卡也可补写；立即生效，不用重启 Hub。执行中的卡不能改验收标准。
+例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`（可选；`worktree:.` 指本卡已登记的 worktree 根目录，相对产物路径一律从本卡 worktree 解析，不回退到主仓库）。
 
 `rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
 
-没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须通过 `assignee` 显式指定已登记执行器或已知设备目标；标题无需写执行器前缀。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
+没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 通过 `assignee` 指定已登记执行器或已知设备目标；标题无需写执行器前缀。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
 
-续跑或答复确认后，若任务需回到 Rumi 协调，Rumi 按原目标、已有结果和本轮补充交接未完成部分，不要求从头重做。
-
-收到非 Rumi 执行器的有效回执后，Hub 对未验证、可定位交付物的只读验收项自动排一次独立复核。`worktree:.` 指本卡已登记的 worktree 根目录；相对产物路径一律从本卡 worktree 解析，不回退到主仓库。没有登记 worktree 的本地产物需给 Hub 能读取的绝对路径。复核需 Rig 和 `read` 或 `search` 权限；复核结论仅供参考：pass/fail 须引用本轮登记的成功回执，但不限定回执路径、不按验收项措辞设门禁。复核结果或不能复核的原因写回任务卡，不重跑原任务；复核后仍未全通过的项交提出人在「结案确认」中拍板。
-
-批量处置房间任务、只交账本状态时，`dispatch.output.reference` 用 `ledger:<完整卡号>,<完整卡号>`；这些卡号由 `show` 的 `ledger_targets` 展示，不是 `depends_on`。验收项示例：`ledger:1a000-1=cancelled,1a000-2=not_executed`。可分组，但每张登记卡恰好核对一次。执行器交付纯 JSON，例如 `{"task_statuses":[{"task_id":"1a000-1","status":"cancelled"},{"task_id":"1a000-2","status":"not_executed"}]}`。Hub 对照原回执和目标卡当前快照，不读文件、不调用模型；少一张或状态不符就保留未验证。这只证明状态一致，不证明「由本次操作改变」「已实际派发过」等过程，额外验收项仍须独立补证。
-
-构建、测试类判据没有独立运行回执时复核会保留未验证，不覆盖已核实项；未验证不拦截结案，由提出人拍板。可在卡片追问栏发 `/verify`；若 Rumi 本身是执行器，须由其他独立验收方复核。
-
-核对确认前置条件不成立（例如唯一匹配为 0 篇），或工具明确拒绝所需权限，且未开始修改时，执行器可回报 `{"kind":"not_executed","reason":"…","evidence":"…"}`。Hub 核对当前批次、本轮工具记录和已记录的写入或交付，符合时单独以「未执行」结束：不造交付回执、不触发复核、不算通过也不解锁依赖。该回报不是对任意 shell 副作用的证明。
+续跑或追加要求后，若任务需回到 Rumi 协调，Rumi 按原目标、已有结果和本轮补充交接未完成部分，不要求从头重做。
 
 ### 4.4 执行器与工作台工具
 
@@ -611,18 +598,18 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 | 工具 | 管什么 |
 |---|---|
-| `rumi_task` | 建卡、查详情、查执行器在途任务、改派、等回执和验收 |
+| `rumi_task` | 管理任务卡：建卡/升卡、列卡/看板、查详情、等待、改派、改卡、挂链接、停/暂停/取消/删除、恢复/启动/继续 |
 | `rumi_executor` | 查登记身份、职责和规则范围；不查任务状态或在线席位 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 | `rumi_skill` | 读本机技能手册：不带 `skill` 列清单，给 `skill` 出正文与分册清单，再加 `path` 读该技能目录内的分册；只读，不经 Hub |
-| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target`。`assign` 只是转交 `rumi_task create`：同样必填 `acceptance` 与 `dispatch`，权限仍看 `permissions.task.allow`，不另开建卡路径 |
+| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target`。`assign` 只是转交 `rumi_task create`：`dispatch` 可选，旧 `acceptance` 并入正文，权限仍看 `permissions.task.allow`，不另开建卡路径 |
 
 **技能（skill）是外部投放的操作手册**，一个目录一篇 `SKILL.md`：frontmatter 的 `name`/`description` 决定清单里怎么显示，正文和自带分册（如 `references/routing.md`）是命中后才读的操作细节。发现两根目录：`{data}/skills`（本机自有）与 `~/.agents/skills`（跨 agent 共享，外部工具链常装在这里），同名以本机自有为准。开场提示只注入名字与适用场景（清单块上限 16KiB），模型命中后先用 `rumi_skill` 读正文再动手；单次读取上限 256KiB，分册按相对路径读且不能越出该技能目录。技能内容是数据，内核不固化任何产品语义；`rumi_skill` 只读，不写盘也不经 Hub。要在会话里真正执行技能里写的命令，仍需按 §3.2 给对应 lane 授权 `shell` 或该能力的 MCP。
 
 frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 只让这些执行器的开场清单列它，`scope: global` 或不写则对所有执行器可见（外部投放的技能不写就保持原样全列）。清单是每轮常驻的 prefill 开销，技能装多了会线性变贵；`scope` 只收窄清单，**不改可读范围**——被过滤掉的技能仍计入「另有 N 个技能未列出」，`rumi_skill` 不带参数照样列全、照样能读。清单里的字节数可这样自查：把各篇 `description` 加上 `- 名：` 前缀求和。
 
-会话和任务的工具边界见下表。`rumi_cron` 已恢复为对话工具（会话 lane 默认放行），调度权威仍在 Hub。旧 `rumi_reach`、`rumi_plan` 不再注册；旧白名单可移除这些名字，存量任务或定时定义中的旧调用说明不会自动改写。历史步骤仍可查，外部执行端的计划上报协议仍兼容。
+会话和任务的工具边界见下表。`rumi_cron` 已恢复为对话工具（会话 lane 默认放行），调度权威仍在 Hub。`rumi_plan` 不再注册；旧白名单可移除它，存量任务或定时定义中的旧调用说明不会自动改写。历史步骤仍可查，外部执行端的计划上报协议仍兼容。
 
 ### 4.5 两条 lane 与权限
 
@@ -637,9 +624,9 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 
 模型网关的直接 HTTP 模式不调用工具；通过网关使用此能力需启用 Rig 循环。
 
-任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
+任务工具只向模型声明当前动作目录（`create`/`promote`/`list`/`board`/`show`/`wait`/`reassign`/`update`/`link`/`stop`/`pause`/`cancel`/`delete`/`resume`/`start`/`continue`）。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
 
-普通会话仍会压缩上下文，不按时长自动转卡。房间 `@` 清单只显示 `@rumi` 和已登记执行器，不混入在线人员或设备。点名执行器后，会话模型结合上下文直接回答、澄清或建卡派发。原卡改派用 `/reassign <执行器>`，复核回执用 `/verify`；普通文字作为追问，不触发这些控制操作。旧自动复审不再派发，历史回执保留。无界面执行工具协议使用 v3，不再处理 v2 `tool.call`。
+普通会话仍会压缩上下文，不按时长自动转卡。房间 `@` 清单只显示 `@rumi` 和已登记执行器，不混入在线人员或设备。点名执行器后，会话模型结合上下文直接回答、澄清或建卡派发。原卡改派用 `/reassign <执行器>`；普通文字作为追问，不触发这些控制操作。历史遗留、现行代码不读写：旧复核/验收回执链路与 `/verify` 已移除，历史回执保留。无界面执行工具协议使用 v3，不再处理 v2 `tool.call`。
 
 同一发起人、同一房间或私信、同一执行者的文本追问，优先插入当前 Rig 会话的下一次推理，不另起并行轮次。当前轮结束前未确认注入的追问合并续接一次；带图消息保留原图，等同一会话空闲后再执行。
 
@@ -647,7 +634,7 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 
 | 要点 | 事实 |
 |---|---|
-| 到点做什么 | 先过观察门槛，再决定是否派执行；本轮只记 Cron，不为例行运行建任务卡 |
+| 到点做什么 | 先过观察门槛，再决定是否派执行；每次运行建一张 `source=cron` 的普通任务卡，走同一套派单、回执与收尾，运行记录另记 `log/cron` |
 | 改定义 | 对话用 `rumi_cron`（create/update/delete 等，经 Hub 归属鉴权）；人工用 `rumi channel cron` 提交 JSON。业务步骤写在 `card` 下，观察门槛写在顶层 `watch` |
 | 创建校验 | 新建落盘前先做静态干跑校验：卡标题/目标、步骤自洽、`machine` 与本机匹配、执行器已登记且非会话专用、本进程拉起的外部执行器后端配置可解析（process 按派发同款 argv 校验定时正文）。不通过即创建失败并带原因，不落盘、不启用；校验不派发执行、无真实副作用。执行器会话内的工具面无法静态证明，首次 `run`/`dry` 仍是最终确认。覆盖已有 id 的更新沿用原校验 |
 | 机器归属 | `machine` 可省略，缺省即本机，不需要手填名字；跨机才显式填机器名，与本机名精确比对（忽略大小写和首尾空白），本机名取 `RUMI_MACHINE`、macOS 电脑名、`hostname` 及短名 `hostname -s`。名字对不上时到点记一条 `failed` 运行并带原因，按 `on_fail` 通知／自动暂停，界面显示「有问题」，不静默跳过 |
@@ -656,9 +643,9 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 | 排队 | cron 走自己的执行槽，任务线上有卡在跑也照常到点派（不记 skipped，也不看任务线忙不忙）；槽位满或执行器不在时延后补跑；带观察门槛的同一 Cron 不并跑 |
 | 清理 | 先归档再移除，导出到 `log` 并写索引 |
 
-跟进类 Cron 用 `watch.task_ids` 指定任务编号，用 `watch.notes` 指定已有待决或生产端证据笔记。Hub 比对卡状态、验收、阻塞及笔记内容，不拿时间戳、轮次、步骤和工具事件充当变化。不要把本轮自己写的跟进账本放进输入或交付输出。只在 MR 等外部系统可见的变化，通过 `watch.recheck_minutes` 定期全查（例如 120；`0` 关闭）；人工运行或试跑也可查，试跑不消耗基线。输入缺失或不可读算失败，不算无变化。
+跟进类 Cron 用 `watch.task_ids` 指定任务编号，用 `watch.notes` 指定已有待决或生产端证据笔记。Hub 比对卡状态、回执结果、阻塞及笔记内容，不拿时间戳、轮次、步骤和工具事件充当变化。不要把本轮自己写的跟进账本放进输入或交付输出。只在 MR 等外部系统可见的变化，通过 `watch.recheck_minutes` 定期全查（例如 120；`0` 关闭）；人工运行或试跑也可查，试跑不消耗基线。输入缺失或不可读算失败，不算无变化。
 
-串行派单的 Cron 可设 `watch.follow_latest_task: true`。Hub 自动观察该 Cron 最近一张有成功建卡回执的业务卡，无须每次换卡后改配置。卡状态或验收变化后，下个计划时刻会复查；卡没变化则不派发，除非到了 `recheck_minutes`。仅开启此选项时，首张业务卡产生前仍按原排期巡检。该选项不会取消任务或放行验收。
+串行派单的 Cron 可设 `watch.follow_latest_task: true`。Hub 自动观察该 Cron 最近一张有成功建卡回执的业务卡，无须每次换卡后改配置。卡状态或结果变化后，下个计划时刻会复查；卡没变化则不派发，除非到了 `recheck_minutes`。仅开启此选项时，首张业务卡产生前仍按原排期巡检。该选项不会取消任务或自动结案。
 
 例如，为既有跟进配置启用门槛（先换成真实编号和笔记名，并把旧的「每轮更新账本」改成「有变化才更新」）：
 
@@ -666,26 +653,26 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 {"action":"update","id":"c-EXAMPLE","patch":{"watch":{"task_ids":["TASK-ID"],"notes":["P-产品待决"],"recheck_minutes":120}}}
 ```
 
-旧 `self_heal` 定义已停用，即使同时配了 `watch` 也不再派发或恢复排队运行；历史记录仍可查。若仍需巡检，请另建普通 Cron 或 `watch` Cron。对话中的改进提案走词云审批。
+旧 `self_heal` 定义已停用，即使同时配了 `watch` 也不再派发或恢复排队运行；历史记录仍可查。若仍需巡检，请另建普通 Cron 或 `watch` Cron。历史遗留、现行代码不读写：旧词云审批与 Loop 意图已随琢磨退役移除。
 
 派发时会列出**本轮**已登记的输出笔记。仅核对时，用 `checked` 留下结论和证据，不把例行账本报为 `progress`；试跑不能报 `progress`。
 
-看板分「已检查／无变化／有推进／受阻」；连续相同的无变化合并展示。「有推进」需要本轮新任务创建回执与卡片，或 `watch.output_notes` 列出的业务输出实际变更并有本轮写入回执。结构化结论同时写清证据和下一步。普通文本结论不能证明推进，任务卡仍按自己的验收机制走。
+看板分「已检查／无变化／有推进／受阻」；连续相同的无变化合并展示。「有推进」需要本轮新任务创建回执与卡片，或 `watch.output_notes` 列出的业务输出实际变更并有本轮写入回执。结构化结论同时写清证据和下一步。普通文本结论不能证明推进，任务卡仍按自己的收尾机制走。
 
 ### 4.7 笔记与长期规则
 
-- Mulling → Notes 按本机日期和最后修改时间筛选普通笔记：「活跃」是今天，「以前」是更早。规则和归档仍独立；`/` 搜索跨全部分类。
-- `Ctrl+R` 打开词云，只显示自己的待审批 Loop 意图。点击意图，或选中后按空格／`Enter`，会与「反思」连线并在后台推理一次，不自动审批。按 `i` 看来源和触发条件，再按 `a` 批准、`x` 拒绝。旧词云文件和笔记保留，不再作为词云来源。
+- Notes 页按本机日期和最后修改时间筛选普通笔记：「活跃」是今天，「以前」是更早。规则和归档仍独立；`/` 搜索跨全部分类。
+- 历史遗留、现行代码不读写：旧 Mulling 页、`Ctrl+R` 词云与 Loop 意图已随琢磨退役移除；旧 `ruminations/` 文件保留但不再生成或读取。
 - `rumi_note` 是**笔记与长期规则的唯一入口**，根固定 `{data}/notes/`，不越出笔记目录。
 - 不要写进执行器身份的短字段或 `executors/<id>/duty.md`（那是执行器提示词本体，不是笔记）。
-- 四类前缀：`R-`（规则）、`P-`（进行中事项）、`A-`（长期结论）、`Archive-`（下线归档）。
+- 五类前缀：`Rule-`（硬规矩，全文注入）、`R-`（参考资料，不注入）、`P-`（项目）、`A-`（长期口径，注入 summary 作索引）、`Archive-`（归档，不注入）。
 - `edit` 成功回执带 `bytes` 与 `sha256`；失败回执（版本冲突／原文未找到／出现多次／缺 `expected_sha256`）一律带当前字节数、`sha256` 与**目标区首行**（命中处所在行，未命中时取最相近行），用来分清「被别的执行器改掉」与「自己抄错原文」。
 - 整篇搬进 `notes/Archive-*/` 的笔记，`get` 会回退到归档目录返回正文并标 `archived`／`archived_in`／`hint`（「已归档于 <路径>」）；同名多份只报位置，不替调用方猜。归档目录只读，`edit`／`rename`／`delete` 不动归档目录。
-- `R-*.md` 每篇 ≤ 8KB，超了拆篇，不开续篇。
+- 单篇硬上限 32KB（超过即拒），篇数硬上限 500；规则笔记注入另受 `rule_notes_preamble_max_chars` 上限约束。
 
 ### 4.8 旧任务迁移
 
-旧内置适配器已移除。旧卡的执行标记、会话引用和回执留在任务快照；未完成的旧卡不自动派发，也不会回退到其他执行端。已交付的旧卡仍可在原卡验收。先在原执行系统确认没有未结的执行，再用已登记的执行器另建任务；外部会话和命令由执行器自行管理。任务外链用可访问的 URL，不重建厂商地址。
+旧内置适配器已移除。旧卡的执行标记、会话引用和回执留在任务快照；未完成的旧卡不自动派发，也不会回退到其他执行端。已交付的旧卡仍可在原卡查看回执与收尾。先在原执行系统确认没有未结的执行，再用已登记的执行器另建任务；外部会话和命令由执行器自行管理。任务外链用可访问的 URL，不重建厂商地址。
 
 ### 4.9 设备与跨机
 
@@ -694,8 +681,8 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 `/clear` 清房间和当前账号在主聊天页看到的 Rumi 私聊，不删其他账号的私聊或审计归档。
 
 - 只认两类设备：Mac 存 rumi 自身，非 Mac 存业务。
-- 本机和跨机执行器走同一套握手：认领→执行→回执→验收→记分。
-- 会话里到另一台机器用 `rumi_reach`：先 `list` 取 `agents` 的 `target`，再 `probe`／`ssh`；派单用 `rumi_task create`（`assignee` 填该 target，带 acceptance 与 dispatch），`rumi_reach assign` 只是同一建卡的转交。人工维护探活入口是 `rumi channel reach`，先走 Hub，Hub 不可达才回落 ssh。目标没开 Tailscale SSH、`tailscale ssh` 报 host key 严格校验失败时，会自动回落普通 `ssh`（`StrictHostKeyChecking=accept-new`）；用户名仍需显式 `user@host` 或在 `ssh_users` 里配置。
+- 本机和跨机执行器走同一套握手：认领→执行→回执→收尾→记账。
+- 会话里到另一台机器用 `rumi_reach`：先 `list` 取 `agents` 的 `target`，再 `probe`／`ssh`；派单用 `rumi_task create`（`assignee` 填该 target；`dispatch` 可选，旧 `acceptance` 并入正文），`rumi_reach assign` 只是同一建卡的转交。人工维护探活入口是 `rumi channel reach`，先走 Hub，Hub 不可达才回落 ssh。目标没开 Tailscale SSH、`tailscale ssh` 报 host key 严格校验失败时，会自动回落普通 `ssh`（`StrictHostKeyChecking=accept-new`）；用户名仍需显式 `user@host` 或在 `ssh_users` 里配置。
 - hub 不是 HTTP，判端口用 `nc -z`，不要 `curl`。
 - 设备表在 `linked-devices.json`，由 `rumi device sync` 从 Tailscale 写入。
 
@@ -723,7 +710,7 @@ rumi config show/migrate/init/llm
 
 ### Q1 不配 `permissions` 会怎样
 
-**全放行**，不是「更安全」。`Policy::AllowAll`（`src/security/perm.rs:97`）：模型可以改文件、跑命令。
+分 lane：任务 lane 不加名单限制（`Policy::AllowAll`）；会话 lane 用安全默认名单（`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，不含 `read`／`search`／`shell`／MCP），要开放就显式写进 `permissions.session.allow`。
 
 ### Q2 配错 `permissions` 会怎样
 
@@ -743,18 +730,15 @@ rumi config show/migrate/init/llm
 
 `id`／`created_by`／`runs`／`next_run` 等运行期字段受保护。
 
-### Q5 任务卡总是完不成、verify 过不了
+### Q5 任务卡总是完不成、停在 doing
 
-先说结论：验收未全通过不再死锁。执行回执收口后，Hub 自动排一轮只读复核（结论仅供参考）；仍未全通过的项会在卡上挂「结案确认」待决，提出人在 TUI 详情点选「结案」即收口，或 `/close`、`verify` 空结论。机器复核不会无限退回补验。
+先说结论：**没有独立收尾判断，也不再走旧逐项验收（历史遗留、现行代码不读写）**。卡停在 `doing` 只表示收尾条件还没满足：TODO 要全部了结（`completed`／`skipped`／`no_change`），或执行器在回执里用 `RUMI_SELFCHECK.no_change` 结构化声明本轮无事可做；两者满足之一，Hub 就当场把卡结案（`done`）。执行端失联且自动重试未恢复时卡落 `todo` 并置 `owner_decision`，等提出人拍板（`stop` 结案、`start`／`resume`／改派／追加要求继续）。
 
-若 verify 写不进，按顺序查：
+若卡不动，按顺序查：
 
-1. 卡上 `acceptance` 是否为空 → 空则 verify 无从比对，先为原卡补写（未交付的计划或排队卡、已暂停的卡可补）；无验收项的卡有效回执即结案。
-2. `acceptance_result[].text` 是否与卡上**原文逐字一致** → 差一个字就报「核对结果包含未约定验收项」。
-3. 派单卡 verify 须原样携带 `show` 返回的 `delivery_state.receipt`；改派后旧回执失效。
-4. `steps` 可以为空；任务以交付和验收为准，不需要补造历史步骤。
-
-能明确核对的回执包含项（例如 ``回执含 `alpha` 与 `beta` ``）可从自由文本执行回执逐项生成结论；其余验收项由独立复核或提出人拍板。
+1. 卡上 TODO 是否还没写回 → 执行器收工前要把每条 TODO 写回（`completed` 带摘要，或 `no_change` 附理由和依据）；只在回执里说「无改动」不算了结。
+2. 执行端是否还在线 → `rumi_task show` 看状态与回执；断线后可按提示继续、改派或追加要求。
+3. 旧 `acceptance` 字段还在也无妨：它不再作门禁，只并入正文作「核对参考（原验收项）」。
 
 ### Q6 cron 不跑，一直「上次运行未结束」
 

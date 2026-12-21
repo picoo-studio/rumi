@@ -4,7 +4,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 ## 架构索引
 
-架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束，附 178 个 `.rs` 文件的覆盖率核对表。逐文件职责与关键类型/常量见十个分册：
+架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束，附 182 个 `.rs` 文件的覆盖率核对表。逐文件职责与关键类型/常量见十个分册：
 
 | 分册 | 覆盖范围 |
 |---|---|
@@ -16,7 +16,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | [06-ledger](docs/architecture/06-ledger.md) | ledger 基础设施 + ledger/task 任务卡账本 |
 | [07-cli-presentation-security](docs/architecture/07-cli-presentation-security.md) | cli + presentation + security |
 | [08-client-transport](docs/architecture/08-client-transport.md) | client 非 TUI（runner/execution/设备/HTTP/send 等） |
-| [09-tui](docs/architecture/09-tui.md) | client/tui 全部 36 文件 |
+| [09-tui](docs/architecture/09-tui.md) | client/tui 全部 31 文件 |
 | [10-integrations](docs/architecture/10-integrations.md) | integrations（cron 定义 + tailscale） |
 
 要改什么 → 从哪里读：
@@ -35,7 +35,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | 客户端 Hub 地址与回落链 | `src/client/device/hub_config.rs` 负责配置校验、连接候选和口令选择 |
 | 模型、工具、提示词、外部能力 | `src/agent/`、`src/prompts/`、`src/integrations/` |
 
-**只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续验收，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理。Cron 定义留在集成层，到点交由 Hub 调度普通任务。
+**只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续收尾，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理。Cron 定义留在集成层，到点交由 Hub 调度普通任务。
 
 **话术不是协议。** 不用固定词句、前缀或关键词推断自然语言意图。自由文本走语义路由；执行、权限和状态以显式命令、结构化数据及真实回执为准。
 
@@ -43,7 +43,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 ## rumi 用法
 
-配置与启动见 [快速开始](docs/GETTING-STARTED.md)：环境依赖与编译（§一）、起 Hub／桌面端／runner（§二）、`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime` 配置（§三）。CLI 子命令速查见 §4.10；任务卡的建卡、派单、验收与结案见 §4.3；定时任务（`rumi_cron` 对话入口、`rumi channel cron` 人工入口）见 §4.6。持久数据、清理安全性与兼容边界见 [维护手册](docs/MAINTENANCE.md)。验证用临时数据目录，不碰真实 `~/.rumi`。
+配置与启动见 [快速开始](docs/GETTING-STARTED.md)：环境依赖与编译（§一）、起 Hub／桌面端／runner（§二）、`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime` 配置（§三）。CLI 子命令速查见 §4.10；任务卡的建卡、派单、收尾与结案见 §4.3；定时任务（`rumi_cron` 对话入口、`rumi channel cron` 人工入口）见 §4.6。持久数据、清理安全性与兼容边界见 [维护手册](docs/MAINTENANCE.md)。验证用临时数据目录，不碰真实 `~/.rumi`。
 
 ## 贡献指引
 

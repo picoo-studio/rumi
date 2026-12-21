@@ -1,6 +1,6 @@
 # 01 · rumi-core 协议 crate 与应用基础设施
 
-本册覆盖共享线协议 crate `rumi-core` 全部 5 个文件，以及 `src/` 顶层基础设施（数据目录/配置/限额/小工具）与执行器登记（executor*），共 27 个条目。
+本册覆盖共享线协议 crate `rumi-core` 全部 5 个文件，以及 `src/` 顶层基础设施（数据目录/配置/限额/小工具/MCP 检测/首次引导）与执行器登记（executor*），共 29 个条目。
 本组覆盖共享线协议 crate `rumi-core`（`crates/rumi-core/src/`，共 4 个模块 + crate 根）与 `rumi` 应用 crate 的顶层基础设施文件（`src/lib.rs`、`src/main.rs` 及 8 个小工具模块）。`rumi-core` 是 hub 与客户端共用的「一份协议」：帧格式为 4 字节小端长度前缀 + 一个 JSON 对象（以 `t` 字段标记消息类型），`protocol` 定义 `ClientMsg`/`ServerMsg`/`Hist`/`Phase`/`Scope` 等全部线上类型与常量，`wire` 做帧编解码，`tcp` 设 socket 保活，`client` 提供连接已运行 hub 的异步 TCP 客户端（手机 chat-only、静默派发两种入会姿势）。`src` 顶层则是应用侧的地基：`lib.rs` 持有数据目录 OnceLock、日志/文本/哈希公共函数与运行时入口；`config.rs` 定义「新文件优先、旧文件回落」的配置与密钥读取；`limits.rs` 是执行位上限的唯一解析处；其余（links、note_name、result_page、process_util、health、backups、device_rpc、reach）是各子系统共用的小而专的工具。
 
 ### `crates/rumi-core/src/lib.rs`（16 行）
@@ -9,7 +9,7 @@
 - 关键类型/函数/常量：无自有定义，仅 `pub mod client; pub mod protocol; pub mod tcp; pub mod wire;`（L13–16）。
 - 上下游：被 `rumi` 应用（`src/` 各处以 `rumi_core::protocol::*`、`rumi_core::client::Client` 引用）及外部执行器适配器依赖；自身依赖四个子模块。
 
-### `crates/rumi-core/src/protocol.rs`（2232 行）
+### `crates/rumi-core/src/protocol.rs`（2247 行）
 - 读取深度：全文读取（1–2160 行，分 5 页读完，含全部测试）
 - 职责：全部线上消息、任务/历史/定时任务数据结构、协议常量与地址/身份判据的唯一权威定义；另含 PNG 图片校验、任务快照 gzip+base64 压缩、时间戳/id 生成。
 - 关键类型/函数/常量：
@@ -29,17 +29,17 @@
     - `NOTICE_CHARS: usize = 80`（L1829，房间派发通知截断字符数）
     - `YIELD_ID_PREFIX: &str = "yield:"`（L1861，Followup id 前缀＝转写权给任务）
     - `STOPPED: &str = "已停止"`（L1864，/stop 的取消口径）
-  - `ClientMsg`（L371 起，`#[serde(tag="t", rename_all="snake_case")]`）主要变体族：入会/在场（`Join`、`Rename`、`Executors`（设备上报执行器摘要与 MCP server 名）、`DeviceStatus`）；聊天（`Say`、`Dm`、`Ask`（带图）、`Talk`、`Retry`、`Assign`（静默派发））；任务卡（`Tasks`/`TasksPacked`/`TaskDetail`/`Task`/`TaskCreate`/`TaskMerge`/`TaskControl`/`TaskReassign`/`TaskUpdate`/`TaskLink`（挂外部链接，笔记关联走这里）/`JobCancel`/`DeletedTasks`/`PromoteTask`（旧协议，hub 拒绝））；执行器动作确认（`ExecutorActionConfirm`，wire tag 仍是 `session_write_confirm`；旧 `TaskAnswer`/`TaskAnswerWithdraw`/`TaskVerify` 已随验收链路删除）；执行上报（`Prog`、`TurnStats`、`Plan`、`TaskEvent`、`RunnerDrain`）；设备（`Devices`、`DevicePong`）；工作区（`Grant`、`Rumi`、`Clear`、`Compact`/`CompactResult`）；笔记 `Note`；任务读 `TaskRead`/`TaskToolRead`；琢磨 `Mull`（wire tag `ruminate`）/`LoopIntents`/`ReviewLoopIntent`；定时 `Crons`/`CronControl`/`CronSave`/`CronRead`/`CronPatch`；分页 `RoomResult`。
-  - `ServerMsg`（L850 起）主要变体族：登录/在场（`Ok`（含 room/dm 历史、devices、backends、active_jobs、packed_tasks）、`Err`、`Presence`、`Name`）；聊天与执行（`Msg`/`Sys`/`Prog`/`Job`（含 mcp_config、duty、rules_scope、chat/task/foreground/cron lane 标记）/`Cleared`/`Followup`/`Cancel`/`ChatRejected`）；任务快照与回执（`Tasks`/`TasksPacked`/`TaskDetail`/`DeletedTasks`/`TaskMerged`/`Plan`/`PlanRejected`；旧 `TaskAnswerReceipt`/`TaskAnswerWithdrawReceipt` 已随验收链路删除）；设备（`DevicePing`/`DeviceReply`/`DeviceUpdate`/`RunnerDrainAck`）；`NoteResult`、`TaskReadResult`/`TaskToolReadResult`、`MullResult`/`LoopIntents`/`LoopIntentReviewed`、`Compact`/`Compacted`、`Crons`/`CronReadResult`/`CronPatchResult`、`RoomResult`。
+  - `ClientMsg`（L371 起，`#[serde(tag="t", rename_all="snake_case")]`）主要变体族：入会/在场（`Join`、`Rename`、`Executors`（设备上报执行器摘要与 MCP server 名）、`DeviceStatus`）；聊天（`Say`、`Dm`、`Ask`（带图）、`Talk`、`Retry`、`Assign`（静默派发））；任务卡（`Tasks`/`TasksPacked`/`TaskDetail`/`Task`/`TaskCreate`/`TaskMerge`/`TaskControl`/`TaskReassign`/`TaskUpdate`/`TaskLink`（挂外部链接，笔记关联走这里）/`JobCancel`/`DeletedTasks`/`PromoteTask`（旧协议，hub 拒绝））；执行器动作确认（`ExecutorActionConfirm`，wire tag 仍是 `session_write_confirm`；历史遗留、现行代码不读写：旧 `TaskAnswer`/`TaskAnswerWithdraw`/`TaskVerify` 已删除）；执行上报（`Prog`、`TurnStats`、`Plan`、`TaskEvent`、`RunnerDrain`）；设备（`Devices`、`DevicePong`）；工作区（`Grant`、`Rumi`、`Clear`、`Compact`/`CompactResult`）；笔记 `Note`；任务读 `TaskRead`/`TaskToolRead`；琢磨 `Mull`（wire tag `ruminate`）/`LoopIntents`/`ReviewLoopIntent`；定时 `Crons`/`CronControl`/`CronSave`/`CronRead`/`CronPatch`；分页 `RoomResult`。
+  - `ServerMsg`（L850 起）主要变体族：登录/在场（`Ok`（含 room/dm 历史、devices、backends、active_jobs、packed_tasks）、`Err`、`Presence`、`Name`）；聊天与执行（`Msg`/`Sys`/`Prog`/`Job`（含 mcp_config、duty、rules_scope、chat/task/foreground/cron lane 标记）/`Cleared`/`Followup`/`Cancel`/`ChatRejected`）；任务快照与回执（`Tasks`/`TasksPacked`/`TaskDetail`/`DeletedTasks`/`TaskMerged`/`Plan`/`PlanRejected`；旧 `TaskAnswerReceipt`/`TaskAnswerWithdrawReceipt` 已随验收链路删除）；设备（`DevicePing`/`DeviceReply`/`DeviceUpdate`/`RunnerDrainAck`）；`NoteResult`、`TaskReadResult`/`TaskToolReadResult`、`MullResult`/`LoopIntents`/`LoopIntentReviewed`（历史遗留、现行代码不读写，仅线上兼容，Hub 一律回退役错误）、`Compact`/`Compacted`、`Crons`/`CronReadResult`/`CronPatchResult`、`RoomResult`。
   - `Phase`（L125 附近）：Thinking/Streaming/Replace/Note/Pulse（legacy）/Done/Error/Accepted/Blocked/Handoff/Continue，`#[serde(other)] Other` 保证未知阶段不断线；`Scope`：Room/Dm；`ClientKind`：Desktop/Phone/Unknown（`#[serde(other)]` 默认）。
   - 任务结构：`Task`（L1262，含 jobs、priority、resources、depends_on、queue_order、todos、steps、goal/scope_note/no_go、external_links、cron）；`Todo`/`TodoStatus`、`TaskStep`/`StepStatus`、`PlanMeta`、`TaskDispatchSpec`/`TaskInputBaseline`/`TaskOutputLocation`/`TaskReceiptRef`。旧验收字段（acceptance/acceptance_result/confirmation）与 `TaskQuestion`/`TaskConfirmation`/`TaskAnswer` 已随任务卡机制极简化移除。
-  - **本次改动（task 1a283a1d9d7-4f9）**：`TodoStatus`/`StepStatus` 新增 `NoChange`（serde `no_change`）一等状态，区分「没做」与「做了、判断不需改动」；`Todo`/`TaskStep` 新增 `no_change: Option<NoChangeNote>`（`#[serde(default, skip_serializing_if)]`），`NoChangeNote{reason,evidence}` 须两者 trim 后非空（`is_substantiated`）方为有效登记，否则收尾判断判 gap。任务回执新增结构化自验字段（见 06-ledger record.rs `DeliverySelfCheck`/`parse_self_check`，RUMI_SELFCHECK 标记）。**续轮（gap 修复）**：`DeliverySelfCheck` 增 `todos: Vec<Todo>` 写回字段（命令式执行器无计划上报工具时经回执写回账本，见 06-ledger rules.rs `apply_receipt_todos`）；`Todo` 的 `id`/`title` 改 `#[serde(default)]` 可缺省（回执按 n/title 匹配已有步骤，计划上报仍由 `validate_plan_items` 校验非空），使提示词约定的最小回执格式 `{n,status,summary,no_change}` 可解析。本册其余逐文件行号为旧评审基线快照，尚待另行对账。
+  - **NoChange 与回执自验**：`TodoStatus`/`StepStatus` 新增 `NoChange`（serde `no_change`）一等状态，区分「没做」与「做了、判断不需改动」；`Todo`/`TaskStep` 新增 `no_change: Option<NoChangeNote>`（`#[serde(default, skip_serializing_if)]`），`NoChangeNote{reason,evidence}` 须两者 trim 后非空（`is_substantiated`）方为有效登记，否则收尾判断判 gap。任务回执新增结构化自验字段（见 06-ledger record.rs `DeliverySelfCheck`/`parse_self_check`，RUMI_SELFCHECK 标记）。**续轮（gap 修复）**：`DeliverySelfCheck` 增 `todos: Vec<Todo>` 写回字段（命令式执行器无计划上报工具时经回执写回账本，见 06-ledger rules.rs `apply_receipt_todos`）；`Todo` 的 `id`/`title` 改 `#[serde(default)]` 可缺省（回执按 n/title 匹配已有步骤，计划上报仍由 `validate_plan_items` 校验非空），使提示词约定的最小回执格式 `{n,status,summary,no_change}` 可解析。本册逐文件条目与读取深度见文末覆盖率核对表。
   - 池与执行：`TaskPool`（L1388，`deserialize_pool_slots` 兼容旧 hub 两槽补第三槽）、`TaskPoolDevice`/`TaskPoolSlot`、`ExecutionState`（Running/ToolWait）、`LiveTurn`、`TurnStats`（`over_line()`＝tool_calls>2；`suffix()` 生成 `⏱ Ns · N calls[ · 超线]`）、`TurnDetails`。
   - 压缩快照：`pack_tasks`（L1515，JSON→gzip(fast)→base64，超 MAX_FRAME 返回 None）、`unpack_tasks`（L1544，解压 take(MAX_FRAME+1) 防炸弹）。
   - 历史：`Hist`（L1568：TaskMerged/Sys/Msg/Prog，Prog 带可选 `turn: TurnStats`、tool_actions、card_status）；`legacy_tag`/`legacy_task_id`/`strip_relay_prefix`/`followup_receipt` 只按固定回执句兼容旧记录。
   - 地址/身份：`device_agent_target`（L724，`owner/device/agent`，空白与 `/%@` 按 %XX 转义）、`is_device_agent_target`/`device_agent_parts`、`same_agent`（仅显示归属）、`same_requester_identity`（控制权限，认 rumi 别名）、`matches_runner_target`（仅目标 owner 可用 `*` 通配，设备名忽略 `.local` 后缀与大小写）。
   - 名字/图片：`valid_name`（L1809，1–24 字符、无空白无 `/`、保留 rumi/llm）、`valid_runner`、`valid_source`（允许空格）；`Image`/`validate_images`/`valid_png_chunks`（逐 chunk 校验 CRC32，不解压像素）。
-  - 其它：`DeploymentState`（needs_restart/summary，sha 前缀比对）、`Device`、`CronItem`/`CronRunItem`/`CronAction`（Pause/Resume/Run/Dry/Delete）、`MullTerm`/`MullKind`/`MullEvidence`/`MullLink`/`LoopIntent`、`now_ms`/`nid`（L1780，`{ms:x}-{seq:x}`）/`hhmm`/`hhmmss`/`stamp`（L1866，经内嵌 `libc_tm` FFI 调 `localtime_r`）、`replayed_text`/`is_quote_line`/`unquoted`。
+  - 其它：`DeploymentState`（needs_restart/summary，sha 前缀比对）、`Device`、`CronItem`/`CronRunItem`/`CronAction`（Pause/Resume/Run/Dry/Delete）、`MullTerm`/`MullKind`/`MullEvidence`/`MullLink`/`LoopIntent`（历史遗留、现行代码不读写，仅线上兼容）、`now_ms`/`nid`（L1780，`{ms:x}-{seq:x}`）/`hhmm`/`hhmmss`/`stamp`（L1866，经内嵌 `libc_tm` FFI 调 `localtime_r`）、`replayed_text`/`is_quote_line`/`unquoted`。
 - 上下游：依赖 serde/serde_json、base64、flate2、crc32fast；被 `wire.rs`（MAX_FRAME）、`client.rs`（消息类型）、`src/limits.rs`（BACKGROUND_SLOTS、device_agent_target）、`src/result_page.rs`（ResultPage）、`src/backups.rs`（nid）、`src/lib.rs`（stamp）及 hub/client/ledger/agent 全线使用。
 
 ### `crates/rumi-core/src/wire.rs`（116 行）
@@ -60,7 +60,7 @@
 - 关键类型/函数/常量：`OUT_CAP: usize = 32`（client.rs:L17，出向队列容量）；`Join{name,token,agent,editor,silent,device,client_kind,session}`，构造器 `Join::chat`（phone、不占 agent/工作区）与 `Join::silent`（名字固定 "send"，只可 assign）；`Client::connect/connect_chat/connect_silent/join/say/say_to/dm/assign/assign_task_with/rename/send/recv`；`pump`（L234 起：`tokio::select!{biased}` 出向优先，`read_msg` future 被 pin 住跨 select 保持帧边界；收到 `ServerMsg::DevicePing` 即回 `ClientMsg::DevicePong`；`skippable_frame` 错误继续读，硬错误上报后断）。`recv()` 返回 `None`＝读端已停。
 - 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）及外部适配器使用。
 
-### `src/lib.rs`（326 行）
+### `src/lib.rs`（394 行）
 - 读取深度：全文读取（1–326 行，含内联测试）
 - 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希/模型回执解析等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
 - 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`（L30）；`set_data`（L50）/`data_dir() -> Option<&'static Path>`（L52，必须已设置）/`data_dir_or_default() -> PathBuf`（L56，回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（L64，`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp()`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`parse_model_report<T>`（剥 ```json 围栏，失败再试 `escape_control_in_strings`：只转义字符串字面量内裸控制字符）；`parse_truncated_model_report<T>`（输出被截断且截断点在字符串外时，由 `close_truncated_json` 补齐右括号/右方括号后再解析，字符串内截断不猜内容）；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
@@ -72,7 +72,7 @@
 - 关键类型/函数/常量：`fn main()`。
 - 上下游：依赖 `src/lib.rs::cli_main`。
 
-### `src/config.rs`（437 行）
+### `src/config.rs`（448 行）
 - 读取深度：全文读取（1–434 行，含测试）
 - 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 四节 + `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。报错只给键名与行列号，密钥值绝不外泄。
 - 关键类型/函数/常量：
@@ -288,13 +288,25 @@
   - `probe()`（L101）：未配置 process.probe 则拒绝运行。
 - 上下游：依赖 `crate::process_util::is_executable_file`、`crate::security::perm::TASK_ENV`、`crate::agent::llm::kill_pid`；被父模块（test_runtime/local_process/set_process）与 hub 的 process 执行路径调用。
 
+### `src/mcp_detect.rs`（376 行）
+- 读取深度：部分读取（模块头、`Detected`/`detect` 与候选来源段；其余未逐行）。
+- 职责：从本机常见 MCP 客户端（Copilot／Claude／Cursor／Gemini／VS Code／Codex 等）的配置里发现可用的 MCP server，供首次初始化写入 `{data}/mcp.json`；已有 `mcp.json` 时跳过（覆盖判断在 `cli/config.rs::auto_import_mcp`）。
+- 关键类型/函数/常量：`Detected{servers: BTreeMap<String, Value>, sources: Vec<PathBuf>, skipped: usize}`（L8）；`detect(home: &Path) -> Detected`（L15）扫描候选配置文件，只保留命令/URL 可用且参数指向的文件存在的 server，按名合并并记录来源与跳过数；`Kind`（L63）区分各客户端的配置布局与字段提取方式；`candidate_files` 枚举候选路径。
+- 上下游：只依赖 std 与 serde_json，不碰网络。调用方：`src/cli/config.rs::auto_import_mcp`（L171），结果经 `crate::client::device::save_mcp_config` 落盘。
+
+### `src/onboarding.rs`（656 行）
+- 读取深度：部分读取（模块头、常量、公开函数与调用点；其余未逐行）。
+- 职责：首次配置与连接失败引导：缺配置/网关/MCP/模型后端时给出可照做的下一步，而不是一句底层报错；含本机 OpenAI 兼容网关探测、TUI 配置向导、连接错误解释与模型协议提示。引导链接指向 `docs/GETTING-STARTED.md` 的「快速开始」与「Rumi agent 回合后端」。
+- 关键类型/函数/常量：`QUICKSTART_URL`（L12）/`LLM_GUIDE_URL`（L14）；`COMMON_GATEWAY_PORTS`（L18，3425 magpie / 11434 Ollama / 1234 LM Studio / 4000 LiteLLM / 8000、8080）；`DetectedGateway` 与 `detect_gateways()`（L57）按端口探测本机网关并给默认模型；`auto_setup(data)`（L155）首次拉起前补齐配置并回传用户可读提示；`drain_pending_notes`（L195）/`take_init_changed`（L202）/`stop_stale_local_hub(data, port)`（L207）；`SetupWizard`（L282）/`WizardReply`（L286）、`setup_wizard(data)`（L366）与 `setup_guide(data)`（L382）；`explain_connect_error(data, error, loopback)`（L442）；`llm_protocol_hint(stderr)`（L480）识别不支持 `--headless --stdio` 的后端并给替代方案。
+- 上下游：use `crate::config::{config_path, hub_token, key_path}` 与 `client::device` 配置路径；调用方：`cli/mod.rs`（auto_setup）、`cli/config.rs`（setup_guide/detect_gateways）、`client/tui/mod.rs`（setup_wizard/setup_guide/drain_pending_notes/stop_stale_local_hub/explain_connect_error）、`client/send.rs`（explain_connect_error）、`agent/llm.rs`（llm_protocol_hint）。
+
 ## 本组要点 · 01b（供主文档）
 
 **落盘路径（相对数据目录 `<data>`，默认 `~/.rumi`）**
 - `executors/<id>/executor.json`：执行器清单（0o600，tmp+rename/hard_link 写入；设备持有，不跨设备同步）；`executors/<id>/duty.md`：职责；`executors/_runner/executor.py`：通用 Python 执行端（外部注入必装）。
 - `runtime/<pid>.json`：进程注册表（Role/pid/sha/lstart，进程退出即删）；`runtime/hub-tunnel/{control,state.json}` + `runtime/hub-tunnel.lock`：SSH 隧道（兼容旧 `hub-tunnel/`）。
 - `runtime/notify/outbox/<sha256(key)>.json(.lock)`：通知外发队列（旧 `notify/outbox` 兼容）；目录 0o700、文件 0o600。
-- `ruminations/<sha256(云名)>.json`：词云；联结正文存 `notes/思考云-<subject>-<key[..24]>.md`。
+- `ruminations/`：历史遗留、现行代码不读写（旧琢磨/循环意图产物目录）；现行版本不再生成也不读取。
 - `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir绝对路径)>`：主仓与全部任务 worktree 共享编译目录。
 - 仓库侧：任务 worktree `<主仓>/.worktrees/<task_id>`（分支 `task/<id>`；旧布局 `../<name>-worktrees/` 仅 prune 识别）；登记与锁在 git 公共目录 `rumi-worktrees/<task>.json`、`rumi-worktree-lock/`。卡 done 收尾自动回收干净 worktree 与本地分支；脏目录/删除失败保留并只记内部日志。
 
@@ -311,6 +323,5 @@
 - process 通道：回执 ≤64 KiB、超时 60s、参数 ≤32 个/2048 字节。
 - 编译产物清理：7 天阈值（`7*24*60*60`s），只清 debug/release 的 deps/build/.fingerprint/incremental；worktree 管理锁等待 60s、重试 250ms，死持锁者残留锁立即接管（活锁不动）。
 - 自更新：18787 端口 hub 受保护跳过；延后重载最长等 24h（86400s）、每秒轮询空闲；二进制比较 32 KiB 分块；ff-only 到已 fetch 的精确 sha，源码 HEAD 与 release sha 双校验。
-- 琢磨：模板 ≤2000 字、词 ≤48 字、摘要 320 字、依据 ≤12 条、标题检索截 6 条、insight ≤2000 字；无检索依据拒绝生成，引用清单外 reference 整条拒收；线协议 `ruminate` / `rumination_result`（定义在 rumi-core protocol.rs L420/L957）。
+- 历史遗留、现行代码不读写：琢磨（mulling）/Loop 意图链路（`ruminate`/`rumination_result`、`review_loop_intent`）已退役，Hub 收到即回「琢磨已退役」；`rumi-core` 只保留线上变体与解析兼容，不再生成产物。
 - 设备状态上报周期 30s；隧道 ssh ConnectTimeout=10 / ServerAliveInterval=30 / CountMax=3；executors 目录浏览上限 200 项；看板 done 组硬上限 20。
-- 联想链路一句话：客户端发 `ruminate{id, prompt_template, pair[2]}` → Hub `gather_evidence` 强制回读账本卡/笔记/git 提交（≤12 条）→ 后台模型按 MULL_LINK 提示词产出 `{label, insight, evidence:[reference]}` → Hub 校验引用均在检索清单内后以 `rumination_result{id, Result<MullLink,String>}` 回传，可保存为「思考云-…」笔记。

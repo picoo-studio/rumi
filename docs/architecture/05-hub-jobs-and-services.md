@@ -1,12 +1,14 @@
 # 05 · Hub 执行收口（jobs）与服务面
 
-本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面全部 15 个文件：入会/在场/历史回放/cron 到点判定/清理裁剪/外部执行器接入/房间结果分页。
+本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面全部 12 个文件（共 14 个条目）：入会/在场/历史回放/cron 到点判定/清理裁剪/外部执行器接入/房间结果分页。
 
-> **对账状态（task 1a2843f6fee-1f0）**：本册已全量对账到当前代码。jobs.rs 现 4138 行、scheduler.rs 现 1202 行、task_publication.rs 现 417 行；收尾裁判口径（`maybe_finalize` 3345 / `finish_finalize` 3416 / `redispatch_for_gaps` 3461 / `note_finalize_unavailable` 3395 / `card_concluded` 503）、失联三态去向、写侧收口与升卡入口均按现行代码改写。旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已随 d228bbc8 移除，文中仅保留「已移除」注记。
-### `src/hub/jobs.rs`（4069 行）
+> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
+
+> 现状口径：三态＋TODO 直接收尾（`maybe_finalize`→`settle_done`），失联三态去向、写侧收口与升卡入口按现行代码。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已移除。
+### `src/hub/jobs.rs`（4410 行）
 
 - 读取深度：全文读取（1–4174 行，含文件尾部测试模块 L4048–4174 与 `gateway_diag_archive_detail`）；行号已对账到当前代码
-- 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与一次独立收尾判断（finalize）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
+- 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与直接收尾（finalize；TODO 全了结或回执声明无事可做即 `settle_done`）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
 
 #### 关键类型/函数/常量（按功能块）
 
@@ -49,19 +51,18 @@
 - `project_paused_task_jobs`（558）：**仅 hub 启动时一次**（`mod.rs:360` spawn_blocking 调用）。把 Todo+pause_req 卡在 `log/jobs` 里仍是未完结 phase（running/continue/handoff 等，`is_unfinished_task_phase`）的行改写为 `paused`——即「重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对」的落盘半边；dm 卡只对原提出人可见的投影生效；done/scheduled 行不动（见测试 `startup_pauses_live_rows_for_visible_cards_only`，4090）。
 - 任务列表发布：投影与节流已下沉 `task_publication.rs`（见下节）；jobs.rs 只留入口——`send_tasks`（1406）有 tokio runtime 走 `task_publication::queue_task_publication`、否则 `publish_now`；`task_publication`（1416）构造快照上下文（排队位置、依赖阻塞与等待原因仍由调度侧提供）；`publish_tasks`（1470）调度中只置 pending 标志，否则遍历订阅者合并发布；`send_task_detail`/`send_deleted_tasks`（1385/1400）详情与最近删除按需拉取。
 
-**收尾判断（finalize：一次独立推理收口；d228bbc8 极简化后取代旧逐项验收/只读复核链路）**
-- 触发 `maybe_finalize`（3381）：job 终态经 `emit_terminal_as`（3327）→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（lifecycle.rs L158：TODO 全了结 **或** 回执结构化声明无事可做）、不在 `finalizing` 集合、无本卡活 job。未配模型→`note_finalize_unavailable`（3431）写「收尾：…停在 doing，可重派或人工处理」一行（这行证明已过触发门，非静默断链）；有模型→spawn `rig_loop::complete_once`（系统提示 `finalize::system_prompt`、输入 `build_input` 含每条 TODO 的 no_change 登记与 self_check 实测基线），结果经 `LocalJobEvent::Finalize`（883）回灌。
-- 回灌 `finish_finalize`（3452）：`parse_verdict`（调用/解析失败按「补 TODO」兜底，不新增状态）→`apply_verdict`→save→按卡状态写日志（Done=`finalize:done`、Todo=`finalize:await_owner`、Doing=`finalize:gaps`）→`publish_tasks`；未收尾（closed=false）则 `redispatch_for_gaps`。
-- done 落盘后的 worktree 自回收：`maybe_finalize` 在 `task::save` 成功后调用 `repo_policy::reclaim_done_worktree`；干净则删 `.worktrees/<id>` 与 `task/<id>`，有未提交改动或删除失败只记 `log/service/error.log`，不阻塞结案、不发房间消息、不进巡检或回执正文。提出人 stop 结案（`control::record`）同样触发。
-- 续派 `redispatch_for_gaps`（3497）：新 TODO 已回卡，按续跑口径 `control::resume_prompt`+`assign` 再派一轮（managed/task、parent 取上一 job、edit 按 `edit_granted`）；执行者不在线停 doing 等重派或人工处理。
-- 防无限回环：`apply_verdict` 连续第 `FORCE_CLOSE_AFTER=4` 次判未完成强制收尾；执行器连续声明无事可做（`delivery_declares_no_change`）者**收敛到待提出人拍板**（Todo＋note「待提出人拍板（结案或继续）」＋**可机读标记 `owner_decision{reason,gaps,default:"close",raised_ms}`**，`finish_finalize` 记 `finalize:await_owner`、`closed=true` 故不再 `redispatch_for_gaps`），其余强制 Done。提出人 stop＝结案（control::record 见 owner_decision 置 Done）、start/resume/改派/追加要求＝继续（清标记）。裁判对 no_change 独立复核（依据不足判 gap）。旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已整体移除（详见 06-ledger finalize.rs/lifecycle.rs 分册）。
+**收尾（finalize：Hub 直接结案）**
+- 触发 `maybe_finalize`（3624）：job 终态经 `emit_terminal_as`→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（lifecycle.rs L158：TODO 全了结 **或** 回执结构化声明无事可做）。满足即 `settle_done`（ledger/task/finalize.rs）把卡置 done（清未了结 TODO、清待拍板标记、写 result），静默在 doing 的卡仍可继续、改派或追加要求。不另起收尾推理、不补差续派。
+- done 落盘后的 worktree 自回收：`maybe_finalize` 在 `task::save` 成功后调用 `repo_policy::reclaim_done_worktree`；干净则删 `.worktrees/<id>` 与 `task/<id>`，有未提交改动或删除失败只记 `log/service/error.log`，不阻塞结案、不发房间消息、不进巡检或回执正文。提出人 stop 结案（`control::record`，见 `owner_decision` 置 Done）同样触发。
+- 待提出人拍板：执行端失联且自动重试未恢复时卡落 Todo 并置可机读标记 `owner_decision{reason,gaps,default:"close",raised_ms}`（`jobs.rs::settle_lost_task`）；提出人 stop＝结案（`ledger/control.rs` 经 `close_by_owner` 走同一 `settle_done`）、start/resume/改派/追加要求＝继续（清标记）。
+- 历史遗留、现行代码不读写：旧独立收尾裁判轮次（`complete_once`/`finish_finalize`/`parse_verdict`/`apply_verdict`/`redispatch_for_gaps`/`FORCE_CLOSE_AFTER`）与 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已整体移除（详见 06-ledger finalize.rs/lifecycle.rs 分册）。
 
 **失败/暂停/恢复/控制**
 - `finish_inflight`（3587）：终态收口总闸。isolated_stop 强制 Error/STOPPED；cron 直接 settle；`QUEUE_SKIPPED` 落 paused 不计失败；`EXECUTION_TOOLS_REQUIRED` → `reject_toolless_job`；`unsupported_completion` 无成功工具回执的完成声明打回 Error；STOPPED 不进闭环；正常结束把未确认追问 `requeue_followups` 续跑。旧 `not_executed_report`/`check_not_executed` 未执行回执采纳分支已随验收链路移除。
 - `settle`（3701）：分流 cron/`manual-continue:`（结论回写卡 steps+`continue_result` 日志）/chat（`chat_task_report`）；`STARTUP_FAILED` 直接终态；Error 或空回执 → `mark_blocked`（3894，保留卡上「已做」段）；成功且卡真 Done → `archive("accepted")` + `tell(Accepted)` + `retire_superseded_queued_jobs`（3863，清同卡更早 seq 的旧排队 job 防双答）。旧复核分流与 pending_gate_notice/stop_chain_on_pending_gate 待决停链已随验收/待决链路移除。
 - `control_task`（2039）：Delete（软删+cleared 落盘）/Stop/Pause（排队 job pause 置 held、stop 移除；落盘失败回滚；在途发 Cancel）/Resume/Start（held 先释放；否则 `resume_prompt` 续派，reroute 交 RUMI，`pinned_runner_for_resume` 钉住原执行者；retired adapter 拒绝）。
 - `cancel_job`（1954）：单 job 取消，仅发起人；唯一 job 时记 Stop；isolated_stop 不连坐卡。
-- 旧 `answer_task`/`withdraw_task_answer` 待决问题作答与撤回、结案确认同步收口已随确认/验收链路移除（`control::answer`/`pending_confirmation` 不再存在）。
+- 旧 `answer_task`/`withdraw_task_answer` 待决问题作答与撤回、结案确认同步收口已移除（历史遗留、现行代码不读写；`control::answer`/`pending_confirmation` 不再存在）。
 - `reassign_task`/`apply_reassign`（2303/2337）：仅主人/发起人/rumi；在途须先停；换 runner、`begin_dispatch(nid())` 新批次、note 入 requirement_updates、`control:reassign` 日志、resume_prompt 续派；改派回执截 96/256 存卡。
 - `release_yielded_cards`（2733）：让位交接卡等老 job 真收口才放行（仅 Todo 卡），用 `tool_event_lines` 重算事实清单防重复写操作；每次调度扫一遍即重启自愈。
 
@@ -78,7 +79,7 @@
 - **task_publication**（`src/hub/task_publication.rs`）：`send_tasks`/`publish_tasks` 调 `queue_task_publication`/`publish_now`；`task_publication` 构造 `TaskPublication`/`TaskJobView` 并用 `queued_waiting_from_status`。投影只读 Hub 状态，调度权不动。
 - **调用点**：`mod.rs:284`（周期活性核对）、`mod.rs:360`（启动 `project_paused_task_jobs`）、`join.rs:246`（设备断线核对）；回归测试在 `dispatch/relay_record_tests.rs`。
 
-### `src/hub/task_publication.rs`（465 行）
+### `src/hub/task_publication.rs`（483 行）
 
 - 读取深度：全文读取（1–417 行，含 L226–417 测试模块）。
 - 职责：任务发布投影——把 Hub 的排队/执行状态投影成整表任务快照，合并节流后推给订阅客户端。调度权仍在 Hub（jobs/scheduler）：本模块只读状态做投影与发布，不改队列与任务账本；快照构造所需的排队位置、依赖阻塞与等待原因由 jobs.rs 调度侧（`Inner::task_publication`）提供。P1 重构自 jobs.rs 下沉，任务卡协议字段、账本格式与 log/jobs 语义不变。
@@ -114,9 +115,9 @@
 
 ---
 
-本组覆盖 `src/hub/` 中围绕连接与生命周期的 13 个服务面模块：入会与席位身份（join/presence/devices/editors）、对话历史的落盘与回放（history/clear/room_result）、后台定时与 Loop 意图存储（cron/loop_intents）、数据目录清理（prune），以及执行侧的三块胶水（external_executor/execution_report/link_mcp）。它们都是 `Inner` 的 `impl` 扩展或纯函数模块，经 `super::*` 共享 Hub 状态，由 `dispatch.rs`（客户端消息）、`jobs.rs`（执行收口）、`mod.rs`（启动与定时器）驱动。共同原则与全仓一致：先落盘后回执、失败可见不静默、清理只收无引用数据且留证据。
+本组覆盖 `src/hub/` 中围绕连接与生命周期的 13 个服务面模块（历史遗留、现行代码不读写：旧 Loop 意图存储已移除）：入会与席位身份（join/presence/devices/editors）、对话历史的落盘与回放（history/clear/room_result）、后台定时（cron）、数据目录清理（prune），以及执行侧的三块胶水（external_executor/execution_report/link_mcp）。它们都是 `Inner` 的 `impl` 扩展或纯函数模块，经 `super::*` 共享 Hub 状态，由 `dispatch.rs`（客户端消息）、`jobs.rs`（执行收口）、`mod.rs`（启动与定时器）驱动。共同原则与全仓一致：先落盘后回执、失败可见不静默、清理只收无引用数据且留证据。
 
-### `src/hub/cron.rs`（919 行）
+### `src/hub/cron.rs`（892 行）
 
 - 读取深度：全文读取（1–963 行）。
 - 职责：Hub 内的定时任务调度器。每 30 秒扫一遍 `log/cron/*.json`，到点把定义渲染成提示词走现有执行队列（不建任务卡，运行与结果只记在 Cron 定义里）；同一应运行时刻先原子写 `last_due` 再触发，跨重启只触发一次；顺带驱动每日数据清理（`run_data_prune`）。
@@ -175,7 +176,7 @@
   - `ProcessGroup`（L143，Drop 时 `crate::agent::llm::kill_pid` 杀整组）。
 - 上下游：依赖 `crate::executor::{Process, PythonAdapter}`、`rumi_core::wire`/`protocol::{Phase, ServerMsg}`、`crate::ledger::context::STATE_FROM`、`crate::task_ops::CONTINUE_FROM`、同目录 `external_executor.py`（include_str 内嵌）。调用方：`jobs.rs:3093`（本地执行槽 tokio::spawn）。
 
-### `src/hub/history.rs`（714 行）
+### `src/hub/history.rs`（718 行）
 
 - 读取深度：全文读取（1–638 行；含 L392–638 测试模块）。
 - 职责：对话历史的内存队列、`hist.json` 落盘与启动回放，以及 Hub 的通用发消息底座（send_to/send_person/fanout）。聊天先落盘成功才发收件回执；损坏的 hist.json 按事故备份后从空历史启动。
@@ -195,7 +196,7 @@
   - 入会分流：`join()`（L6，token 校验→silent 分支→名字校验（1–24、无空格/`/`、不许叫 rumi）→同 (person,device,session) 席位存在则 takeover→名字键被占则 join_extra→否则 join_primary）；`seat_key()`（L62）；`current_seat_key()`（L69，按 generation 找现键）；`next_gen()`（L81，wrapping_add 后 max(1)）。
   - 三种落座：`join_primary()`（L86，名字即键）；`join_extra()`（L124，键 `/{name}/{device}` 或 `/{name}/{device}/{session}`，名字键留给首席位）；`takeover()`（L166，同键换 socket：先 `requeue_runner_host`（runner 对）或 `cancel_host` 取消旧 inflight，再 greet，不发「进入」）。
   - 身份与欢迎：`claim_editor()`（L217，多设备共享执行池：各人 edit 端都能领本设备任务；`self.editor` 只在无人持有时更新）；`greet()`（L231，agent 席位触发 `reconcile_running_task_liveness`，deliver_ok + presence fanout + publish_tasks + schedule）；`deliver_ok()`（L263，`ServerMsg::Ok` 带 chat_epoch、按 ts 排序的本人 DM、房间历史 + 在跑 job 的 Prog 快照、devices/backends，`packed_tasks:true`）；`join_silent()`（L326，键 `~{nid}`，无 chat_epoch、无 presence、`packed_tasks:false`，房间历史留空——工具连接不需要）。
-  - 离场：`leave()`（L348）；`drop_peer()`（L355，中止 mull、runner 对先 requeue；清理订阅集合；本人其余席位仍是 agent 则只 `cancel_host` 否则 `cancel_runner`；editor 身份无人接续则置空；presence fanout）。
+  - 离场：`leave()`（L348）；`drop_peer()`（L355，runner 对先 requeue；清理订阅集合；本人其余席位仍是 agent 则只 `cancel_host` 否则 `cancel_runner`；editor 身份无人接续则置空；presence fanout）。
   - 改名与合并：`rename()`（L434，占用校验；双方都有设备标签时走合并）；`can_merge_people()`（L535，双方席位都带非空 device 才可合并）；`merge_people()`（L553，逐席位搬 socket 换新键（冲突用 `merged-{gen}`），迁移订阅/draining、job 的 runner/host/asker/to/watch 与设备 target 重写、rekey_dms、save_queue，广播「已合并」）；`rekey_seat()`（L670）；`rekey_dms()`（L682，contexts 与 dms 的 pair 键重排合并）；`rename_device_target()`（L726，三段 target 的 owner/agent 换名）。
 - 上下游：依赖 `crate::client::device::{normalize_device, normalize_session}`、`crate::client::runner::SESSION`（经 presence）、`rumi_core::protocol::device_agent_parts/target`、`editors::save_editors`、`clear::{cancel_host, cancel_runner}`、`runner_seats::requeue_runner_host`。调用方：`mod.rs:456`（连接首消息 join）、`mod.rs:511`（断线 leave）、`dispatch.rs:1135`（Rename）；person_of/keys_of 等被 presence/dispatch 广泛使用。
 

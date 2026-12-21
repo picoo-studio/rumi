@@ -42,13 +42,13 @@
 
 Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的提示字节数；`input_tokens` 和 `cache_read_tokens` 来自后端用量事件，未报告时为 `null`。新日志不再写入按正文估算的 `prompt_tokens` 和 `prompt_token_sections`，旧日志不改写。
 
-执行器会话的工具事件可携带结构化展示字段 `data.display`：`label` 是进度动作名（≤24 字符，仅限 ASCII 字母数字标点、常用汉字与空格，须通过工具事件回执校验），`keyword` 是目标词，`path` 是相对文件路径。内核原样渲染进度并把 `label` 写入工具回执，不再从命令文本推断产品语义（Chrome/osascript、sql+todos 特判已移除）；未提供 `display` 时沿用通用工具词表兜底。验收补验对内核词表外的合法动作按真实成功回执采信；已知非证据动作（修改、派发、调用等）仍排除。
+执行器会话的工具事件可携带结构化展示字段 `data.display`：`label` 是进度动作名（≤24 字符，仅限 ASCII 字母数字标点、常用汉字与空格，须通过工具事件回执校验），`keyword` 是目标词，`path` 是相对文件路径。内核原样渲染进度并把 `label` 写入工具回执，不再从命令文本推断产品语义（Chrome/osascript、sql+todos 特判已移除）；未提供 `display` 时沿用通用工具词表兜底；已知非证据动作（修改、派发、调用等）仍排除。
 
 适配器契约的权威样例在 `src/agent/fixtures/adapter-contract.json`：工具事件与渲染期望、`session_options` 合并期望、actions 的 prepare/commit stdin/stdout 形状。内核测试直接消费该文件；rumi-executor-python 等适配器仓库应同步此文件互跑，契约变更先改样例再改两侧实现。
 
-联想（mulling）的线上形状已冻结：`ruminate` 请求携带 `prompt_template` 与一对词条（`label/source/excerpt/kind`；`kind` 缺省 `keyword`，取值 keyword/conversation/note/task/executor/reflection），回执 `rumination_result` 的 `result` 为 `Ok({label,insight,evidence?})` 或 `Err(原因)`；模板占位符固定为 `{{词A}}`、`{{词B}}`、`{{描述A}}`、`{{描述B}}`。琢磨产物是强制检索型：Hub 先从账本卡、笔记和 git 回读真实依据（`evidence` 数组，每项 `kind`∈task/note/git、`reference` 为卡号／笔记名／提交 sha、`excerpt` 由 Hub 检索填充），模型只能引用检索清单里的 reference；检索不到依据就回 `Err`，不凭印象生成，模型未挂依据的产物 `evidence` 为空、按推断对待。`evidence` 缺省省略，旧 `{label,insight}` 形状仍可解析。知识内容（词条、模板、Loop 意图、笔记）是数据，随执行器调优迭代；改 schema 属协议变更，须跑全工作区测试并保持旧形状可解析（见 rumi-core 的 mull 往返测试）。
+历史遗留、现行代码不读写：琢磨（mulling）已退役。`rumi-core` 仍保留 `ruminate`/`rumination_result` 等线上变体与解析往返测试，仅作旧客户端兼容；Hub 收到 `ClientMsg::Mull` 一律回「琢磨已退役」，不再检索或生成产物。
 
-`src/prompts/` 按协议／内核策略／数据三层划界，各层归属与逐文件职责见 [03-agent-tools-and-prompts](architecture/03-agent-tools-and-prompts.md)。**协议**层（决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、独立验收的 JSON 数组（`text/result/receipt_id/evidence`）、`not_executed`、`task_statuses`、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`）、联想 `MULL_LINK`）冻结，改动须跑全工作区测试并保持解析兼容。**数据**层（执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、联想模板与词条、规则笔记、cron 卡内容）运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
+`src/prompts/` 按协议／内核策略／数据三层划界，各层归属与逐文件职责见 [03-agent-tools-and-prompts](architecture/03-agent-tools-and-prompts.md)。**协议**层（决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`））冻结，改动须跑全工作区测试并保持解析兼容；历史遗留、现行代码不读写：旧验收 JSON 数组、`not_executed`、`task_statuses`、联想 `MULL_LINK` 已移除。**数据**层（执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、规则笔记、技能清单、cron 卡内容）运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
 
 带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 的身份是**执行历史**（不是活跃索引）：只要卡片快照仍在原处，它的 job 行就保留，软删除与自动收口都不触发回收；唯一的自动回收路径是归档清理把文件搬走并校验摘录（`archive_moved`）。它同时为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
 

@@ -1,6 +1,6 @@
 # 06 · 任务账本（ledger 与 ledger/task）
 
-本册覆盖任务账本全部 22 个文件：`src/ledger/` 基础设施（缓存/控制/归档/计划/运行记录）与 `src/ledger/task/` 任务卡账本（状态机/生命周期/收尾判断/投影/规则/侧车策略/测试与性能基准）。
+本册覆盖任务账本全部 22 个文件：`src/ledger/` 基础设施（缓存/控制/归档/计划/运行记录）与 `src/ledger/task/` 任务卡账本（状态机/生命周期/收尾/投影/规则/侧车策略/测试与性能基准）。
 本组覆盖 `src/ledger/` 下任务卡子系统（`task/`）之外的 10 个基础设施文件：模块入口、执行批次归档（`log/jobs`）的写入/折叠/查询、Hub 与 TUI 的读缓存、TODO 快照（`log/plan`）、任务上下文渲染与字节度量、控制动作（暂停/停止/启动/续跑/删除）的纯判定与落盘、长卡收尾三段式折写、步骤摘要归一化、PARA 归档元数据，以及内置「每日归档清理」的数据流程。它们共同支撑「只写一本账」：任务卡快照（`log/task/<id>.json`）是当前状态权威，`log/jobs` 是执行历史，`hist.json` 只是旧会话镜像；缓存只是加速读，不是第二套状态机。
 
 ### `src/ledger/mod.rs`（30 行）
@@ -43,9 +43,9 @@
   - 出口：`badge`（L122）/`label`（L135）、`measured_bytes`（L139，只累计 JSON 字符串字节）、`task_state`（L176，context_fields + id + cursor 兼容字段）、`assemble`（L184，有派单（`delivery_state.dispatch_id` 为字符串）时调 `crate::prompts::task::task_acceptance_assemble` 拼交付与回执指引）、`with_input_body`（L203，附 dispatch.input.reference 实际正文）。
 - 上下游：依赖 `super::task::TaskRecord`、`rumi_core::protocol::{StepStatus, TaskStep}`、serde_json、`crate::prompts::task`。调用方：`cache::context_bytes`、`src/ledger/task/{rules,projection}.rs`、`src/client/execution.rs`（用 STATE_FROM 注入/识别上下文消息，L87/L434）、`src/hub/{jobs,external_executor}.rs`。
 
-### `src/ledger/control.rs`（146 行）
+### `src/ledger/control.rs`（189 行）
 
-> **对账状态（task 1a2843f6fee-1f0）**：已全量对账到当前代码。确认链路（`pending_confirmation`/`check_answer`/`open_confirmation`/`validate_answer_payload`/`reconcile_blocked_pending`/`answer`/`settle_answered_confirmation`/`confirm_owner_closure`）与 `append_return_reference` 已随 `d228bbc8`「任务卡机制极简化」整体移除；三态（todo/doing/done）下 stop＝结案入口见 `record`。
+> 现状口径：三态（todo/doing/done）＋TODO 直接收尾，stop＝结案入口见 `record`。历史遗留、现行代码不读写：旧确认/作答链路（`pending_confirmation`/`check_answer`/`open_confirmation`/`validate_answer_payload`/`reconcile_blocked_pending`/`answer`/`settle_answered_confirmation`/`confirm_owner_closure`）与 `append_return_reference` 已整体移除。
 
 - 读取深度：全文读取（1–157 行）。
 - 职责：任务控制的纯判定 + 记录落盘：pause/stop/start/resume/delete 的状态机检查（`check`）、动作落盘（`record`）、步骤标记与续跑 prompt 组装。hub 只负责派发和取消，判定集中在此便于单测。
@@ -74,7 +74,7 @@
   - `load_plan_disk`（L29，pub(super)）：NotFound 返回空；解析失败 `crate::log_err` 后返回空。
 - 上下游：依赖 `rumi_core::protocol::Todo`、`super::cache`、serde_json。经 mod.rs re-export 后由 `src/hub/dispatch.rs`、`src/hub/jobs.rs` 调用；`load_plan_disk` 被 `cache.rs` 启用/刷新时使用。
 
-### `src/ledger/run.rs`（1117 行）
+### `src/ledger/run.rs`（1118 行）
 - 读取深度：全文读取（1–1042 行；含 L761–969 测试模块与 L978 起的本地时间 FFI）。
 - 职责：执行批次（job）记录的写入、恢复与查询，是 `log/jobs` 的读侧引擎；`persist_progress` 为执行中进度写只带 ts/id/phase 的轻量行（任务原文仍由 queued/终态行保留，折叠语义不变）。把归档行（rank=1）与 `hist.json` 会话镜像（rank=0）统一为事件流 `Ev`，按 (ts, rank) 折叠成 `JobRecord`；`log/jobs` 的完整终态覆盖较早 hist 镜像，缺失/不完整/更新的旧历史仍参与恢复。另提供任务链根查找、任务列表投影、待处理任务恢复和 id 前缀查找。
 - 关键类型/函数/常量（按功能块）：
@@ -117,7 +117,7 @@
 
 ---
 
-本组是任务卡账本的模型与持久化层：`TaskRecord` 快照（`log/task/<id>.json`）是当前状态的唯一权威，写侧在 `on_job` 落盘前做一次投影归一（`written_status`），读侧统一回读快照、不再按 `log/jobs` 链重算。文件分工：`record.rs` 定义状态机与卡结构，`rules.rs` 收拢需求追加、计划映射与派单坐标校验（逐项验收、完成门禁、待决确认与尺寸软警告已删除），`lifecycle.rs` 把 job/计划事件写进卡，`store.rs` 管锁、原子写与缓存，`spill.rs` 管侧车压缩/裁剪与链接维护策略（事件侧车裁剪、外链去重、笔记链接重写），`projection.rs` 供任务板/详情读视图，`events.rs` 记录工具证据并做完成声明门禁，`finalize.rs` 一次收尾判断，`dependency.rs` 处理依赖等待，`perf_bench.rs` 为环境变量门控的性能基准。损坏文件只记错误日志当作没有，不崩；旧数据经 `migrate_legacy` 幂等迁移。
+本组是任务卡账本的模型与持久化层：`TaskRecord` 快照（`log/task/<id>.json`）是当前状态的唯一权威，写侧在 `on_job` 落盘前做一次投影归一（`written_status`），读侧统一回读快照、不再按 `log/jobs` 链重算。文件分工：`record.rs` 定义状态机与卡结构，`rules.rs` 收拢需求追加、计划映射与派单坐标校验（逐项验收、完成门禁、待决确认与尺寸软警告已删除；历史遗留、现行代码不读写），`lifecycle.rs` 把 job/计划事件写进卡，`store.rs` 管锁、原子写与缓存，`spill.rs` 管侧车压缩/裁剪与链接维护策略（事件侧车裁剪、外链去重、笔记链接重写），`projection.rs` 供任务板/详情读视图，`events.rs` 记录工具证据并做完成声明门禁，`finalize.rs` 收尾落账（直接结案），`dependency.rs` 处理依赖等待，`perf_bench.rs` 为环境变量门控的性能基准。损坏文件只记错误日志当作没有，不崩；旧数据经 `migrate_legacy` 幂等迁移。
 
 ### `src/ledger/task/mod.rs`（44 行）
 
@@ -137,7 +137,7 @@
   - `is_dependency_wait_note`（L26）：识别 result 是否为「等待依赖 {id}（{状态}）」格式的等待说明，供 inflight 时清除旧等待文案。
 - 上下游：依赖 `super::{inspect, TaskStatus}`（store/record）。被 `projection.rs` 的 `queued_dependency_projection`（读侧叠加）与 `lifecycle.rs` 的 `on_job`（清等待说明）调用。
 
-### `src/ledger/task/events.rs`（786 行）
+### `src/ledger/task/events.rs`（654 行）
 
 - 读取深度：全文读取（1–881 行）。
 - 职责：工具证据（ToolEvent）的记录/读取/迁移，以及基于真实回执的完成声明门禁——模型说「已建卡/已写入」时核对是否有对应成功工具事件，聊天任务回执按账本实况生成。是「话术不是协议」原则的证据侧实现。
@@ -162,31 +162,27 @@
 ### `src/ledger/task/finalize.rs`（567 行，含测试）
 
 - 读取深度：全文读取（1–567 行）。
-- 职责：卡的**一次收尾判断**纯逻辑——解析模型判定、组装输入、把判定落回卡上。异步推理调用与续派由 Hub（`hub/jobs.rs`）负责。见 P-Rumi-任务机制极简化设计。
-- 关键类型/函数/常量：
-  - `FORCE_CLOSE_AFTER: u32 = 4`（L20）：连续判未完成达此次数强制收尾。
-  - `FinalizeVerdict{done,gaps,owner_gaps}`（L24–32）：gaps＝执行器工作类差距（续派为 TODO），owner_gaps＝提出人决策／环境部署类差距（落 todo＋owner_decision 待拍板，不混进 gaps 空转）。`system_prompt()`（L39）：对照目标做**实质完成判断、不做证据审计**；`status=no_change` 的 reason/evidence 理由成立即接受，不逐条索要文件:行/测试名/命令输出、不因依据格式不全判 gap；基线以 `self_check.baseline_passed` 实测为准、不采信历史报告测试总数；`requirement_updates`＋实测 self_check 显式覆盖 goal 里的过期数字与旧门禁；机制类卡代码落 origin/main 即交付完成，部署核验归提出人；只输出严格 JSON `{"done":bool,"gaps":[...],"owner_gaps":[...]}`（完成时两数组皆空）。旧「你要独立复核…依据不足就判 gap」口径已删（注释 L34–38 明写）。
-  - `build_input(rec)`（L58）：组装目标/原始请求/追加要求/TODO 清单（每条含 `no_change` 登记）/当前 result/`self_check` 结构化字段。
-  - `parse_verdict(text)`（L90）：容忍代码围栏与前后杂讯（取首个 `{` 到末个 `}`），缺布尔 done 视无效返回 None，gaps 去空白/空条/去重。
-  - `apply_verdict(rec,verdict)->bool`（L135，true＝已收尾停止续派）：done→Done＋「收尾：已完成。」、failures 清零、**清 `owner_decision`**；有 gaps→failures+1，未达阈值转新 TODO（Pending）回 doing、重算 cursor（跳过 Done|Skipped|NoChange）；达 `FORCE_CLOSE_AFTER` 时——`delivery_declares_no_change(rec)` 为真则**收敛到待提出人拍板**（Todo＋「待提出人拍板（结案或继续）」＋剩余差距，并落**可机读标记 `owner_decision: OwnerDecision{reason,gaps,default:"close",raised_ms}`**，返回 true 停止续派），否则强制 Done＋「连续 4 次判未完成，强制收尾」、清 `owner_decision`。
-- 上下游：依赖 `super::record::{OwnerDecision,TaskRecord,TaskStatus}`、`super::delivery_declares_no_change`、`rumi_core::protocol::{StepStatus,TaskStep,now_ms}`。被 `hub/jobs.rs`（finish_finalize）调用。
-- 测试：done 结案/gaps 转 TODO/第 4 次强制收尾/空 gaps 兜底/解析围栏与缺 done；`no_change_loop_converges_to_owner_pending`（无事可做回环收敛 todo，并断言 `owner_decision.default=="close"`/gaps/reason/raised_ms）、`work_loop_without_no_change_still_force_closes`（普通回环仍强制 done）、`done_verdict_clears_owner_decision`（判 done 清标记）、`build_input_carries_no_change_and_self_check`。
+- 职责：卡的收尾落账纯逻辑：把结案判定落回卡上。**独立收尾裁判轮次已砍掉**——TODO 全部了结（或回执结构化声明无事可做）时，Hub 直接调用本模块结案，不再另起推理复判 done/gaps；异步执行与回执由 Hub 负责。
+- 关键类型/函数/常量：`settle_done(rec, note)`（L17）唯一 done 写入点：未了结 TODO 落 skipped（保证 done 卡满足「TODO 全了结」不变量）、清 `owner_decision`、写 result；`close_by_owner(rec)`（L41）：提出人拍板结案，经 `settle_done` 落账、不另写 done；`append_result`（L45）追加 result 行。
+- 上下游：依赖 `super::record::{TaskRecord,TaskStatus}`、`rumi_core::protocol::StepStatus`。被 `hub/jobs.rs::maybe_finalize`（直接结案）与 `ledger/control.rs`（stop 结案）调用。
+- 测试：`done_closes_and_writes_result`、`done_verdict_closes_unfinished_steps`、`done_verdict_clears_owner_decision`。
+- 历史遗留、现行代码不读写：旧独立收尾裁判（`FORCE_CLOSE_AFTER`、`FinalizeVerdict`、`system_prompt`、`build_input`、`parse_verdict`、`apply_verdict`）已随裁判轮次移除。
 
-### `src/ledger/task/lifecycle.rs`（515 行）
+### `src/ledger/task/lifecycle.rs`（529 行）
 
 - 读取深度：全文读取（1–535 行）。
-- 职责：把执行事件（job phase/结果）与计划上报写进任务卡——建卡或续卡、折叠工具事件、记录交付回执与提交/自验、写侧状态投影归一，是任务卡状态机的写入口；并给出收尾判断的触发前置谓词。
+- 职责：把执行事件（job phase/结果）与计划上报写进任务卡——建卡或续卡、折叠工具事件、记录交付回执与提交/自验、写侧状态投影归一，是任务卡状态机的写入口；并给出收尾的触发前置谓词。
 - 关键类型/函数/常量（按功能块）：
   - **步骤/事件维护**：`append_progress_event`（L36）进展折成 Running 事件（同 job 同题同文去重）；`settle_step_endings`（L63）终态时补 ended_ms（NoChange 视同已了结）；`settle_unended_steps`（L80）。
   - **进展**：`on_progress`（L86）按 job 归属找卡，写步骤注记＋进展事件，save + `append_log("progress")`。
   - **写侧投影**：`source_of`（L110）按 submission_id/kind 判来源；`written_status`（L124）落盘前归一——已结案且非未完成 phase 保持 done、有 pending 待决回 todo，其余沿用卡上三态。读侧统一读快照不再重算。
-  - **收尾触发谓词**：`todos_all_checked`（L137，Done|Skipped|NoChange 全了结，零步骤平凡全勾）、`delivery_declares_no_change`（L149，`self_check.no_change` 存在即真，**不要求依据充分**——依据不足正是交裁判判 gap 的情形）、`finalize_ready`（L158＝二者或）。
+  - **收尾触发谓词**：`todos_all_checked`（L137，Done|Skipped|NoChange 全了结，零步骤平凡全勾）、`delivery_declares_no_change`（L149，`self_check.no_change` 存在即真，**不要求依据充分**——收尾不做证据审计）、`finalize_ready`（L158＝二者或）。
   - **job 落卡**：`on_job`（L163）：归属解析（job 索引→parent 链→沿 `log/jobs` 找 root 补建）；kind 为空的普通对话不建卡；新卡从 `JobEvent` 生成；折叠工具事件重排重编号；记录交付（`delivery_result/delivery_job/delivery_dispatch_id`）；`apply_commit_receipt_from_result`（L317）＋`apply_self_check_from_result`（L318）提取提交回执与交付前自验；**收工 TODO 写回**：回执 `self_check.todos` 非空时经 `apply_receipt_todos`（rules.rs L449）按 n/title 更新已有步骤（completed/skipped 须带摘要、no_change 须依据充分，否则保持原状交裁判判 gap），有变更则重算 cursor（命令式执行器无计划上报工具时的写回通道）；用户暂停/已结案卡的迟到失败不改结论；最后 `written_status` 归一、`task_fold::fold`（L375）折写（已了结步骤移进 result 清单）、save、`append_log("phase:…")`（L396）。job 终态 Done 卡停 doing 等收尾判断（无验收门禁/补验回环/结案确认）。
   - **计划上报**：`on_plan_update`（L401）：meta 合并 goal/scope_note/no_go（L411）；items 经 `steps_from_plan`（L428）映射（保留已了结步骤除非 redo、NoChange 依据不足降级 Pending），计划变更写 `plan_change`（L456），非空计划置 `TaskKind::Planned`（L459），保留完成写 `keep_done`（L488）。
   - **失联文案与孤儿**：`ORPHAN_NOTE = "hub 重启后停在 doing，可重派或人工处理"`（L500）、`DISCONNECT_NOTE = "客户端断线，停在 doing，可重派"`（L502）、`EXECUTION_LOST_NOTE = "执行端重启/断线，进程已不在，停在 doing"`（L504）；`pause_orphan`（L508）hub 内存已无的任务视图标注释。旧 `mark_paused_with_reason` 已移除，失联去向统一走 `hub/jobs.rs::settle_lost_task`。
 - 上下游：依赖 `super::*`（store/record/events/rules/dependency）、`crate::ledger`（query/root/control/task_fold/step_summary/is_unfinished_task_phase）、`rumi_core::protocol::{now_ms,STOPPED}`。被 `hub/jobs.rs`（archive_card/on_job/maybe_finalize）、`hub/dispatch`、`client/execution.rs`（计划上报）、`ledger/run.rs` 调用。
 
-### `src/ledger/task/projection.rs`（991 行）
+### `src/ledger/task/projection.rs`（994 行）
 
 - 读取深度：全文读取（1–876 行；含 L226–530 内嵌测试模块）。
 - 职责：任务板与详情的读侧视图——一律回读快照（写侧投影），叠加依赖等待，补上无记录的旧对话行；列表压缩长文本，单卡读取按盘上时间戳即时回读。
@@ -199,7 +195,7 @@
   - **内嵌测试**（L226–530，6 个）：派单快照不被过期 job 行推翻、列表/单卡读快照不按 job 行重算折写、列表截断旧事件文本（120/240）、单卡投影只建目标卡且取最新 job、旧 Paused 快照读成 todo 且忽略 error 行、跨卡 job 不影响本卡状态。
 - 上下游：依赖 `super::*`（store 的 snapshots/matching/all/load_current/owner、record、dependency）、`crate::ledger`（query/task_list/root/context/cache/control）、`rumi_core::protocol::{Task, Scope, STOPPED}`。被 `task_ops.rs`、`agent/tools/task_read*`、`client/tui/tasks.rs`、`hub`（列表推送/恢复）调用。
 
-### `src/ledger/task/record.rs`（763 行）
+### `src/ledger/task/record.rs`（800 行）
 
 - 读取深度：全文读取（1–732 行）。
 - 职责：任务卡的持久化模型与不变量——`TaskStatus` 三态状态机（执行结束 vs 任务结案）、`TaskRecord` 全部字段、交付/自验/收口的派生判定、提交与自验回执解析、旧数据幂等迁移。
@@ -217,10 +213,10 @@
 ### `src/ledger/task/rules.rs`（555 行）
 
 - 读取深度：全文读取（1–555 行）。
-- 职责：需求合并、计划映射与建卡校验的单一实现处。极简化后**不再含逐项验收门禁/完成判据/结案确认**（`completion_gate_error`/`acceptance_error`/`raise_closure_confirmation`/`apply_receipt_verification` 等已随 d228bbc8 移除，完成与否改由 finalize.rs 一次收尾判断决定）。
+- 职责：需求合并、计划映射与建卡校验的单一实现处。完成与否由 `finalize_ready` 触发 Hub 直接 `settle_done` 结案。历史遗留、现行代码不读写：旧逐项验收门禁/完成判据/结案确认（`completion_gate_error`/`acceptance_error`/`raise_closure_confirmation`/`apply_receipt_verification` 等）已移除。
 - 关键类型/函数/常量（按功能块）：
   - **口径与建卡校验**：`normalize_check`（L14）忽略全半角/空白/尾部标点；`validate_dispatch_spec`（L45）拒 retired executor、四坐标占位值（待定/最新/tbd 等）与 input.version=HEAD。
-  - **需求合并**：`GOAL_MAX_BYTES = 16KB`（L73）；`merge_requirement`（L81）续派追加「新增要求（来源 …）」、超 16KB 拒收、**已结案 Done 卡打回 Todo 并清零 finalize_failures**（新要求要重新执行与收尾判断）、**清 `owner_decision`**（追加要求＝继续）；`record_requirement`（L127）纯补充不动 goal；`seed_requirement`（L150）塞种子。
+  - **需求合并**：`GOAL_MAX_BYTES = 16KB`（L73）；`merge_requirement`（L81）续派追加「新增要求（来源 …）」、超 16KB 拒收、**已结案 Done 卡打回 Todo 并清零收尾失败计数**（新要求要重新执行与收尾）、**清 `owner_decision`**（追加要求＝继续）；`record_requirement`（L127）纯补充不动 goal；`seed_requirement`（L150）塞种子。
   - **相似与计划**：`similar_request`（L164）整词/单字单元＋子串＋编辑距离＋双字覆盖率；`STEP_OVERLAP_THRESHOLD = 0.5`（L245）、`step_overlap`（L252）；`step_status`（L271）TodoStatus→StepStatus（含 NoChange→NoChange）；`settle_previous_running_steps`（L282）；`steps_from_plan`（L313）按序号/标题对齐旧步骤、保留起止时间与已了结（Done|NoChange，除非 redo）、无摘要的 done 降级 Pending、**NoChange 依据不足（`is_substantiated` 假）降级 Pending**、沿用有效 no_change 登记，返回 (steps, cursor, kept)；**`apply_receipt_todos`（L449，收工回执写回）按 n（给了 n 只按 n）/title 匹配已有步骤，只更新状态/摘要/no_change，不新建不删除、已了结不回退（除非 redo），completed/skipped 须带摘要、no_change 须依据充分（可沿用已登记的），依据不足保持原状交裁判判 gap**；`validate_plan_items`（L525）≤32 步、ID 唯一、标题/摘要长度、同时只允许一步 InProgress。
 - 上下游：依赖 `super::*`、`crate::ledger`（context）、`rumi_core::protocol`（PlanMeta/Todo/TodoStatus/StepStatus/NoChangeNote）。被 `lifecycle.rs`（on_plan_update）、`agent/tools/task.rs`（create）、`hub/dispatch`、`task_ops.rs` 调用。
 
@@ -247,7 +243,7 @@
   - **变更订阅**：`WAITERS`（全局 OnceLock<Mutex<注册表>>，L442）＋`TaskChanges`（L444；`subscribe` L451 引用计数、`changed` L469 tokio watch await、Drop L477 减计数清理）；`notify_watchers`（L492）。
 - 上下游：依赖 `tokio::sync::watch`、`super::*`、`super::spill`（spill_events/merge_external_links）、`crate::ledger`（cache/filing/step_summary）、`crate::notify`、`crate::agent::archive`（job_log 解析）、`rumi_core::protocol::{TaskReceiptRef, now_ms}`。被本模块全部文件与 `ledger::{cache,control,run,archive_clean}`、`hub`、`task_ops`（TaskChanges 等卡变更）使用；存储原语（dir/safe/snapshot_lock/save_locked/load_current/all_disk）供 `spill.rs` 调用。旧 `note_receipt_review`（回执评审写 Paused 卡）已随验收链路移除。
 
-### `src/ledger/task/tests.rs`（1422 行）
+### `src/ledger/task/tests.rs`（1485 行）
 
 - 读取深度：全文读取（1–1385 行）；40 个 `#[test]`，行号经 grep 复核。
 - 职责：任务账本回归测试，全部用临时数据目录（`std::env::temp_dir`），不碰真实 `~/.rumi`。按测试行为分组概述：
@@ -265,14 +261,14 @@
 
 ## 本组要点 · 06b（供主文档）
 
-> 现状口径：`d228bbc8`「任务卡机制极简化」把旧 8 态＋逐项验收门禁＋结案确认收敛为**三态＋TODO＋一次收尾判断**，旧的 `completion_gate_error`/`raise_closure_confirmation`/`owner_closed`/`verify_task`/`ensure_independent_verify_allowed` 等验收链路已整体移除。本册全部分册已按现行代码全量对账（task 1a2843f6fee-1f0）。
+> 现状口径：**三态＋TODO**；TODO 全了结或回执结构化声明无事可做时由 Hub 直接 `settle_done` 收尾，无独立收尾裁判轮次。历史遗留、现行代码不读写：旧 `completion_gate_error`/`raise_closure_confirmation`/`owner_closed`/`verify_task`/`ensure_independent_verify_allowed` 等验收链路已整体移除。
 
-- **TaskStatus 状态机：执行结束 ≠ 任务结案。** 三态（record.rs L33）：todo（默认）/doing/done。旧名经 serde alias 幂等迁移：queued/planned/blocked/paused/failed/not_executed/cancelled→todo，running/inflight→doing，accepted→done（`from_name` L46、`from_phase` L81）。`is_closed`（L62）与 `is_execution_terminal`（L67）均＝Done。job 终态 Done 只表示本轮执行结束，卡仍停 doing 等独立收尾判断，不直接结案；失败/未执行的卡回 todo 仍待处理。
+- **TaskStatus 状态机：执行结束 ≠ 任务结案。** 三态（record.rs L47）：todo（默认）/doing/done。旧名经 serde alias 幂等迁移到三态（`from_name` L60）。`is_closed` 与 `is_execution_terminal` 按结案状态判定。job 终态 Done 只表示本轮执行结束，卡仍停 doing 等收尾条件（TODO 全了结或回执结构化声明无事可做）；失败/未执行的卡回 todo 仍待处理。
 - **TODO 勾选协议：「无需改动」是一等状态。** `StepStatus`（protocol.rs）含 Pending/Running/Done/Skipped/NoChange。执行器收工对每条 TODO 二选一写回账本：勾选完成（done＋摘要），或登记 `no_change`（`NoChangeNote{reason,evidence}`，二者 trim 后均非空才算依据成立，`is_substantiated`）。写回有两条通道：有计划上报工具的执行器走 `on_plan_update`→`steps_from_plan`（rules.rs L313）；**命令式执行器（无计划上报工具，如 copilot headless）走回执 `RUMI_SELFCHECK.todos` 字段→`apply_receipt_todos`（rules.rs），按 n/title 匹配已有步骤只更新状态/摘要/no_change，不新建不删除**。两条通道同口径：保留已了结步骤（Done|NoChange，除非 redo）、沿用有效 no_change 登记，依据不足的 NoChange 降级回 Pending；`todos_all_checked`（lifecycle.rs L137）把 Done|Skipped|NoChange 都算全了结（零步骤平凡全勾）。区分「没做」（Pending）与「做了、判断不需要改」（NoChange）。
-- **一次收尾判断（finalize.rs）。** 执行器 job 终态 Done 后 Hub 发起一次独立推理（不复用勾选步骤那次输出），对照目标判完成，模型只回 `{"done":bool,"gaps":[...],"owner_gaps":[...]}`。触发门 `finalize_ready`（lifecycle.rs L158）＝`todos_all_checked || delivery_declares_no_change`：TODO 全勾、或执行器结构化声明无事可做（`self_check.no_change`，只看声明是否存在、不要求依据充分）都能发起，不再以全勾为唯一硬前置。`apply_verdict`：done→结案 Done（清 `owner_decision`）；有 gaps→转成新 TODO 回 doing 续派（不算失败）；连续第 `FORCE_CLOSE_AFTER=4` 次仍判未完成→强制收尾，其中执行器连续声明无事可做者**收敛到待提出人拍板**（todo＋note「待提出人拍板（结案或继续）」＋**可机读标记 `owner_decision: OwnerDecision{reason,gaps,default:"close",raised_ms}`**，停止自动续派、不静默停 doing），其余强制 done。裁判对 no_change 只做实质完成判断：理由成立即接受，不逐条索要文件:行/测试名/命令输出，也不因依据格式不全判 gap（不做证据审计）。
-- **待提出人拍板的入口（control.rs / jobs.rs / rules.rs）。** 收敛标记 `owner_decision` 可机读（`delivery_state` 暴露），提出人据此拍板：**stop＝结案（close，默认）**——`control::record` 见 `owner_decision` 置 Done＋「提出人拍板结案（close）」并清标记；**start/resume＝继续（continue）**——清标记、清零 finalize_failures、回 todo；**改派（jobs.rs reassign）/追加要求（rules.rs merge_requirement）＝继续**——同样清标记。结案后 `archive_clean::eligible` 按非删除 Done 卡可选归档。
-- **交付前自验（结构化字段）。** 执行器交付回执带 `RUMI_SELFCHECK` 标记 JSON，`parse_self_check`/`apply_self_check_from_result`（record.rs L491/L520）解析成 `DeliverySelfCheck{tests_passed,baseline_passed,diff_note,artifacts,commit,command,no_change,todos}`（L435），每轮回执覆盖（清上一轮声明，避免陈旧 no_change 带到做了新改动的一轮）。基线以实测 `baseline_passed` 为准（git stash 等等价实测），收尾裁判据此做实质完成判断（不做证据审计），不采信历史报告里的测试总数。`todos` 字段兼作命令式执行器的收工 TODO 写回通道（见上「TODO 勾选协议」）。`delivery_state`（L358）暴露 self_check 与 owner_decision 供读侧。
-- **生命周期与写侧投影。** `on_job`（lifecycle.rs L163）是唯一 job→卡写入口：归属沿 `log/task/job/<job_id>` 索引与 parent 链解析；记录交付回执、`apply_commit_receipt_from_result`＋`apply_self_check_from_result` 提取提交与自验；`written_status`（L124）落盘前归一（已结案保持 done、有 pending 待决回 todo），读侧（projection.rs）一律回读快照、不再按 `log/jobs` 重算。job 终态 Done 卡停 doing 等收尾判断；无验收门禁/补验回环/结案确认（已移除，改由一次收尾判断收口）。
+- **收尾（finalize.rs：Hub 直接结案）。** `finalize_ready`（lifecycle.rs L158）＝`todos_all_checked || delivery_declares_no_change`（TODO 全了结，或回执结构化声明无事可做，只看声明是否存在、不要求依据充分）。触发门成立后 `hub/jobs.rs::maybe_finalize` 直接 `settle_done`：卡置 done、未了结 TODO 落 skipped、清 `owner_decision`、写 result；不另起推理、不补差续派。TODO 未了结且未声明 no_change 的卡停 doing，仍可继续/改派/追加要求。
+- **待提出人拍板的入口（control.rs / jobs.rs / rules.rs）。** `owner_decision`（`OwnerDecision{reason,gaps,default:"close",raised_ms}`，可机读、`delivery_state` 暴露）由执行端失联且自动重试未恢复时落卡（`jobs.rs::settle_lost_task`）。提出人 stop＝结案（close，默认）——`control::record` 经 `close_by_owner`→`settle_done`；start/resume＝继续（continue）——清标记、回 todo；改派（jobs.rs reassign）/追加要求（rules.rs merge_requirement）＝继续——同样清标记。结案后 `archive_clean::eligible` 按非删除 Done 卡可选归档。
+- **交付前自验（结构化字段）。** 执行器交付回执带 `RUMI_SELFCHECK` 标记 JSON，`parse_self_check`/`apply_self_check_from_result`（record.rs L491/L520）解析成 `DeliverySelfCheck{tests_passed,baseline_passed,diff_note,artifacts,commit,command,no_change,todos}`（L435），每轮回执覆盖（清上一轮声明，避免陈旧 no_change 带到做了新改动的一轮）。基线以实测 `baseline_passed` 为准（git stash 等等价实测），供 Hub 收尾与追溯直接读取，不采信历史报告里的测试总数。`todos` 字段兼作命令式执行器的收工 TODO 写回通道（见上「TODO 勾选协议」）。`delivery_state`（L358）暴露 self_check 与 owner_decision 供读侧。
+- **生命周期与写侧投影。** `on_job`（lifecycle.rs L163）是唯一 job→卡写入口：归属沿 `log/task/job/<job_id>` 索引与 parent 链解析；记录交付回执、`apply_commit_receipt_from_result`＋`apply_self_check_from_result` 提取提交与自验；`written_status`（L124）落盘前归一（已结案保持 done），读侧（projection.rs）一律回读快照、不再按 `log/jobs` 重算。job 终态 Done 卡停 doing 等收尾条件；历史遗留、现行代码不读写：验收门禁、补验回环、结案确认与独立收尾裁判已移除。
 - **读写排序与读侧投影。** 排序统一 updated_ms 倒序、同时间 id 升序（store.rs `by_recent_update`；projection.rs 视图同口径）。单卡 `projected` 按盘上时间戳即时回读；列表步骤截断 title 120 / summary 240 字符（projection.rs L18–19）；依赖等待保持 todo 并在 result 写明「等待依赖 {id}（{状态}）」（旧 `dependency_blocked` 展示层 blocked 标记已移除）。
 - **落盘与容量。** 每卡 flock（`<id>.lock`）→不变量校验→pretty JSON tmp+rename；单卡上限 `CARD_LIMIT_BYTES = 48 * 1024`（spill.rs L16），超限最早事件整条移侧车（最少留 `EVENTS_MIN_KEEP = 3` 条，spill.rs L18），`events_archived` 计数、读时拼回不丢。落盘路径：快照 `log/task/<id>.json`、过程 `log/task/<id>.log`（JSONL）、归属 `log/task/job/<job_id>`、任务工具事件 `log/task/event/tool/<job_id>.jsonl`、事件侧车 `log/task/event/sidecar/<id>.json`、轮次工具事件 `log/t/event/<job_id>.jsonl`；旧平铺位置读写均兼容并自动搬迁合并。
 - **依赖与规则校验。** 前置 Done/已删除跳过；前置未了结使依赖卡停 todo 等待（result 写明等待哪张卡）。建卡尺寸：目标硬上限 `GOAL_MAX_BYTES = 16KB`（rules.rs L73）；计划 ≤32 步、同时仅一步 InProgress（`validate_plan_items` L525）；步骤重合阈值 `STEP_OVERLAP_THRESHOLD = 0.5`（L245）。优先级只作调度权重，不分档位；`AUTO_PRIORITY = i32::MIN` 哨兵仍用于默认值。

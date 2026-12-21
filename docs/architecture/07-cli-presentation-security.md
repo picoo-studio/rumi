@@ -3,7 +3,7 @@
 本册覆盖命令行入口 cli 全部 7 个文件、呈现层 presentation 全部 6 个文件、权限安全 security 全部 3 个文件，共 16 个条目。
 本组覆盖 rumi 的三块外围支撑：`src/cli/` 是进程入口与本机运维命令（参数解析、数据目录、hub 拉起/重启、配置迁移、launchd 服务、设备与人工通道维护）；`src/presentation/` 是与 UI 状态无关的回复口径与文本语义（词条、链接、Markdown、表格）；`src/security/` 提供工具权限判定（lane 分档 + 硬拒黑名单）与日志脱敏。三者共同点：都以显式命令与结构化数据为准，权限与配置写坏时一律 fail-closed。
 
-### `src/cli/mod.rs`（1470 行）
+### `src/cli/mod.rs`（1481 行）
 - 读取深度：全文读取（1–1470 行，分页 1–630、631–1104、1040–1470，重叠段核对无缺口）。
 - 职责：CLI 总入口。解析 argv 分流到子命令（update/config/channel/executor/device/service 等）或三种运行形态（TUI 客户端、`serve` 前台 hub、`runner` 无界面执行端）；负责数据目录解析、prefer-hub 偏好回落、口令选择、本机 hub 自动拉起与 `/reload` 重启、过期 runner 重启。
 - 关键类型/函数/常量（按功能块）：
@@ -18,7 +18,7 @@
   - 测试：`parse_update_args_tests`（L288 起）、`hub_start_tests`（L1060 起）。
 - 上下游：依赖 `crate::client::tui`/`client::runner`/`client::device`（偏好与进程表）、`crate::hub::start_hub`、`crate::update`、`crate::ledger`、`crate::config`、`crate::security::perm`、`crate::presentation::links::install`（启动时装执行器链接规则）、`crate::executor::load_link_resolver`、`rumi_core::protocol`；被 `src/lib.rs`（run 入口）、`client/tui/mod.rs`（ensure_hub/reload/take_hub_note/active_running_jobs）、`client/send.rs`、`update.rs`（restart_outdated_runners）、`security/perm.rs`（entry_command/data_dir/is_loopback 复用分类）、`repo_policy.rs`、`notify.rs` 等使用。
 
-### `src/cli/config.rs`（420 行）
+### `src/cli/config.rs`（1169 行）
 - 读取深度：全文读取（1–420 行）。
 - 职责：`rumi config show|migrate` 子命令。show 打印四个配置节与三个密钥各自由哪份文件生效；migrate 把 `prefer-hub.json`/`notify.json` 整份并入 `rumi.config.json`，`llm.json` 中 rumi 自身参数并入 `runtime` 节（LLM 连接参数留原地），三个旧密钥文件值复制进 `rumi.key`（0600），旧密钥文件原地保留。
 - 关键类型/函数/常量：`USAGE`（L22）、`moved_files()`（L36，SECTIONS 中除 RUNTIME 外有旧文件的节）、`entry()`（L44，返回进程退出码 0/1/2）、`migrate()`（L107，目标已存在拒绝除非 `--force`；先经 `backups::Batch(Kind::ConfigMigration)` 备份到 `log/backups/config-migrate/` 再改文件，备份失败不动原配置；force 时连被替换的新文件也备份）、`read_optional()`（L250）、`pretty()`（L258）、`write_private()`（L265，临时文件 create_new + rename，private 时 unix mode 0600）。测试（L300 起）覆盖迁移、拒绝覆盖、force 备份权限（批目录 0700、密钥 0600）、备份不可用保原文件。
@@ -78,7 +78,7 @@
 - 关键类型/函数/常量：`DisplayMarkdown<'a>(Cow<'a, str>)`（L5）、`new()`（L8）、`events()`（L12）、`normalize_note_links()`（L22，```/~~~ 围栏开关；名字为空或含 `[]\n\r` 不当链接；尖括号包住目标防空格截断）、`strip_emoji`（TUI 与详情渲染共用的 emoji 过滤）、`short_url_label`（长 URL 缩短显示）、`heading_matches_note_name`（标题是否命中笔记名）。测试（L66 起）验证双链解析与围栏内字面保留。
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
-### `src/presentation/reply.rs`（81 行）
+### `src/presentation/reply.rs`（93 行）
 - 读取深度：全文读取（1–86 行）。
 - 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏、常规答复不超 300 字；提到任务卡不写裸卡号，一律用 `[卡标题](rumi-task:<卡号>)` Markdown 链接、链接文字用标题）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
 - 关键类型/函数/常量：`REPLY_STYLE: &str`（L1）、`final_text()`（L8）、`split_reasoning()`（L12）、`trim_owned()`（L26，原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks()`（L59，`keep_unclosed` 区分两种口径）。测试（L35 起）覆盖缓冲复用与未闭合块行为。
@@ -103,7 +103,7 @@
 - 上下游：无 crate 内依赖（纯 std）；被 `agent/llm.rs`（gateway_log）、`agent/rig_hook.rs`、`agent/rig_rmcp.rs`、`hub/dispatch/mention.rs`（tool_log*）使用。
 
 ### `src/security/perm.rs`（1858 行）
-- 读取深度：部分读取（L184–202 默认名单；其余沿用上一轮）。
+- 读取深度：部分读取（L184–202 默认名单；其余未逐行）。
 - 职责：工具权限判定中心。执行端每次工具调用（`permission.request`/`permission.requested`）由 `reply()` 决定放行/拒绝：先过硬拒黑名单（shell 命令解析），再按 lane（Task/Session）的 allow 名单 glob 匹配，最后按 lane 的 `shell` 命令前缀规则核对每个子命令。白名单只读 `{data}/rumi.config.json` 的 `permissions` 节；无配置时任务 AllowAll、会话用安全默认名单；配置写坏（含节顶层旧 `shell` 字段）一律 Broken 全拒。另提供任务进程标识与 CLI 拒绝、MCP 服务器门、读路径额外根目录。
 - 关键类型/函数/常量（按功能块）：
   - 常量与任务标识：`TOOL_ROOTS_SECTION`（L12，取 `config::TOOL_ROOTS.0`）、`TASK_ENV: &str = "RUMI_TASK_EXECUTION"`（L13）、`MAX_RULES: usize = 64`（L26）、`MAX_RULE_CHARS: usize = 128`（L27）、`MAX_STARS: usize = 8`（L28）、shell 嵌套深度上限 `depth > 8`（L417、L1025）、请求对象递归深度上限 `depth > 3`（L1143）。

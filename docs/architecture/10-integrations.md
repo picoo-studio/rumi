@@ -9,7 +9,7 @@
 - 关键类型/函数/常量：无（纯模块声明，L1–L2）。
 - 上下游：被 `src/lib.rs` 挂载；下游是 `cron/` 与 `tailscale.rs`。
 
-### `src/integrations/cron/mod.rs`（476 行）
+### `src/integrations/cron/mod.rs`（492 行）
 - 读取深度：全文读取（1–479 行）。
 - 职责：定时任务定义与运行记录的数据层。定义存 `log/cron/<id>.json`（写 `.{id}.json.tmp` 再 rename 原子落盘），运行记录追加 `log/cron/runs/<id>.jsonl`；字段全带 serde 默认，旧文件缺字段也能读。本模块只管数据，不调度。
 - 关键类型/函数/常量：
@@ -21,7 +21,7 @@
   - 落盘函数：`safe_id`（L343，非空、≤128 字符、仅 ASCII 字母数字/`-`/`_`）；`dir(log)`（L352，返回 `log/cron`）；`save`（L356，tmp+rename）；`load`（L372，retired 定义强制停用并写 paused_reason）；`load_all`（L387，按 id 排序、坏文件跳过）；`append_run`（L402，追加 `log/cron/runs/<id>.jsonl`）；`load_runs`（L420）/`read_runs`（L424，同 run_id 后写为准、保持首次出现顺序）。
 - 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）、`src/cli/channel/cron.rs`（人工通道）、`src/ledger/archive_clean.rs`、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明（L10–12）。
 
-### `src/integrations/cron/edit.rs`（557 行）
+### `src/integrations/cron/edit.rs`（562 行）
 - 读取深度：全文读取（1–558 行）。
 - 职责：定时定义的建改与读侧投影。人工通道（`rumi channel cron`）与对话工具（`rumi_cron`）共用同一套合并/校验逻辑，不开第二套；只加工定义数据，不派发、不写盘（落盘由调用方交给 Hub）。
 - 关键类型/函数/常量：
@@ -45,7 +45,7 @@
   - 展示：`single`（L269）；`human`（L276，「每天 03:00」「工作日 09:30」「每 2 小时」等，认不出回落原表达式）。
 - 上下游：无内部依赖（纯 std）；被 `src/hub/cron.rs`（作为 cron_expr 计算 next_run/补跑）、`src/integrations/cron/mod.rs` 声明、`src/ledger/archive_clean.rs`（借 tz_offset/civil_from_days 做日期换算）使用。
 
-### `src/integrations/cron/progress.rs`（302 行）
+### `src/integrations/cron/progress.rs`（326 行）
 - 读取深度：全文读取（1–302 行）。
 - 职责：watch Cron 的输入观察与运行结论收口：校验 Watch 配置、对任务卡快照与笔记内容做版本指纹（sha256）判定是否需要复查，以及对模型回报的结构化结论做证据核验（推进必须有真实交付回执）。
 - 关键类型/函数/常量：
@@ -55,7 +55,7 @@
 - 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle，L463–611）；`settle` 先按 `parse_model_report` 解析，失败时用 `parse_truncated_model_report` 容忍仅缺收尾括号的截断（字符串内截断仍报格式无效）。
 
 ### `src/integrations/tailscale.rs`（726 行）
-- 读取深度：部分读取（SSH 执行段；其余沿用上一轮）。
+- 读取深度：部分读取（SSH 执行段；其余未逐行）。
 - 职责：Tailscale CLI 适配器：跑 `tailscale status --json` 做设备发现与目标解析，跑 `tailscale ssh` 做连通探测与远端命令执行；目标没开 Tailscale SSH、没有可校验的 host key 时自动回落普通 `ssh`（accept-new）。把 CLI 的原始 JSON/报错收敛成结构化快照与分类错误，外层不直接碰原始输出。调用方只见 `crate::reach`。
 - 关键类型/函数/常量（按功能块）：
   - CLI 调用：`run_status`（L18，`tailscale status --json`，私有）；`run_ssh`（L38，无超时，探活用）；`ssh_exec(target,command,timeout)`（L43，`rumi_reach ssh` 用，必带硬超时）；两者共用私有 `run_ssh_bounded`（L47，超时杀进程并回 `[ssh_timeout]`）；`reach_probe`（L71，`ssh target true` 连通探测，返回 target/exit_code/stdout/stderr）。

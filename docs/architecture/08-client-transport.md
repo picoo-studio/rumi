@@ -9,7 +9,7 @@
 - 关键类型/函数/常量：`saved_name()`（L18，读名字文件并经 `rumi_core::protocol::valid_name` 校验）；`name_file()`（L24，优先 `RUMI_CONFIG_DIR/name`，否则 `XDG_CONFIG_HOME`（缺省 `~/.config`）`/rumi/name`）；`save_name()`（L35，建目录后写入，失败静默）；`ClientOpts`（L43–54）：host/port/token/`host_explicit`（显式 `--host` 时不读写 prefer-hub.json）/name/allow_tools/accept_dm/edit/data。
 - 上下游：依赖 `rumi_core::protocol::valid_name`；被 `src/cli/mod.rs`（构造 ClientOpts、调 runner/send/term_uri 入口）、`runner.rs`、`tui/` 使用。
 
-### `src/client/artifact_receipt.rs`（508 行）
+### `src/client/artifact_receipt.rs`（510 行）
 - 读取深度：全文读取（1–508 行，含 L326–508 的 4 个 unix 测试）。
 - 职责：执行产物「写入回执」补记：任务卡声明了输出产物但执行器只用 shell 写文件、没报「写入文件」事件时，靠前后指纹对比确认产物真的变了，替它补一条 `ClientMsg::TaskEvent`，让 Hub 的写入闸门放行。仅 execution.rs 内部使用。
 - 关键类型/函数/常量：
@@ -93,7 +93,7 @@
   - `service`（L561）：launchd plist（Label `org.rumi.runner`）或 systemd unit（Restart=on-failure、RestartSec=3）。
 - 上下游：依赖 execution/handshake/run_log/device、`crate::agent::{llm,followup,tools}`、`crate::device_state`、`crate::repo_policy`、`rumi_core::{protocol,wire,tcp}`；入口在 `src/cli/mod.rs:211/214`；`initial_job_dir` 被 execution 测试引用。
 
-### `src/client/send.rs`（410 行）
+### `src/client/send.rs`（414 行）
 - 读取深度：全文读取（1–410 行）。
 - 职责：`rumi send` 静默派发：不进 peers、不写进入/离开，房间只留一行系统通知，任务全文进 Job；随后盯自己那条通知与对应 Prog 直到 Done/Failed/超时，退出码 0/1/2。
 - 关键类型/函数/常量：

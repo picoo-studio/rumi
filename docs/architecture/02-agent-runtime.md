@@ -1,9 +1,9 @@
 # 02 · Agent 运行时（模型网关、rig 循环、归档与记忆）
 
-本册覆盖 `src/agent/` 运行时全部 14 个文件：回合入口 llm、模型网关、rig 循环与钩子（按当前源码重读）、归档、记忆压缩、追问注入、MCP 装载、规则笔记与任务线程。
+本册覆盖 `src/agent/` 运行时全部 17 个文件：回合入口 llm、模型网关、rig 循环与钩子、通道闸门与重复失败保护、归档、记忆压缩、追问注入、MCP 装载、规则笔记、技能发现与任务线程。
 本组覆盖 rumi agent 运行时的四个核心文件。`llm.rs` 是回合统一入口：Hub 派下来的每一轮（chat/foreground/task/workspace/continue 等 kind）都从这里选择传输——配置了 `llm.json` 网关就走 `run_gateway_turn`（单次 HTTP 或 rig 循环），否则拉起 headless `llm --stdio` 子进程走 JSON-RPC；两条路都统一产出 `Ev` 事件流回给 Hub。`model_gateway.rs` 负责网关配置（`ChatConfig`，含上下文窗口/压缩/日志限额）、OpenAI 兼容 HTTP 直连传输和失败诊断（HttpRecord、公网 IP 探测、私网代理提示）。`rig_loop.rs` 是 rig 多轮工具循环：装配 preamble、工具面（两级 MCP 加载）、历史与压缩，驱动 `AgentBuilder` 流式执行，处理上下文溢出重试、未知工具纠正与建卡转交（handoff）收口。`rig_hook.rs` 实现 `AgentHook` 拦截点（completion 前/派发/结果/推理 delta），把 rig 内部事件翻译成 `Ev` 与轮次日志，并在 handoff 批次完成时停止循环。
 
-### `src/agent/llm.rs`（4449 行）
+### `src/agent/llm.rs`（4460 行）
 - 读取深度：全文读取（1–4241 行）
 - 职责：agent 回合入口与事件翻译层。选择模型网关或 headless JSON-RPC 子进程，把两路的原始事件统一折叠成 `Ev`（状态、增量、里程碑、工具回执、执行态、TurnStats）流回 Hub；管理 headless 引擎池、权限桥、工具桥与会话生命周期；另承载房间 @ 提及的结构化路由（`resolve_room_mention`）与会话模型单发（`SessionCompletion`）。
 - 关键类型/函数/常量：
@@ -66,7 +66,7 @@
 
 本文件按当前源码全文重读 `src/agent/rig_loop.rs` 与 `src/agent/rig_hook.rs`，替换旧文档中这两个文件的条目。rig_loop 是 Rig agent 的执行驱动：一次性补全、主循环（上下文规划/压缩、工具面两级加载、前台预算、cancel/handoff/溢出重试）；rig_hook 是挂在循环上的可观测性钩子：轮次日志、房间事件、handoff 批次收口。
 
-### `src/agent/rig_loop.rs`（1473 行）
+### `src/agent/rig_loop.rs`（1895 行）
 - 读取深度：全文读取（1–1333 行，分三段：1–539、539–1000、1001–1333）。
 - 职责：Rig 执行循环的唯一入口。对外提供极短一次性补全（`complete_once`）与主执行 `run()`：组装模型客户端、权限与 MCP 工具面、历史/checkpoint 上下文，流式驱动 agent 并处理压缩重试、未知工具纠正、交互线预算、cancel 与会话级 handoff/yield 收口。任务线不设硬轮次上限，另由 `repeat_guard` 做基于结构化数据（工具名＋规范化参数键／错误类别／重复次数）的重复失败保护，达阈值经既有 `Ev::Replace` 收口。
 - 关键类型/函数/常量（按功能块）：
@@ -80,7 +80,7 @@
   - 测试（L633–1400）：one_shot 文本借用与拼接、工具预算编码投影、两级加载与纠正策略、本地 SSE 假网关干跑（请求数/重试数/工具完成数预算表）、流式推理实时状态、handoff 批次（多卡合批、失败/复用/等待交付/读结果不吞、超大输出不分页、create 期间追问不丢）、session_stop 拒嵌入标记、开场 duty/规则块顺序与 scope 收窄。
 - 上下游：依赖 `rig_agent`/`rig_core`（外部 crate）、`super::inbox`/`rig_inbox`（追问）、`rig_memory`（plan_context/compact/checkpoint/溢出判定）、`rig_hook`（ObservabilityHook/HandoffBatch/HANDOFF_STOP）、`repeat_guard`（任务线重复失败保护）、`rig_rmcp`（MCP 装载）、`model_gateway::ChatConfig`、`tools::advertised_rig_for_session`/`tools::task::session_handoff_create`、`task_thread`、`prompts::system/runtime`、`security::perm`、`presentation::final_text`、`ledger::task`（session_handoff_reply/safe）、`followup::YIELD_STOP_PREFIX`、`rumi_core::protocol::{ExecutionState, STOPPED}`。被 `src/agent/llm.rs` 使用（L2042 调 run；L782/803 用 OneShotGateway）。旧 `rig_hook` 调 `complete_short` 生成思考短语已随短推理补全移除。
 
-### `src/agent/rig_hook.rs`（1120 行）
+### `src/agent/rig_hook.rs`（1180 行）
 - 读取深度：全文读取（1–1065 行，分三段：1–529、530–1000、1000–1065）。
 - 职责：Rig 循环的可观测性钩子（`AgentHook` 实现）：把 completion/tool 的派发与结果转成房间事件（Ev）和轮次日志（Rec），维护 handoff 批次决定是否在下一次模型调用前停住会话，为交互会话生成流式思考短语。
 - 关键类型/函数/常量（按功能块）：
@@ -102,7 +102,7 @@
 
 本组覆盖 `src/agent/` 中围绕 rig 执行循环的十一件支撑设施：`archive.rs` 负责全部执行留档（`log/chat` 聊天行、`log/jobs` 派发快照、`log/t` 轮次全文、`log/out` 大输出落盘、`log/index` 轮次索引），全部追加写、不重写整文件；`rig_memory.rs` 负责房间/私信历史回放与「方案 B」滚动压缩（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；`rig_rmcp.rs` 负责 MCP 服务器装载（`mcp.json`、stdio/HTTP 双传输、工具白名单与命名消毒、stderr 落 `log/mcp/`）；`rule_notes.rs` 负责开场提示从磁盘现读 `R-` 规则笔记并按执行器 scope 注入；`skills.rs` 负责本机技能（`SKILL.md`）的发现、开场清单与按需读取；`task_thread.rs` 把任务卡快照＋任务日志重建成任务专属上下文线；`followup.rs`/`inbox.rs`/`rig_inbox.rs` 三件套实现执行途中追问注入与「让位」收口；`shell_timeout.rs` 只管单条 shell 命令超时；`mod.rs` 仅做模块接线。
 
-### `src/agent/mod.rs`（17 行）
+### `src/agent/mod.rs`（19 行）
 - 读取深度：全文读取（1–17 行）
 - 职责：agent 模块声明与接线，无任何逻辑。首行注释定性：「Local worker, model and tool implementations; wiring only.」
 - 关键类型/函数/常量：15 个子模块声明（L3–L17）。除 `mod rig_inbox;`（L9，私有，仅供 agent 内部使用）外全部 `pub(crate)`：archive、followup、inbox、llm、model_gateway、rig_hook、rig_loop、rig_memory、rig_rmcp、rule_notes、shell_timeout、skills、task_thread、tools。
@@ -120,25 +120,31 @@
   - 轮转：`TurnLogCap { active_max_bytes, archive_max_bytes }`（L39）；`enforce_turn_log_cap`（L587）：`log/t` 总字节超 active 线→按文件名序把最老文件（跳过 `keep_active` 本轮）gzip 进 `log/t-archive/<原名>.gz`（重名加 `.1/.2…`，`archive_turn_file` L615）；`log/t-archive` 超 archive 线→删最老。目录不存在直接 Ok 不建目录。`turn_log_dir`（L575）从 `…/log/t/<file>` 反推 data 目录，限额端与写入端同目录。**阈值默认值不在本文件**：`DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES = 50 * 1024 * 1024`（model_gateway.rs L190，50MiB）、`DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES = 200 * 1024 * 1024`（L191，200MiB），经 serde default（L313–319）进 `ChatConfig`，llm.rs L2042–2045 组装 `TurnLogCap` 后在网关收口时执行。
 - 上下游：use `rumi_core::protocol::{now_ms, Hist, Phase, Scope}`、flate2（gzip）。调用方：`src/hub/history.rs`（keep/聊天尾读）、`src/hub/jobs.rs` 与 `src/hub/dispatch.rs`、`src/hub/mod.rs`（jobs 快照读写）、`src/ledger/run.rs`、`src/client/execution.rs`（open_turn）、`src/agent/llm.rs`（Rec、限额结算）；`rig_memory::log_memory` 往 `Rec.event` 写 `rig.memory` 事件。测试（L913–1221）覆盖转义往返、旧列兼容、inflight 去重、spill、delta 过滤、限额保活。
 
+### `src/agent/channels.rs`（513 行）
+- 读取深度：部分读取（模块头、契约/健康结构、公开闸门函数与测试段；其余未逐行）。
+- 职责：外部通道能力约定与「不可用」闸门。声明单一来源是编译期内嵌的 `data/channels/capabilities.json`；健康状态由 `scripts/channel-probe.py` 探测后写 `~/.rumi/channel-health.json`（带 TTL）。调用侧在第一次就判定：通道被标注为 `down` 时返回「不可用 + 替代通道」，不调用该通道也不重试；AIDE 专属概念已移除，只保留通用通道闸门与链接规则。
+- 关键类型/函数/常量：`CONTRACT_TEXT`（L21，`include_str!("../../data/channels/capabilities.json")`）；`Channel`/`ChannelMatch`/`Fallback`/`Health`/`Entry`（L37–L87）；`Health::parse`（L96）/`mark_down`（L117）解析健康文件并按 TTL 过期；`channel_for_tool`/`channel_for_mcp_server`/`channel_for_executor` 按契约做名到通道的匹配；`mcp_server_feedback`（L264）/`tool_feedback`（L278）/`executor_gate`（L286，不可用时直接报错，不建卡也不改派）/`preamble_block`（L302，注入开场提示的不可用替代说明）；`state_path`（L148）定位健康文件。
+- 上下游：读 `~/.rumi/channel-health.json` 与编译期契约 JSON。调用方：`agent/rig_loop.rs`（L363 开场提示、L699 工具回执前闸门）、`agent/rig_rmcp.rs`（L449 MCP server 闸门）、`agent/tools/task.rs`（L575/L609 派单闸门）。
+
 ### `src/agent/followup.rs`（49 行）
 - 读取深度：全文读取（1–49 行）
 - 职责：追问收件箱——任务执行中 hub 按 job 投递追问，执行端取走插入同一轮：rig 循环在下一次模型调用前注入，headless 引擎（llm.rs `turn_session`）用 `session.send` 的 immediate 模式在工具→模型边界插话、见 `user.message` 回显才确认；只按 job id 归属，不跨任务、不进聊天。
 - 关键类型/函数/常量：`INJECTED_ACTION = "followup_injected"`（L9，执行端回报「已插入」的动作名）；`TEXT_MAX_CHARS: usize = 6_000`（L44，只限注入模型上下文的追问长度，收件箱与续跑保留原文）。`Followup{id,text}`（L12）；静态 `INBOX: Inbox<Followup>`（L17）。`push`（L20）：空 job/空文本忽略；按 id 去重。`drain`（L34）/`clear`（L39，本轮结束丢弃残留，hub 另行续跑）。`message_text`（L47）委托 `prompts::runtime`。
 - 上下游：use `super::inbox::Inbox`。调用方：`rig_inbox.rs`（drain/push/message_text）、`llm.rs`（headless drain/push/message_text）、`agent/rig_loop.rs`（push）、`hub/dispatch.rs`（push）、`client/runner.rs`、`inbox.rs` 的 Guard（clear）。
 
-### `src/agent/inbox.rs`（73 行）
+### `src/agent/inbox.rs`（70 行）
 - 读取深度：全文读取（1–73 行）
 - 职责：按 job 分桶的进程内收件箱原语与轮次守卫，为 followup 提供去重投递与自动清理。
 - 关键类型/函数/常量：`Inbox<T>(LazyLock<Mutex<HashMap<String, Vec<T>>>>)`（L6）：`push`（L13）按调用方给的 `is_duplicate` 谓词去重后追加；`drain`（L26）整桶取走；`clear`（L30）整桶丢弃。`TurnInboxGuard<'a>(Option<&'a str>)`（L35）：Drop 时对非空 job id 调 `followup::clear`，保证一轮结束不残留追问与让位信号。无常量。
 - 上下游：`pub(super)` 仅供 agent 模块内使用；被 `followup.rs`（静态 INBOX）与 `rig_inbox.rs`/`rig_loop.rs`（Guard）使用。测试（L45–72）验证按 id 去重、让位写入、Guard 只清自己的 job。
 
-### `src/agent/rig_inbox.rs`（219 行）
+### `src/agent/rig_inbox.rs`（193 行）
 - 读取深度：全文读取（1–219 行）
 - 职责：把 followup 收件箱接到 rig 的模型调用边界：每次 completion 前取走追问、以 user 消息插进本轮历史；收到让位信号则让本轮 Stop 收口。注入是「每请求补丁」，历史本体不被改写。
 - 关键类型/函数/常量：`RigInbox{job_id, injected: Mutex<Vec<(usize, Arc<Message>)>>}`（L11）：`remember`（L31）记锚点位置；`patched_history`（L38）每次请求按锚点排序重插（`anchor+shift`，且向前回退跳过带 tool_calls 的 assistant 消息，避免拆散工具调用/回执对）；`take_messages`（L24）取走已注入消息供落账。`InboxHook`（L58）实现 `AgentHook::on_completion_call`（L127）：`at_model_boundary`（L73）先 `followup::take_yield`→发 `Ev::Milestone`（让位提示）并 `Stop(YIELD_STOP_PREFIX+card)`；否则 `followup::drain`→`handoff.require_reply()`（有交接批次时强制回复）→注入并发 `Ev::ToolEvent{action: "followup_injected", target: id}` 与 `Ev::Milestone`（`clip_head(text, 60)`）→返回 `Patch(RequestPatch::new().history(...))`。`has_tool_calls`（L136）判定 assistant 消息含工具调用。无字面常量（60 为内联截断值，L112）。
 - 上下游：use `rig_agent::agent::{AgentHook, CompletionCallAction, ...}`、`rig_core::completion::Message`、`super::{followup, llm::Ev, rig_hook::HandoffBatch}`。由 `rig_loop.rs` 构造并挂进 rig agent。测试（L138–219）验证重插不动工具历史、让位先于注入且排队追问不丢。
 
-### `src/agent/rig_memory.rs`（1261 行）
+### `src/agent/rig_memory.rs`（1356 行）
 - 读取深度：全文读取（1–1202 行，分 1–420、421–840、841–1202 三段读到 EOF）
 - 职责：rig 循环的房间历史同步与滚动压缩。只改「发给模型的上下文」，可见历史文件（`hist.json`）从不重写。压缩采用方案 B：首部原文＋中间段摘要＋近期原文尾部；检查点按 history_key 单独落盘。
 - 关键类型/函数/常量：
@@ -163,7 +169,7 @@
   - 提及工具：`MentionTools`（L203）序列化只出 description/input_schema/name/output_schema；`call`（L251）校验工具在已授权清单、40s 超时、回执经 `security::log_redaction` 脱敏——结构化 JSON 仅在脱敏未改动时复用原值（`structured_read_body` L296）。`load_mention_tools`（L319）、`session_server_names`（L88）。
 - 上下游：use `rig_rmcp`（McpConnection/McpTool/rmcp transports）、`rig_core::tool::DynamicTool`、`crate::security::perm::{Lane, Policy}`、`crate::security::log_redaction`。调用方：`agent/llm.rs`、`rig_loop.rs`（装载工具）、`hub/dispatch/mention.rs`（提及调用）、`hub/mod.rs`、`hub/presence.rs`（会话服务器清单）。测试（L764–1102）用进程内 duplex MCP 服务验证缓存共用、失败重试、白名单/权限过滤与命名。
 
-### `src/agent/rule_notes.rs`（921 行）
+### `src/agent/rule_notes.rs`（967 行）
 - 读取深度：全文读取（1–688 行，分 1–360、361–688 两段读到 EOF）
 - 职责：开场提示从磁盘现读有效 `R-` 规则笔记，默认按执行器范围注入完整正文（Full 模式不受旧字数上限约束）；另保留 Summary/Outline 两种旧模式按预算逐条试放。
 - 关键类型/函数/常量：`HEADER`/`HINT` 取自 `prompts::system::RULE_NOTES_HEADER/HINT`（L8–9）；`SUMMARY_MAX_CHARS: usize = 80`（L10）。`Mode{Full, Summary, Outline}`（L12）；`RenderOpts{mode, lead_max_chars, scope}`（L18）。`preamble_block_with(notes, max_chars, opts)`（L27）：max_chars=0 直接空串；`collect_rules`（L55）只收 `note_name::is_rule` 的篇（note_name.rs L14：前缀 `R` 大小写不敏感＋`-`＋非空主题），滤 `is_retired_status`（L250：archived/archive/obsolete/void/voided/retired/deprecated/cancelled/canceled/作废/已作废/已归档/归档）。scope 判定（`scope_allows` L101/`note_scope` L108）：frontmatter `scope:`（逗号多值、小写去空白）覆盖文件名 `R-<执行器>-<概念>` 推导；显式 `global` 对所有执行器生效；无 scope 且文件名不含纯字母 tag 则不自动注入。排序 `sorted`（L441）：`priority:` 大→小（`priority_of` L273 缺省/坏值按 0），同值按名。`split_frontmatter`（L280）：兼容 BOM/CRLF，键小写、值去引号。Outline 只收「序号＋概念」式 `##` 章节（`is_index_section` L169：阿拉伯数字或一二三…十开头），首句 `lead_of`（L201）到句号、`clip_clause`（L230）按停顿标点回退不切半句。Summary/Outline 走 `fit_blocks`（L483）：一篇整进或整不进，被丢弃的篇名在结尾逐个点名（L466–478）。
@@ -189,7 +195,13 @@
   - 测试（L272 起）：折叠/字面块与嵌套字段解析、本机根覆盖同名共享技能、缺 frontmatter 回落目录名、清单渲染与 16KiB 上限提示、scope 收窄与「可列全」提示且读取侧不受影响、分册读取的越界/缺失拒绝。
 - 上下游：use `crate::data_dir_or_default`、`crate::prompts::system`、`crate::agent::rule_notes::scope_set`；被 `prompts/system.rs`（L170 注入清单，scope 取 `opts.rules_scope` 非空否则执行器名）与 `agent/tools/skill.rs`（列/读/分册）调用。
 
-### `src/agent/task_thread.rs`（492 行）
+### `src/agent/repeat_guard.rs`（620 行）
+- 读取深度：部分读取（模块头、阈值常量、钩子骨架与测试入口；其余未逐行）。
+- 职责：任务线的重复失败保护。只读结构化信号（工具名、规范化参数键、错误类别、重复/僵持次数），不读提示词或工具输出正文做关键词匹配；达到阈值后经既有 `OutcomeAction::stop`/`CompletionCallAction::Stop` 走 `rig_loop` 的 `Ev::Replace` 收口路径，不设硬轮次上限，也不新增任务状态。
+- 关键类型/函数/常量：`REPEAT_FAILURE_STOP = "rumi-task-repeat-failure"`（L23）；`FAILURE_LIMIT = 3`（L25，同调用/同错误类别阈值）；`NO_PROGRESS_TURNS = 3`（L27，连续无新结果轮数）；`SUMMARY_MAX_CHARS = 600`（L29）；`BrakeReason`（同调用重复／同错误类别连续失败／连续多轮无进展）、`BrakeRecord`、`RepeatFailureState`（L52，按 job 记录刹车状态）、`RepeatFailureHook`（L81，实现 `AgentHook`：`on_completion_call`/`on_outcome`/`on_tool_outcome`）。
+- 上下游：依赖 `rig_agent` 的 hook 类型与标准库；由 `agent/rig_loop.rs`（L286 状态、L394 挂 `RepeatFailureHook`）接入，收口回执由 `rig_loop` 统一组装。
+
+### `src/agent/task_thread.rs`（547 行）
 - 读取深度：全文读取（1–492 行）
 - 职责：任务线——每个任务自己的一条上下文，只由任务卡、该任务的执行过程、结果和追问组成；不读房间聊天、不读其他任务。执行与追问都从这里取历史。另提供后台 lane 的 job 级会话键（上下文由派发文本自带，近乎空白起步）。
 - 关键类型/函数/常量：`KEY_PREFIX = "task-"`（L14）；`RESULT_CLIP: usize = 6_000`（L16，单条执行结果进任务线的上限）；`TOOL_BATCH: usize = 12`（L18，连续工具记录合并一条最多保留 12 条，超出记「前 N 条省略」）；`BACKGROUND_PREFIX = "bg-"`（L25，空 job 用 `bg-anonymous`）。`key(task_id)`（L21）/`background_key(job_id)`（L29）/`task_of_key`（L37）；压缩检查点按这些键单独存，不与聊天共用。
