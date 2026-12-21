@@ -65,15 +65,9 @@ fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
 }
 
 
-/// 转后台时对用户的回应：带上他这一轮说的问题，不用「已接手」那种交代。
-fn user_problem_ack(opts: &Opts) -> String {
-    let problem = crate::agent::llm::one_line(&opts.prompt);
-    let problem = problem.trim().trim_matches(['「', '」', '"', '“', '”']);
-    if problem.is_empty() {
-        "好，我看一下这个问题。".into()
-    } else {
-        format!("好，我看一下你说的「{problem}」。")
-    }
+/// 转后台时对用户的回应：不暴露内部信息，也不复述用户问题。
+fn user_problem_ack(_opts: &Opts) -> String {
+    "好，我看一下".into()
 }
 
 async fn session_budget_reply(
