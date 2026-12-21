@@ -9,6 +9,7 @@
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use unicode_width::UnicodeWidthChar;
 
 use crate::presentation::links::{dict_link_from_dest, DictLink, LinkKind};
 use crate::presentation::markdown::{
@@ -191,6 +192,8 @@ fn render_reader_markdown(
     let mut pending_h1_buf: Option<String> = None;
     let mut after_heading = false;
     let mut item_loose: Vec<bool> = Vec::new();
+    let mut h2_count: usize = 0;
+    let mut item_keyword = false;
     let mut list_loose: Vec<bool> = Vec::new();
     let mut pending_paragraph_gap = false;
 
@@ -240,6 +243,7 @@ fn render_reader_markdown(
         match event {
             Event::Start(tag) => match tag {
                 Tag::Strong => {
+                    item_keyword = false;
                     let style = current_style(&styles).add_modifier(Modifier::BOLD);
                     let style = if style.fg == Some(ui.palette.body) {
                         style.fg(ui.palette.self_corner)
@@ -255,6 +259,7 @@ fn render_reader_markdown(
                     styles.push(current_style(&styles).add_modifier(Modifier::CROSSED_OUT));
                 }
                 Tag::Link { dest_url, .. } => {
+                    item_keyword = false;
                     link_stack.push(dict_link_from_dest(dest_url.as_ref()));
                     styles.push(
                         current_style(&styles)
@@ -272,23 +277,34 @@ fn render_reader_markdown(
                     pending_paragraph_gap = false;
                     flush_draft(&mut draft, &mut out, &mut toc, width, ui.palette.dim, &is_missing);
                     at_line_start = true;
-                    if !out.is_empty() && !out.last().is_some_and(|l| l.plain.is_empty()) {
+                    let lvl = heading_level_num(level);
+                    let had_text_before = !out.is_empty()
+                        && !out.last().is_some_and(|l| l.plain.is_empty());
+                    if had_text_before {
                         out.push(RenderedLine::empty());
                     }
-                    let lvl = heading_level_num(level);
+                    // 二级章节是阅读页最高一级的分组边界：标题前多留一行空白，
+                    // 用垂直间距把它和正文段落拉开（终端里不能靠字号放大）。
+                    if lvl == 2 && had_text_before {
+                        out.push(RenderedLine::empty());
+                    }
                     active_heading = Some(lvl);
+                    item_keyword = false;
                     let style = heading_style(ui, lvl);
                     if let Some(line) = draft.last_mut() {
                         line.heading_level = Some(lvl);
                         match lvl {
                             2 => {
+                                h2_count += 1;
+                                let accent = Style::default()
+                                    .fg(ui.palette.accent)
+                                    .add_modifier(Modifier::BOLD);
                                 line.push_linked(
-                                    Span::styled(
-                                        "▍".to_string(),
-                                        Style::default()
-                                            .fg(ui.palette.accent)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
+                                    Span::styled("▍".to_string(), accent),
+                                    None,
+                                );
+                                line.push_linked(
+                                    Span::styled(format!("{:02} ", h2_count), accent),
                                     None,
                                 );
                                 at_line_start = false;
@@ -362,6 +378,7 @@ fn render_reader_markdown(
                         true,
                     );
                     at_line_start = false;
+                    item_keyword = true;
                 }
                 Tag::CodeBlock(_) => {
                     seen_body = true;
@@ -456,6 +473,7 @@ fn render_reader_markdown(
                     }
                 }
                 TagEnd::Item => {
+                    item_keyword = false;
                     item_depth = item_depth.saturating_sub(1);
                     ensure_newline(&mut draft, &mut at_line_start, current_hang(&list_stack));
                     let was_loose = item_loose.pop().unwrap_or(false);
@@ -521,6 +539,52 @@ fn render_reader_markdown(
                 {
                     cleaned = short_url_label(&cleaned);
                 }
+                // 列表条目开头的「关键词：」当小标题：加粗提亮，后面的说明保持正文。
+                if item_keyword {
+                    item_keyword = false;
+                    if active_heading.is_none() && !in_code_block && link.is_none() {
+                        if let Some((keyword, rest)) = split_item_keyword(&cleaned) {
+                            let keyword_style = style
+                                .fg(ui.palette.self_corner)
+                                .add_modifier(Modifier::BOLD);
+                            append_text_mode(
+                                ui,
+                                &mut draft,
+                                table.as_mut(),
+                                &mut list_stack,
+                                quote_depth,
+                                item_depth,
+                                &mut at_line_start,
+                                keyword,
+                                keyword_style,
+                                false,
+                                None,
+                                note_links,
+                                false,
+                                true,
+                            );
+                            if !rest.is_empty() {
+                                append_text_mode(
+                                    ui,
+                                    &mut draft,
+                                    table.as_mut(),
+                                    &mut list_stack,
+                                    quote_depth,
+                                    item_depth,
+                                    &mut at_line_start,
+                                    rest,
+                                    style,
+                                    false,
+                                    None,
+                                    note_links,
+                                    false,
+                                    true,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
                 append_text_mode(
                     ui,
                     &mut draft,
@@ -537,6 +601,7 @@ fn render_reader_markdown(
             }
             Event::Code(code) => {
                 seen_body = true;
+                item_keyword = false;
                 append_inline_code_mode(
                     ui,
                     &mut draft,
@@ -623,7 +688,53 @@ fn render_reader_markdown(
     while out.last().is_some_and(|l| l.plain.is_empty()) {
         out.pop();
     }
+    soften_inline_code(ui, &mut out);
     (out, toc)
+}
+
+/// 列表条目开头的「关键词：」：在首个冒号处断开，只加粗前面那截小标题。
+fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
+    const MAX_KEYWORD_COLS: usize = 24;
+    let mut width = 0usize;
+    for (i, ch) in text.char_indices() {
+        if ch == '\n' {
+            return None;
+        }
+        let end = i + ch.len_utf8();
+        if ch == '：' || ch == ':' {
+            return (width >= 2 && width <= MAX_KEYWORD_COLS)
+                .then(|| (&text[..end], &text[end..]));
+        }
+        width += UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if width > MAX_KEYWORD_COLS {
+            return None;
+        }
+    }
+    None
+}
+
+/// 阅读页的行内代码降到辅助层级：去掉黑底胶囊、字色压到灰，别抢正文的眼。
+/// 代码同时挂了链接时（整名笔记／任务号），统一成正文链接的蓝 + 下划线。
+fn soften_inline_code(ui: &UiState, out: &mut [RenderedLine]) {
+    if matches!(ui.palette.code_bg, Color::Reset) {
+        return;
+    }
+    for line in out.iter_mut() {
+        let links = &line.links;
+        for (idx, span) in line.spans.iter_mut().enumerate() {
+            if span.style.bg != Some(ui.palette.code_bg) {
+                continue;
+            }
+            let linked = links.get(idx).is_some_and(|link| link.is_some());
+            span.style = if linked {
+                Style::default()
+                    .fg(ui.palette.mention)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(ui.palette.mist)
+            };
+        }
+    }
 }
 
 fn flush_draft(
@@ -951,11 +1062,11 @@ mod tests {
         );
         assert_eq!(doc.toc.len(), 3);
         assert_eq!(doc.toc[0].level, 2);
-        assert_eq!(doc.toc[0].title, "职责");
+        assert_eq!(doc.toc[0].title, "01 职责");
         assert_eq!(doc.toc[1].level, 3);
         assert_eq!(doc.toc[1].title, "细节");
         assert_eq!(doc.toc[2].level, 2);
-        assert_eq!(doc.toc[2].title, "回话");
+        assert_eq!(doc.toc[2].title, "02 回话");
     }
 
     #[test]
@@ -1021,7 +1132,65 @@ mod tests {
             .join("\n");
         assert_eq!(
             text,
-            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n▍标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
+            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n\n▍01 标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
         );
+    }
+
+    #[test]
+    fn list_item_keyword_is_bolded_and_inline_code_is_softened() {
+        let mut ui = super::super::state::bare("tester");
+        ui.note_links = true;
+        let doc = render_note_doc(
+            &ui,
+            "P-样式",
+            "- 建卡仅限：改代码（落 `src/`）\n- 普通条目没有冒号时保持原样\n",
+            80,
+        );
+        let keyword_span = doc.lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("建卡仅限"))
+            .expect("应有开头关键词 span");
+        assert!(
+            keyword_span.style.add_modifier.contains(Modifier::BOLD),
+            "条目开头关键词应加粗成小标题：{:?}",
+            keyword_span.style
+        );
+        assert_eq!(keyword_span.style.fg, Some(ui.palette.self_corner));
+
+        let code_span = doc.lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("src/"))
+            .expect("应有行内代码 span");
+        assert_eq!(code_span.style.bg, None, "行内代码不再带黑底胶囊");
+        assert_eq!(
+            code_span.style.fg,
+            Some(ui.palette.mist),
+            "行内代码字色压到灰，不抢正文"
+        );
+    }
+
+    #[test]
+    fn inline_code_task_link_uses_unified_link_style() {
+        let mut ui = super::super::state::bare("tester");
+        ui.note_links = true;
+        let doc = render_note_doc(&ui, "P-链接", "- 关联：`abcdef12-34` 这张卡\n", 80);
+        let linked = doc
+            .lines
+            .iter()
+            .map(|line| line.spans.iter().zip(line.links.iter()))
+            .flatten()
+            .find(|(span, link)| span.content.contains("abcdef12-34") && link.is_some());
+        let Some((span, _)) = linked else {
+            panic!("反引号里的任务号应挂链接");
+        };
+        assert_eq!(span.style.fg, Some(ui.palette.mention));
+        assert!(
+            span.style.add_modifier.contains(Modifier::UNDERLINED),
+            "链接统一为强调色 + 下划线：{:?}",
+            span.style
+        );
+        assert_eq!(span.style.bg, None);
     }
 }

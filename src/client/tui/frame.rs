@@ -166,12 +166,27 @@ fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 .collect()
         })
         .collect();
+    let backdrop = detail_area.is_some();
     let window = window
         .into_iter()
         .enumerate()
-        .map(|(line, line_content)| highlight_selection(ui, line, line_content))
+        .map(|(line, line_content)| {
+            let line = highlight_selection(ui, line, line_content);
+            if backdrop {
+                backdrop_line(ui, line)
+            } else {
+                line
+            }
+        })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(window), transcript_area);
+    let scroll_palette = if backdrop {
+        let mut palette = ui.palette;
+        palette.accent = palette.dim;
+        palette
+    } else {
+        ui.palette
+    };
     scrollbar_always(
         frame,
         Rect {
@@ -180,9 +195,33 @@ fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         },
         content_length,
         start,
-        &ui.palette,
+        &scroll_palette,
     );
     super::detail::draw(frame, ui, detail_area);
+}
+
+/// 详情面板打开时对话区退为背景：去掉彩色、加粗、下划线，字色压到很暗的一档，
+/// 不再和正文拼成第二条可读的文字列。
+fn backdrop_line(ui: &UiState, line: Line<'static>) -> Line<'static> {
+    let style = if matches!(ui.palette.code_bg, Color::Reset) {
+        Style::default()
+            .fg(ui.palette.dim)
+            .add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(ui.palette.code_bg)
+    };
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(|span| {
+                if span.content.chars().all(|c| c == ' ') {
+                    Span::raw(span.content)
+                } else {
+                    Span::styled(span.content, style)
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
@@ -405,6 +444,55 @@ mod tests {
     }
 
     #[test]
+    fn transcript_dims_as_backdrop_when_detail_is_open() {
+        let mut ui = super::super::state::bare("tester");
+        ui.bubbles.push(super::super::reconnect::sys_bubble(
+            "普通对话文字不应该和笔记并排抢眼".into(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+        let area = Rect::new(0, 0, 100, 20);
+        terminal
+            .draw(|frame| {
+                draw_panel(frame, &mut ui, area);
+            })
+            .expect("draw");
+        let before = cell_fg_of(&terminal, ui.transcript_size.0, '普');
+        assert_eq!(before, Some(ui.palette.body), "面板未开时对话正文是正常字色");
+
+        super::super::detail::open_note(&mut ui, "P-决策板");
+        ui.detail.seed_note("P-决策板", "正文内容");
+        terminal
+            .draw(|frame| {
+                draw_panel(frame, &mut ui, area);
+            })
+            .expect("draw");
+        let after = cell_fg_of(&terminal, ui.detail.area.x, '普');
+        assert_eq!(
+            after,
+            Some(ui.palette.code_bg),
+            "面板打开后对话区压暗成背景，不再和正文并排成第二条文字列"
+        );
+    }
+
+    fn cell_fg_of(
+        terminal: &Terminal<TestBackend>,
+        max_x: u16,
+        target: char,
+    ) -> Option<ratatui::style::Color> {
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width.min(max_x)) {
+                let cell = &buffer[(x, y)];
+                if cell.symbol() == target.to_string() {
+                    return Some(cell.fg);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
     fn detail_panel_takes_right_side_and_hides_on_narrow_width() {
         let mut ui = super::super::state::bare("tester");
         super::super::detail::open_note(&mut ui, "P-决策板");
@@ -423,7 +511,7 @@ mod tests {
         assert_eq!(ui.transcript_size.0, 34);
         assert!(ui.detail.area.width > ui.transcript_size.0);
         let wide = buffer_text(&terminal);
-        assert!(wide.contains("笔记·P-决策板"), "{wide}");
+        assert!(wide.contains("笔记P-决策板"), "{wide}");
         assert!(wide.contains("正文内容"), "{wide}");
         assert_eq!(ui.input, "打字");
 
@@ -437,7 +525,7 @@ mod tests {
         assert!(ui.detail.area.is_empty(), "隐藏后滚轮不再落在面板上");
         assert_eq!(ui.transcript_size.0, 48);
         assert_eq!(ui.input, "打字");
-        assert!(!buffer_text(&narrow).contains("笔记·P-决策板"));
+        assert!(!buffer_text(&narrow).contains("笔记P-决策板"));
     }
 
     #[test]

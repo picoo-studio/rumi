@@ -1,6 +1,6 @@
-//! 右侧详情阅读面板：笔记、定时任务与任务卡共用四段阅读骨架
-//! （固定顶栏 + 副标题/摘要行 + 目录 + 正文阅读区），不改变对话流和输入框。
-//! 面板永远只占右侧一栏，不占满整屏。
+//! 右侧详情阅读面板：笔记、定时任务与任务卡共用三段阅读骨架
+//! （标题层 + 元信息层 + 正文层；正文可带左侧目录窄栏），不改变对话流和输入框。
+//! 面板只占右侧一栏（顶开时对话区压暗作背景）；目录是独立窄栏，不与正文并排混成第二个文字列。
 
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,14 @@ const PAD_TOP: u16 = 1;
 const TEXT_RESERVE: u16 = PAD_X + 1;
 /// 章节数达到这个数才画目录：太短的正文列目录只是占地方。
 const TOC_MIN: usize = 3;
+/// 目录改成左侧窄栏：正文列宽低于这个值就隐藏（窄屏不挤占正文）。
+const TOC_SIDEBAR_MIN_TEXT: usize = 66;
+/// 目录栏与正文之间的空隙：1 列空白 + 1 列竖直分隔线 + 1 列空白。
+const TOC_GAP: usize = 3;
+const TOC_COL_MIN: usize = 16;
+const TOC_COL_MAX: usize = 22;
+/// 正文最大阅读列宽：约一屏六成，与对话页回复和清单的宽屏上限一致。
+const READ_WIDTH_MAX: usize = 96;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -69,7 +77,6 @@ enum ActionKind {
     Back,
     Forward,
     Close,
-    ToggleToc,
     JumpLine(usize),
     ToggleMeta,
     ToggleSteps,
@@ -781,9 +788,6 @@ pub(super) fn click_action(
             drop_selection(ui);
             ui.detail.close();
         }
-        ActionKind::ToggleToc => {
-            ui.detail.toc_open = !ui.detail.toc_open;
-        }
         ActionKind::JumpLine(line) => {
             ui.detail.scroll = line.min(ui.detail.max_scroll);
         }
@@ -865,17 +869,35 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
 
     let text_w = inner.width.saturating_sub(TEXT_RESERVE).max(1);
     let text_width = text_w as usize;
+    // 先按整幅宽度排一次拿目录项；目录改走左侧窄栏后正文列宽另算，再重排一次。
     let mut view = build_view(ui, text_width);
-    ui.detail.toc_entries = view.toc;
+    let toc_sidebar = view.toc.len() >= TOC_MIN
+        && ui.detail.toc_open
+        && text_width >= TOC_SIDEBAR_MIN_TEXT;
+    let toc_w = if toc_sidebar {
+        toc_column_width(text_width)
+    } else {
+        0
+    };
+    let toc_take = if toc_sidebar { toc_w + TOC_GAP } else { 0 };
+    let body_x = inner.x.saturating_add(toc_take as u16);
+    let body_w = text_width
+        .saturating_sub(toc_take)
+        .min(READ_WIDTH_MAX)
+        .max(1);
+    if body_w != text_width {
+        view = build_view(ui, body_w);
+    }
+    ui.detail.toc_entries = view.toc.clone();
 
     ui.detail.action_marks.clear();
     ui.detail.link_marks.clear();
     ui.detail.selectable_lines.clear();
 
     // CRAP 纵向分组：
-    //   头部组：固定顶栏(1) + 副标题状态行(0/1) — 紧靠成组
-    //   边界线：极淡横分割线(0/1) — 与正文拉开明确距离，绝不死贴
-    //   正文区：剩余高度（末尾保留 1 行呼吸空隙）
+    //   标题组：主标题(1) + 元信息摘要(0/1) — 紧靠成组
+    //   分隔：极淡横线 + 一行空白 — 与正文拉开明确距离
+    //   正文区：剩余高度（末尾保留 1 行呼吸空隙）；目录窄栏只占正文区左侧
     let mut top_y = inner.y;
     let mut remain_h = inner.height;
 
@@ -894,11 +916,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     top_y = top_y.saturating_add(1);
     remain_h = remain_h.saturating_sub(1);
 
-    // 2. 副标题 / 状态摘要行（与标题紧贴成同一亲密组）
+    // 2. 元信息行（日期 + 摘要）：紧跟标题、整体压灰，与标题同一亲密组
     if let Some(summary_line) = view.summary {
         if remain_h >= 3 {
             let sum_rect = Rect::new(inner.x, top_y, text_w, 1);
-            frame.render_widget(Paragraph::new(vec![summary_line]), sum_rect);
+            let clipped = Line::from(paint::clip_spans(summary_line.spans, text_width));
+            frame.render_widget(Paragraph::new(vec![clipped]), sum_rect);
             top_y = top_y.saturating_add(1);
             remain_h = remain_h.saturating_sub(1);
         }
@@ -914,6 +937,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
                 .add_modifier(Modifier::DIM),
         ));
         frame.render_widget(Paragraph::new(vec![rule_line]), rule_rect);
+        top_y = top_y.saturating_add(1);
+        remain_h = remain_h.saturating_sub(1);
+    }
+
+    // 2.6 头部与正文之间再留 1 行空白：标题组与正文的分组间距
+    if remain_h >= 2 {
         top_y = top_y.saturating_add(1);
         remain_h = remain_h.saturating_sub(1);
     }
@@ -935,7 +964,13 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     ui.detail.view_h = height;
     ui.detail.scroll = ui.detail.scroll.min(max_scroll);
     let start = ui.detail.scroll;
-    let body_area = Rect::new(inner.x, top_y, text_w, body_h);
+    let toc = view.toc;
+    if toc_sidebar {
+        draw_toc_sidebar(
+            frame, ui, inner.x, top_y, toc_w, body_h as usize, &toc, start, height,
+        );
+    }
+    let body_area = Rect::new(body_x, top_y, body_w as u16, body_h);
     ui.detail.body_area = body_area;
 
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(height);
@@ -943,7 +978,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
         let screen_y = body_area.y.saturating_add((vis_idx - start) as u16);
         ui.detail.selectable_lines.push(row.rendered.plain.clone());
         if let Some(action) = row.action {
-            let w = UnicodeWidthStr::width(row.rendered.plain.as_str()).min(text_width) as u16;
+            let w = UnicodeWidthStr::width(row.rendered.plain.as_str()).min(body_w) as u16;
             if w > 0 {
                 ui.detail.action_marks.push(ActionHit {
                     x: body_area.x,
@@ -981,6 +1016,92 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     }
 
     scrollbar_always(frame, inner, total, start, &ui.palette);
+}
+
+/// 目录栏宽：随正文列宽成比例，钳在 16–22 列，既不抢地也不把章节名截得太早。
+fn toc_column_width(text_width: usize) -> usize {
+    (text_width / 4).clamp(TOC_COL_MIN, TOC_COL_MAX)
+}
+
+/// 滚动高亮：取视口上四分之一内已出现的最后一个章节，滚到那节就亮那节。
+fn current_toc_index(toc: &[TocEntry], scroll: usize, view_h: usize) -> Option<usize> {
+    let probe = scroll.saturating_add((view_h / 4).max(1));
+    toc.iter().rposition(|entry| entry.line <= probe)
+}
+
+/// 左侧目录窄栏：题头「目录」+ 每个章节一行，当前章节用强调色和左侧标记高亮。
+/// 目录项只用灰字／强调色，不加下划线，与正文的蓝色下划线链接区分开。
+#[allow(clippy::too_many_arguments)]
+fn draw_toc_sidebar(
+    frame: &mut Frame,
+    ui: &mut UiState,
+    x: u16,
+    y: u16,
+    width: usize,
+    height: usize,
+    toc: &[TocEntry],
+    scroll: usize,
+    view_h: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let dim = Style::default().fg(ui.palette.dim);
+    let accent = Style::default()
+        .fg(ui.palette.accent)
+        .add_modifier(Modifier::BOLD);
+    let header = Style::default()
+        .fg(ui.palette.dim)
+        .add_modifier(Modifier::BOLD);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
+    lines.push(Line::from(Span::styled("目录".to_string(), header)));
+
+    let rows = height - 1;
+    let current = current_toc_index(toc, scroll, view_h);
+    let min_level = toc.iter().map(|entry| entry.level).min().unwrap_or(1);
+    let mut first = 0usize;
+    if rows > 0 {
+        if let Some(cur) = current {
+            if cur >= rows {
+                first = cur + 1 - rows;
+            }
+        }
+    }
+    for (idx, entry) in toc.iter().enumerate().skip(first).take(rows) {
+        let is_current = current == Some(idx);
+        let indent = (entry.level.saturating_sub(min_level) as usize).min(2);
+        let avail = width.saturating_sub(1 + indent);
+        let label = paint::fit(&entry.title, avail);
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
+        spans.push(Span::styled(
+            if is_current { "▍" } else { " " }.to_string(),
+            if is_current { accent } else { dim },
+        ));
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.push(Span::styled(
+            label,
+            if is_current { accent } else { dim },
+        ));
+        lines.push(Line::from(spans));
+        let row_y = y.saturating_add(1 + (idx - first) as u16);
+        ui.detail.action_marks.push(ActionHit {
+            x,
+            y: row_y,
+            w: width as u16,
+            kind: ActionKind::JumpLine(entry.line),
+        });
+    }
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect::new(x, y, width as u16, height as u16),
+    );
+    // 目录栏与正文之间的一列竖线，只占正文区高度。
+    let rule_x = x.saturating_add(width as u16 + 1);
+    let rule_lines = vec![Line::from(Span::styled("│".to_string(), dim)); height];
+    frame.render_widget(Paragraph::new(rule_lines), Rect::new(rule_x, y, 1, height as u16));
 }
 
 fn build_top_bar(
@@ -1030,10 +1151,25 @@ fn build_top_bar(
         width.saturating_sub(left_used)
     };
 
-    // 弱化类型微标 + 强对比粗体主标题，主次一眼分明。
+    // 类型微标（笔记等）用强调色小徽章；主标题强对比粗体，主次一眼分明。
     let mut title_budget = total_title_budget;
     // 任务详情与清单顶栏不再印「任务 ·」「清单 ·」类型前缀，标题直接从名字开始。
-    if !kind_tag.is_empty() && kind_tag != "任务" && kind_tag != "清单" {
+    if kind_tag == "笔记" {
+        let badge = kind_tag.to_string();
+        let badge_w = UnicodeWidthStr::width(badge.as_str());
+        if total_title_budget > badge_w + 5 {
+            spans.push(Span::styled(
+                badge,
+                Style::default()
+                    .fg(ui.palette.ink)
+                    .bg(ui.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(" "));
+            left_used += badge_w + 1;
+            title_budget = total_title_budget.saturating_sub(badge_w + 1);
+        }
+    } else if !kind_tag.is_empty() && kind_tag != "任务" && kind_tag != "清单" {
         let prefix = format!("{kind_tag} · ");
         let prefix_w = UnicodeWidthStr::width(prefix.as_str());
         if total_title_budget > prefix_w + 4 {
@@ -1141,7 +1277,7 @@ fn push_section(rows: &mut Vec<BodyRow>, text: &str, ui: &UiState) {
     ])));
 }
 
-/// 章节标题 + 一条目录锚点：锚点行号是标题行在正文里的位置（目录块前置后统一后移）。
+/// 章节标题 + 一条目录锚点：锚点行号就是标题行在正文里的位置（目录改左侧窄栏，不再占正文行）。
 fn push_section_toc(rows: &mut Vec<BodyRow>, toc: &mut Vec<TocEntry>, text: &str, ui: &UiState) {
     push_section(rows, text, ui);
     toc.push(TocEntry {
@@ -1168,53 +1304,6 @@ fn push_meta_fold(rows: &mut Vec<BodyRow>, toc: &mut Vec<TocEntry>, label: &str,
         title,
         line: rows.len() - 1,
     });
-}
-
-/// 目录块：标题行 + 各级锚点行 + 一个空行；章节太少时不画。
-/// 锚点行号按「正文行号 + 目录块自身高度」换算，折叠与否都算得对。
-fn push_toc_block(rows: &mut Vec<BodyRow>, toc: &[TocEntry], ui: &UiState, width: usize) {
-    if toc.len() < TOC_MIN {
-        return;
-    }
-    let marker = if ui.detail.toc_open { "▾" } else { "▸" };
-    rows.push(BodyRow::with_action(
-        RenderedLine::from_spans(vec![Span::styled(
-            format!("{marker} 目录（{}）", toc.len()),
-            Style::default().fg(ui.palette.accent),
-        )]),
-        ActionKind::ToggleToc,
-    ));
-    let toc_offset = if ui.detail.toc_open {
-        1 + toc.len() + 1
-    } else {
-        2
-    };
-    if ui.detail.toc_open {
-        for entry in toc {
-            let indent = match entry.level {
-                1 => "  ",
-                2 => "  · ",
-                _ => "    · ",
-            };
-            let label = paint::fit(&format!("{indent}{}", entry.title), width);
-            rows.push(BodyRow::with_action(
-                RenderedLine::from_spans(vec![Span::styled(label, dim_style(ui))]),
-                ActionKind::JumpLine(entry.line + toc_offset),
-            ));
-        }
-    }
-    rows.push(BodyRow::plain(RenderedLine::empty()));
-}
-
-/// 给已经排好的正文前置目录块（定时任务/任务卡的锚点记在正文行号上）。
-fn with_toc(ui: &UiState, rows: Vec<BodyRow>, toc: &[TocEntry], width: usize) -> Vec<BodyRow> {
-    if toc.len() < TOC_MIN {
-        return rows;
-    }
-    let mut out = Vec::with_capacity(rows.len() + toc.len() + 2);
-    push_toc_block(&mut out, toc, ui, width);
-    out.extend(rows);
-    out
 }
 
 fn push_indented(
@@ -1246,11 +1335,11 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
     match ui.detail.note_result(name) {
         Some(Ok(text)) => {
             let doc = detail_doc::render_note_doc(ui, name, text, width);
-            let summary = doc.frontmatter.summary_text().map(|s| {
-                Line::from(Span::styled(paint::fit(&s, width), dim_style(ui)))
-            });
+            let summary = doc
+                .frontmatter
+                .summary_text()
+                .map(|s| Line::from(Span::styled(s, dim_style(ui))));
             let toc = doc.toc;
-            push_toc_block(&mut rows, &toc, ui, width);
             for line in doc.lines {
                 rows.push(BodyRow::plain(line));
             }
@@ -1478,7 +1567,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         kind_tag: "定时",
         title,
         summary,
-        body: with_toc(ui, rows, &toc, width),
+        body: rows,
         toc,
     }
 }
@@ -2893,11 +2982,11 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, Some(area)))
             .expect("draw");
         assert_eq!(ui.detail.area, area);
-        // 没有底栏：顶栏 1 行 + 分割线 1 行 + 正文 7 行。
-        assert_eq!(ui.detail.view_h, 7);
+        // 没有底栏：顶栏 1 行 + 分割线 1 行 + 头/正文间隔 1 行 + 正文 6 行。
+        assert_eq!(ui.detail.view_h, 6);
         assert!(ui.detail.max_scroll > 0);
         let before = buffer_text(&terminal);
-        assert!(before.contains("笔记·P-决策板"), "{before}");
+        assert!(before.contains("笔记P-决策板"), "{before}");
         assert!(before.contains("第1行内容"), "{before}");
         assert_eq!(ui.input, "正在输入");
         assert_eq!(ui.cursor, 4);
@@ -2908,7 +2997,7 @@ mod tests {
             .expect("draw");
         assert_eq!(ui.detail.scroll, 5);
         let after = buffer_text(&terminal);
-        assert!(after.contains("笔记·P-决策板"), "固定顶栏不随正文滚走：{after}");
+        assert!(after.contains("笔记P-决策板"), "固定顶栏不随正文滚走：{after}");
         assert!(!after.contains("第1行内容"), "{after}");
         assert_eq!(ui.input, "正在输入");
     }
@@ -3034,7 +3123,11 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(collapsed.starts_with("▾ 目录（4）"), "{collapsed}");
+        assert!(collapsed.starts_with("▍任务内容"), "{collapsed}");
+        assert!(
+            !collapsed.contains("目录"),
+            "目录改走左侧窄栏，不再占正文行：{collapsed}"
+        );
         assert!(collapsed.contains("巡检磁盘与进程"), "{collapsed}");
         assert!(collapsed.contains("检查磁盘"), "{collapsed}");
         assert!(collapsed.contains("卡 card-9"), "{collapsed}");
@@ -3360,15 +3453,102 @@ mod tests {
             "# 一\n\n正文一\n\n## 二\n\n正文二\n\n## 三\n\n正文三\n",
         );
         assert!(ui.detail.toc_open, "目录默认展开");
-        let text: String = build_view(&ui, 60)
+        let view = build_view(&ui, 60);
+        assert_eq!(view.toc.len(), 3);
+        let text: String = view
             .body
             .iter()
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.starts_with("▾ 目录（3）"), "{text}");
-        assert!(text.contains("  一"), "{text}");
-        assert!(text.contains("  · 二"), "{text}");
+        assert!(!text.contains("目录"), "目录不再塞进正文：{text}");
+        // 宽窗口下才画左侧目录窄栏，三个锚点可点。
+        draw_panel(&mut ui, 120, 20);
+        let jumps = ui
+            .detail
+            .action_marks
+            .iter()
+            .filter(|hit| matches!(hit.kind, ActionKind::JumpLine(_)))
+            .count();
+        assert_eq!(jumps, 3, "目录窄栏里的三个章节各一个锚点");
+    }
+
+    #[test]
+    fn toc_sidebar_hides_on_narrow_and_highlights_current_section() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut ui = state::bare("tester");
+        open_note(&mut ui, "P-长文");
+        let mut body = String::new();
+        for sec in 1..=4 {
+            body.push_str(&format!("## 第{sec}节\n\n"));
+            for line in 0..10 {
+                body.push_str(&format!(
+                    "- 关键词{sec}-{line}：这一条正文写得长一点，让正文区能滚动起来并触发侧栏高亮，顺便把行宽占满。\n"
+                ));
+            }
+            body.push('\n');
+        }
+        ui.detail.seed_note("P-长文", &body);
+
+        // 宽面板：目录是左侧窄栏，正文列宽收到 96 以内。
+        let wide_area = Rect::new(0, 0, 160, 24);
+        let mut wide = Terminal::new(TestBackend::new(160, 24)).expect("terminal");
+        wide.draw(|frame| draw(frame, &mut ui, Some(wide_area)))
+            .expect("draw");
+        assert!(ui.detail.body_area.width <= READ_WIDTH_MAX as u16);
+        let jumps: Vec<(u16, u16, usize)> = ui
+            .detail
+            .action_marks
+            .iter()
+            .filter_map(|hit| match hit.kind {
+                ActionKind::JumpLine(line) => Some((hit.x, hit.y, line)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(jumps.len(), 4, "目录窄栏应有四个章节锚点：{jumps:?}");
+        let sidebar_x = jumps[0].0;
+        assert!(buffer_text(&wide).contains("目录"), "宽面板应画目录窄栏");
+        // 开篇时高亮最早出现的章节。
+        let cell = |terminal: &Terminal<TestBackend>, x: u16, y: u16| {
+            terminal.backend().buffer()[(x, y)].symbol().to_string()
+        };
+        assert_eq!(cell(&wide, sidebar_x, jumps[0].1), "▍");
+
+        // 滚到第三节：高亮应当换到第三节，别的章节仍无标记。
+        ui.detail.scroll = jumps[2].2;
+        wide.draw(|frame| draw(frame, &mut ui, Some(wide_area)))
+            .expect("draw");
+        let jumps_after: Vec<(u16, u16, usize)> = ui
+            .detail
+            .action_marks
+            .iter()
+            .filter_map(|hit| match hit.kind {
+                ActionKind::JumpLine(line) => Some((hit.x, hit.y, line)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cell(&wide, jumps_after[2].0, jumps_after[2].1), "▍");
+        assert_ne!(cell(&wide, jumps_after[0].0, jumps_after[0].1), "▍");
+
+        // 窄面板（100 列窗口下的 64 列面板）：目录隐藏，不挤占正文。
+        ui.detail.scroll = 0;
+        let narrow_area = Rect::new(0, 0, 64, 24);
+        let mut narrow = Terminal::new(TestBackend::new(64, 24)).expect("terminal");
+        narrow
+            .draw(|frame| draw(frame, &mut ui, Some(narrow_area)))
+            .expect("draw");
+        let jumps: Vec<_> = ui
+            .detail
+            .action_marks
+            .iter()
+            .filter(|hit| matches!(hit.kind, ActionKind::JumpLine(_)))
+            .collect();
+        assert!(jumps.is_empty(), "窄面板不画目录：{jumps:?}");
+        assert_eq!(ui.detail.body_area.x, PAD_X, "正文回到面板左边距");
+        assert_eq!(ui.detail.body_area.width, 64 - PAD_X - TEXT_RESERVE);
+        assert!(!buffer_text(&narrow).contains("目录"), "窄面板正文里也不应出现目录块");
     }
 
     #[test]
@@ -3394,7 +3574,7 @@ mod tests {
             ..Default::default()
         });
         open_cron(&mut ui, "每日巡检", None);
-        draw_panel(&mut ui, 60, 10);
+        draw_panel(&mut ui, 120, 12);
         assert!(ui.detail.max_scroll > 0, "正文应当能滚动");
         let jumps: Vec<(u16, u16, usize)> = ui
             .detail
@@ -3406,8 +3586,8 @@ mod tests {
             })
             .collect();
         assert_eq!(jumps.len(), 4, "四个章节各一个锚点：{jumps:?}");
-        // 锚点换算后的行号必须正好落在对应章节标题上。
-        let view = build_view(&ui, 51);
+        // 锚点行号必须正好落在对应章节标题上（目录进窄栏后不再偏移）。
+        let view = build_view(&ui, 86);
         let titles = [
             "任务内容",
             "执行步骤",
