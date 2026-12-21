@@ -1073,9 +1073,59 @@ pub(super) fn scroll_by(ui: &mut UiState, n: usize, up: bool) {
     }
 }
 
+/// 本机 macOS 的 Cmd+V 自检状态。Apple Terminal 遇到「剪贴板只有图片」时把 Cmd+V 吞了，
+/// 键盘线程在每轮询超时时看一次 HID 的 V 键：只在按下沿、带 Cmd、剪贴板没有文字、
+/// 且这次按下还没被 crossterm 的粘贴事件接管时，当成一次粘贴。
+#[derive(Default)]
+pub(super) struct LocalPaste {
+    held: bool,
+    consumed: bool,
+}
+
+impl LocalPaste {
+    /// crossterm 已经送来了这次按下的粘贴（iTerm/kitty 的 Cmd+V 事件或 Terminal 的 Paste 事件）：
+    /// 本次按下不再自检，避开一次按键贴两遍。
+    pub(super) fn note_event_paste(&mut self) {
+        self.consumed = true;
+    }
+
+    /// 纯判定：v_down 是 HID 里 V 键此刻的状态。按住不放只触发一次，松开后才重新计数。
+    /// `frontmost_ok` / `has_text` 只在真到要贴时才求值（每次按下至多一次）。
+    pub(super) fn step(
+        &mut self,
+        v_down: bool,
+        cmd_down: bool,
+        frontmost_ok: impl FnOnce() -> bool,
+        has_text: impl FnOnce() -> bool,
+    ) -> bool {
+        if !v_down {
+            self.held = false;
+            self.consumed = false;
+            return false;
+        }
+        if self.held {
+            return false;
+        }
+        self.held = true;
+        if !cmd_down || self.consumed || !frontmost_ok() || has_text() {
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
+    let local_paste = super::terminal::local_paste_enabled();
+    let mut check = LocalPaste::default();
+    // 本机自检要抓住一次快速的 Cmd+V 点按（按下到松开常常不足 200ms），采样周期缩到 40ms；
+    // poll 有事件立刻返回，这只影响空闲唤醒频率，不增按键时延。
+    let poll_wait = if local_paste {
+        Duration::from_millis(40)
+    } else {
+        Duration::from_millis(200)
+    };
     std::thread::spawn(move || loop {
-        match crossterm::event::poll(Duration::from_millis(200)) {
+        match crossterm::event::poll(poll_wait) {
             Ok(true) => {
                 if let Ok(mut ev) = crossterm::event::read() {
                     if super::terminal::command_down() {
@@ -1100,6 +1150,13 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
                             continue;
                         }
                     }
+                    // 终端自己把这次 Cmd+V 送进来了（iTerm/kitty 的粘贴键或 Terminal 的文字粘贴）：
+                    // 本次按下的自检让开。修饰符已在上边补过，这里判到的就是最终形态。
+                    if matches!(&ev, Event::Paste(_))
+                        || matches!(&ev, Event::Key(key) if is_paste_key(key))
+                    {
+                        check.note_event_paste();
+                    }
                     if tx.send(input_note(ev, clipboard::read)).is_err() {
                         break;
                     }
@@ -1107,6 +1164,18 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
             }
             Ok(false) => {
                 if tx.is_closed() {
+                    break;
+                }
+                // 只在轮询超时（没事件可读）时查，不抢 crossterm 事件、不增按键时延。
+                if local_paste
+                    && check.step(
+                        super::terminal::v_key_down(),
+                        super::terminal::command_down(),
+                        super::terminal::frontmost_terminal,
+                        clipboard::has_text,
+                    )
+                    && tx.send(Note::Clipboard(clipboard::read())).is_err()
+                {
                     break;
                 }
             }
@@ -1226,6 +1295,53 @@ mod tests {
         assert!(!quit);
         assert_eq!(ui.input, "a");
         assert_eq!(ui.cursor, 1);
+    }
+
+    #[test]
+    fn local_cmd_v_check_fires_once_per_press_and_skips_text() {
+        // 默认在终端前台：另开一个变量模拟「在别的 App 里按 Cmd+V」。
+        let step = |check: &mut LocalPaste, v_down, cmd_down, has_text| {
+            check.step(v_down, cmd_down, || true, || has_text)
+        };
+
+        // 按下沿 + Cmd + 剪贴板只有图：算一次粘贴。
+        let mut check = LocalPaste::default();
+        assert!(step(&mut check, true, true, false));
+        // 按住不放：后续轮询不再触发，也不再去查前台 App 和剪贴板。
+        assert!(!check.step(
+            true,
+            true,
+            || panic!("按住时不该再查"),
+            || panic!("按住时不该再查")
+        ));
+        // 松开后重新计数，下一次按下又能贴。
+        assert!(!step(&mut check, false, true, false));
+        assert!(step(&mut check, true, true, false));
+
+        // 剪贴板有文字：一律不接管，让 Terminal 原生粘贴走 Event::Paste。
+        let mut check = LocalPaste::default();
+        assert!(!step(&mut check, true, true, true));
+        // 同一次按下里剪贴板变成无文字也不补贴：这次按下已经交给 Terminal。
+        assert!(!step(&mut check, true, true, false));
+
+        // 没带 Cmd 的 V 只是打字；同一次按下里后加 Cmd 也不触发。
+        let mut check = LocalPaste::default();
+        assert!(!step(&mut check, true, false, false));
+        assert!(!step(&mut check, true, true, false));
+        assert!(!step(&mut check, false, false, false));
+        assert!(step(&mut check, true, true, false));
+
+        // 前台不是终端（在浏览器/聊天里按 Cmd+V）：不往 rumi 输入框贴图。
+        let mut check = LocalPaste::default();
+        assert!(!check.step(true, true, || false, || panic!("前台不是终端时不该再查剪贴板")));
+
+        // crossterm 已送来这次按下的粘贴（iTerm/kitty 的 Cmd+V 事件）：自检让开，不双触发。
+        let mut check = LocalPaste::default();
+        check.note_event_paste();
+        assert!(!step(&mut check, true, true, false));
+        // 松开后清零，下一次按下照常自检。
+        assert!(!step(&mut check, false, false, false));
+        assert!(step(&mut check, true, true, false));
     }
 
     /// 剪贴板截图：1x1 PNG，颜色拿来区分两张图。

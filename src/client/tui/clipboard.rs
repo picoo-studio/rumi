@@ -37,6 +37,15 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
     Err("截图临时文件已排满，先清理旧文件".into())
 }
 
+/// 剪贴板此刻有没有文字类型。有文字时 Terminal 自己会处理 Cmd+V（走 Event::Paste），
+/// 本机按键自检必须让开，否则一次 Cmd+V 粘两遍。
+pub(super) fn has_text() -> bool {
+    Clipboard::new()
+        .ok()
+        .and_then(|mut clipboard| clipboard.get_text().ok())
+        .is_some()
+}
+
 pub(super) fn read() -> Result<Content, String> {
     let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
     if let Ok(text) = clipboard.get_text() {

@@ -31,6 +31,100 @@ pub(super) fn command_down() -> bool {
     false
 }
 
+/// 剪贴板只有图片时 Apple Terminal 的 Edit>Paste 是灰的，Cmd+V 不往 pty 发一个字节，
+/// crossterm 永远收不到粘贴事件：只能自己看本机 HID 的 V 键状态补一次。
+/// 只在 macOS 本机启用：SSH 进来时键盘在远端，读本机 HID 没有意义。
+pub(super) fn local_paste_enabled() -> bool {
+    cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none()
+}
+
+/// HID 层 V 键（keycode 9）此刻是否按下。
+pub(super) fn v_key_down() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceKeyState(state: i32, key: u16) -> u8;
+        }
+        // kCGEventSourceStateHIDSystemState = 0：读硬件键状态，不依赖终端怎么翻译按键。
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            return unsafe { CGEventSourceKeyState(0, 9) != 0 };
+        }
+    }
+    false
+}
+
+/// 当前最前面的 App 是不是终端类。HID 键状态是全局的，在别的 App（浏览器、聊天）里按 Cmd+V
+/// 不能往 rumi 输入框贴图：只在终端前面时才自检。查不出来时放行，宁可自检生效。
+pub(super) fn frontmost_terminal() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(id) = frontmost_bundle_id() {
+            return matches!(
+                id.as_str(),
+                "com.apple.Terminal"
+                    | "com.googlecode.iterm2"
+                    | "net.kovidgoyal.kitty"
+                    | "org.alacritty"
+                    | "com.github.wez.wezterm"
+                    | "com.mitchellh.ghostty"
+                    | "dev.warp.Warp-Stable"
+                    | "co.zeit.hyper"
+            );
+        }
+    }
+    true
+}
+
+/// 最前面那个 App 的 bundle id（NSWorkspace.frontmostApplication.bundleIdentifier）。
+#[cfg(target_os = "macos")]
+fn frontmost_bundle_id() -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    // objc_msgSend 是变参的：每个 selector 按自己的真实签名转成函数指针再调。
+    unsafe fn send<T>(obj: *mut c_void, sel: &str) -> T {
+        let name = std::ffi::CString::new(sel).unwrap();
+        let sel = unsafe { sel_registerName(name.as_ptr()) };
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> T =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        f(obj, sel)
+    }
+
+    unsafe {
+        // 不建 autorelease pool 的话，查到的 NSString 和对象会一直攒在非主线程的池子里。
+        let pool: *mut c_void = send(
+            send::<*mut c_void>(objc_getClass(c"NSAutoreleasePool".as_ptr()), "alloc"),
+            "init",
+        );
+        // sharedWorkspace 是不归调用方所有的单例：不能再对它 autorelease，否则 drain 时释放它。
+        let workspace: *mut c_void =
+            send(objc_getClass(c"NSWorkspace".as_ptr()), "sharedWorkspace");
+        let app: *mut c_void = send(workspace, "frontmostApplication");
+        let id: *mut c_void = send(app, "bundleIdentifier");
+        let found = if id.is_null() {
+            None
+        } else {
+            let utf8: *const c_char = send(id, "UTF8String");
+            if utf8.is_null() {
+                None
+            } else {
+                CStr::from_ptr(utf8).to_str().ok().map(str::to_owned)
+            }
+        };
+        let _: () = send(pool, "drain");
+        found
+    }
+}
+
 pub(super) struct RawTerm {
     pub(super) terminal: Terminal<CrosstermBackend<Stdout>>,
     _modes: TerminalModes,
@@ -179,5 +273,17 @@ impl RawTerm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 前台 App 探测的 objc 链路：重复调用不崩（查不到就放行，不阻塞自检）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frontmost_terminal_is_stable_over_repeated_calls() {
+        for _ in 0..3 {
+            let _ = super::frontmost_terminal();
+        }
     }
 }
