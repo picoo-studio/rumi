@@ -49,6 +49,28 @@ fn reference_start(mut chars: &[char]) -> bool {
     )
 }
 
+/// 一个词能不能当附件/文件 token：开头必须是路径式（`/`、`~/`、`./`、`../`、`file://`）。
+/// 反例：`看看这个/Users/a/b.pdf` 是已输入的字连着一个路径，整词挂标签会把前面的字吞掉。
+fn path_start(chars: &[char]) -> bool {
+    reference_start(chars) || matches!(chars, ['f', 'i', 'l', 'e', ':', '/', '/', ..])
+}
+
+/// 整段内容就是一个附件 token（文件路径／`file://`／裸 URL）：它该独占输入框一行。
+pub(super) fn attachment_like(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if !chars.iter().any(|ch| ch.is_whitespace())
+        && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        return true;
+    }
+    let tags = tags(trimmed);
+    tags.len() == 1 && tags[0].range.start == 0 && tags[0].range.end == chars.len()
+}
+
 pub(super) fn tags(input: &str) -> Vec<Tag> {
     let chars: Vec<char> = input.chars().collect();
     let mut tags = Vec::new();
@@ -85,7 +107,7 @@ pub(super) fn tags(input: &str) -> Vec<Tag> {
             }
             i += 1;
         }
-        if quote.is_none() {
+        if quote.is_none() && path_start(&chars[start..]) {
             if let Some(label) = label(&path) {
                 tags.push(Tag {
                     range: start..i,
@@ -208,11 +230,82 @@ pub(super) fn step(input: &str, cursor: usize, right: bool) -> usize {
     }
 }
 
+/// 光标正好贴在某个附件 token 的边界上（紧前或紧后就是 token）。
+/// 在这里敲字/删换行会把路径和正文粘成一个词，标签就认不出来了。
+pub(super) fn glued_at(input: &str, cursor: usize) -> bool {
+    tags(input)
+        .iter()
+        .any(|tag| tag.range.start == cursor || tag.range.end == cursor)
+}
+
+/// 删掉位置 `at` 上的那个换行，是否会把两侧粘成一词（两侧都非空白，且一侧是 token 边界）。
+fn erase_would_glue(input: &str, at: usize) -> bool {
+    let chars: Vec<char> = input.chars().collect();
+    if chars.get(at) != Some(&'\n') {
+        return false;
+    }
+    let non_blank = |ch: Option<&char>| ch.is_some_and(|ch| !ch.is_whitespace());
+    if !(non_blank(chars.get(at.wrapping_sub(1))) && non_blank(chars.get(at + 1))) {
+        return false;
+    }
+    tags(input)
+        .iter()
+        .any(|tag| tag.range.end == at || tag.range.start == at + 1)
+}
+
 pub(super) fn erase(input: &mut String, cursor: &mut usize, right: bool) {
     let next = step(input, *cursor, right);
-    let range = expand(input, (*cursor).min(next)..(*cursor).max(next));
+    let raw = (*cursor).min(next)..(*cursor).max(next);
+    let mut range = expand(input, raw);
+    let ate_tag = tags(input)
+        .iter()
+        .any(|tag| range.start < tag.range.end && tag.range.start < range.end);
+    if ate_tag {
+        // 整块吃掉一个附件 token：它独占的行（含留的空白与一个换行）一起收走，不留空行。
+        let chars: Vec<char> = input.chars().collect();
+        if alone_on_its_line(&chars, &range) {
+            range = line_gap(&chars, range);
+        }
+    } else if erase_would_glue(input, range.start) {
+        // 吃掉的是附件与正文之间那个换行：换成一个空格，别把路径和正文粘成一词。
+        input.replace_range(byte_at(input, range.start)..byte_at(input, range.end), " ");
+        *cursor = range.start + 1;
+        return;
+    }
     input.replace_range(byte_at(input, range.start)..byte_at(input, range.end), "");
     *cursor = range.start;
+}
+
+/// token 之外，它这一行只有空白（我们插入附件时只补过一个换行/空格）。
+fn alone_on_its_line(chars: &[char], range: &Range<usize>) -> bool {
+    let before = chars[..range.start]
+        .iter()
+        .rev()
+        .take_while(|ch| **ch != '\n')
+        .all(|ch| ch.is_whitespace());
+    let after = chars[range.end..]
+        .iter()
+        .take_while(|ch| **ch != '\n')
+        .all(|ch| ch.is_whitespace());
+    before && after
+}
+
+/// 把独占一行的 token 连同它留下的空白与一个换行圈进删除范围。
+fn line_gap(chars: &[char], range: Range<usize>) -> Range<usize> {
+    let mut end = range.end;
+    while end < chars.len() && chars[end] != '\n' {
+        end += 1;
+    }
+    if end < chars.len() {
+        return range.start..end + 1;
+    }
+    // 最后一行：没有行尾换行可吃，改吃它前面的换行，免得正文尾巴多一个空行。
+    let mut start = range.start;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    start = start.saturating_sub(1);
+    start..range.end
 }
 
 pub(super) fn expand(input: &str, mut range: Range<usize>) -> Range<usize> {
@@ -257,6 +350,43 @@ mod tests {
         assert_eq!(shown("v1.2 与 3.13"), "v1.2 与 3.13");
         assert_eq!(shown("https://x.com/a.pdf"), "https://x.com/a.pdf");
         assert_eq!(shown("/reload"), "/reload");
+    }
+
+    #[test]
+    fn typed_text_glued_to_a_path_is_not_swallowed() {
+        // 已输入的字连着一个路径：不当标签，正文不能被附件名覆盖。
+        assert_eq!(shown("看看这个/Users/a/b.pdf"), "看看这个/Users/a/b.pdf");
+        assert!(!attachment_like("看看这个/Users/a/b.pdf"));
+        // 反向：路径后面连着一个词。
+        assert!(!attachment_like("/Users/a/b.pdf 看看"));
+    }
+
+    #[test]
+    fn attachment_like_is_true_only_for_whole_attachments() {
+        assert!(attachment_like("/Users/a/b.png"));
+        assert!(attachment_like("  /Users/a/My Doc.pdf  "));
+        assert!(attachment_like("file:///Users/a/b.pdf"));
+        assert!(attachment_like("https://code.maxiot-inc.com/solution/rumi-executor-aide"));
+        // 普通的话、带路径的句子都不是“整段一个附件”。
+        assert!(!attachment_like("帮我看看 /Users/a/b.png"));
+        assert!(!attachment_like("看看 https://x.com/a"));
+        assert!(!attachment_like("/Users/a/b.png \n/Users/a/c.png"));
+    }
+
+    #[test]
+    fn erasing_an_attachment_line_leaves_no_blank_line() {
+        let mut input = "开头\n/tmp/a.png\n结尾".to_string();
+        let mut cursor = 13; // 在 token 末尾
+        erase(&mut input, &mut cursor, false);
+        assert_eq!(input, "开头\n结尾");
+        assert_eq!(cursor, 3);
+
+        // 附件在末尾：把前面的换行一起吃掉，不留在正文尾巴。
+        let mut input = "开头\n/tmp/a.png".to_string();
+        let mut cursor = 13;
+        erase(&mut input, &mut cursor, false);
+        assert_eq!(input, "开头");
+        assert_eq!(cursor, 2);
     }
 
     #[test]

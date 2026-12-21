@@ -91,22 +91,27 @@ pub(super) fn reset_hint(ui: &mut UiState) {
 pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     reset_hint(ui);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    // 粘的整段就是一个附件（文件路径 / file:// / 裸链接）：让它独占一行，
+    // 已经输入的字原样留在上下行，绝不被 token 粘连后当成附件名吞掉。
+    if attachments::attachment_like(&text) {
+        insert_own_line(ui, text.trim());
+        return;
+    }
     let at = byte_at(&ui.input, ui.cursor);
     let count = text.chars().count();
     let pasted = attachments::tags(&text);
     let leading = attachments::starts_with_tag_path(&text)
-        && attachments::tags(&ui.input[..at])
-            .last()
-            .is_some_and(|tag| {
-                tag.range.end == ui.cursor
-                    && attachments::starts_with_tag_path(
-                        &ui.input[byte_at(&ui.input, tag.range.start)..at],
-                    )
-            });
+        && ui.input[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !ch.is_whitespace());
     let trailing = pasted.last().is_some_and(|tag| {
         tag.range.end == count
             && attachments::starts_with_tag_path(&text[byte_at(&text, tag.range.start)..])
-    }) && attachments::starts_with_tag_path(&ui.input[at..]);
+    }) && ui.input[at..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace());
     let mut inserted = String::new();
     if leading {
         inserted.push(' ');
@@ -149,29 +154,32 @@ fn attach_image(ui: &mut UiState, png: Vec<u8>) {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    insert_path_token(ui, &path.to_string_lossy());
+    insert_own_line(ui, &path.to_string_lossy());
     ui.toast = format!("已粘贴截图 {name}，Enter 发送");
 }
 
-/// 光标处插入一段文件路径 token：非空白边界处先补一个空格，token 后再补一个后置空格，
-/// 光标停在 token 末尾（这样一次退格/删除就整块吃掉它）。
-pub(super) fn insert_path_token(ui: &mut UiState, path: &str) {
+/// 光标处插入一段附件 token（文件路径 / 链接）：它独占一行，不在已输入的字上搭便车。
+/// 光标所在行有正文就在它前面换行，后面有正文就在它后面换行；整行只有它时补一个后置空格
+/// （跟以前一样方便接着打字）。光标停在 token 末尾或后面新起的那行开头，一次退格整块吃掉。
+pub(super) fn insert_own_line(ui: &mut UiState, token: &str) {
     let at = byte_at(&ui.input, ui.cursor);
+    let line_before: String = ui.input[..at].chars().rev().take_while(|ch| *ch != '\n').collect();
+    let line_after: String = ui.input[at..].chars().take_while(|ch| *ch != '\n').collect();
     let mut inserted = String::new();
-    if ui.input[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| !ch.is_whitespace())
-    {
-        inserted.push(' ');
+    if line_before.chars().any(|ch| !ch.is_whitespace()) {
+        inserted.push('\n');
     }
     let lead = inserted.chars().count();
-    inserted.push_str(path);
-    if !ui.input[at..].chars().next().is_some_and(char::is_whitespace) {
+    inserted.push_str(token);
+    let mut back = 0;
+    if line_after.chars().any(|ch| !ch.is_whitespace()) {
+        inserted.push('\n');
+        back = 1;
+    } else if line_after.is_empty() && at == ui.input.len() {
         inserted.push(' ');
     }
     ui.input.insert_str(at, &inserted);
-    ui.cursor += lead + path.chars().count();
+    ui.cursor += lead + token.chars().count() + back;
     ui.cursor = attachments::snap_cursor(&ui.input, ui.cursor);
     ui.comp_key.clear();
 }
@@ -206,15 +214,14 @@ fn collect_images(ui: &UiState) -> Result<(Vec<Image>, String), String> {
     Ok((images, text))
 }
 
-/// 剔占位路径后的文本收拾：每行压缩连续空白、去掉行首行尾空白，
+/// 剔占位路径后的文本收拾：每行压缩连续空白、去掉空行（独占一行的附件被删后不留空行），
 /// 免得占位被删掉后留一串空格，或者发出首尾带空的正文。
 fn tidy_text(text: &str) -> String {
     text.split('\n')
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
-        .trim()
-        .to_string()
 }
 
 pub(super) fn submit_images(
@@ -984,6 +991,13 @@ pub(super) fn insert_mention(ui: &mut UiState, name: &str) {
 }
 
 pub(super) fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
+    // 打字不粘在附件 token 上：贴着 token 边界敲非空白字时先自动隔一个空格。
+    // 不然 `…/a.png你好` 会认不出标签：标签吞掉正文，截图也不再随消息发送。
+    if !ch.is_whitespace() && attachments::glued_at(s, *cursor) {
+        let at = byte_at(s, *cursor);
+        s.insert(at, ' ');
+        *cursor += 1;
+    }
     let at = byte_at(s, *cursor);
     s.insert(at, ch);
     *cursor += 1;
@@ -1521,6 +1535,132 @@ mod tests {
         };
         assert_eq!(text, "开头 结尾");
         assert_eq!(images.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_screenshot_after_typed_text_takes_its_own_line() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        let dir = clipboard_dir("own-line");
+        ui.clipboard_dir = dir.clone();
+        ui.input = "看看这个".into();
+        ui.cursor = ui.input.chars().count();
+
+        let path = paste_screenshot(&mut ui, [3, 3, 3, 255]);
+
+        // 已输入的字原样在，截图占位另起一行。
+        assert_eq!(ui.input, format!("看看这个\n{path} "));
+        let lines = composer_text(&ui);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].trim_start_matches("❯ "), "看看这个");
+        assert!(lines[1].contains("[📷 clipboard-1.png]"));
+
+        // 发出去：正文只剩原文，图照样带上。
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut history,
+            Some(&tx),
+            &mut inflight,
+        ));
+        let ClientMsg::Ask { text, images, .. } = rx.try_recv().expect("要发出去") else {
+            panic!("应该发含图 Ask");
+        };
+        assert_eq!(text, "看看这个");
+        assert_eq!(images.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_attachment_in_the_middle_keeps_text_on_both_sides() {
+        let mut ui = bare("tester");
+        let dir = clipboard_dir("mid-line");
+        ui.clipboard_dir = dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-1.png");
+        std::fs::write(&path, screenshot([5, 5, 5, 255])).unwrap();
+        ui.input = "开头结尾".into();
+        ui.cursor = 2;
+
+        apply_paste(&mut ui, Ok(clipboard::Content::Text(path.to_string_lossy().into())));
+
+        assert_eq!(ui.input, format!("开头\n{}\n结尾", path.to_string_lossy()));
+        let lines = composer_text(&ui);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].trim_start_matches("❯ "), "开头");
+        assert!(lines[1].contains("[📷 clipboard-1.png]"));
+        assert_eq!(lines[2].trim(), "结尾");
+        // 光标落在后面那个正文行的开头，接着打字不粘路径。
+        assert_eq!(ui.cursor, format!("开头\n{}\n", path.to_string_lossy()).chars().count());
+
+        // 退格吃掉两个正文之间的那个换行：换成一个空格，不让路径把正文吃进去。
+        let mut cursor = ui.cursor;
+        attachments::erase(&mut ui.input, &mut cursor, false);
+        let shown = composer_text(&ui).join("|");
+        assert!(shown.contains("结尾"), "正文不能被标签吞掉: {shown}");
+        assert!(shown.contains("[📷 clipboard-1.png]"), "占位不能被正文粘连: {shown}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_file_path_and_link_take_their_own_line() {
+        let mut ui = bare("tester");
+        ui.clipboard_dir = clipboard_dir("path-line");
+        ui.input = "看看这个".into();
+        ui.cursor = ui.input.chars().count();
+
+        apply_paste(
+            &mut ui,
+            Ok(clipboard::Content::Text(
+                "/Users/briefguo/Downloads/政立路报价3.13.pdf".into(),
+            )),
+        );
+        assert_eq!(ui.input, "看看这个\n/Users/briefguo/Downloads/政立路报价3.13.pdf ");
+        let lines = composer_text(&ui);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].trim_start_matches("❯ "), "看看这个");
+        assert!(lines[1].contains("[📄 政立路报价3.13.pdf]"));
+
+        apply_paste(
+            &mut ui,
+            Ok(clipboard::Content::Text(
+                "https://code.maxiot-inc.com/solution/rumi-executor-aide".into(),
+            )),
+        );
+        let lines = composer_text(&ui);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[2].trim(),
+            "https://code.maxiot-inc.com/solution/rumi-executor-aide"
+        );
+        assert!(ui.input.starts_with("看看这个\n"), "已输入的字不能被覆盖");
+    }
+
+    #[test]
+    fn typing_next_to_a_placeholder_does_not_glue_onto_it() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        let dir = clipboard_dir("type-next");
+        ui.clipboard_dir = dir.clone();
+        let path = paste_screenshot(&mut ui, [8, 8, 8, 255]);
+        let mut history = InputHist::default();
+        let mut inflight = None;
+
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('好'), KeyModifiers::NONE)),
+            &mut history,
+            None,
+            &mut inflight,
+        ));
+
+        // 自动隔一个空格，占位仍认得出是截图。
+        assert_eq!(ui.input, format!("{path} 好 "));
+        assert!(clipboard_placeholders(&ui));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
