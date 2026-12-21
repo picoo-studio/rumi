@@ -27,7 +27,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       打印四个节（permissions／prefer_hub／notify／runtime）与三个密钥
       （llm／hub_token／github）各自由哪份文件在生效。
   rumi config init [--data DIR]
-      首次配置：写出最小 rumi.config.json（权限白名单）和 rumi.key（生成 hub_token，0600）。
+      首次配置：写出默认 rumi.config.json（session／task 分 lane 权限）和 rumi.key（生成 hub_token，0600）。
       已存在的文件不覆盖；自动探测本机网关写入 llm.json、探测本机已有 MCP 写入 mcp.json，随后打印还缺哪些配置。
   rumi config llm [--data DIR]
       引导配置模型后端：可交互选择 OpenAI 兼容网关（写 llm.json + rumi.key 密钥）
@@ -129,16 +129,34 @@ pub(crate) fn entry(args: &[String]) -> i32 {
     }
 }
 
-const DEFAULT_PERMISSIONS: [&str; 8] = [
+/// 初始化默认会话白名单（`permissions.session.allow`）：会话可自查资料、跑命令、
+/// 记笔记、定时与建卡；改文件与改代码仍建议建卡交执行器，故不含 `write`／`edit`。
+const DEFAULT_SESSION_ALLOW: [&str; 9] = [
+    "shell",
     "read",
-    "write",
-    "edit",
     "search",
+    "rumi_reach",
     "rumi_task",
     "rumi_note",
+    "rumi_skill",
+    "rumi_cron",
     "rumi_executor",
-    "rumi_executor/manage",
 ];
+
+/// 初始化默认任务白名单（`permissions.task.allow`）：不限工具名，硬拒规则照旧生效。
+const DEFAULT_TASK_ALLOW: [&str; 1] = ["*"];
+
+/// 初始化写出的 `permissions` 节：按 session／task 分开，与手工初始化后的配置同形。
+fn default_permissions() -> Value {
+    serde_json::json!({
+        "session": { "allow": DEFAULT_SESSION_ALLOW },
+        "task": { "allow": DEFAULT_TASK_ALLOW },
+    })
+}
+
+fn default_config_doc() -> Value {
+    serde_json::json!({ "permissions": default_permissions() })
+}
 
 /// 首次初始化时从本机其他客户端（Copilot／Claude／Cursor／Gemini／VS Code／Codex 等）
 /// 的 MCP 配置里发现可用 server，写入 `{data}/mcp.json`；已有 mcp.json 不覆盖。
@@ -174,7 +192,7 @@ pub(crate) fn auto_import_mcp(data: &Path) -> Result<Option<Vec<String>>, String
     }
     match auto_allow_mcp(data, &names) {
         Ok(added) if !added.is_empty() => notes.push(format!(
-            "已把 {} 加入 permissions.allow（原权限仍是初始化生成的默认白名单）",
+            "已把 {} 加入 permissions.session.allow（原权限仍是初始化生成的默认白名单）",
             added.join("、")
         )),
         Ok(_) => notes.push(format!(
@@ -190,7 +208,7 @@ pub(crate) fn auto_import_mcp(data: &Path) -> Result<Option<Vec<String>>, String
     Ok(Some(notes))
 }
 
-/// 仅在 permissions.allow 仍是初始化生成的默认名单时，追加探测到的 MCP 放行项。
+/// 仅在 permissions.session.allow 仍是初始化生成的默认名单时，追加探测到的 MCP 放行项。
 fn auto_allow_mcp(data: &Path, names: &[String]) -> Result<Vec<String>, String> {
     let path = config_path(data);
     let Some(mut doc) = read_json_object(&path)? else {
@@ -199,7 +217,10 @@ fn auto_allow_mcp(data: &Path, names: &[String]) -> Result<Vec<String>, String> 
     let Some(Value::Object(permissions)) = doc.get_mut("permissions") else {
         return Ok(Vec::new());
     };
-    let Some(Value::Array(list)) = permissions.get_mut("allow") else {
+    let Some(Value::Object(session)) = permissions.get_mut("session") else {
+        return Ok(Vec::new());
+    };
+    let Some(Value::Array(list)) = session.get_mut("allow") else {
         return Ok(Vec::new());
     };
     let current: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
@@ -207,7 +228,7 @@ fn auto_allow_mcp(data: &Path, names: &[String]) -> Result<Vec<String>, String> 
         || !current
             .iter()
             .copied()
-            .eq(DEFAULT_PERMISSIONS.iter().copied())
+            .eq(DEFAULT_SESSION_ALLOW.iter().copied())
     {
         return Ok(Vec::new());
     }
@@ -257,7 +278,7 @@ fn init(data: &Path) -> Result<Vec<String>, String> {
     Ok(notes)
 }
 
-/// 首次配置的最小两部分：`rumi.config.json`（权限白名单）与 `rumi.key`（hub 口令）。
+/// 首次配置的两部分：`rumi.config.json`（默认权限：session／task 分 lane）与 `rumi.key`（hub 口令）。
 /// 已存在的不改动；返回实际做了哪些写入（都齐了返回空）。
 pub(crate) fn ensure_base_setup(data: &Path) -> Result<Vec<String>, String> {
     if !data.is_dir() {
@@ -267,9 +288,12 @@ pub(crate) fn ensure_base_setup(data: &Path) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let config = config_path(data);
     if !config.exists() {
-        let doc = serde_json::json!({ "permissions": { "allow": DEFAULT_PERMISSIONS } });
+        let doc = default_config_doc();
         write_private(&config, &pretty(&doc), false)?;
-        notes.push(format!("已写 {}（最小权限白名单）", config.display()));
+        notes.push(format!(
+            "已写 {}（默认权限：会话 lane 白名单 + 任务 lane 全放）",
+            config.display()
+        ));
     }
     let key = key_path(data);
     let mut doc = match read_optional(&key)? {
@@ -653,10 +677,7 @@ pub(crate) fn set_headless_bin(data: &Path, bin: &str) -> Result<Vec<String>, St
     let path = config_path(data);
     let mut doc = read_json_object(&path)?.unwrap_or_else(|| {
         let mut map = Map::new();
-        map.insert(
-            "permissions".into(),
-            serde_json::json!({ "allow": DEFAULT_PERMISSIONS }),
-        );
+        map.insert("permissions".into(), default_permissions());
         map
     });
     if !doc.contains_key("runtime") {
@@ -1005,7 +1026,21 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("已写")));
         let config: Value =
             serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
-        assert_eq!(config["permissions"]["allow"][0], "read");
+        assert_eq!(config["permissions"]["session"]["allow"][0], "shell");
+        assert_eq!(config["permissions"]["task"]["allow"], serde_json::json!(["*"]));
+        assert!(config["permissions"].get("allow").is_none());
+        use crate::security::perm::{load, Lane, PermissionPolicy};
+        let session = load(Some(&dir), Lane::Session);
+        assert!(session.allow("shell") && session.allow("read") && session.allow("search"));
+        assert!(
+            session.allow("rumi_reach")
+                && session.allow("rumi_note")
+                && session.allow("rumi_skill")
+                && session.allow("rumi_cron")
+        );
+        assert!(!session.allow("write") && !session.allow("edit"));
+        let task = load(Some(&dir), Lane::Task);
+        assert!(task.allow("write") && task.allow("shell"));
         let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).unwrap()).unwrap();
         assert_eq!(keys["hub_token"].as_str().unwrap().len(), 32);
         #[cfg(unix)]
@@ -1044,7 +1079,7 @@ mod tests {
         let config: Value =
             serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
         assert_eq!(config["runtime"]["llm_bin"], "copilot");
-        assert!(config["permissions"]["allow"].is_array());
+        assert!(config["permissions"]["session"]["allow"].is_array());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1069,13 +1104,21 @@ mod tests {
         assert_eq!(added, vec!["mcp/magpie-artifacts/**", "mcp/figma/**"]);
         let config: Value =
             serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
-        let allow = config["permissions"]["allow"].as_array().unwrap();
+        let allow = config["permissions"]["session"]["allow"].as_array().unwrap();
         assert!(allow.iter().any(|value| value == "mcp/figma/**"));
-        std::fs::write(config_path(&dir), r#"{"permissions":{"allow":["read"]}}"#).unwrap();
+        assert_eq!(config["permissions"]["task"]["allow"], serde_json::json!(["*"]));
+        std::fs::write(
+            config_path(&dir),
+            r#"{"permissions":{"session":{"allow":["read"]}}}"#,
+        )
+        .unwrap();
         let added = auto_allow_mcp(&dir, &["figma".to_string()]).unwrap();
         assert!(added.is_empty());
         let unchanged = std::fs::read_to_string(config_path(&dir)).unwrap();
-        assert_eq!(unchanged, r#"{"permissions":{"allow":["read"]}}"#);
+        assert_eq!(
+            unchanged,
+            r#"{"permissions":{"session":{"allow":["read"]}}}"#
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
