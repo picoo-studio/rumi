@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -147,23 +148,36 @@ fn parse_model_ids(body: &[u8]) -> Option<Vec<String>> {
 }
 
 static PENDING_NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static INIT_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// TUI 启动前的自动配置：缺配置就补齐，能探测到本机网关就写入模型后端。
-/// 返回的说明留存到 TUI 启动后以系统消息展示。
+/// 返回的说明留存到 TUI 启动后以系统消息展示；实际写入过文件时标记需要自动重载。
 pub(crate) fn auto_setup(data: &Path) -> Vec<String> {
+    let mut changed = false;
     let mut notes = match crate::cli::config::ensure_base_setup(data) {
-        Ok(notes) => notes,
+        Ok(notes) => {
+            if !notes.is_empty() {
+                changed = true;
+            }
+            notes
+        }
         Err(error) => vec![format!("自动初始化配置失败：{error}")],
     };
     if !llm_configured(data) {
         match crate::cli::config::auto_configure_llm(data) {
-            Ok(Some(mut gateway_notes)) => notes.append(&mut gateway_notes),
+            Ok(Some(mut gateway_notes)) => {
+                changed = true;
+                notes.append(&mut gateway_notes);
+            }
             Ok(None) => notes.push("未检测到本机模型网关，进入引导选择模型后端。".into()),
             Err(error) => notes.push(format!("自动配置模型后端失败：{error}")),
         }
     }
     match crate::cli::config::auto_import_mcp(data) {
-        Ok(Some(mut mcp_notes)) => notes.append(&mut mcp_notes),
+        Ok(Some(mut mcp_notes)) => {
+            changed = true;
+            notes.append(&mut mcp_notes);
+        }
         Ok(None) => {}
         Err(error) => notes.push(format!("自动导入 MCP 失败：{error}")),
     }
@@ -171,6 +185,9 @@ pub(crate) fn auto_setup(data: &Path) -> Vec<String> {
         if let Ok(mut pending) = PENDING_NOTES.lock() {
             pending.extend(notes.clone());
         }
+    }
+    if changed {
+        INIT_CHANGED.store(true, Ordering::SeqCst);
     }
     notes
 }
@@ -180,6 +197,10 @@ pub(crate) fn drain_pending_notes() -> Vec<String> {
         .lock()
         .map(|mut notes| std::mem::take(&mut *notes))
         .unwrap_or_default()
+}
+
+pub(crate) fn take_init_changed() -> bool {
+    INIT_CHANGED.swap(false, Ordering::SeqCst)
 }
 
 /// 停在 token 不对时，若本机端口上是同一数据目录的旧 rumi serve，停掉它让新 hub 用当前口令起来。

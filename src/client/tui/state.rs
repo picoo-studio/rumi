@@ -98,6 +98,8 @@ pub(super) struct UiState {
     pub(super) want_join: Option<String>,
     /// TUI 内首启模型后端向导；None＝无需配置。
     pub(super) setup: Option<crate::onboarding::SetupWizard>,
+    /// TUI 内初始化完成后需要自动重载。
+    pub(super) auto_reload: bool,
     pub(super) view_h: u16,
     pub(super) comp_i: usize,
     pub(super) comp_key: String,
@@ -191,6 +193,7 @@ pub(super) fn bare(name: &str) -> UiState {
         busy: Default::default(),
         want_join: Default::default(),
         setup: Default::default(),
+        auto_reload: Default::default(),
         view_h: Default::default(),
         comp_i: Default::default(),
         comp_key: Default::default(),

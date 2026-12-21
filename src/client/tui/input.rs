@@ -461,10 +461,11 @@ fn submit_setup(ui: &mut UiState) -> bool {
         }
         Ok(crate::onboarding::WizardReply::Done(notes)) => {
             ui.setup = None;
+            ui.auto_reload = true;
             for note in notes {
                 ui.bubbles.push(super::reconnect::sys_bubble(note));
             }
-            ui.toast = "模型后端配置完成".into();
+            ui.toast = "模型后端配置完成，准备自动重载".into();
         }
         Err(message) => ui.toast = message,
     }

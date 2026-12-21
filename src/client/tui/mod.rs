@@ -145,6 +145,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         busy: false,
         want_join: None,
         setup: None,
+        auto_reload: false,
         view_h: 1,
         comp_i: 0,
         comp_key: String::new(),
@@ -261,6 +262,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut version_notified = false;
     let mut stale_hub_retry = false;
     let mut reload_pending = None;
+    let mut auto_reload_at: Option<tokio::time::Instant> = None;
+    let mut pending_init_reload = crate::onboarding::take_init_changed();
     let mut update_running = false;
     // 一帧最密 16ms：note 再密也只画一帧。
     // 键盘与滚轮也走这个闸门：一次滚轮手势是几十个事件，逐条全屏重绘会让长列表
@@ -276,6 +279,28 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             && !update_running
             && !ui.busy
             && ui.input.is_empty();
+        if auto_reload_at.is_some_and(|at| tokio::time::Instant::now() >= at) && idle {
+            auto_reload_at = None;
+            let target = ui
+                .hub_connected_index
+                .and_then(|index| ui.hub_chain.get(index))
+                .cloned();
+            let (host, port, token) = target
+                .map(|candidate| (candidate.host, candidate.port, candidate.token))
+                .unwrap_or_else(|| (opts.host.clone(), opts.port, opts.token.clone()));
+            match crate::update::reload(&opts.data, &host, port, &token, started) {
+                Ok((summary, reload_tui)) => {
+                    ui.toast = summary;
+                    if reload_tui {
+                        reload_pending = Some(tokio::time::Instant::now());
+                    }
+                }
+                Err(e) => {
+                    crate::log_err(&opts.data, &format!("/reload: {e}"));
+                    ui.toast = e;
+                }
+            }
+        }
         if reload_pending.is_some_and(|at| tokio::time::Instant::now() >= at) && idle {
             ui.want_restart = true;
             break;
@@ -655,6 +680,25 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = note;
                         } else if let Some(note) = crate::cli::take_hub_note() {
                             ui.toast = note;
+                        }
+                        if pending_init_reload || ui.auto_reload {
+                            pending_init_reload = false;
+                            ui.auto_reload = false;
+                            let loopback = ui.hub_chain.get(connected_index).is_some_and(
+                                |candidate| {
+                                    crate::client::device::is_loopback_host(&candidate.host)
+                                },
+                            );
+                            if loopback {
+                                auto_reload_at = Some(
+                                    tokio::time::Instant::now() + Duration::from_secs(2),
+                                );
+                                ui.toast = "初始化完成，稍后自动重载 Hub 和 TUI".into();
+                                ui.bubbles.push(sys_bubble(
+                                    "初始化完成，2 秒后自动重载本机 Hub 和 TUI 使新配置生效…"
+                                        .into(),
+                                ));
+                            }
                         }
                         commands::replay_pending_sends(&mut ui, net_tx.as_ref());
                         if let Some(net) = &net_tx {
