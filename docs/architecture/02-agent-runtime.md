@@ -232,5 +232,5 @@
 - 追问：`TEXT_MAX_CHARS = 6_000`（followup.rs L44）；`INJECTED_ACTION = "followup_injected"`（L9）；里程碑截断 60 字符（rig_inbox.rs L112）。
 - 任务线：`RESULT_CLIP = 6_000`（task_thread.rs L16）、`TOOL_BATCH = 12`（L18）、键前缀 `task-`/`bg-`（L14/L25）。
 - MCP：连接/列工具默认超时各 5000ms（rig_rmcp.rs L28–29）；mcp.json 上限 1MiB（L59）；提及调用超时 40s（L268）；工具名 ≤64 字符（sanitize_name L731，截断 L740）、冲突后缀 `_1.._999`（unique_name L765，循环 L772）。
-- 规则笔记：`SUMMARY_MAX_CHARS = 80`（rule_notes.rs L10）；Full 模式全文注入不受旧上限；5KB 软告警／32KB 硬拒在 agent/tools/note.rs L48/L46（R-、P- 软线同为 5KB，L54/L56），四类前缀校验在 presentation/links.rs L305。
+- 规则笔记：`SUMMARY_MAX_CHARS = 80`（frontmatter summary 截句）；目录条目缺手写 `summary:` 时退回正文首句按 `FALLBACK_SUMMARY_MAX_CHARS = 55` 截句（给开场 8KiB 预算里的 task lane 工具指引腾位）；Full 模式全文注入不受旧上限；5KB 软告警／32KB 硬拒在 agent/tools/note.rs L48/L46（R-、P- 软线同为 5KB，L54/L56）；`Archive-` 不在内建注入表（配置可列前缀决定本机口径，缺省 `Rule-` 全文＋`A-` 目录）。
 - shell 超时：默认 60s、上限 600s（shell_timeout.rs L10–11）；0 或 max<default 回默认。

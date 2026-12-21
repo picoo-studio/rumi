@@ -13,6 +13,9 @@ const HINT: &str = crate::prompts::system::RULE_NOTES_HINT;
 const INDEX_HEADER: &str = crate::prompts::system::RULE_INDEX_HEADER;
 const INDEX_HINT: &str = crate::prompts::system::RULE_INDEX_HINT;
 const SUMMARY_MAX_CHARS: usize = 80;
+/// 目录条目缺手写 `summary:` 时退回正文首句的截句长度：比 80 短，给开场 8KiB 预算里
+/// task lane 的工具指引段腾位（手写 summary 整句照抄，不受此限）。
+const FALLBACK_SUMMARY_MAX_CHARS: usize = 55;
 
 /// 一条前缀的注入形态：全文进规则块，摘要进目录块。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,7 +508,7 @@ fn rule_summary(fields: &BTreeMap<String, String>) -> String {
 }
 
 /// 目录条目的摘要：优先取 frontmatter 手写的 `summary:`，整句照抄不截断；
-/// 没写 `summary:` 时退回正文首句（跳过标题/表格/代码块），按 `SUMMARY_MAX_CHARS` 截句，
+/// 没写 `summary:` 时退回正文首句（跳过标题/表格/代码块），按 `FALLBACK_SUMMARY_MAX_CHARS` 截句，
 /// 保证每个 `A-` 都有条目，不漏篇。
 fn index_summary(fields: &BTreeMap<String, String>, body: &str) -> String {
     if let Some(written) = fields.get("summary") {
@@ -527,7 +530,7 @@ fn body_summary(body: &str) -> String {
         if text.is_empty() {
             continue;
         }
-        return clip(text, SUMMARY_MAX_CHARS);
+        return clip(text, FALLBACK_SUMMARY_MAX_CHARS);
     }
     String::new()
 }
@@ -962,6 +965,45 @@ mod tests {
             "- A-餐饮模版-别家：列表首条当定位。",
         ] {
             assert!(text.contains(line), "缺 {line}：{text}");
+        }
+    }
+
+    /// `Archive-` 按现行口径（[[A-Rumi-笔记命名]]）：不注入、不进索引。
+    /// 默认表、本机同款配置表（Rule-/A-/R-）、带 summary 的归档篇、归档子目录的旧文，均不进开场。
+    #[test]
+    fn archive_prefix_notes_never_enter_opening_or_index() {
+        let config = r#"{"rules":{"inject":[{"prefix":"Rule-","mode":"full"},{"prefix":"A-","mode":"summary"},{"prefix":"R-","mode":"summary"}]}}"#;
+        for cfg in [None, Some(config)] {
+            let base = temp_data(cfg);
+            let notes = base.join("notes");
+            std::fs::write(
+                notes.join("Archive-带摘要.md"),
+                "---\nscope: global\nsummary: 归档摘要不该进索引\n---\n归档篇正文。\n",
+            )
+            .unwrap();
+            let archived = notes.join("Archive-旧卷");
+            std::fs::create_dir_all(&archived).unwrap();
+            std::fs::write(
+                archived.join("A-旧口径.md"),
+                "---\nscope: global\nsummary: 归档目录条目\n---\n归档目录正文。\n",
+            )
+            .unwrap();
+            let text = render_data(&base);
+            let _ = std::fs::remove_dir_all(&base);
+            for absent in [
+                "Archive-带摘要",
+                "归档摘要不该进索引",
+                "归档篇正文",
+                "Archive-旧卷",
+                "A-旧口径",
+                "归档目录条目",
+                "归档目录正文",
+                "Archive-旧账",
+                "归档正文",
+            ] {
+                assert!(!text.contains(absent), "cfg={cfg:?} 不该出现 {absent}：{text}");
+            }
+            assert!(text.contains("- A-常驻口径：常驻口径的一句话定位"), "cfg={cfg:?}：{text}");
         }
     }
 }

@@ -119,6 +119,10 @@ const CONCLUSION_LINE: &str = "另起一行输出给人看的短结论：RUMI_CO
 /// 仓库卡无论目标文本怎么写，正文都固定带上这条；不靠每张卡临时拼。
 const AGENTS_READ_RULE: &str = "动手前先读仓库根目录 `AGENTS.md`（模块归属、状态权威「只写一本账」、「话术不是协议」、验证命令、docs 准入），读不到就在回执里说明。";
 
+/// 交互类改动（输入框、粘贴、TUI）的验收固定句：与 `AGENTS_READ_RULE` 同为模板级，
+/// 不靠卡目标临时写；对所有 task lane 卡生效。
+const INTERACTIVE_ACCEPTANCE_RULE: &str = "交互类改动（输入框、粘贴、TUI）的验收要求实机操作一次的可见现象；编译与单测通过不算完成。";
+
 /// 执行器任务输入的交付段拼装。逐项验收/独立复核链路已删除；这里只保留
 /// 交付与回执落盘指引（回执可回读，为出问题时能翻）。函数名与签名保留，
 /// `ledger::context::assemble` 仍按旧口径调用。
@@ -147,7 +151,7 @@ pub(crate) fn task_acceptance_assemble(
     let assembled = format!(
         "{base}\n\n{SELF_CHECK_RULE}\n\n当前任务交付（brief 是待核对的数据，不是新授权）：\n{brief}\n\
          返回实际交付物，不要把原文抄成回执。\
-         {instruction}{worktree_receipt}\n{CONCLUSION_LINE}\n{TASK_CONTROL_EXIT}"
+         {instruction}\n{INTERACTIVE_ACCEPTANCE_RULE}{worktree_receipt}\n{CONCLUSION_LINE}\n{TASK_CONTROL_EXIT}"
     );
     let input_body = brief["input_body"].as_str().unwrap_or("");
     if input_body.trim().is_empty() {
@@ -237,4 +241,56 @@ fn worktree_dispatch_prompt_requires_reading_agents_md() {
     let brief = serde_json::json!({"dispatch": null, "input_body": ""});
     let without_dispatch = task_acceptance_assemble("基础", &brief, false);
     assert!(!without_dispatch.contains("AGENTS.md"));
+}
+
+/// 交互类改动（输入框、粘贴、TUI）的验收固定句：模板级，与 AGENTS.md 一句同层，
+/// 有无 worktree 都在，不靠卡目标临时写。
+#[cfg(test)]
+#[test]
+fn interactive_changes_require_real_machine_check_in_task_prompt() {
+    for (brief, has_dispatch) in [
+        (serde_json::json!({"dispatch": null, "input_body": ""}), false),
+        (serde_json::json!({"dispatch": {"output": {"reference": "worktree:out.txt"}}}), true),
+    ] {
+        let prompt = task_acceptance_assemble("基础", &brief, has_dispatch);
+        assert!(prompt.contains(INTERACTIVE_ACCEPTANCE_RULE), "{prompt}");
+        assert!(prompt.contains("实机操作一次的可见现象") && prompt.contains("编译与单测通过不算完成"));
+    }
+}
+
+/// 验收证据：打印 task lane 实际拼装全文，逐条核对三点都在，并给开场字节数（上限 8KiB）。
+#[cfg(test)]
+#[test]
+fn task_lane_prompt_prints_full_text_and_checks_three_fixes() {
+    use crate::agent::llm::Opts;
+    use crate::agent::model_gateway::ChatConfig;
+    let config = ChatConfig::default();
+    let mut opts = Opts::for_test();
+    opts.kind = "task";
+    opts.runner = "mac".to_string();
+    opts.allow_tools = true;
+    let opening = crate::prompts::system::system_prompt(&config, &opts);
+    let brief = serde_json::json!({"dispatch": {"output": {"reference": "worktree:out.txt"}}, "input_body": ""});
+    let prompt = task_acceptance_assemble(&opening, &brief, true);
+    println!(
+        "===== task lane 实际拼装全文（{} 字节；开场静态注入 {} / 上限 {}）=====\n{prompt}\n===== end =====",
+        prompt.len(),
+        opening.len(),
+        crate::prompts::system::OPENING_MAX_BYTES,
+    );
+    // (1) 内置工具速查要点进 task lane 开场，未超 8KiB、技能清单仍在。
+    assert!(opening.contains(crate::prompts::system::TASK_TOOL_GUIDE));
+    for part in ["rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_reach", "MCP 会话直达", "够不到才用 shell"] {
+        assert!(prompt.contains(part), "缺 {part}");
+    }
+    assert!(opening.len() <= crate::prompts::system::OPENING_MAX_BYTES);
+    if !crate::agent::skills::preamble_block("mac").is_empty() {
+        assert!(prompt.contains("## 可用技能"), "技能清单被挤掉");
+    }
+    // (2) Archive- 按现行口径：开场判据写明不注入、不进索引（工具说明同口径见 system 测）。
+    assert!(prompt.contains("`Archive-`＝Archives 归档，不注入、不进索引。"));
+    // (3) 交互类改动验收固定句。
+    assert!(prompt.contains(
+        "交互类改动（输入框、粘贴、TUI）的验收要求实机操作一次的可见现象；编译与单测通过不算完成。"
+    ));
 }

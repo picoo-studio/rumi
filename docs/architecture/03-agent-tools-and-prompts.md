@@ -207,6 +207,7 @@
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
   - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；排障、查代码、改代码用 `rumi_task create` 建卡交给执行器，会话不自己翻源码，除非权限明确开放 `read`/`search`；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
+  - `TASK_TOOL_GUIDE`（内核策略）：接卡执行侧的工具指引——先用五个内置工具（rumi_task、rumi_note、rumi_cron、rumi_skill、rumi_reach）与 MCP 会话直达，够不到才用 shell；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。占用开场 8KiB 预算的字节靠两处腾位：`NOTE_PARA_BLOCK` 措辞精简、`rule_notes::FALLBACK_SUMMARY_MAX_CHARS` 55（无手写 summary 的兜底摘要）；技能清单保持不被挤掉（测试 `task_lane_opening_carries_tool_guide_within_budget`）。
   - `system_prompt`（L148）：preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block(scope)` 的可用技能清单（scope 取 `opts.rules_scope` 非空否则 `executor_scope`，与规则笔记同口径，只收窄清单不改可读范围）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`，task 轮不附加**（测试 L175 起验证）。
   - `compose_prompt`（L108）/`rule_notes_block`（L122，cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`（L140）/`duty_body_in`（L62，opts.duty→盘上 duty→内嵌）/`executor_scope`（L77，rumi-tui 归一到 RUMI）/`for_chat_reply`（L31，kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`agent::skills`（技能清单）；被 agent::llm 各轮与 Hub 房间路由/联想调用。
@@ -230,6 +231,7 @@
   - `TASK_CONTROL_EXIT`（L64，内核策略）：停本卡结束本轮由人工 /stop；停他卡仅当 enum 提供 stop/cancel。
   - `llm_prompt_for`（L66）：房间/私信频道+最近 8 条消息（from 截 32、text 截 180）+当前消息。
   - `task_acceptance_assemble`（L110）：有派单时要求变更前基线、worktree 相对坐标、可回读证据、收工 TODO 二选一写回（计划上报或回执 `RUMI_SELFCHECK.todos`）；`worktree:` 且有派单时附交付前自验 `RUMI_SELFCHECK {tests_passed,baseline_passed,diff_note,artifacts,commit,command,todos,no_change}` 契约＋RUMI_COMMIT 契约 `RUMI_COMMIT {"sha","files","message"}`（协议）＋隔离数据目录验证；无派单时只要求回执写清实际做了什么；末尾统一附 TASK_CONTROL_EXIT，再附 dispatch.input 正文。旧 `ledger:` 逐卡验收分派已移除。
+  - `INTERACTIVE_ACCEPTANCE_RULE`（模板级固定句，与 `AGENTS_READ_RULE` 同层）：交互类改动（输入框、粘贴、TUI）的验收要求「实机操作一次的可见现象；编译与单测通过不算完成」，对所有 task lane 卡生效（有无派单都在），不靠卡目标临时写。
   - `resume_prompt`（L142）/`continue_request_prompt`（L150）/`merged_followup`（L154）。旧 `append_verification_return_reference`/`append_reopen_checks_reference`/`confirmation_answer_header/footer/option`（确认回答包装）已随确认链路移除。
 - 上下游：use `rumi_core::protocol::{Line,Scope}`；被 tools/task.rs、tools/task_read.rs、Hub jobs（交付拼装/续跑）、房间路由调用。
 

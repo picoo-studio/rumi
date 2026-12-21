@@ -17,8 +17,8 @@ pub(crate) const RULE_INDEX_HINT: &str = "索引不是口径，动手前用 rumi
 /// 笔记前缀与 PARA 归类判据：固定进开场，不因规则库/目录为空而消失；
 /// 与 `A-Rumi-笔记命名`、`rumi_note` 工具说明同口径。
 pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
-- 五前缀：`Rule-`＝Rules 硬规矩，全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects 项目；`A-`＝Areas 长期口径，注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives 归档，不注入。\n\
-- 新建或改名前先 rumi_note list 对齐既有族；分类按「我现在和它的关系」不按学科主题。\n\
+- 五前缀：`Rule-`＝Rules 硬规矩全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects；`A-`＝Areas 长期口径注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives 归档，不注入、不进索引。\n\
+- 新建或改名前先 rumi_note list 对齐既有族；按「我现在和它的关系」不按学科主题。\n\
 - 命名 `<前缀>-<域>-<主题>`；同族合并，不无限增篇；新增域先问用户。";
 pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
 pub(crate) const SKILLS_HINT: &str = "命中技能先用 rumi_skill 读正文。\n";
@@ -26,6 +26,9 @@ pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
 pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证建卡交给执行器；无 read/search 权限时不借 shell 翻源码，专用工具做不到时才用 shell。";
+/// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
+/// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
+pub(crate) const TASK_TOOL_GUIDE: &str = "## 工具选择\n先用内置工具与 MCP 会话直达：rumi_task（任务卡）、rumi_note（笔记）、rumi_cron（定时）、rumi_skill（技能）、rumi_reach（远端）；够不到才用 shell。";
 pub(crate) const PROCESS_EVIDENCE: &str = "问进程是否在运行，只看该设备的实时进程。账本、席位和命令可用性不能当证据。看不到就说无法确认。";
 
 pub(crate) fn for_chat_reply(kind: &str) -> bool {
@@ -216,6 +219,9 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         tail.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
         tail.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
     }
+    if opts.kind == "task" && opts.allow_tools {
+        tail.push(TASK_TOOL_GUIDE.to_string());
+    }
     let tail = sections(tail);
     let mut prompt = assemble_opening(&head, &rules, &skills, &tail);
     if prompt.len() > OPENING_MAX_BYTES {
@@ -338,6 +344,7 @@ mod tests {
             }
             assert!(!text.contains(concat!("硬规", "矩以")), "{text}");
         }
+        assert!(NOTE_PARA_BLOCK.contains("归档，不注入、不进索引"), "开场判据要写全归档不进索引");
         let dir = std::env::temp_dir().join(format!("rumi-para-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let empty = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
@@ -345,5 +352,37 @@ mod tests {
         assert_eq!(empty, NOTE_PARA_BLOCK, "没有笔记也固定注入判据");
     }
 
-
+    /// task lane 开场带工具速查要点（五个 rumi_ 工具 + MCP 会话直达 + shell 兜底），
+    /// 在 8KiB 预算内、不挤掉技能清单；chat lane 不带，不允许工具也不带。
+    #[test]
+    fn task_lane_opening_carries_tool_guide_within_budget() {
+        let config = ChatConfig::default();
+        let mut opts = Opts::for_test();
+        opts.kind = "task";
+        opts.runner = "mac".to_string();
+        opts.allow_tools = true;
+        let task = system_prompt(&config, &opts);
+        println!("=== task lane 开场 {} / {} 字节 ===\n{task}\n=== end ===", task.len(), OPENING_MAX_BYTES);
+        assert!(task.contains(TASK_TOOL_GUIDE), "task lane 开场缺工具指引");
+        for part in [
+            "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_reach", "MCP 会话直达",
+            "够不到才用 shell",
+        ] {
+            assert!(TASK_TOOL_GUIDE.contains(part), "工具指引缺 {part}");
+        }
+        assert!(task.len() <= OPENING_MAX_BYTES, "task lane 开场超预算：{} > {OPENING_MAX_BYTES}", task.len());
+        // 技能清单仍在且有条目，没被工具指引挤空。
+        if let Some(pos) = task.find("## 可用技能") {
+            let block = &task[pos..];
+            assert!(block.lines().any(|line| line.starts_with("- ")), "技能清单被挤空：{block}");
+        }
+        // chat lane 仍用 TOOL_ROUTING，不带 task 专用指引。
+        opts.kind = "chat";
+        let chat = system_prompt(&config, &opts);
+        assert!(chat.contains(TOOL_ROUTING) && !chat.contains(TASK_TOOL_GUIDE));
+        // 不允许工具时不带指引。
+        opts.kind = "task";
+        opts.allow_tools = false;
+        assert!(!system_prompt(&config, &opts).contains(TASK_TOOL_GUIDE));
+    }
 }
