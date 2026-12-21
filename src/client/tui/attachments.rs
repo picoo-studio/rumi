@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::path::Path;
+use std::path::PathBuf;
 
 use super::input::byte_at;
 
@@ -8,19 +8,35 @@ pub(super) struct Tag {
     label: String,
 }
 
-fn label(path: &str) -> Option<String> {
-    if path.contains("://") || path.contains('\n') {
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif",
+];
+
+/// 文件路径 token 的显示标签：图片 `[📷 名]`，其余本机文件 `[📄 名]`。
+/// 非图片只认带 `/` 的路径式 token，避免把 `v1.2` 这类版本号当成文件；
+/// `file://` 文件链接按同一条规则，其余 URL 不挂标签。
+fn label(raw: &str) -> Option<String> {
+    if raw.contains('\n') {
         return None;
     }
-    let path = Path::new(path);
+    let file_url = raw.starts_with("file://");
+    if raw.contains("://") && !file_url {
+        return None;
+    }
+    let path = if file_url {
+        url::Url::parse(raw).ok()?.to_file_path().ok()?
+    } else {
+        PathBuf::from(raw)
+    };
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif"
-    ) {
+    let name = path.file_name()?.to_str()?;
+    if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return Some(format!("[📷 {name}]"));
+    }
+    if ext.is_empty() || !raw.contains('/') {
         return None;
     }
-    Some(format!("[📷 {}]", path.file_name()?.to_str()?))
+    Some(format!("[📄 {name}]"))
 }
 
 fn reference_start(mut chars: &[char]) -> bool {
@@ -120,12 +136,13 @@ pub(super) fn tags(input: &str) -> Vec<Tag> {
     tags
 }
 
-pub(super) fn starts_with_image(input: &str) -> bool {
+/// 开头就是文件标签（图片或其他文件）。
+pub(super) fn starts_with_tag(input: &str) -> bool {
     tags(input).first().is_some_and(|tag| tag.range.start == 0)
 }
 
-pub(super) fn starts_with_image_path(input: &str) -> bool {
-    reference_start(&input.chars().collect::<Vec<_>>()) && starts_with_image(input)
+pub(super) fn starts_with_tag_path(input: &str) -> bool {
+    reference_start(&input.chars().collect::<Vec<_>>()) && starts_with_tag(input)
 }
 
 pub(super) fn snap_cursor(input: &str, cursor: usize) -> usize {
@@ -192,4 +209,46 @@ pub(super) fn expand(input: &str, mut range: Range<usize>) -> Range<usize> {
         }
     }
     range
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(input: &str) -> String {
+        display(input, 0).0
+    }
+
+    #[test]
+    fn file_paths_are_wrapped_in_brackets() {
+        assert_eq!(shown("/tmp/a.png"), "[📷 a.png]");
+        assert_eq!(
+            shown("/Users/briefguo/Documents/个人/政立路报价3.13.pdf  这个呢"),
+            "[📄 政立路报价3.13.pdf]  这个呢"
+        );
+        assert_eq!(shown("看看 /Users/a/My Doc.pdf"), "看看 [📄 My Doc.pdf]");
+        assert_eq!(
+            shown("file:///Users/a/b.pdf 看看"),
+            "[📄 b.pdf] 看看"
+        );
+        assert_eq!(
+            shown("file:///Users/a/My%20Doc.png"),
+            "[📷 My Doc.png]"
+        );
+    }
+
+    #[test]
+    fn non_path_text_is_not_wrapped() {
+        assert_eq!(shown("看看 报告.pdf"), "看看 报告.pdf");
+        assert_eq!(shown("v1.2 与 3.13"), "v1.2 与 3.13");
+        assert_eq!(shown("https://x.com/a.pdf"), "https://x.com/a.pdf");
+        assert_eq!(shown("/reload"), "/reload");
+    }
+
+    #[test]
+    fn tag_at_start_is_recognized() {
+        assert!(starts_with_tag("/Users/a/b.pdf  看看"));
+        assert!(starts_with_tag_path("/Users/a/b.pdf  看看"));
+        assert!(!starts_with_tag("/reload"));
+    }
 }

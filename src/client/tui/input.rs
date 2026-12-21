@@ -94,19 +94,19 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     let at = byte_at(&ui.input, ui.cursor);
     let count = text.chars().count();
     let pasted = attachments::tags(&text);
-    let leading = attachments::starts_with_image_path(&text)
+    let leading = attachments::starts_with_tag_path(&text)
         && attachments::tags(&ui.input[..at])
             .last()
             .is_some_and(|tag| {
                 tag.range.end == ui.cursor
-                    && attachments::starts_with_image_path(
+                    && attachments::starts_with_tag_path(
                         &ui.input[byte_at(&ui.input, tag.range.start)..at],
                     )
             });
     let trailing = pasted.last().is_some_and(|tag| {
         tag.range.end == count
-            && attachments::starts_with_image_path(&text[byte_at(&text, tag.range.start)..])
-    }) && attachments::starts_with_image_path(&ui.input[at..]);
+            && attachments::starts_with_tag_path(&text[byte_at(&text, tag.range.start)..])
+    }) && attachments::starts_with_tag_path(&ui.input[at..]);
     let mut inserted = String::new();
     if leading {
         inserted.push(' ');
@@ -139,7 +139,7 @@ pub(super) fn submit_images(
         return false;
     };
     let raw = ui.input.trim().to_string();
-    if raw.starts_with('/') && !attachments::starts_with_image(&raw) {
+    if raw.starts_with('/') && !attachments::starts_with_tag(&raw) {
         ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
         return false;
     }
@@ -524,7 +524,7 @@ fn room_key_tracked(
             }
             let pending = ui.input.trim();
             if !pending.is_empty()
-                && (!pending.starts_with('/') || attachments::starts_with_image(pending))
+                && (!pending.starts_with('/') || attachments::starts_with_tag(pending))
                 && net_tx.map_or(true, |tx| tx.is_closed())
             {
                 ui.toast = "还没连上，消息留在输入框".into();
@@ -1669,5 +1669,31 @@ mod tests {
             |_, _, _| {},
         ));
         assert!(!ui.detail.is_open());
+    }
+
+    #[test]
+    fn pasted_file_path_under_slash_is_tagged_and_sent_as_chat() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        let input = "/Users/briefguo/Documents/个人/政立路报价3.13.pdf  这个呢";
+        ui.input = input.into();
+        ui.cursor = ui.input.chars().count();
+        let (shown, _) = super::super::attachments::display(&ui.input, 0);
+        assert_eq!(shown, "[📄 政立路报价3.13.pdf]  这个呢");
+
+        let (tx, mut rx) = mpsc::channel(4);
+        room_key_tracked(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Vec::new(),
+            &mut None,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(!ui.toast.starts_with("未知命令"), "{}", ui.toast);
+        match rx.try_recv() {
+            Ok(ClientMsg::Say { text, .. }) => assert!(text.contains(input), "{text}"),
+            other => panic!("应当当正文发送，实际 {other:?}"),
+        }
     }
 }

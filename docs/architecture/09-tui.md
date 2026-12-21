@@ -279,10 +279,10 @@
 - 关键类型/函数/常量：`mouse_enabled()`（L17，`RUMI_NO_MOUSE=1` 时全部鼠标事件留给模拟器）；`command_down()`（L21，macOS 非 SSH 时经 CoreGraphics `CGEventSourceFlagsState` 查 Cmd 按下，SGR 鼠标报不带 Cmd）；`RawTerm{terminal,iterm_key_releases,_modes}`、`enter`（不等键盘增强探测，先进模式与首帧）、`spawn_keyboard_probe`（后台线程探测，结果经 `Note::Keyboard` 回主循环；已知不支持的 Apple Terminal 直接回 None）、`enable_keyboard_enhancement`（探测通过后推 flags）、`draw`（diff 后画帧并把光标移回输入位）；`keyboard_flags`、`iterm_key_releases`（仅本地 iTerm.app 且键盘增强开）；`TerminalModes`（六项模式布尔，`enter`/`restore` 逐项恢复取首错，`Drop` 兜底）。OSC 8 下发链（`links`/`LinkRun`/`link_cells`/`emit_links`）已删。
 - 上下游：依赖 crossterm/ratatui、`frame::draw`；被 TUI 主循环持有（唯一的终端句柄），键盘增强判定影响事件循环的按键处理。
 
-### `src/client/tui/attachments.rs`（195 行）
-- 读取深度：全文读取（1–195 行）。
-- 职责：输入框里图片路径的「标签化」：识别指向图片文件的路径 token（含引号、反斜杠转义、Finder 粘贴的带空格路径），显示为 `[📷 文件名]`，并提供光标在原始文本与显示文本间的映射、按标签整体移动/删除的原语。
-- 关键类型/函数/常量：`Tag{range,label}`（L6）；`label`（L11，扩展名白名单 png/jpg/jpeg/gif/webp/bmp/tif/tiff/heic/avif，排除 URL 与换行）；`reference_start`（L26，`/ ~/ ./ ../` 开头判定）；`tags`（L36，核心扫描：引号/转义处理＋无引号带空格路径的逐词试探）；`starts_with_image`（L123，首 token 即图片——`/` 开头文本不当命令的判据）、`starts_with_image_path`（L127）；`snap_cursor`（L131）、`display`（L138，原文→显示文本＋光标映射）、`step`（L161，左右移动整标签跳过）、`erase`（L180）、`expand`（L187，删除范围扩到整标签）。
+### `src/client/tui/attachments.rs`（237 行）
+- 读取深度：全文读取（1–237 行）。
+- 职责：输入框里文件路径的「标签化」：识别指向本机文件的路径 token（含引号、反斜杠转义、Finder 粘贴的带空格路径），图片显示为 `[📷 文件名]`，其余带 `/` 的路径显示为 `[📄 文件名]`，并提供光标在原始文本与显示文本间的映射、按标签整体移动/删除的原语。
+- 关键类型/函数/常量：`Tag{range,label}`（L6）；`IMAGE_EXTENSIONS`（L11，png/jpg/jpeg/gif/webp/bmp/tif/tiff/heic/avif）；`label`（L17，图片按白名单，非图片只认带 `/` 且有扩展名的路径，排除 URL 与换行）；`reference_start`（L33，`/ ~/ ./ ../` 开头判定）；`tags`（L43，核心扫描：引号/转义处理＋无引号带空格路径的逐词试探）；`starts_with_tag`（L131，首 token 即文件标签——`/` 开头文本不当斜杠命令的判据）、`starts_with_tag_path`（L135）；`snap_cursor`（L139）、`display`（L146，原文→显示文本＋光标映射）、`step`（L169，左右移动整标签跳过）、`erase`（L188）、`expand`（L195，删除范围扩到整标签）。
 - 上下游：依赖 `input::byte_at`（字符↔字节换算）；被 `composer`（显示）、`commands`（`/` 命令与图片路径区分）、`task_followup`（编辑原语）、事件循环（光标/删除、图片发送识别）使用。
 
 ### `src/client/tui/suggest.rs`（173 行）

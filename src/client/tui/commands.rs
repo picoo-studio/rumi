@@ -201,9 +201,10 @@ pub(super) fn handle_cmd(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
+    // 开头的文件路径标签（/Users/.../a.pdf）是正文，不当斜杠命令。
     if let Some(rest) = text
         .strip_prefix('/')
-        .filter(|_| !attachments::starts_with_image(text))
+        .filter(|_| !attachments::starts_with_tag(text))
     {
         let mut parts = rest.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("");
