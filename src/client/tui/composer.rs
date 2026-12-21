@@ -45,6 +45,8 @@ pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
 fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let hold = if ui.name.is_empty() && !ui.busy {
         "/name"
+    } else if ui.setup.is_some() {
+        "输入答案后回车"
     } else {
         "说点什么"
     };

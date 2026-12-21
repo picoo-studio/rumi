@@ -2470,6 +2470,8 @@ impl Engine {
         let extra = self.stderr.lock().unwrap().trim().to_string();
         if extra.is_empty() {
             err
+        } else if let Some(hint) = crate::onboarding::llm_protocol_hint(&extra) {
+            hint
         } else {
             format!("{err}: {extra}")
         }
@@ -3446,7 +3448,10 @@ pub(crate) fn kill_pid(pid: Option<u32>) {
 }
 
 pub fn which_bin() -> PathBuf {
-    std::env::var_os("RUMI_LLM_BIN")
+    if let Some(bin) = std::env::var_os("RUMI_LLM_BIN") {
+        return PathBuf::from(bin);
+    }
+    crate::config::llm_bin(&crate::data_dir_or_default())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("llm"))
 }
@@ -3466,7 +3471,7 @@ fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
     if is_single_name(bin) {
         return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "在 PATH、登录 shell 与常见安装位置中未找到执行命令 `{}`。已尝试：{}。请检查 PATH 或配置的可执行文件。",
+                "在 PATH、登录 shell 与常见安装位置中未找到执行命令 `{}`。已尝试：{}。请检查 PATH，或运行 `rumi config llm` 配置模型后端。",
                 bin.display(),
                 attempted_locations(bin).join("；")
             )
@@ -3485,7 +3490,7 @@ fn resolve_configured_bin(bin: &Path) -> Result<PathBuf, String> {
     if is_single_name(bin) {
         return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "拉不起 llm：RUMI_LLM_BIN=`{}` 在 PATH、登录 shell 与常见安装位置中未找到可执行文件。已尝试：{}。请检查该变量或 PATH。",
+                "拉不起 llm：RUMI_LLM_BIN=`{}` 在 PATH、登录 shell 与常见安装位置中未找到可执行文件。已尝试：{}。请检查该变量或 PATH，也可运行 `rumi config llm` 重新配置。",
                 bin.display(),
                 attempted_locations(bin).join("；")
             )
@@ -3495,7 +3500,7 @@ fn resolve_configured_bin(bin: &Path) -> Result<PathBuf, String> {
         return Ok(bin.to_path_buf());
     }
     Err(format!(
-        "拉不起 llm：RUMI_LLM_BIN 指向的可执行文件不存在或不可执行：`{}`。请检查该路径，或移除该变量后使用 PATH 中的 llm。",
+        "拉不起 llm：RUMI_LLM_BIN 指向的可执行文件不存在或不可执行：`{}`。请检查该路径，或移除该变量后运行 `rumi config llm`。",
         bin.display()
     ))
 }

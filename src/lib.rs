@@ -15,6 +15,7 @@ mod limits;
 mod links;
 mod note_name;
 mod notify;
+mod onboarding;
 mod presentation;
 mod process_util;
 mod prompts;

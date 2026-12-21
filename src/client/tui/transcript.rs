@@ -501,7 +501,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         i = j;
     }
     if builder.is_empty() {
-        let empty = "  还没有话。回车发送，@执行器 派单。";
+        let empty = "  开始使用";
         let style = Style::default().fg(ui.palette.dim);
         builder.push(signature(|h| empty.hash(h)), move || Block {
             lines: vec![Line::from(Span::styled(empty, style))],

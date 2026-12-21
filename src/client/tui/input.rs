@@ -439,6 +439,38 @@ pub(super) fn copy_text(ui: &mut UiState, text: String, success: &str) {
     }
 }
 
+fn submit_setup(ui: &mut UiState) -> bool {
+    let answer = ui.input.trim().to_string();
+    ui.input.clear();
+    ui.cursor = 0;
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+    let data = crate::data_dir_or_default();
+    let outcome = {
+        let Some(wizard) = ui.setup.as_mut() else {
+            return false;
+        };
+        wizard.accept(&data, &answer)
+    };
+    match outcome {
+        Ok(crate::onboarding::WizardReply::Next) => {
+            if let Some(question) = ui.setup.as_ref().map(|wizard| wizard.question()) {
+                ui.bubbles.push(super::reconnect::sys_bubble(question));
+            }
+            ui.toast = "继续按提示输入后回车".into();
+        }
+        Ok(crate::onboarding::WizardReply::Done(notes)) => {
+            ui.setup = None;
+            for note in notes {
+                ui.bubbles.push(super::reconnect::sys_bubble(note));
+            }
+            ui.toast = "模型后端配置完成".into();
+        }
+        Err(message) => ui.toast = message,
+    }
+    false
+}
+
 fn room_key_tracked(
     ui: &mut UiState,
     key: KeyEvent,
@@ -475,6 +507,9 @@ fn room_key_tracked(
             *hist_pos = None;
         }
         KeyCode::Enter => {
+            if ui.setup.is_some() {
+                return submit_setup(ui);
+            }
             if !ui.images.is_empty() {
                 return submit_images(ui, history, hist_pos, net_tx);
             }

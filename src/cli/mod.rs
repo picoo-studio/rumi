@@ -140,13 +140,22 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Removed(message) => Err(message.into()),
         };
     }
-    let args = parse_args()?;
+    let mut args = parse_args()?;
     if args.help {
         print_help();
         return Ok(());
     }
     if !args.serve && !args.runner && crate::security::perm::in_task_process() {
         return Err("已拒绝命令：任务执行者不得拉起 TUI（rumi 交互界面）".into());
+    }
+    // TUI 首启自动配置：补配置/口令，探测本机网关写 llm.json；新生成的口令需要重新解析。
+    if !args.serve && !args.runner && std::io::stdin().is_terminal() {
+        let setup_data = data_dir(args.data.as_deref());
+        if !crate::onboarding::auto_setup(&setup_data).is_empty() {
+            if let Ok(refreshed) = parse_args() {
+                args = refreshed;
+            }
+        }
     }
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
@@ -831,7 +840,9 @@ rumi — 多客户端聊天室，驱动本机 LLM
 命令
   rumi notify test [--name NAME] [--event confirmation|task_status]
                         测试本机出站 webhook；status 查看最近投递结果
-  rumi config show      五个配置节与三个密钥各自由哪份文件在生效
+  rumi config show      四个配置节与三个密钥各自由哪份文件在生效
+  rumi config init      首次配置：写最小 rumi.config.json 与 rumi.key（生成 hub_token）
+  rumi config llm       按引导配置模型后端（OpenAI 兼容网关或本机 headless CLI）
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
   rumi channel --help   定时和可达性的人工维护入口
   rumi executor --help 用会话权限管理本机执行器

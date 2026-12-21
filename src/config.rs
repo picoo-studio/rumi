@@ -47,7 +47,7 @@ pub(crate) const SECTIONS: [(&str, Option<&str>); 4] = [PERMISSIONS, PREFER_HUB,
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
-pub(crate) const RUNTIME_FIELDS: [&str; 10] = [
+pub(crate) const RUNTIME_FIELDS: [&str; 11] = [
     "turn_log_active_max_bytes",
     "turn_log_archive_max_bytes",
     "log_total_max_bytes",
@@ -58,6 +58,7 @@ pub(crate) const RUNTIME_FIELDS: [&str; 10] = [
     "rule_notes_scope",
     "shell_timeout_secs",
     "shell_timeout_max_secs",
+    "llm_bin",
 ];
 
 pub(crate) fn config_path(dir: &Path) -> PathBuf {
@@ -162,6 +163,8 @@ pub(crate) struct Runtime {
     pub rule_notes_scope: Option<String>,
     pub shell_timeout_secs: Option<u64>,
     pub shell_timeout_max_secs: Option<u64>,
+    /// headless 命令（程序名或绝对路径）；环境变量 `RUMI_LLM_BIN` 优先。
+    pub llm_bin: Option<String>,
 }
 
 impl Runtime {
@@ -200,6 +203,14 @@ impl Runtime {
 /// 读 `runtime` 节。节坏了只提示一次并整节回落 `llm.json`，别的节不受影响。
 pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
     runtime_with_legacy(dir, None)
+}
+
+/// 配置里的 headless 命令（`runtime.llm_bin`）；环境变量 `RUMI_LLM_BIN` 优先于它。
+pub(crate) fn llm_bin(dir: &Path) -> Option<String> {
+    runtime(dir)
+        .and_then(|runtime| runtime.llm_bin)
+        .map(|bin| bin.trim().to_string())
+        .filter(|bin| !bin.is_empty())
 }
 
 pub(crate) fn runtime_with_legacy(dir: &Path, legacy_bytes: Option<&[u8]>) -> Option<Runtime> {

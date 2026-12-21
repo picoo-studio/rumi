@@ -67,7 +67,7 @@ jobs = 4
 
 ### 2.1 先写两个文件（5 分钟）
 
-只求能跑，其余节留空也能用。
+只求能跑，其余节留空也能用。最省事的是直接启动 `rumi`：TUI 会在启动时自动补齐最小 `rumi.config.json` 与 `rumi.key`（随机 `hub_token`）；若本机常用端口上探测到 OpenAI 兼容网关（如 3425 的 magpie），会自动写 `llm.json`；没有探测到网关时会在房间内一步步询问选择网关或本机 headless CLI。若本机还有清理前留下的旧 hub 占用端口，TUI 会识别并停掉它后用当前口令重启。也可以手动运行 `rumi config init`：它会写出下面两个文件并生成随机 `hub_token`（已有文件不覆盖），随后打印还缺哪些配置。
 
 **`~/.rumi/rumi.config.json`**
 
@@ -343,10 +343,12 @@ chmod 600 ~/.rumi/rumi.key
 
 ### 3.4 Rumi agent 回合后端
 
+最省事：直接启动 `rumi`，TUI 会自动探测本机常用网关端口（3425 magpie、11434 Ollama、1234 LM Studio、4000 LiteLLM、8000、8080）并写入 `llm.json`（首次生成默认 `enable_rig_loop: true`，让模型能正常调用工具）；探测不到时在 TUI 输入框里依次选择“OpenAI 兼容网关”或“本机 headless CLI”完成配置。也可以在命令行运行 `rumi config llm` 按提示二选一；非交互可用 `rumi config llm --bin <命令>`、`rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]` 或 `rumi config llm --detect`。本机网关不需要密钥时写入占位密钥 `local`。
+
 | 后端 | 默认选择条件 | 职责 |
 |---|---|---|
 | 模型网关 | 数据目录存在 `llm.json` | 通过 HTTP 调用 OpenAI 兼容端点；网关可以在本机，也可以在远端 |
-| headless 命令 | 没有 `llm.json` | 启动 `RUMI_LLM_BIN` 指定的程序，未指定则找 `llm`；程序须兼容 headless JSON-RPC |
+| headless 命令 | 没有 `llm.json` | 启动 `RUMI_LLM_BIN`（其次 `runtime.llm_bin`）指定的程序，都未指定则找 `llm`；程序须兼容 headless JSON-RPC |
 
 `src/agent/llm.rs` 是回合入口，`src/agent/model_gateway.rs` 管网关配置和 HTTP 客户端。`llm.json`、`llm` 命令和外部执行器 ID 是三件事：网关和命令是回合后端，外部执行器走 Hub 任务协议（§4.4）。显式登记的 `command` 不回退到网关；原 headless 会话不能切到网关续接。
 
@@ -468,6 +470,7 @@ rumi notify status                                 # 看最近投递结果
 | `rule_notes_scope` | 空 ＝ 用执行器名 | 实例未设 `rules_scope` 时使用的规则范围 |
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |
+| `llm_bin` | 空 ＝ `llm` | 没有 `llm.json` 时启动的 headless 命令（程序名或路径）；环境变量 `RUMI_LLM_BIN` 优先 |
 
 来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`、`src/hub/prune.rs`。
 
@@ -703,7 +706,7 @@ rumi open URI           # 把终端词条链接交回来源窗口
 rumi notify test/status # 测试/查看 webhook
 rumi device list/sync   # 设备列表与同步
 rumi service status     # 守护状态
-rumi config show/migrate
+rumi config show/migrate/init/llm
 ```
 
 **人工通道维护**：`rumi channel <cron|reach> [--data DIR]` 从标准输入接收一个 JSON 对象并输出 JSON，例如 `printf '%s\n' '{"action":"list"}' | rumi channel cron`。模型任务不能使用该入口；对话里管理定时任务走 `rumi_cron`。归档维护（`builtin`/`clean_*`）仍只在此人工通道。

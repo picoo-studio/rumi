@@ -284,19 +284,23 @@ async fn execute(opts: SendOpts) -> i32 {
     }
     let data = crate::cli::data_dir(opts.data.as_deref());
     crate::set_data(data.clone());
+    let explain = |error: String| {
+        let loopback = crate::client::device::is_loopback_host(&opts.host);
+        crate::onboarding::explain_connect_error(&data, &error, loopback).unwrap_or(error)
+    };
     if let Err(e) = crate::cli::ensure_hub(&opts.host, opts.port, &opts.token, &data).await {
-        return fail(e);
+        return fail(explain(e));
     }
     if let Some(note) = crate::cli::take_hub_note() {
         eprintln!("{note}");
     }
     let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
         Ok(client) => client,
-        Err(e) => return fail(e),
+        Err(e) => return fail(explain(e.to_string())),
     };
     let agents = match hello(&mut client).await {
         Ok(agents) => agents,
-        Err(e) => return fail(e),
+        Err(e) => return fail(explain(e)),
     };
     let runner = if let Some(peer) = opts.dm.clone() {
         peer
