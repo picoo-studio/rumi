@@ -145,7 +145,7 @@ pub(super) fn render_note_doc(
     width: usize,
 ) -> RenderedDoc {
     let (frontmatter, body) = strip_frontmatter(text);
-    let (lines, toc) = render_reader_markdown(ui, body, width.max(1), Some(note_name));
+    let (lines, toc) = render_reader_markdown(ui, body, width.max(1), Some(note_name), false);
     RenderedDoc {
         frontmatter,
         lines,
@@ -159,7 +159,9 @@ pub(super) fn render_markdown_lines(
     text: &str,
     width: usize,
 ) -> Vec<RenderedLine> {
-    let (lines, _) = render_reader_markdown(ui, text, width.max(1), None);
+    // 任务卡/cron 的段落是面板自己注入的正文：里面作者写的小节标题是二级，
+    // 不能和面板章节（笔记页的「▍01 职责」）长得一样。
+    let (lines, _) = render_reader_markdown(ui, text, width.max(1), None, true);
     lines
 }
 
@@ -168,6 +170,7 @@ fn render_reader_markdown(
     text: &str,
     width: usize,
     skip_matching_h1: Option<&str>,
+    nested_headings: bool,
 ) -> (Vec<RenderedLine>, Vec<TocEntry>) {
     let base = Style::default().fg(ui.palette.body);
     let markdown = DisplayMarkdown::new(text);
@@ -285,15 +288,25 @@ fn render_reader_markdown(
                     }
                     // 二级章节是阅读页最高一级的分组边界：标题前多留一行空白，
                     // 用垂直间距把它和正文段落拉开（终端里不能靠字号放大）。
-                    if lvl == 2 && had_text_before {
+                    // 面板注入的正文里的小节标题不占这一行：它不该比面板章节更重。
+                    if lvl == 2 && had_text_before && !nested_headings {
                         out.push(RenderedLine::empty());
                     }
                     active_heading = Some(lvl);
                     item_keyword = false;
-                    let style = heading_style(ui, lvl);
+                    let style = heading_style(ui, lvl, nested_headings);
                     if let Some(line) = draft.last_mut() {
                         line.heading_level = Some(lvl);
                         match lvl {
+                            // 面板正文里的小节标题（h1/h2）：不编号、竖条压成灰色，
+                            // 和面板自己的「▍01 结论」一眼分开。
+                            1 | 2 if nested_headings => {
+                                let bar = Style::default()
+                                    .fg(ui.palette.mist)
+                                    .add_modifier(Modifier::BOLD);
+                                line.push_linked(Span::styled("▍".to_string(), bar), None);
+                                at_line_start = false;
+                            }
                             2 => {
                                 h2_count += 1;
                                 let accent = Style::default()
@@ -794,7 +807,12 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
     }
 }
 
-fn heading_style(ui: &UiState, level: u8) -> Style {
+fn heading_style(ui: &UiState, level: u8, nested: bool) -> Style {
+    if nested && level <= 2 {
+        return Style::default()
+            .fg(ui.palette.self_corner)
+            .add_modifier(Modifier::BOLD);
+    }
     match level {
         1 => Style::default()
             .fg(ui.palette.accent)
@@ -1132,8 +1150,40 @@ mod tests {
             .join("\n");
         assert_eq!(
             text,
-            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n\n▍01 标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
+            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n▍标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
         );
+    }
+
+    #[test]
+    fn panel_injected_markdown_headings_drop_the_chapter_serial_and_the_extra_gap() {
+        let ui = super::super::state::bare("tester");
+        // 笔记页的 h2 是页面章节：带两位序号、前面留两行空白。
+        let note = render_note_doc(&ui, "P-对照", "## 职责\n\n正文。\n", 80);
+        let note_text = note
+            .lines
+            .iter()
+            .map(|line| line.plain.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(note_text, "▍01 职责\n正文。", "{note_text}");
+        assert_eq!(note.toc[0].title, "01 职责");
+
+        // 任务卡/cron 面板注入的正文里的小节标题是二级：不编号、不多留空白，
+        // 不和面板自己的「▍02 任务说明」混成同一层。
+        let content = render_markdown_lines(&ui, "前一段。\n\n## 实际交付物\n\n后一段。\n", 80);
+        let content_text = content
+            .iter()
+            .map(|line| line.plain.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            content_text,
+            "前一段。\n\n▍实际交付物\n后一段。",
+            "{content_text}"
+        );
+        let bar = content[2].spans.first().expect("小节标题应有竖条");
+        assert_eq!(bar.content.as_ref(), "▍");
+        assert_eq!(bar.style.fg, Some(ui.palette.mist), "竖条压成灰色");
     }
 
     #[test]

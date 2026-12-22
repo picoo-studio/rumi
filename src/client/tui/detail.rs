@@ -1023,10 +1023,12 @@ fn toc_column_width(text_width: usize) -> usize {
     (text_width / 4).clamp(TOC_COL_MIN, TOC_COL_MAX)
 }
 
-/// 滚动高亮：取视口上四分之一内已出现的最后一个章节，滚到那节就亮那节。
-fn current_toc_index(toc: &[TocEntry], scroll: usize, view_h: usize) -> Option<usize> {
-    let probe = scroll.saturating_add((view_h / 4).max(1));
-    toc.iter().rposition(|entry| entry.line <= probe)
+/// 滚动高亮：取视口顶那一行所在的章节，滚到那节就亮那节。
+fn current_toc_index(toc: &[TocEntry], scroll: usize) -> Option<usize> {
+    // 当前章节＝视口顶那一行所在的章节；视口还没到第一节时算第一节。
+    // 不再往后探视口四分之一：任务卡的分区很短，探头往下一点就跳到后面的折叠行，
+    // 开篇明明在看「01 结论」却高亮「任务说明」。
+    toc.iter().rposition(|entry| entry.line <= scroll)
 }
 
 /// 左侧目录窄栏：题头「目录」+ 每个章节一行，当前章节用强调色和左侧标记高亮。
@@ -1058,7 +1060,7 @@ fn draw_toc_sidebar(
     lines.push(Line::from(Span::styled("目录".to_string(), header)));
 
     let rows = height - 1;
-    let current = current_toc_index(toc, scroll, view_h);
+    let current = current_toc_index(toc, scroll);
     let min_level = toc.iter().map(|entry| entry.level).min().unwrap_or(1);
     let mut first = 0usize;
     if rows > 0 {
@@ -1151,10 +1153,10 @@ fn build_top_bar(
         width.saturating_sub(left_used)
     };
 
-    // 类型微标（笔记等）用强调色小徽章；主标题强对比粗体，主次一眼分明。
+    // 类型微标：笔记、任务卡、清单、定时用同一枚强调色小徽章，类型一眼认得出；
+    // 主标题强对比粗体，主次分明。
     let mut title_budget = total_title_budget;
-    // 任务详情与清单顶栏不再印「任务 ·」「清单 ·」类型前缀，标题直接从名字开始。
-    if kind_tag == "笔记" {
+    if !kind_tag.is_empty() {
         let badge = kind_tag.to_string();
         let badge_w = UnicodeWidthStr::width(badge.as_str());
         if total_title_budget > badge_w + 5 {
@@ -1168,14 +1170,6 @@ fn build_top_bar(
             spans.push(Span::raw(" "));
             left_used += badge_w + 1;
             title_budget = total_title_budget.saturating_sub(badge_w + 1);
-        }
-    } else if !kind_tag.is_empty() && kind_tag != "任务" && kind_tag != "清单" {
-        let prefix = format!("{kind_tag} · ");
-        let prefix_w = UnicodeWidthStr::width(prefix.as_str());
-        if total_title_budget > prefix_w + 4 {
-            spans.push(Span::styled(prefix, dim_style(ui)));
-            left_used += prefix_w;
-            title_budget = total_title_budget.saturating_sub(prefix_w);
         }
     }
 
@@ -1252,15 +1246,55 @@ fn push_text(rows: &mut Vec<BodyRow>, text: &str, style: Style, width: usize) {
 }
 
 fn push_markdown(ui: &UiState, rows: &mut Vec<BodyRow>, text: &str, width: usize) {
-    for line in detail_doc::render_markdown_lines(ui, text, width) {
+    let lines = detail_doc::render_markdown_lines(ui, text, width);
+    // 面板注入的正文以小节标题开头时，标题和它上面那一行（折叠行/分区标题）之间
+    // 留一行空白，不然标题就贴在上一行上了。
+    if lines
+        .first()
+        .is_some_and(|line| line.spans.first().is_some_and(|span| span.content == "▍"))
+    {
+        pad_blank_rows(rows, 1);
+    }
+    for line in lines {
         rows.push(BodyRow::plain(line));
     }
 }
 
-fn push_section(rows: &mut Vec<BodyRow>, text: &str, ui: &UiState) {
-    if !rows.is_empty() && !rows.last().is_some_and(|r| r.rendered.plain.is_empty()) {
+/// 面板分区之间的空白行数：比正文里的小节标题（1 行）宽，用垂直间距表达
+/// 「这是页面骨架，不是正文里作者写的小节」。
+const SECTION_GAP: usize = 2;
+
+/// 面板自己分区的序号：与笔记页章节同一套记号（▍01 / ▍02 …）。
+#[derive(Default)]
+struct SectionSerial(usize);
+
+impl SectionSerial {
+    fn next(&mut self) -> String {
+        self.0 += 1;
+        format!("{:02}", self.0)
+    }
+}
+
+/// 把尾部的空白行补到 `blanks` 行（已多于它不动）。
+fn pad_blank_rows(rows: &mut Vec<BodyRow>, blanks: usize) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut have = 0usize;
+    for row in rows.iter().rev() {
+        if row.rendered.plain.is_empty() {
+            have += 1;
+        } else {
+            break;
+        }
+    }
+    for _ in have..blanks {
         rows.push(BodyRow::plain(RenderedLine::empty()));
     }
+}
+
+fn push_section(rows: &mut Vec<BodyRow>, text: &str, ui: &UiState) {
+    pad_blank_rows(rows, 1);
     rows.push(BodyRow::plain(RenderedLine::from_spans(vec![
         Span::styled(
             "▍".to_string(),
@@ -1277,33 +1311,68 @@ fn push_section(rows: &mut Vec<BodyRow>, text: &str, ui: &UiState) {
     ])));
 }
 
-/// 章节标题 + 一条目录锚点：锚点行号就是标题行在正文里的位置（目录改左侧窄栏，不再占正文行）。
-fn push_section_toc(rows: &mut Vec<BodyRow>, toc: &mut Vec<TocEntry>, text: &str, ui: &UiState) {
-    push_section(rows, text, ui);
+/// 面板自己的章节：序号与笔记页章节同款（▍01 结论），两行空白把它压过正文里的小节标题；
+/// 锚点行号就是标题行在正文里的位置（目录改左侧窄栏，不再占正文行）。
+fn push_section_toc(
+    rows: &mut Vec<BodyRow>,
+    toc: &mut Vec<TocEntry>,
+    text: &str,
+    ui: &UiState,
+    serial: &mut SectionSerial,
+) {
+    let no = serial.next();
+    let title = text.to_string();
+    pad_blank_rows(rows, SECTION_GAP);
+    let accent = Style::default()
+        .fg(ui.palette.accent)
+        .add_modifier(Modifier::BOLD);
+    rows.push(BodyRow::plain(RenderedLine::from_spans(vec![
+        Span::styled("▍".to_string(), accent),
+        Span::styled(format!("{no} "), accent),
+        Span::styled(
+            title.clone(),
+            Style::default()
+                .fg(ui.palette.self_corner)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])));
     toc.push(TocEntry {
         level: 1,
-        title: text.to_string(),
+        title: format!("{no} {title}"),
         line: rows.len() - 1,
     });
 }
 
-/// 沉底的工程字段折叠行：与目录标题同一套记号，目录里也给它一个锚点。
-fn push_meta_fold(rows: &mut Vec<BodyRow>, toc: &mut Vec<TocEntry>, label: &str, ui: &UiState) {
-    rows.push(BodyRow::plain(RenderedLine::empty()));
-    let marker = if ui.detail.meta_open { "▾" } else { "▸" };
-    let title = format!("工程字段（{label}）");
-    rows.push(BodyRow::with_action(
-        RenderedLine::from_spans(vec![Span::styled(
-            format!("{marker} {title}"),
-            Style::default().fg(ui.palette.accent),
-        )]),
-        ActionKind::ToggleMeta,
-    ));
+/// 折叠行 + 目录锚点：折叠行也是面板导航的一部分，目录里能看到自己身处哪一段。
+/// `toc_title` 给目录里的短名：正文折叠行带字数/步数，目录栏窄，直接用会截断。
+fn push_fold_row_toc(
+    rows: &mut Vec<BodyRow>,
+    toc: &mut Vec<TocEntry>,
+    open: bool,
+    label: String,
+    toc_title: &str,
+    action: ActionKind,
+    ui: &UiState,
+) {
+    push_fold_row(rows, open, label, action, ui);
     toc.push(TocEntry {
         level: 1,
-        title,
+        title: toc_title.to_string(),
         line: rows.len() - 1,
     });
+}
+
+/// 沉底的工程字段折叠行：与其它折叠行同一套样式，目录里给它一个短锚点。
+fn push_meta_fold(rows: &mut Vec<BodyRow>, toc: &mut Vec<TocEntry>, label: &str, ui: &UiState) {
+    push_fold_row_toc(
+        rows,
+        toc,
+        ui.detail.meta_open,
+        format!("工程字段（{label}）"),
+        "工程字段",
+        ActionKind::ToggleMeta,
+        ui,
+    );
 }
 
 fn push_indented(
@@ -1406,7 +1475,7 @@ fn push_fold_row(
     rows.push(BodyRow::with_action(
         RenderedLine::from_spans(vec![
             Span::styled(format!("{marker} "), Style::default().fg(ui.palette.accent)),
-            Span::styled(label, dim_style(ui)),
+            Span::styled(label, Style::default().fg(ui.palette.mist)),
         ]),
         action,
     ));
@@ -1468,10 +1537,11 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
 
     let mut rows = Vec::new();
     let mut toc = Vec::new();
+    let mut serial = SectionSerial::default();
 
     // 上半段核心信息：任务内容恒定置顶，不再把「要做什么」藏没导致整屏一片黑。
     let goal = item.goal.trim();
-    push_section_toc(&mut rows, &mut toc, "任务内容", ui);
+    push_section_toc(&mut rows, &mut toc, "任务内容", ui, &mut serial);
     if !goal.is_empty() {
         let total_lines = goal.lines().count();
         let total_width = UnicodeWidthStr::width(goal);
@@ -1508,7 +1578,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     }
 
     if !item.steps.is_empty() {
-        push_section_toc(&mut rows, &mut toc, "执行步骤", ui);
+        push_section_toc(&mut rows, &mut toc, "执行步骤", ui, &mut serial);
         for (at, step) in item.steps.iter().enumerate() {
             let trimmed = step.trim();
             let text = if trimmed.starts_with(&format!("{}.", at + 1)) {
@@ -1526,6 +1596,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         &mut toc,
         &format!("最近运行（{} 次）", item.runs.len()),
         ui,
+        &mut serial,
     );
     if item.runs.is_empty() {
         push_text(&mut rows, "暂无运行记录", dim_style(ui), width);
@@ -1904,6 +1975,8 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     ]));
 
     let mut rows = Vec::new();
+    let mut toc = Vec::new();
+    let mut serial = SectionSerial::default();
     let status = TaskStatus::from_name(&task.status);
     let is_failed = matches!(task.status.as_str(), "failed" | "blocked");
     let is_terminal = matches!(status, Some(TaskStatus::Done))
@@ -1922,7 +1995,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             );
         }
         if is_failed && has_result {
-            push_section(&mut rows, "失败原因", ui);
+            push_section_toc(&mut rows, &mut toc, "失败原因", ui, &mut serial);
             push_text(
                 &mut rows,
                 task.result.trim(),
@@ -1932,7 +2005,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         } else if has_delivery || has_result {
             // 首屏只给卡上单独保存的结论；完整交付默认折叠，点开可看全文。
             let conclusion = task.conclusion.trim();
-            push_section(&mut rows, "结论", ui);
+            push_section_toc(&mut rows, &mut toc, "结论", ui, &mut serial);
             if conclusion.is_empty() {
                 push_text(&mut rows, "暂无单独写出的结论", dim_style(ui), width);
             } else {
@@ -1957,10 +2030,12 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 full.push_str(result);
             }
             if !full.trim().is_empty() {
-                push_fold_row(
+                push_fold_row_toc(
                     &mut rows,
+                    &mut toc,
                     ui.detail.receipt_open,
                     format!("完整回执（{} 字）", full.chars().count()),
+                    "完整回执",
                     ActionKind::ToggleReceipt,
                     ui,
                 );
@@ -1969,11 +2044,11 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 }
             }
         } else {
-            push_section(&mut rows, "回执", ui);
+            push_section_toc(&mut rows, &mut toc, "回执", ui, &mut serial);
             push_text(&mut rows, "暂无回执", dim_style(ui), width);
         }
     } else {
-        push_section(&mut rows, "当前进展", ui);
+        push_section_toc(&mut rows, &mut toc, "当前进展", ui, &mut serial);
         if task.await_owner {
             push_text(
                 &mut rows,
@@ -1994,10 +2069,12 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         let is_long_prompt =
             goal_lines > TASK_GOAL_INLINE_LINES || goal_width > TASK_GOAL_INLINE_WIDTH;
         if is_long_prompt {
-            push_fold_row(
+            push_fold_row_toc(
                 &mut rows,
+                &mut toc,
                 ui.detail.prompt_open,
                 format!("任务说明（{goal_lines} 行）"),
+                "任务说明",
                 ActionKind::TogglePrompt,
                 ui,
             );
@@ -2005,7 +2082,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 push_markdown(ui, &mut rows, raw_goal, width);
             }
         } else {
-            push_section(&mut rows, "任务说明", ui);
+            push_section_toc(&mut rows, &mut toc, "任务说明", ui, &mut serial);
             push_markdown(ui, &mut rows, raw_goal, width);
         }
     }
@@ -2021,10 +2098,12 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             ),
             None => format!("执行过程（{} 步）", task.steps.len()),
         };
-        push_fold_row(
+        push_fold_row_toc(
             &mut rows,
+            &mut toc,
             ui.detail.steps_open,
             steps_label,
+            "执行过程",
             ActionKind::ToggleSteps,
             ui,
         );
@@ -2047,10 +2126,12 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             .iter()
             .filter(|t| matches!(t.status, TodoStatus::Completed | TodoStatus::NoChange))
             .count();
-        push_fold_row(
+        push_fold_row_toc(
             &mut rows,
+            &mut toc,
             ui.detail.steps_open,
             format!("执行计划（{done_count}/{} 项）", task.todos.len()),
+            "执行计划",
             ActionKind::ToggleSteps,
             ui,
         );
@@ -2062,11 +2143,11 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     }
 
     if !task.scope_note.trim().is_empty() {
-        push_section(&mut rows, "范围与落点", ui);
+        push_section_toc(&mut rows, &mut toc, "范围与落点", ui, &mut serial);
         push_markdown(ui, &mut rows, task.scope_note.trim(), width);
     }
     if !task.no_go.is_empty() {
-        push_section(&mut rows, "禁止事项", ui);
+        push_section_toc(&mut rows, &mut toc, "禁止事项", ui, &mut serial);
         for item in &task.no_go {
             push_indented(
                 &mut rows,
@@ -2090,7 +2171,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         }
     }
     if !url_links.is_empty() {
-        push_section(&mut rows, "相关链接", ui);
+        push_section_toc(&mut rows, &mut toc, "相关链接", ui, &mut serial);
         for link in url_links {
             let label = if link.label.is_empty() {
                 link.r#ref.as_str()
@@ -2132,13 +2213,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     if !local_refs.is_empty() {
         fold_tags.push("会话");
     }
-    push_fold_row(
-        &mut rows,
-        ui.detail.meta_open,
-        format!("工程字段（{}）", fold_tags.join(" · ")),
-        ActionKind::ToggleMeta,
-        ui,
-    );
+    push_meta_fold(&mut rows, &mut toc, &fold_tags.join(" · "), ui);
     if ui.detail.meta_open {
         push_indented(
             &mut rows,
@@ -2205,7 +2280,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         title,
         summary,
         body: rows,
-        toc: Vec::new(),
+        toc,
     }
 }
 
@@ -3115,7 +3190,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.title.as_str())
                 .collect::<Vec<_>>(),
-            ["任务内容", "执行步骤", "最近运行（1 次）", "工程字段（编号 · 计划 · 执行器）"]
+            ["01 任务内容", "02 执行步骤", "03 最近运行（1 次）", "工程字段"]
         );
         let collapsed: String = view
             .body
@@ -3123,7 +3198,7 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(collapsed.starts_with("▍任务内容"), "{collapsed}");
+        assert!(collapsed.starts_with("▍01 任务内容"), "{collapsed}");
         assert!(
             !collapsed.contains("目录"),
             "目录改走左侧窄栏，不再占正文行：{collapsed}"
@@ -3215,7 +3290,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         // 进行中首屏给当前进展，不把多行工具流水与长任务书摊满屏。
-        assert!(text.contains("▍当前进展"), "{text}");
+        assert!(text.contains("▍01 当前进展"), "{text}");
         assert!(text.contains("已做到第 2 步，最近在查看文件"), "{text}");
         assert!(!text.contains("git log"), "当前进展不贴原始命令：{text}");
         assert!(text.contains("▸ 任务说明（6 行）"), "{text}");
@@ -3227,7 +3302,7 @@ mod tests {
             "默认不重复印执行器：{text}"
         );
         // 真 URL 进相关链接，本地命令收进工程字段。
-        assert!(text.contains("▍相关链接"), "{text}");
+        assert!(text.contains("▍02 相关链接"), "{text}");
         assert!(text.contains("文档 ↗"), "{text}");
         assert!(
             !text.contains("llm --resume"),
@@ -3414,9 +3489,9 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let receipt = text.find("▍回执").expect("应有回执节");
+        let receipt = text.find("▍01 回执").expect("应有回执节");
         let none_text = text.find("暂无回执").expect("无回执时应明确写出暂无");
-        let goal = text.find("▍任务说明").expect("应有任务说明节");
+        let goal = text.find("▍02 任务说明").expect("应有任务说明节");
         assert!(receipt < none_text && none_text < goal, "{text}");
     }
 
@@ -4159,6 +4234,133 @@ mod tests {
             .expect("待拍板标识");
         assert_eq!(pending.style.fg, Some(ui.palette.gold));
         assert!(pending.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn task_detail_toc_anchors_sections_and_folds_and_scrolls_there() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-toc",
+            "job_id": "card-toc",
+            "scope": "room",
+            "from": "mac",
+            "runner": "mac",
+            "execution_device": "Mac-Studio",
+            "source": "chat",
+            "title": "把 R- 参考资料并进索引",
+            "status": "done",
+            "conclusion": "已并进索引。",
+            "goal": "把 R- 参考资料并进常驻索引，与 A- 共用目录段。",
+            "result": "## 实际交付物\n\n- 改了 `src/prompts.rs`\n- 补了单测\n",
+            "steps": [
+                {"n": 1, "title": "bash cargo test prompts", "status": "done", "summary": "完成 (3.2s)"}
+            ],
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-toc", None);
+
+        // 面板自己的章节与折叠行都进目录：与笔记、cron 同一套导航。
+        let view = build_view(&ui, 80);
+        assert_eq!(
+            view.toc
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .collect::<Vec<_>>(),
+            ["01 结论", "完整回执", "02 任务说明", "执行过程", "工程字段"]
+        );
+        let text: String = view
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.starts_with("▍01 结论"), "{text}");
+
+        // 展开回执：回执里作者写的小节标题是二级，不编号、不多留空白，
+        // 不与面板章节「▍01 结论」混成同一层。
+        ui.detail.receipt_open = true;
+        let expanded: String = build_view(&ui, 80)
+            .body
+            .iter()
+            .map(|r| r.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("\n\n▍实际交付物\n"), "{expanded}");
+        assert!(!expanded.contains("01 实际交付物"), "{expanded}");
+        ui.detail.receipt_open = false;
+
+        // 宽面板：目录走左侧窄栏，每个锚点可点。
+        draw_panel(&mut ui, 120, 20);
+        let jumps: Vec<(u16, u16, usize)> = ui
+            .detail
+            .action_marks
+            .iter()
+            .filter_map(|hit| match hit.kind {
+                ActionKind::JumpLine(line) => Some((hit.x, hit.y, line)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(jumps.len(), 5, "五个锚点：{jumps:?}");
+        // 锚点行号必须落在对应的标题/折叠行上。
+        let anchors: Vec<usize> = view.toc.iter().map(|entry| entry.line).collect();
+        assert!(
+            anchors.windows(2).all(|w| w[0] < w[1]),
+            "锚点递增：{anchors:?}"
+        );
+        assert_ne!(ui.detail.action_marks.len(), 0);
+
+        // 窄面板：目录隐藏，不挤占正文。
+        draw_panel(&mut ui, 64, 20);
+        let jumps: Vec<_> = ui
+            .detail
+            .action_marks
+            .iter()
+            .filter(|hit| matches!(hit.kind, ActionKind::JumpLine(_)))
+            .collect();
+        assert!(jumps.is_empty(), "窄面板不画目录：{jumps:?}");
+        assert_eq!(ui.detail.body_area.x, PAD_X, "正文回到面板左边距");
+    }
+
+    #[test]
+    fn detail_top_bar_marks_kind_with_the_same_badge_across_panels() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-badge",
+            "job_id": "card-badge",
+            "scope": "room",
+            "from": "mac",
+            "runner": "mac",
+            "source": "chat",
+            "title": "看一行",
+            "status": "done",
+            "result": "",
+            "created_ms": 1,
+            "updated_ms": 2,
+            "goal": "看一行"
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-badge", None);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("terminal");
+        let area = Rect::new(0, 0, 80, 12);
+        terminal
+            .draw(|frame| draw(frame, &mut ui, Some(area)))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        // 顶栏第一行里「任务」两个字落在强调色微标上，与笔记徽章同一枚样式。
+        let badge = (0..80)
+            .map(|x| &buffer[(x, 1)])
+            .find(|cell| cell.symbol() == "任")
+            .expect("顶栏应有类型微标");
+        assert_eq!(badge.bg, ui.palette.accent);
+        assert_eq!(badge.fg, ui.palette.ink);
+        assert!(badge.modifier.contains(Modifier::BOLD));
     }
 
     fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
