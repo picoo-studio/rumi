@@ -177,7 +177,7 @@ src/（rumi 应用）
 | `src/client/device/hub_config.rs` | 264 | 08-client-transport.md §`src/client/device/hub_config.rs` | 全文读取（当前 1–264 行） |
 | `src/client/execution.rs` | 998 | 08-client-transport.md §`src/client/execution.rs` | 全文读取（当前 1–998 行） |
 | `src/client/handshake.rs` | 75 | 08-client-transport.md §`src/client/handshake.rs` | 全文读取（当前 1–75 行） |
-| `src/client/http.rs` | 761 | 08-client-transport.md §`src/client/http.rs` | 全文读取（当前 1–761 行） |
+| `src/client/http.rs` | 834 | 08-client-transport.md §`src/client/http.rs` | 全文读取（当前 1–834 行） |
 | `src/client/mention.rs` | 123 | 08-client-transport.md §`src/client/mention.rs` | 全文读取（当前 1–123 行） |
 | `src/client/mod.rs` | 54 | 08-client-transport.md §`src/client/mod.rs` | 全文读取（当前 1–54 行） |
 | `src/client/run_log.rs` | 76 | 08-client-transport.md §`src/client/run_log.rs` | 全文读取（当前 1–76 行） |
@@ -227,7 +227,7 @@ src/（rumi 应用）
 | `src/hub/clear.rs` | 230 | 05-hub-jobs-and-services.md §`src/hub/clear.rs` | 全文读取（当前 1–230 行） |
 | `src/hub/cron.rs` | 892 | 05-hub-jobs-and-services.md §`src/hub/cron.rs` | 全文读取（当前 1–892 行） |
 | `src/hub/devices.rs` | 407 | 05-hub-jobs-and-services.md §`src/hub/devices.rs` | 全文读取（当前 1–407 行） |
-| `src/hub/dispatch.rs` | 2125 | 04-hub-dispatch.md §`src/hub/dispatch.rs` | 全文读取（当前 1–2125 行） |
+| `src/hub/dispatch.rs` | 2148 | 04-hub-dispatch.md §`src/hub/dispatch.rs` | 全文读取（当前 1–2148 行） |
 | `src/hub/dispatch/mention.rs` | 885 | 04-hub-dispatch.md §`src/hub/dispatch/mention.rs` | 全文读取（当前 1–885 行） |
 | `src/hub/dispatch/relay_record_tests.rs` | 6057 | 04-hub-dispatch.md §`src/hub/dispatch/relay_record_tests.rs` | 全文读取（当前 1–6057 行） |
 | `src/hub/dispatch/task_queries.rs` | 994 | 04-hub-dispatch.md §`src/hub/dispatch/task_queries.rs` | 部分读取（1–100 行＋全文件符号清单）。 |
@@ -239,7 +239,7 @@ src/（rumi 应用）
 | `src/hub/jobs.rs` | 4410 | 05-hub-jobs-and-services.md §`src/hub/jobs.rs` | 全文读取（当前 1–4410 行） |
 | `src/hub/join.rs` | 738 | 05-hub-jobs-and-services.md §`src/hub/join.rs` | 全文读取（当前 1–738 行） |
 | `src/hub/link_mcp.rs` | 256 | 05-hub-jobs-and-services.md §`src/hub/link_mcp.rs` | 全文读取（当前 1–256 行） |
-| `src/hub/mod.rs` | 492 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（当前 1–492 行） |
+| `src/hub/mod.rs` | 547 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（当前 1–547 行） |
 | `src/hub/outbox.rs` | 346 | 04-hub-dispatch.md §`src/hub/outbox.rs` | 全文读取（当前 1–346 行） |
 | `src/hub/presence.rs` | 585 | 05-hub-jobs-and-services.md §`src/hub/presence.rs` | 全文读取（当前 1–585 行） |
 | `src/hub/prune.rs` | 1403 | 05-hub-jobs-and-services.md §`src/hub/prune.rs` | 全文读取（当前 1–1403 行） |

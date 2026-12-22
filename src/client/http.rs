@@ -1,8 +1,11 @@
 //! 本机 HTTP / Webhook 派发。
 //!
-//! `--http-port` > 0 时只绑定 `127.0.0.1`。`POST /assign` 对正在跑的 hub
+//! `--http-port` > 0 时只绑定 `127.0.0.1`（无白名单时）。`POST /assign` 对正在跑的 hub
 //! 开一条静默 TCP，发送 `ClientMsg::Assign`，效果与 `rumi send` 相同：
 //! 系统行 `从 {from} 收到：…`，全文进 Job，不写进入/离开。
+//!
+//! `--http-port` 等于 `--port` 时不另开监听：hub 的 accept 路径先窥探连接首段，
+//! 以 HTTP 方法开头的连接直接交给这里的同一套路由（token、白名单、wait 语义照旧）。
 
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
@@ -19,8 +22,8 @@ use rumi_core::client::Client;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokio::net::TcpListener;
-use tokio::time::timeout;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
 
 use rumi_core::protocol::{dispatch_notice, valid_source, Phase, Scope, ServerMsg};
 
@@ -83,26 +86,96 @@ async fn bind_listener(addr: SocketAddr, local_only: bool) -> io::Result<TcpList
     TcpListener::bind(bind).await.map_err(|e| bind_err(bind, e))
 }
 
-async fn serve_listener(
-    listener: TcpListener,
-    token: String,
-    hub: SocketAddr,
-    allow_ips: HashSet<IpAddr>,
-) -> io::Result<()> {
-    let app = Router::new()
+fn app_router(token: String, hub: SocketAddr, allow_ips: HashSet<IpAddr>) -> Router {
+    Router::new()
         .route("/assign", post(post_assign))
         .route("/webhook", post(post_webhook))
         .with_state(HttpState {
             token,
             hub,
             allow_ips,
-        });
+        })
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    token: String,
+    hub: SocketAddr,
+    allow_ips: HashSet<IpAddr>,
+) -> io::Result<()> {
+    let app = app_router(token, hub, allow_ips);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
     .map_err(|e| io::Error::other(format!("HTTP 停了: {e}")))
+}
+
+/// HTTP 方法名 + 空格。帧协议首字节是 4 字节小端长度前缀；
+/// 任何一条方法前缀按小端读都远超 `MAX_FRAME`，两种协议不会撞。
+const HTTP_METHOD_PREFIXES: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"PATCH ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"TRACE ",
+    b"CONNECT ",
+];
+
+/// 窥探连接首段（不消费字节）：以 HTTP 方法开头的连接返回 true。
+/// 首字节不是任何方法的前缀时立即判为帧协议；空闲连接最多等 `IDLE_WAIT`。
+pub async fn looks_like_http(sock: &TcpStream) -> bool {
+    const IDLE_WAIT: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + IDLE_WAIT;
+    let mut buf = [0u8; 16];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let n = match timeout(left.min(Duration::from_millis(200)), sock.peek(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
+            Ok(Ok(n)) => n,
+        };
+        let seen = &buf[..n];
+        if HTTP_METHOD_PREFIXES.iter().any(|m| seen.starts_with(m)) {
+            return true;
+        }
+        if !HTTP_METHOD_PREFIXES.iter().any(|m| m.starts_with(seen)) {
+            return false;
+        }
+        // 目前只是方法名的前缀：可能是请求行分片，等后续字节。
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 在 hub 已接受的同端口连接上按 HTTP/1 服务：路由与独立端口完全一致。
+pub async fn serve_connection(
+    sock: TcpStream,
+    remote: SocketAddr,
+    token: String,
+    hub: SocketAddr,
+    allow_ips: HashSet<IpAddr>,
+) -> io::Result<()> {
+    let app = app_router(token, hub, allow_ips);
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let app = app.clone();
+        async move {
+            req.extensions_mut().insert(ConnectInfo(remote));
+            let response = tower::ServiceExt::oneshot(app, req)
+                .await
+                .unwrap_or_else(|never| match never {});
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+        .await
+        .map_err(|e| io::Error::other(format!("HTTP 连接出错: {e}")))
 }
 
 fn bind_addr(addr: SocketAddr, local_only: bool) -> SocketAddr {
@@ -181,7 +254,7 @@ fn default_from(kind: Kind) -> &'static str {
     }
 }
 
-fn parse_allow_ips(raw: &[String]) -> io::Result<HashSet<IpAddr>> {
+pub(crate) fn parse_allow_ips(raw: &[String]) -> io::Result<HashSet<IpAddr>> {
     let mut out = HashSet::new();
     for text in raw {
         let ip = text.trim().parse::<IpAddr>().map_err(|_| {
