@@ -610,6 +610,24 @@ pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
     logged(data, read_manifest(data, name)).is_some_and(|entry| entry.archived)
 }
 
+/// 本次 job 的执行器身份：显式 voice 或本机登记的执行器才算具名执行器；
+/// 空 voice 的 job 发给收端客户端本身，收端登录名是席位/设备名，不是执行器身份——
+/// 收端跑的是内置 rumi，按设备名判规则范围会把只给 rumi 的 `Rule-` 硬规矩整块滤掉。
+pub(crate) fn job_identity(data: &Path, rumi: bool, voice: &str, runner: &str) -> String {
+    let id = crate::prompts::duty::executor_name(rumi, voice, runner);
+    if rumi
+        || !voice.trim().is_empty()
+        || is_rumi(&id)
+        || id == "rumi-tui"
+        || is_registered_active(data, &id)
+        || is_archived_name(data, &id)
+    {
+        id
+    } else {
+        RUMI.to_string()
+    }
+}
+
 pub(crate) struct PythonAdapter {
     pub(crate) directory: PathBuf,
     pub(crate) script: PathBuf,

@@ -134,7 +134,7 @@ pub(crate) fn executor_prompt(
     voice: &str,
     runner: &str,
 ) -> Result<(String, String), String> {
-    let id = duty::executor_name(rumi, voice, runner);
+    let id = super::job_identity(data, rumi, voice, runner);
     Ok(duty::prompt_for(
         &id,
         rules_scope(data, &id)?,

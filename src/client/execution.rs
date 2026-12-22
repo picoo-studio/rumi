@@ -407,6 +407,71 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn task_lane_device_name_identity_keeps_rumi_rule_scope() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-task-lane-scope-{}",
+            rumi_core::protocol::nid()
+        ));
+        let notes = data.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(data.join("executors")).unwrap();
+        let body = "总则正文：有直连就不建卡，先执行再声明。";
+        std::fs::write(
+            notes.join("Rule-Rumi-总则.md"),
+            format!("---\nscope: rumi\n---\n{body}\n"),
+        )
+        .unwrap();
+        // Hub 按席位派任务卡时 voice 为空、rumi=false，收端客户端登录名是设备/席位名 mac。
+        let job = JobReq::from_server(
+            serde_json::from_value(json!({
+                "t": "job", "job_id": "j-task", "scope": "room", "asker": "mac",
+                "text": "改一处代码", "transcript": [], "task": true,
+                "voice": "", "rumi": false
+            }))
+            .unwrap(),
+            "mac",
+        )
+        .unwrap();
+        assert_eq!(job.runner, "mac");
+        let mut opts = packed("worker".into(), ".".into(), job.text.clone(), "plain", None);
+        prepare_execution_context(&mut opts, &job, Some(&data))
+            .await
+            .unwrap();
+        assert_eq!(
+            opts.runner, "rumi",
+            "收端 job 的执行器身份应落到内置 rumi，而不是设备名"
+        );
+        let executor = crate::prompts::system::executor_scope(&opts.runner);
+        let block = crate::prompts::system::rule_notes_block(
+            &notes,
+            &crate::agent::model_gateway::ChatConfig::default(),
+            &opts.rules_scope,
+            &executor,
+        );
+        assert!(block.contains(body), "任务 lane 开场缺总则正文：{block}");
+        // 具名执行器（本机登记或显式 voice）的身份不被改写。
+        std::fs::create_dir_all(data.join("executors/reviewer")).unwrap();
+        std::fs::write(
+            data.join("executors/reviewer/executor.json"),
+            r#"{"id":"reviewer"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::executor::job_identity(&data, false, "", "reviewer"),
+            "reviewer"
+        );
+        assert_eq!(
+            crate::executor::job_identity(&data, false, "copilot", "mac"),
+            "copilot"
+        );
+        assert_eq!(
+            crate::executor::job_identity(&data, false, "", "mac"),
+            "rumi"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[test]
     fn retired_adapter_guard_uses_only_hub_task_state() {
         let state = r#"{"dispatch":{"executor":"retired-v1"}}"#;
@@ -905,6 +970,9 @@ async fn prepare_execution_context(
         opts.omit_rumi_mcp = !command.inherit_mcp;
         opts.session_options = command.session_options;
     }
+    // 执行器身份 = 显式 voice 或本机登记的执行器；空 voice 的收端 job 跑的是内置 rumi，
+    // 收端登录名/设备名不能当执行器身份，否则规则范围判成设备名而漏掉 Rule- 总则。
+    opts.runner = crate::executor::job_identity(data, job.rumi, &job.voice, &job.runner);
     match crate::executor::executor_prompt(data, job.rumi, &job.voice, &job.runner) {
         Ok((duty, scope)) => {
             opts.duty = duty;
