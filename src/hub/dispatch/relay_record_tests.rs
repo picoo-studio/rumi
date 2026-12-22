@@ -3373,6 +3373,39 @@ fn branch_exists(repo: &std::path::Path, branch: &str) -> bool {
         .is_empty()
 }
 
+fn git_in(repo: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("--no-pager")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 在任务 worktree 内给任务分支加一个提交（工作区保持干净）。
+fn commit_on_task_branch(tree: &std::path::Path, message: &str) {
+    git_in(
+        tree,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+    );
+}
+
 #[test]
 fn done_reclaims_clean_task_worktree_and_branch() {
     use crate::ledger::task::{self, TaskStatus};
@@ -3401,6 +3434,81 @@ fn done_reclaims_clean_task_worktree_and_branch() {
     );
     let logged =
         std::fs::read_to_string(inner.data.join("log/service/error.log")).unwrap_or_default();
+    assert!(!logged.contains("worktree 自动回收失败"), "{logged}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn done_reclaims_branch_confirmed_merged_into_main() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("done-reclaim-merged");
+    let (repo, tree, id) = worktree_fixture(&mut inner, "merged");
+    let branch = format!("task/{id}");
+    // 任务分支多一个提交，且已被本机 main 包含。
+    commit_on_task_branch(&tree, "已合入改动");
+    git_in(&repo, &["merge", "--ff-only", &branch]);
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().status,
+        TaskStatus::Done
+    );
+    assert!(!tree.exists(), "已合入 main 的干净 worktree 可回收");
+    assert!(!branch_exists(&repo, &branch), "已合入 main 的本地任务分支可删");
+    assert!(
+        !repo
+            .join(".git/rumi-worktrees")
+            .join(format!("{id}.json"))
+            .exists(),
+        "worktree 登记应随回收移除"
+    );
+    let logged =
+        std::fs::read_to_string(inner.data.join("log/service/error.log")).unwrap_or_default();
+    assert!(!logged.contains("worktree 自动回收保留"), "{logged}");
+    assert!(!logged.contains("worktree 自动回收失败"), "{logged}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn done_keeps_clean_unmerged_branch_and_reports_reason() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("done-reclaim-unmerged-clean");
+    let (repo, tree, id) = worktree_fixture(&mut inner, "unmerged-clean");
+    let branch = format!("task/{id}");
+    // 工作区干净，但任务分支有未合入本机 main 的提交。
+    commit_on_task_branch(&tree, "未合入改动");
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().status,
+        TaskStatus::Done
+    );
+    assert!(tree.exists(), "未合入 main 的干净 worktree 必须保留");
+    assert!(
+        branch_exists(&repo, &branch),
+        "未合入 main 的本地任务分支必须保留，不得强删"
+    );
+    assert!(
+        repo.join(".git/rumi-worktrees")
+            .join(format!("{id}.json"))
+            .exists(),
+        "保留时登记不得删除"
+    );
+    let logged =
+        std::fs::read_to_string(inner.data.join("log/service/error.log")).unwrap_or_default();
+    let lines: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("worktree 自动回收保留"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(lines[0].contains(&id), "{logged}");
+    assert!(lines[0].contains("未确认合入本机 main"), "{logged}");
     assert!(!logged.contains("worktree 自动回收失败"), "{logged}");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -6158,3 +6266,4 @@ fn long_task_broadcasts_one_progress_line_after_threshold_only() {
     let _ = RUMI;
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
+

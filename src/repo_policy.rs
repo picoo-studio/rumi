@@ -772,6 +772,16 @@ fn reclaim_task_worktree_inner(
             "worktree 自动回收保留 {task_id}：有未提交或未跟踪文件"
         )));
     }
+    // 结案不等于已合并：分支提交未被本机 main 包含就整体保留（worktree、登记与分支都不动），
+    // 只把原因记进保留回执，不再强删本地任务分支。
+    let branch = task_branch(task_id);
+    let branch_ref = format!("refs/heads/{branch}");
+    let has_branch = git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref]).is_ok();
+    if has_branch && !branch_merged_into_main(&repo, &branch) {
+        return Ok(ReclaimOutcome::Retained(format!(
+            "worktree 自动回收保留 {task_id}：本地任务分支 {branch} 未确认合入本机 main，保留 worktree 与分支"
+        )));
+    }
     let _guard = WorktreeGuard::acquire_at(
         &common.join("rumi-worktree-lock"),
         Duration::ZERO,
@@ -784,21 +794,29 @@ fn reclaim_task_worktree_inner(
             return Err(format!("登记删除失败：{error}"));
         }
     }
-    let branch = task_branch(task_id);
-    if git(
-        &repo,
-        &[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .is_ok()
-    {
+    if has_branch {
         git(&repo, &["branch", "-D", &branch])?;
     }
     Ok(ReclaimOutcome::Reclaimed)
+}
+
+/// 任务分支是否已确认合入本机 main：分支提示提交被 `refs/heads/main` 包含。
+/// 本机没有 main 或 Git 查不动都按「未确认合入」处理——证据不足就保留，不强删。
+fn branch_merged_into_main(repo: &Path, branch: &str) -> bool {
+    let main_ref = "refs/heads/main";
+    if git(repo, &["show-ref", "--verify", "--quiet", main_ref]).is_err() {
+        return false;
+    }
+    git(
+        repo,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &format!("refs/heads/{branch}"),
+            main_ref,
+        ],
+    )
+    .is_ok()
 }
 
 #[cfg(test)]
