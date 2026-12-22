@@ -6,7 +6,8 @@
 //!
 //! `--http-port` 等于 `--port` 时不另开监听：hub 的 accept 路径先窥探连接首段，
 //! 以 HTTP 方法开头的连接直接交给这里的同一套路由（token、白名单、wait 语义照旧）。
-//! 这条路径监听的是 hub 自己的地址（默认 0.0.0.0），所以未配白名单时只放行本机回环来源。
+//! 这条路径监听的是 hub 自己的地址（默认 0.0.0.0），所以未配白名单时只放行本机回环来源，
+//! 除非配了 `--token-file` 且请求带对了 token（见 `authorize_request`）。
 
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
@@ -53,7 +54,7 @@ struct HttpState {
     token: String,
     hub: SocketAddr,
     allow_ips: HashSet<IpAddr>,
-    /// 未配白名单时是否只放行本机回环来源（同端口复用路径为 true）。
+    /// 未配白名单、也没配 token 时是否只放行本机回环来源（同端口复用路径为 true）。
     local_only: bool,
 }
 
@@ -242,10 +243,14 @@ async fn handle(
     query: &TokenQuery,
     body: &[u8],
 ) -> Response {
-    if let Err(err) = authorize_ip(&state.allow_ips, state.local_only, remote) {
-        return err.into_response();
-    }
-    if let Err(err) = authorize(&state.token, headers, query) {
+    if let Err(err) = authorize_request(
+        &state.allow_ips,
+        state.local_only,
+        &state.token,
+        headers,
+        query,
+        remote,
+    ) {
         return err.into_response();
     }
     let req = match parse_body(kind, body).and_then(|req| normalize(req, default_from(kind))) {
@@ -279,20 +284,29 @@ pub(crate) fn parse_allow_ips(raw: &[String]) -> io::Result<HashSet<IpAddr>> {
     Ok(out)
 }
 
-/// 白名单非空时按白名单过滤；白名单为空且 `local_only` 时只放行本机回环来源。
-fn authorize_ip(
+/// 请求准入，判定顺序固定：白名单 > token > 回环限制。
+///
+/// - 配了白名单（`--http-allow-ip`）：只有表内来源能进，表外一律 403，token 对了也不放行；
+/// - 配了 token（`--token-file`）：缺失或不对按原提示 401；带对了就放行，不再要求来源是本机回环；
+/// - token 为空（没配 `--token-file`）：白名单为空且 `local_only` 时只放行本机回环来源，
+///   不因为「监听开在 0.0.0.0」就把派发口交给公网。
+fn authorize_request(
     allow_ips: &HashSet<IpAddr>,
     local_only: bool,
+    expected_token: &str,
+    headers: &HeaderMap,
+    query: &TokenQuery,
     remote: IpAddr,
 ) -> Result<(), HttpError> {
-    if !allow_ips.is_empty() {
-        return if allow_ips.contains(&canonical_ip(remote)) {
-            Ok(())
-        } else {
-            Err(HttpError::new(StatusCode::FORBIDDEN, "来源 IP 不在白名单"))
-        };
+    if !allow_ips.is_empty() && !allow_ips.contains(&canonical_ip(remote)) {
+        return Err(HttpError::new(StatusCode::FORBIDDEN, "来源 IP 不在白名单"));
     }
-    if local_only && !canonical_ip(remote).is_loopback() {
+    authorize(expected_token, headers, query)?;
+    if allow_ips.is_empty()
+        && expected_token.is_empty()
+        && local_only
+        && !canonical_ip(remote).is_loopback()
+    {
         return Err(HttpError::new(StatusCode::FORBIDDEN, "来源不在本机"));
     }
     Ok(())
@@ -859,32 +873,245 @@ fn poll_deadline(
 #[cfg(test)]
 mod source_filter_tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+
+    const TOKEN: &str = "s3cret";
+    const PUBLIC: &str = "203.0.113.5";
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
     }
 
+    fn whitelist(ips: &[&str]) -> HashSet<IpAddr> {
+        ips.iter().map(|text| ip(text)).collect()
+    }
+
+    fn no_query() -> TokenQuery {
+        TokenQuery { token: None }
+    }
+
+    fn query_token(token: &str) -> TokenQuery {
+        TokenQuery {
+            token: Some(token.to_string()),
+        }
+    }
+
+    /// 带 token 的三种现有方式。
+    fn token_headers(way: &str, token: &str) -> (HeaderMap, TokenQuery) {
+        let mut headers = HeaderMap::new();
+        match way {
+            "x-rumi-token" => {
+                headers.insert(TOKEN_HEADER, token.parse().unwrap());
+                (headers, no_query())
+            }
+            "bearer" => {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+                (headers, no_query())
+            }
+            "query" => (headers, query_token(token)),
+            other => panic!("未知 token 方式: {other}"),
+        }
+    }
+
+    fn gate(
+        allow_ips: &HashSet<IpAddr>,
+        local_only: bool,
+        expected: &str,
+        way: &str,
+        token: &str,
+        remote: &str,
+    ) -> Result<(), HttpError> {
+        let (headers, query) = match way {
+            "none" => (HeaderMap::new(), no_query()),
+            other => token_headers(other, token),
+        };
+        authorize_request(allow_ips, local_only, expected, &headers, &query, ip(remote))
+    }
+
+    fn status(result: Result<(), HttpError>) -> StatusCode {
+        result.expect_err("应被拦下").status
+    }
+
     #[test]
     fn empty_whitelist_without_local_only_allows_any_source() {
         let allow = HashSet::new();
-        assert!(authorize_ip(&allow, false, ip("203.0.113.5")).is_ok());
+        assert!(gate(&allow, false, "", "none", "", PUBLIC).is_ok());
     }
 
     #[test]
     fn empty_whitelist_with_local_only_allows_loopback_only() {
         let allow = HashSet::new();
-        assert!(authorize_ip(&allow, true, ip("127.0.0.1")).is_ok());
-        assert!(authorize_ip(&allow, true, ip("::1")).is_ok());
-        assert!(authorize_ip(&allow, true, ip("::ffff:127.0.0.1")).is_ok());
-        assert!(authorize_ip(&allow, true, ip("203.0.113.5")).is_err());
-        assert!(authorize_ip(&allow, true, ip("192.168.1.20")).is_err());
+        assert!(gate(&allow, true, "", "none", "", "127.0.0.1").is_ok());
+        assert!(gate(&allow, true, "", "none", "", "::1").is_ok());
+        assert!(gate(&allow, true, "", "none", "", "::ffff:127.0.0.1").is_ok());
+        assert_eq!(
+            status(gate(&allow, true, "", "none", "", PUBLIC)),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(gate(&allow, true, "", "none", "", "192.168.1.20")),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
     fn whitelist_still_filters_sources() {
-        let allow: HashSet<IpAddr> = [ip("203.0.113.5")].into_iter().collect();
-        assert!(authorize_ip(&allow, true, ip("203.0.113.5")).is_ok());
-        assert!(authorize_ip(&allow, true, ip("127.0.0.1")).is_err());
-        assert!(authorize_ip(&allow, false, ip("203.0.113.6")).is_err());
+        let allow = whitelist(&[PUBLIC]);
+        assert!(gate(&allow, true, "", "none", "", PUBLIC).is_ok());
+        assert_eq!(
+            status(gate(&allow, true, "", "none", "", "127.0.0.1")),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(gate(&allow, false, "", "none", "", "203.0.113.6")),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn token_pass_allows_public_source_without_whitelist() {
+        let allow = HashSet::new();
+        for way in ["x-rumi-token", "bearer", "query"] {
+            assert!(
+                gate(&allow, true, TOKEN, way, TOKEN, PUBLIC).is_ok(),
+                "{way} 带对 token 应放行公网来源"
+            );
+        }
+        // 同端口复用：来源非回环但 token 对了，不再看回环。
+        assert!(gate(&allow, true, TOKEN, "x-rumi-token", TOKEN, "192.168.1.20").is_ok());
+    }
+
+    #[test]
+    fn wrong_or_missing_token_from_public_is_401() {
+        let allow = HashSet::new();
+        for way in ["x-rumi-token", "bearer", "query"] {
+            let err = gate(&allow, true, TOKEN, way, "wrong", PUBLIC).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{way} 错 token");
+            assert_eq!(err.message, "token 不对", "{way} 错 token 提示");
+        }
+        let err = gate(&allow, true, TOKEN, "none", "", PUBLIC).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.message, "缺少 token");
+    }
+
+    #[test]
+    fn empty_token_config_from_public_stays_403() {
+        let allow = HashSet::new();
+        let err = gate(&allow, true, "", "none", "", PUBLIC).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.message, "来源不在本机");
+        // 没配 token 时带了任何 token 也不放行。
+        let err = gate(&allow, true, "", "x-rumi-token", TOKEN, PUBLIC).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn whitelist_wins_over_token_pass() {
+        let allow = whitelist(&["198.51.100.7"]);
+        let err = gate(&allow, true, TOKEN, "x-rumi-token", TOKEN, PUBLIC).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.message, "来源 IP 不在白名单");
+        // 表内来源照旧：token 对就放行。
+        assert!(gate(&allow, true, TOKEN, "bearer", TOKEN, "198.51.100.7").is_ok());
+        // 表内来源 token 不对仍 401。
+        assert_eq!(
+            status(gate(&allow, true, TOKEN, "bearer", "wrong", "198.51.100.7")),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn loopback_behaviour_unchanged() {
+        let allow = HashSet::new();
+        // 本机回环：配了 token 仍要带 token。
+        assert_eq!(
+            status(gate(&allow, true, TOKEN, "none", "", "127.0.0.1")),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(gate(&allow, true, TOKEN, "x-rumi-token", TOKEN, "127.0.0.1").is_ok());
+        // 没配 token：回环照旧放行，公网照旧 403。
+        assert!(gate(&allow, true, "", "none", "", "127.0.0.1").is_ok());
+        assert!(gate(&allow, true, "", "none", "", "::ffff:127.0.0.1").is_ok());
+    }
+
+    /// 走完整 axum 路由：空请求体会在准入之后的解析阶段回 400，
+    /// 所以「400」= 过了准入，「401/403」= 被拦下。
+    async fn router_status(
+        allow_ips: &HashSet<IpAddr>,
+        local_only: bool,
+        token: &str,
+        remote: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> StatusCode {
+        let app = app_router(
+            token.to_string(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            allow_ips.clone(),
+            local_only,
+        );
+        let mut builder = Request::builder().method("POST").uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        let peer: SocketAddr = format!("{remote}:40000").parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        resp.status()
+    }
+
+    #[tokio::test]
+    async fn router_gates_public_sources_by_token_or_whitelist() {
+        let none = HashSet::new();
+        let bearer = format!("Bearer {TOKEN}");
+        let with_bearer = [("authorization", bearer.as_str())];
+        // 无白名单 + 对 token + 非回环 → 过了准入（三种方式都是）。
+        assert_eq!(
+            router_status(&none, true, TOKEN, PUBLIC, "/assign", &with_bearer).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            router_status(&none, true, TOKEN, PUBLIC, "/assign", &[(TOKEN_HEADER, TOKEN)]).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            router_status(&none, true, TOKEN, PUBLIC, &format!("/assign?token={TOKEN}"), &[]).await,
+            StatusCode::BAD_REQUEST
+        );
+        // 无白名单 + 错/空 token + 非回环 → 401。
+        assert_eq!(
+            router_status(&none, true, TOKEN, PUBLIC, "/assign", &[]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router_status(&none, true, TOKEN, PUBLIC, "/webhook", &[(TOKEN_HEADER, "wrong")]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // 无白名单 + 空 token 配置 + 非回环 → 403（不把监听开给公网）。
+        assert_eq!(
+            router_status(&none, true, "", PUBLIC, "/assign", &[(TOKEN_HEADER, TOKEN)]).await,
+            StatusCode::FORBIDDEN
+        );
+        // 有白名单 + 对 token + IP 不在表 → 403。
+        let allow = whitelist(&["198.51.100.7"]);
+        assert_eq!(
+            router_status(&allow, true, TOKEN, PUBLIC, "/assign", &with_bearer).await,
+            StatusCode::FORBIDDEN
+        );
+        // 回环行为不变：没配 token 时回环放行，配了 token 时回环要带 token。
+        assert_eq!(
+            router_status(&none, true, "", "127.0.0.1", "/assign", &[]).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            router_status(&none, true, TOKEN, "127.0.0.1", "/assign", &[]).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
+
