@@ -106,6 +106,9 @@ pub(super) struct Inner {
 struct HttpReuse {
     token: String,
     allow_ips: HashSet<IpAddr>,
+    /// 没配白名单时为 true：同端口复用的监听地址是 hub 自己的（默认 0.0.0.0），
+    /// 只放行本机回环来源。
+    local_only: bool,
 }
 
 pub struct Hub {
@@ -127,18 +130,28 @@ impl Hub {
         self._notify.shutdown().await;
     }
 
-    /// `--http-port` > 0 时提供派发。无白名单时仅 127.0.0.1；有白名单时按端口监听并做来源 IP 校验。0 不启动。
-    /// 等于 `--port` 时不开新监听，直接在 hub 自己的 accept 路径上分流（见 `accept_conn`）。
+    /// `--http-port` > 0 时提供派发，0 不启动。独立端口：无白名单时仅绑 127.0.0.1，
+    /// 有白名单时按端口监听并做来源 IP 校验。等于 `--port` 时不开新监听，直接在 hub
+    /// 自己的 accept 路径上分流（见 `accept_conn`）；无白名单时只放行本机回环来源。
     pub(crate) fn spawn_http(&self, port: u16, token: String, allow_ips: Vec<String>) {
         if port == 0 {
             return;
         }
         if port == self.addr.port() {
             match crate::client::http::parse_allow_ips(&allow_ips) {
-                Ok(allow_ips) => match self.http_reuse.lock() {
-                    Ok(mut slot) => *slot = Some(HttpReuse { token, allow_ips }),
-                    Err(_) => crate::log_err_here("http: 同端口开关状态损坏"),
-                },
+                Ok(allow_ips) => {
+                    let local_only = allow_ips.is_empty();
+                    match self.http_reuse.lock() {
+                        Ok(mut slot) => {
+                            *slot = Some(HttpReuse {
+                                token,
+                                allow_ips,
+                                local_only,
+                            });
+                        }
+                        Err(_) => crate::log_err_here("http: 同端口开关状态损坏"),
+                    }
+                }
                 Err(e) => crate::log_err_here(&format!("http: {e}")),
             }
             return;
@@ -424,6 +437,7 @@ async fn accept_conn(
                 reuse.token,
                 hub_addr,
                 reuse.allow_ips,
+                reuse.local_only,
             )
             .await
             {
