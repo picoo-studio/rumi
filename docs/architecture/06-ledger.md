@@ -33,14 +33,14 @@
   - 增量引擎：`refresh_jobs`（L398）、`refresh_history`（L425，rank==0 的 hist 事件整组重建）、`rebuild_jobs_full`（L448）、`stream_jobs`（L470，BufReader.take(limit) 流式读，保留未闭合 carry 与 tail）、`parse_chunk`（L506）/`parse_carry_line`（L535）/`parse_line`（L542，无效 UTF-8 lossy、去 \r）、`can_incremental`（L553，len 增大且 tail 指纹一致才增量）、`read_range`（L578）/`read_tail`（L589）。
 - 上下游：依赖 `super::run`（Ev/fold/push_ev/line_ev/hist_events/snapshot_root）、`super::task`、`super::plan::load_plan_disk`、`super::context::measured_bytes`、`crate::agent::archive`（job_log_utf8/parse_job_line）、tokio、rumi_core::protocol。调用方：`enable_cache`/`enable_with_history`/`HistoryReplay` 由 `src/hub/mod.rs`（L284）等启用；`TuiJobsCache` 由 `src/client/tui/mod.rs`；`saved/fresh_record/linked` 由 `src/ledger/task/store.rs`；`persisted` 由 `run::persist_meta`；`planned` 由 `plan::save_plan`。
 
-### `src/ledger/context.rs`（233 行）
-- 读取深度：全文读取（1–252 行，含 L211 起测试）。
+### `src/ledger/context.rs`（271 行）
+- 读取深度：全文读取（1–271 行，含测试）。
 - 职责：把任务卡渲染成注入执行器/Agent 的上下文 JSON（`task_state`），并静态度量该上下文的文本字节数（`measured_bytes`，供 TUI 显示 KB/MB 徽标）；`assemble` 把交付与回执落盘指引（`task_acceptance_assemble`）与交接输入正文拼进执行 prompt。度量口径与注入字段严格一致，排除 id/cursor 等展示元数据，尺寸不会把自身算进去。
 - 关键类型/函数/常量：
   - 常量：`BYTES_PER_KB: u64 = 1024`（L6）、`BYTES_PER_MB: u64 = 1024*1024`（L7）、`DECIMAL_PLACES: usize = 1`（L8）、`STATE_FROM: &str = "__rumi_execution_context__"`（L9，注入消息的 from 标记）、`DEFAULT_EVENT_LIMIT: usize = 5`（L10）、`EVENT_LIMIT_ENV = "RUMI_TASK_CONTEXT_EVENT_LIMIT"`（L11）。
   - 事件窗口：`event_limit`（L13，env 解析失败回默认并告警）、`event_limit_for`（L31，`max(配置, 5 + steps.len())`）、`recent_events`（L35，倒取非空 summary 事件）、`events_hint`（L47，提示用 `rumi_task show detail=events` 看其余）。
   - 字段构造：`context_goal`（L57，goal→original_request→title 兜底，全文不退化为指针）、`progress_state`（L70，done/total/next_n/next_title，区分「没开工/已收工」）、`context_requirement_updates`（L88，去重：已并入 goal 标「（已并入 goal）」，重复标「（与原任务重复，已省略）」）、`context_fields`（L151，goal/original_request/requirement_updates/pending/scope/no_go/resources/depends_on/steps/events/events_hint/progress/dispatch/delivery_state/result/refs 全部注入字段）。
-  - 出口：`badge`（L122）/`label`（L135）、`measured_bytes`（L139，只累计 JSON 字符串字节）、`task_state`（L176，context_fields + id + cursor 兼容字段）、`assemble`（L184，有派单（`delivery_state.dispatch_id` 为字符串）时调 `crate::prompts::task::task_acceptance_assemble` 拼交付与回执指引）、`with_input_body`（L203，附 dispatch.input.reference 实际正文）。
+  - 出口：`badge`（L122）/`label`（L135）、`measured_bytes`（L139，只累计 JSON 字符串字节）、`task_state`（L159，context_fields + id + cursor 兼容字段）、`assemble(base, state, cwd)`（L169，有派单（`delivery_state.dispatch_id` 为字符串）时调 `crate::prompts::task::task_acceptance_assemble` 拼交付与回执指引；`cwd` 经 `repo_policy::agents_md` 取仓库根 `AGENTS.md` 正文一并注入，非代码仓库目录不给）、`with_input_body`（L190，附 dispatch.input.reference 实际正文）。
 - 上下游：依赖 `super::task::TaskRecord`、`rumi_core::protocol::{StepStatus, TaskStep}`、serde_json、`crate::prompts::task`。调用方：`cache::context_bytes`、`src/ledger/task/{rules,projection}.rs`、`src/client/execution.rs`（用 STATE_FROM 注入/识别上下文消息，L87/L434）、`src/hub/{jobs,external_executor}.rs`。
 
 ### `src/ledger/control.rs`（189 行）

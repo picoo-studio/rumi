@@ -28,7 +28,7 @@ const HEAD_REPLY: &str = "## 回复口径\n";
 pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证建卡交给执行器；无 read/search 权限时不借 shell 翻源码，专用工具做不到时才用 shell。";
 /// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
 /// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
-pub(crate) const TASK_TOOL_GUIDE: &str = "## 工具选择\n先用内置工具与 MCP 会话直达：rumi_task（任务卡）、rumi_note（笔记）、rumi_cron（定时）、rumi_skill（技能）、rumi_reach（远端）；够不到才用 shell。";
+/// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。
 pub(crate) const PROCESS_EVIDENCE: &str = "问进程是否在运行，只看该设备的实时进程。账本、席位和命令可用性不能当证据。看不到就说无法确认。";
 
 pub(crate) fn for_chat_reply(kind: &str) -> bool {
@@ -220,7 +220,7 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         tail.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
     }
     if opts.kind == "task" && opts.allow_tools {
-        tail.push(TASK_TOOL_GUIDE.to_string());
+        tail.push(crate::prompts::texts::texts().task_tool_guide);
     }
     let tail = sections(tail);
     let mut prompt = assemble_opening(&head, &rules, &skills, &tail);
@@ -361,14 +361,16 @@ mod tests {
         opts.kind = "task";
         opts.runner = "mac".to_string();
         opts.allow_tools = true;
+        let guide = crate::prompts::texts::texts().task_tool_guide;
+        let default_guide = crate::prompts::texts::DEFAULT_TASK_TOOL_GUIDE;
         let task = system_prompt(&config, &opts);
         println!("=== task lane 开场 {} / {} 字节 ===\n{task}\n=== end ===", task.len(), OPENING_MAX_BYTES);
-        assert!(task.contains(TASK_TOOL_GUIDE), "task lane 开场缺工具指引");
+        assert!(task.contains(&guide), "task lane 开场缺工具指引");
         for part in [
             "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_reach", "MCP 会话直达",
             "够不到才用 shell",
         ] {
-            assert!(TASK_TOOL_GUIDE.contains(part), "工具指引缺 {part}");
+            assert!(default_guide.contains(part), "内建缺省工具指引缺 {part}");
         }
         assert!(task.len() <= OPENING_MAX_BYTES, "task lane 开场超预算：{} > {OPENING_MAX_BYTES}", task.len());
         // 技能清单仍在且有条目，没被工具指引挤空。
@@ -379,10 +381,10 @@ mod tests {
         // chat lane 仍用 TOOL_ROUTING，不带 task 专用指引。
         opts.kind = "chat";
         let chat = system_prompt(&config, &opts);
-        assert!(chat.contains(TOOL_ROUTING) && !chat.contains(TASK_TOOL_GUIDE));
+        assert!(chat.contains(TOOL_ROUTING) && !chat.contains(&guide));
         // 不允许工具时不带指引。
         opts.kind = "task";
         opts.allow_tools = false;
-        assert!(!system_prompt(&config, &opts).contains(TASK_TOOL_GUIDE));
+        assert!(!system_prompt(&config, &opts).contains(&guide));
     }
 }

@@ -847,10 +847,10 @@ fn create_entry_reminder(
             .collect();
         reasons.push(format!("在途卡高度相似：{}", ids.join("、")));
     }
-    let hint = format!(
-        "未落卡（{verb}）：{}。同事项优先改用 action=continue task_id=<在途卡号> 续到原卡；确认仍要新建，同参数加 confirm=true 重调一次即落卡。",
-        reasons.join("；")
-    );
+    let hint = crate::prompts::texts::texts()
+        .create_reminder
+        .replace("{verb}", verb)
+        .replace("{reasons}", &reasons.join("；"));
     Some(json!({
         "phase": "needs_confirm",
         "created": false,

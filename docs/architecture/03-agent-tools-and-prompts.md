@@ -165,10 +165,10 @@
   - `handoff_request`（L338）：识别 create/promote+handoff（非 await_result）供会话让位；`created_id`（L324）/`created_task_id`（L329）校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（L436，交互线单轮预算耗尽时按当前来源会话自动建卡转后台，返回卡号）。
 - 上下游：use `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,ServerMsg,TaskAction}`（`TaskDispatchSpec` 走全路径）、`client::device::{rpc_target,HubCandidate}`、`prompts::task`；`crate::ledger::task`（投影/校验/订阅）与 `task_ops`（resolve/board/links）走全路径；被 mod.rs 两桥、task_read.rs（show_record/parameters 复用）、Hub（install_hub_dispatch/configure/set_owner）调用。
 
-### `src/prompts/mod.rs`（21 行）
-- 读取深度：全文读取（1–21 行）
+### `src/prompts/mod.rs`（22 行）
+- 读取深度：全文读取（1–22 行）
 - 职责：prompts 模块入口与三层划界的权威注释（L6–14）：**协议**＝决策 JSON 结构与机器标记（room mention 的 read/write/reply/task、RUMI_COMMIT、cron REPORT），冻结，改动须跑全工作区测试并保持解析兼容（注释中验收 JSON 数组/not_executed/task_statuses 为历史遗留措辞，对应提示词已移除）；**内核策略与口径**＝路由判据、进程证据、会话追问、会话进展、工具反馈、修复指令等，内核固定持有不随执行器调优；**数据**＝执行器 duty/usage/actions、链接规则、session_options、模型钉死、规则笔记、cron 卡内容，运行期可调不在此处（历史遗留、现行代码不读写：旧联想模板与词条已退役）。
-- 关键类型/函数/常量：仅 7 个 `pub(crate) mod` 声明：cron/duty/runtime/system/task/task_history/tools（review 已随验收链路移除）。
+- 关键类型/函数/常量：仅 8 个 `pub(crate) mod` 声明：cron/duty/runtime/system/task/task_history/texts/tools（review 已随验收链路移除）。
 - 上下游：被 `crate::prompts` 引用；边界详见 docs/MAINTENANCE.md。
 
 ### `src/prompts/cron.rs`（128 行）
@@ -193,8 +193,8 @@
 - 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L5）；`task_result_history_line`（L14，标题截 40、首行截 80）；`followup_message_text`（L27）；`tool_activated_feedback`（L34）/`renamed_tool_feedback`（L39，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L43，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L53）/`missing_tool_feedback`（L59）/`unavailable_tool_feedback`（L63）。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
-### `src/prompts/system.rs`（349 行）
-- 读取深度：全文读取（1–239 行）
+### `src/prompts/system.rs`（390 行）
+- 读取深度：全文读取（1–390 行）
 - 职责：系统提示词组装中心：执行助手 preamble＋优先级行＋duty＋规则笔记块＋可用技能清单；房间点名决策 prompt（ROOM_MENTION）、会话追问、进程证据；按轮类型决定回复口径是否附加。所有分区经 `sections` 统一拼接：固定顺序、空区跳过、标题统一二级（`##`），`# ` 一级标题不进入拼装结果。
 - 关键类型/函数/常量：
   - `PREAMBLE_LINE`（L9）：「你是 rumi 的执行助手。输出可读结论，必要时给出下一步。」；`RULE_NOTES_HEADER`（L10）/`RULE_NOTES_HINT`（L11）。
@@ -207,7 +207,7 @@
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
   - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；排障、查代码、改代码用 `rumi_task create` 建卡交给执行器，会话不自己翻源码，除非权限明确开放 `read`/`search`；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
-  - `TASK_TOOL_GUIDE`（内核策略）：接卡执行侧的工具指引——先用五个内置工具（rumi_task、rumi_note、rumi_cron、rumi_skill、rumi_reach）与 MCP 会话直达，够不到才用 shell；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。占用开场 8KiB 预算的字节靠两处腾位：`NOTE_PARA_BLOCK` 措辞精简、`rule_notes::FALLBACK_SUMMARY_MAX_CHARS` 55（无手写 summary 的兜底摘要）；技能清单保持不被挤掉（测试 `task_lane_opening_carries_tool_guide_within_budget`）。
+  - `TASK_TOOL_GUIDE`（内核策略，文案可调）：接卡执行侧的工具指引——先用五个内置工具（rumi_task、rumi_note、rumi_cron、rumi_skill、rumi_reach）与 MCP 会话直达，够不到才用 shell；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。占用开场 8KiB 预算的字节靠两处腾位：`NOTE_PARA_BLOCK` 措辞精简、`rule_notes::FALLBACK_SUMMARY_MAX_CHARS` 55（无手写 summary 的兜底摘要）；技能清单保持不被挤掉（测试 `task_lane_opening_carries_tool_guide_within_budget`）。
   - `system_prompt`（L148）：preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block(scope)` 的可用技能清单（scope 取 `opts.rules_scope` 非空否则 `executor_scope`，与规则笔记同口径，只收窄清单不改可读范围）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`，task 轮不附加**（测试 L175 起验证）。
   - `compose_prompt`（L108）/`rule_notes_block`（L122，cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`（L140）/`duty_body_in`（L62，opts.duty→盘上 duty→内嵌）/`executor_scope`（L77，rumi-tui 归一到 RUMI）/`for_chat_reply`（L31，kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`agent::skills`（技能清单）；被 agent::llm 各轮与 Hub 房间路由/联想调用。
@@ -218,8 +218,8 @@
 - 关键类型/函数/常量：`card(record)`（L3）：「任务卡 {id}」+标题/目标/原始需求（与 goal 不同才写）/逐条需求更新；`followup`（L23）「追问：…」；`confirmation_answer`（L27）；`incomplete`（L31）「（这一轮未完成：{phase}）」；`conclusion`（L35）「当前结论：…」；`tool_batch`（L39）「执行记录：」+可省略前 N 条+逐工具行。
 - 上下游：use `ledger::task::TaskRecord`；被聊天/执行归档回放（agent::archive、Hub 回放）调用。
 
-### `src/prompts/task.rs`（240 行）
-- 读取深度：全文读取（1–180 行）
+### `src/prompts/task.rs`（432 行）
+- 读取深度：全文读取（1–240 行）
 - 职责：task 相关提示词单一入口：工具描述/action 说明/字段提示、刹车出口、交付拼装（task_acceptance_assemble）、追问/续跑包装、读侧（task_read）描述。action 名单不复制，由 tools/task.rs 的 ACTION_CATALOG 派生传入。
 - **执行器收工提示的两条协议**——(1) TODO 写回二选一：勾选完成＋摘要，或登记 `no_change`＋具体理由＋依据（文件:行/测试名/命令输出），消除「自由文本说无新改动而 TODO 仍空」；写回通道有二：有计划上报工具走计划上报，**命令式执行器（无计划上报工具）走回执 `RUMI_SELFCHECK.todos` 字段**（按 n/title 匹配已有步骤，completed/skipped 须带 summary、no_change 须带依据，不新建不删除步骤）；(2) 交付前固定自验阶段（跑相关测试、`git stash` 实测基线、核对交付物在盘且与目标一致），结果以 `RUMI_SELFCHECK {json}` 结构化标记进入回执（tests_passed/baseline_passed/diff_note/artifacts/commit/command/no_change/todos），供 Hub 收尾与追溯直接读取，基线以实测为准、不引用历史报告数字。旧验收/确认链路描述已移除或标注为历史遗留。
 - 关键类型/函数/常量：
@@ -230,10 +230,17 @@
   - 旧 `NOT_EXECUTED_INSTRUCTION`（not_executed 出口提示）已随验收链路移除；not_executed 现仅作为交付/状态数据概念存在于 ledger 与 jobs。
   - `TASK_CONTROL_EXIT`（L64，内核策略）：停本卡结束本轮由人工 /stop；停他卡仅当 enum 提供 stop/cancel。
   - `llm_prompt_for`（L66）：房间/私信频道+最近 8 条消息（from 截 32、text 截 180）+当前消息。
-  - `task_acceptance_assemble`（L110）：有派单时要求变更前基线、worktree 相对坐标、可回读证据、收工 TODO 二选一写回（计划上报或回执 `RUMI_SELFCHECK.todos`）；`worktree:` 且有派单时附交付前自验 `RUMI_SELFCHECK {tests_passed,baseline_passed,diff_note,artifacts,commit,command,todos,no_change}` 契约＋RUMI_COMMIT 契约 `RUMI_COMMIT {"sha","files","message"}`（协议）＋隔离数据目录验证；无派单时只要求回执写清实际做了什么；末尾统一附 TASK_CONTROL_EXIT，再附 dispatch.input 正文。旧 `ledger:` 逐卡验收分派已移除。
-  - `INTERACTIVE_ACCEPTANCE_RULE`（模板级固定句，与 `AGENTS_READ_RULE` 同层）：交互类改动（输入框、粘贴、TUI）的验收要求「实机操作一次的可见现象；编译与单测通过不算完成」，对所有 task lane 卡生效（有无派单都在），不靠卡目标临时写。
+  - `task_acceptance_assemble(base, brief, has_dispatch, agents_md)`（L130）：文案取 `prompts::texts`（`delivery_dispatch`/`delivery_plain`/`interactive_acceptance`/`self_check`），同 `task_acceptance_assemble_with(texts, …)`（L141，单测用内建缺省）。有派单时要求变更前基线、worktree 相对坐标、可回读证据、收工 TODO 二选一写回（计划上报或回执 `RUMI_SELFCHECK.todos`）；`worktree:` 且有派单时附交付前自验 `RUMI_SELFCHECK {tests_passed,baseline_passed,diff_note,artifacts,commit,command,todos,no_change}` 契约＋RUMI_COMMIT 契约 `RUMI_COMMIT {"sha","files","message"}`（协议）＋隔离数据目录验证；无派单时只要求回执写清实际做了什么；末尾统一附 TASK_CONTROL_EXIT，再附 dispatch.input 正文。
+  - **仓库根 AGENTS.md 正文注入**：`agents_md` 由 `ledger::context::assemble` 经 `repo_policy::agents_md(cwd)` 传入（`cwd` 在 Git 工作树里且仓库根有 AGENTS.md 才给，不在代码仓库里的卡为 `None`）；`agents_section`（L181）在既有要点之后追加 `\n\n仓库根 AGENTS.md（原文）：\n{正文}`，不管有没有 dispatch、是不是 `worktree:` 交付都带；超 `AGENTS_MD_MAX_BYTES`（L126，8KiB）按字节截断到 char boundary 并附「截断在第 N 行、第 X 字节 / 共 Y 字节」标记，不占开场 8KiB 预算，不挤掉技能清单与已有要点；空正文不出段。旧 `ledger:` 逐卡验收分派已移除。
+  - `INTERACTIVE_ACCEPTANCE_RULE`（模板级固定句，与 `AGENTS_READ_RULE` 同层）：交互类改动（输入框、粘贴、TUI）的验收要求「实机操作一次的可见现象；编译与单测通过不算完成」，对所有 task lane 卡生效（有无派单都在），不靠卡目标临时写；文案在 `prompts::texts` 的 `interactive_acceptance`（内建缺省 `DEFAULT_INTERACTIVE_ACCEPTANCE`）。
   - `resume_prompt`（L142）/`continue_request_prompt`（L150）/`merged_followup`（L154）。旧 `append_verification_return_reference`/`append_reopen_checks_reference`/`confirmation_answer_header/footer/option`（确认回答包装）已随确认链路移除。
 - 上下游：use `rumi_core::protocol::{Line,Scope}`；被 tools/task.rs、tools/task_read.rs、Hub jobs（交付拼装/续跑）、房间路由调用。
+
+### `src/prompts/texts.rs`（194 行）
+- 读取深度：全文读取（1–194 行）
+- 职责：可调提示词文案层：从 `{data}/rumi.config.json` 的 `prompts` 节现读六条文案（接卡侧内置工具速查、交互类改动验收句、有/无 dispatch 交付格式、自检句、建卡缺三要素提示模板），提示词模块只留装配骨架；每次装配现读，改完配置下一轮即生效。机器协议（`RUMI_SELFCHECK`／`RUMI_COMMIT` 的 JSON 形状）不在这里，属冻结面。
+- 关键类型/函数/常量：`DEFAULT_TASK_TOOL_GUIDE`（L13）／`DEFAULT_INTERACTIVE_ACCEPTANCE`（L16）／`DEFAULT_DELIVERY_DISPATCH`（L19）／`DEFAULT_DELIVERY_PLAIN`（L22）／`DEFAULT_SELF_CHECK`（L25）／`DEFAULT_CREATE_REMINDER`（L28，模板里的 `{verb}`／`{reasons}` 由调用方替换）；`PromptTexts`（L33，`deny_unknown_fields` 六个字段全必填）；`PromptTexts::builtin()`（L44，内建缺省整表）；`texts_in(dir)`（L77）／`texts()`（L91，当前数据目录）；节缺失→缺省，非法（缺字段／空串／多写字段）→ 提示一次并**整表**回退缺省，不做逐条特判。
+- 上下游：use `serde::Deserialize`、`crate::config::{section,PROMPTS}`；被 `prompts::system`（task_tool_guide）、`prompts::task`（四条）、`agent::tools::task`（create_reminder）调用。
 
 ### `src/prompts/tools.rs`（75 行）
 - 读取深度：全文读取（1–74 行）

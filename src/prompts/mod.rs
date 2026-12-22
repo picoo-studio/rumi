@@ -18,4 +18,5 @@ pub(crate) mod runtime;
 pub(crate) mod system;
 pub(crate) mod task;
 pub(crate) mod task_history;
+pub(crate) mod texts;
 pub(crate) mod tools;

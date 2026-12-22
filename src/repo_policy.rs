@@ -1572,3 +1572,53 @@ mod voice_anchor_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod agents_md_tests {
+    use super::*;
+
+    #[test]
+    fn agents_md_reads_repo_root_for_repo_cards_only() {
+        let root = std::env::temp_dir().join(format!("rumi-agents-repo-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# 仓库规矩\n改前先读。\n").unwrap();
+        // 仓库子目录也读仓库根那份。
+        let nested = root.join("src/deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        let text = agents_md(&nested).expect("仓库卡应读到仓库根 AGENTS.md");
+        assert!(text.contains("改前先读"), "{text}");
+
+        // 仓库里没有该文件（或只有空白）：不注入。
+        std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+        assert!(agents_md(&root).is_none());
+        std::fs::write(root.join("AGENTS.md"), " \n\t\n").unwrap();
+        assert!(agents_md(&root).is_none());
+
+        // 不在任何代码仓库里的目录：不注入，不回落到可执行文件所在仓库。
+        let outside = std::env::temp_dir().join(format!("rumi-agents-outside-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("AGENTS.md"), "不是仓库里的文件").unwrap();
+        assert!(agents_md(&outside).is_none());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+}
+
+/// `cwd` 所在 Git 工作树的根目录：`cwd` 本身不在任何仓库里时返回 None。
+/// 与 `resolve_repo_root` 不同，这里不回落到可执行文件所在仓库。
+fn worktree_root(cwd: &Path) -> Option<PathBuf> {
+    let text = git_text(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    let root = text.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// `cwd` 所在仓库根目录的 `AGENTS.md` 正文：不在代码仓库里、或仓库根没有该文件（空文件也算没有）
+/// 时返回 None。派单提示词用它在改仓库的卡里直接带原文；不回落到可执行文件所在仓库，
+/// 不涉及代码仓库的卡就不注入。
+pub(crate) fn agents_md(cwd: &Path) -> Option<String> {
+    let root = worktree_root(cwd)?;
+    let text = std::fs::read_to_string(root.join("AGENTS.md")).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}

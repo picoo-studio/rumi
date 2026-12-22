@@ -4,7 +4,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 ## 架构索引
 
-架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束，附 182 个 `.rs` 文件的覆盖率核对表。逐文件职责与关键类型/常量见十个分册：
+架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束，附 183 个 `.rs` 文件的覆盖率核对表。逐文件职责与关键类型/常量见十个分册：
 
 | 分册 | 覆盖范围 |
 |---|---|

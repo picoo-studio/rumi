@@ -72,13 +72,13 @@
 - 关键类型/函数/常量：`fn main()`。
 - 上下游：依赖 `src/lib.rs::cli_main`。
 
-### `src/config.rs`（448 行）
-- 读取深度：全文读取（1–434 行，含测试）
+### `src/config.rs`（451 行）
+- 读取深度：全文读取（1–451 行，含测试）
 - 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 四节 + `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。报错只给键名与行列号，密钥值绝不外泄。
 - 关键类型/函数/常量：
   - `CONFIG_FILE: &str = "rumi.config.json"`（config.rs:L27）；`KEY_FILE: &str = "rumi.key"`（L29，建议 0600）
   - 密钥映射：`LLM_KEY=("llm","llm.key")`（L31）、`HUB_TOKEN=("hub_token","hub.token")`（L32）、`GITHUB_TOKEN=("github","llm.token")`（L33）、`KEY_SOURCES`（L34）
-  - 节与旧文件回落：`PERMISSIONS=("permissions",None)`（L36）、`PREFER_HUB=("prefer_hub",Some("prefer-hub.json"))`（L37）、`NOTIFY=("notify",Some("notify.json"))`（L38）、`RUNTIME=("runtime",Some("llm.json"))`（L39）、`TOOL_ROOTS=("tool_roots",None)`（L40）、`SECTIONS`（L43，show/migrate 管的 4 节）
+  - 节与旧文件回落：`PERMISSIONS=("permissions",None)`（L36）、`PREFER_HUB=("prefer_hub",Some("prefer-hub.json"))`（L37）、`NOTIFY=("notify",Some("notify.json"))`（L38）、`RUNTIME=("runtime",Some("llm.json"))`（L39）、`TOOL_ROOTS=("tool_roots",None)`（L40）、`RULES=("rules",None)`（L43，笔记注入口径，见 `agent::rule_notes`）、`PROMPTS=("prompts",None)`（L46，可调提示词文案，见 `prompts::texts`）；后两者不进 `SECTIONS`（L49，show/migrate 管的 4 节）
   - `RUNTIME_FIELDS: [&str; 10]`（L47–58）：turn_log_active_max_bytes、turn_log_archive_max_bytes、log_total_max_bytes、card_goal_max_chars、rule_notes_preamble_max_chars、rule_notes_preamble_mode、rule_notes_section_lead_max_chars、rule_notes_scope、shell_timeout_secs、shell_timeout_max_secs
   - 函数：`section(dir,(name,legacy))`（每次重读文件，整份坏也只该节回落）、`Runtime` struct（`deny_unknown_fields`，`apply` 盖到 `agent::model_gateway::ChatConfig`；`log_total_max_bytes` 例外，由 `hub::prune::log_total_cap` 直接读本节并回落 `llm.json` 同名字段，不进 ChatConfig）、`runtime`/`runtime_with_legacy`（坏节整节回落 llm.json；`runtime_overlap` 报双写字段）、`secret`（缺失/空串/非对象一律 None 回落）、`hub_token`/`llm_key`（key_file 支持 `~/` 展开）/`github_token`、`read_legacy_key`、`describe_sources`（`rumi config show` 用）、`warn_once`（进程内同提示只出一次，写 stderr + error.log）。
   - 优先级实测：新文件节 > 旧文件（prefer-hub.json / notify.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`hub.token` 明确不并入。
@@ -210,10 +210,11 @@
   - `reload()`（L630）：`/reload` 只支持 loopback hub；`cleanup_legacy_update_state()`（L157）清 `update-activate.json`/`activation.lock`/`rumi-update.json`、git 公共目录里的 `rumi-update.{json,lock}` 与 `runtime/*.update-ready`；`path_binary()`（L648）PATH 找原生 rumi，非原生（脚本包装）回落当前 exe。
 - 上下游：依赖 `device_state`（HEAD/脏度/版本采集）、`repo_policy`（prune_build_caches/absolute_common_dir）、`crate::cli`（data_dir/reload_hub_force/HubMeta/restart_outdated_runners）、`crate::client::device`（update_repo_candidate/primary_repo_and_common_dir/collect_runtime_processes）；被 CLI update/reload 命令与 TUI 调用。
 
-### `src/repo_policy.rs`（1556 行）
+### `src/repo_policy.rs`（1624 行）
 - 读取深度：全文读取（1–1556 行）
-- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、卡 done 收尾时的 worktree 自动回收、以及只清「登记且终态干净已推」的运维 worktree prune。
+- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、卡 done 收尾时的 worktree 自动回收、以及只清「登记且终态干净已推」的运维 worktree prune；并提供仓库根 `AGENTS.md` 读取（供派单提示词注入）。
 - 关键类型/函数/常量：
+  - 仓库根 `AGENTS.md`：`worktree_root(cwd)`（L1611）用 `git rev-parse --show-toplevel` 取根（不回落到 exe 所在仓库）；`agents_md(cwd)`（L1620）读根目录 `AGENTS.md` 正文，不在仓库里、缺文件或空白则 None——派单提示词只在仓库卡注入（`prompts::task::agents_section`）。
   - `task_branch()`（L5）= `task/<task_id>`；**`task_worktree_path()`（L9）= `<repo_root>/.worktrees/<task_id>`**（id 只允许字母数字-`_`）；旧布局 `../<name>-worktrees/<task>`（L22）仅用于 prune 认旧登记。
   - `preflight()`（L215）：仓库卡必须在 linked worktree 的 `task/<id>` 分支上执行；`prepare_task_worktree()`（L229）要求主仓在 main（主仓只 pull+build），fetch --prune 后从 `origin/task/<id>`（存在时）或 `origin/main` 建 worktree，新分支 `push -u origin`；`prepare_local_task_worktree()`（L234）允许已在 worktree 内直接复用。
   - **共享编译目录 `cargo_target_dir()`（L354）= `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir)>`**；`llm_cargo_target()`（L359）仅在 linked worktree 且 `task/` 分支时启用（`CARGO_TARGET_DIR` 环境变量优先），`shared_cargo_target()`（L378）不要求分支，主仓与全部任务 worktree 共用同一哈希目录。`engine_cargo_target()`（L409）供 voice 引擎进程启动时用：进程按仓库复用、环境变量首次启动钉死，故同仓全部 linked worktree（不限 `task/` 分支）都解析到共享目录。`voice_engine_anchor()`（L387）返回（进程启动目录，池键身份）：仓库内锚定主 checkout（`git worktree list` 首条，bare 回落原目录），池键用规范化 common dir。

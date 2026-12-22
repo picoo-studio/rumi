@@ -178,7 +178,7 @@ rumi config migrate
 
 | 文件 | 装什么 | 来源 |
 |---|---|---|
-| `{data}/rumi.config.json` | 四个节：`permissions`、`prefer_hub`、`notify`、`runtime` | `src/config.rs:31-37` |
+| `{data}/rumi.config.json` | 四节：`permissions`、`prefer_hub`、`notify`、`runtime`；另有 `tool_roots`、`rules`（笔记注入口径）与 `prompts`（可调提示词文案，见 3.9） | `src/config.rs:31-49` |
 | `{data}/rumi.key` | 三个键：`llm`、`hub_token`、`github` | `src/config.rs:309` |
 
 **三条行为约定**：
@@ -507,6 +507,23 @@ Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找
 
 `mcp.json` 覆盖顺序：`{data}/mcp.json` 已存在直接用；否则看 `RUMI_MCP_CONFIG`，命中即复制进来。所以 `RUMI_MCP_CONFIG` 只是**首次导入来源**，不是每次运行的覆盖。首次初始化（TUI 启动或 `rumi config init`）在 `{data}/mcp.json` 不存在时还会自动扫描本机常见客户端配置里的 MCP server：Copilot（`~/.copilot/mcp-config.json`）、Claude（`~/.claude.json` 等）、Cursor、Gemini、VS Code、Claude Desktop、Windsurf、Codex（`~/.codex/config.toml`）；只保留命令/参数文件或 URL 可用的条目，按名称去重后写入。
 
+### 3.9 `prompts` —— 可调提示词文案
+
+`{data}/rumi.config.json` 的 `prompts` 节把提示词里可调的句子收进配置：提示词模块只留装配骨架（分区顺序、动态字段、机器协议），改文案不用重新编译、不用重启，下一次装配就生效（`src/prompts/texts.rs` 每次现读）。缺省就是内建那六句。
+
+| 字段 | 管什么 |
+|---|---|
+| `task_tool_guide` | 接卡侧内置工具速查（task lane 开场那段「## 工具选择」） |
+| `interactive_acceptance` | 交互类改动（输入框、粘贴、TUI）必须实机操作一次可见现象那句验收要求 |
+| `delivery_dispatch` | 有 dispatch 的卡：基线与回执、收工 TODO 写回格式 |
+| `delivery_plain` | 无 dispatch 的卡：交付格式句 |
+| `self_check` | `RUMI_SELFCHECK`／`RUMI_COMMIT` 协议骨架前接的自检句 |
+| `create_reminder` | 新建任务缺三要素（或撞在途卡）的提示模板，`{verb}` 与 `{reasons}` 由代码填入 |
+
+- **整表生效**：写了 `prompts` 就要写全六条；缺字段、空串、多写字段都算非法，非法时整表回退内建缺省并在日志提示一次，不做逐条回填。
+- 机器协议（`RUMI_SELFCHECK`、`RUMI_COMMIT` 的 JSON 形状，以及 `RUMI_CONCLUSION`、`TASK_CONTROL_EXIT`）留在代码里，不进配置。
+- 同层的 `rules.inject`（笔记哪些前缀全文注入、哪些只给目录）见 §4.7；那节缺省是 `Rule-` 全文＋`A-` 目录。
+
 ### 3.10 每节怎么验
 
 | 想验 | 怎么验 | 期望 |
@@ -548,6 +565,8 @@ Hub（`rumi serve`）、桌面端（`rumi --edit`）、runner（`rumi runner`）
 | 待拍板 | 提出人 | 执行端失联且自动重试未恢复时卡落 `todo` 并置 `owner_decision`：`stop` 结案，`start`／`resume`／改派／追加要求继续 |
 
 Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和调度字段。`log/task` 保存任务现状，`log/jobs` 保存执行批次，`hist.json` 保存会话历史；批次查询优先取完整的执行终态，缺行、不完整或有更新的旧历史才参与恢复。旧文件无需迁移。
+
+派单提示词里直接带仓库根 `AGENTS.md` 原文：执行端 `cwd` 落在 Git 工作树里且仓库根有该文件就注入（带不带 dispatch、是不是 `worktree:` 交付都带）；超过 8 KiB 按字节截断并标出截断位置（行号与字节），不挤掉开场 8 KiB 的技能清单与已有要点；不在代码仓库里的卡不注入。
 
 例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`（可选；`worktree:.` 指本卡已登记的 worktree 根目录，相对产物路径一律从本卡 worktree 解析，不回退到主仓库）。
 

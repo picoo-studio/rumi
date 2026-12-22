@@ -1,5 +1,7 @@
 //! Task context rendering and static task-text size projections.
 
+use std::path::Path;
+
 use super::task::TaskRecord;
 use rumi_core::protocol::{StepStatus, TaskStep};
 
@@ -162,7 +164,9 @@ pub fn task_state(rec: &TaskRecord) -> String {
     fields.to_string()
 }
 
-pub(crate) fn assemble(base: &str, state: &serde_json::Value) -> String {
+/// 拼装任务 prompt：brief 之外带上 `cwd` 所在仓库根的 `AGENTS.md` 正文
+/// （不在代码仓库里的卡不注入，由 `repo_policy::agents_md` 判定）。
+pub(crate) fn assemble(base: &str, state: &serde_json::Value, cwd: &Path) -> String {
     let input_body = state["input_body"].as_str().unwrap_or("");
     let Some(id) = state["id"].as_str() else {
         return with_input_body(base, input_body);
@@ -172,10 +176,12 @@ pub(crate) fn assemble(base: &str, state: &serde_json::Value) -> String {
         "dispatch": state["dispatch"],
         "input_body": input_body,
     });
+    let agents = crate::repo_policy::agents_md(cwd);
     crate::prompts::task::task_acceptance_assemble(
         base,
         &brief,
         state["delivery_state"]["dispatch_id"].is_string(),
+        agents.as_deref(),
     )
 }
 
@@ -229,5 +235,37 @@ mod tests {
             state["requirement_updates"][2]["text"],
             "（与原任务重复，已省略）"
         );
+    }
+
+    /// 拼装链路把仓库根 AGENTS.md 原文带进提示词；不在仓库里则不带。
+    #[test]
+    fn assemble_injects_repo_agents_md_body_only_inside_a_repo() {
+        let state = serde_json::json!({
+            "id": "card-a",
+            "dispatch": null,
+            "input_body": "",
+            "delivery_state": {"dispatch_id": null},
+        });
+        let repo = std::env::temp_dir().join(format!("rumi-context-agents-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let body = "# 仓库入口\n- 状态权威只有一本账。\n";
+        std::fs::write(repo.join("AGENTS.md"), body).unwrap();
+
+        let prompt = assemble("基础", &state, &repo);
+        assert!(prompt.contains("仓库根 AGENTS.md（原文）："), "{prompt}");
+        assert!(prompt.contains(body.trim_end()), "{prompt}");
+
+        let outside = std::env::temp_dir().join(format!("rumi-context-norepo-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let prompt = assemble("基础", &state, &outside);
+        assert!(!prompt.contains("仓库根 AGENTS.md（原文）："), "{prompt}");
+
+        std::fs::remove_dir_all(&repo).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

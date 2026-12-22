@@ -1,9 +1,9 @@
 # Rumi 架构文档
 
-本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 182 个：`src/` 177 + `crates/` 5，合计 109818 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
+本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 183 个：`src/` 178 + `crates/` 5，合计 111075 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 基线：以当前 `main` 提交为基线实测；`find src crates -name '*.rs' | wc -l` → 182（`find src -name '*.rs' | wc -l` → 177，`find crates -name '*.rs' | wc -l` → 5）；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 109818 total。
-- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 182 个文件的条目位置与读取深度见文末覆盖率核对表。
+- 基线：以当前 `main` 提交为基线实测；`find src crates -name '*.rs' | wc -l` → 183（`find src -name '*.rs' | wc -l` → 178，`find crates -name '*.rs' | wc -l` → 5）；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 111075 total。
+- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 183 个文件的条目位置与读取深度见文末覆盖率核对表。
 
 ## 1. 整体形状：一个 Hub，四种姿态
 
@@ -70,7 +70,7 @@ src/（rumi 应用）
 | `executors/<id>/` | 执行器清单 `executor.json`（0o600）+ 职责 `duty.md`；**设备持有**（各设备含 Hub 本机的数据目录各管各的，不跨设备同步）；`executors/_runner/executor.py` 通用 Python 执行端 | executor.rs、executor/configuration.rs、client/runner.rs、client/tui/reconnect.rs |
 | `memory/checkpoints/<key>.json` | 上下文压缩检查点（v2）；键 room／dm-a-b／task-<id>／bg-<job> | agent/rig_memory.rs L219–394 |
 | `mcp.json`、`log/mcp/` | Hub 本机会话 MCP 配置（≤1MiB）；设备侧同名文件用于任务运行环境，远端任务不经 Hub 下发、用执行设备自己的 `mcp.json`；stdio MCP 子进程 stderr | agent/rig_rmcp.rs L43/L637、client/device.rs |
-| `rumi.config.json`、`rumi.key` | 配置四节（runtime/permissions/tool_roots/notify…）与三密钥（llm/hub_token/github）；新文件优先、旧文件回落（llm.json、prefer-hub.json、notify.json 等） | config.rs:27–47；cli/config.rs 备份迁移 |
+| `rumi.config.json`、`rumi.key` | 配置五节（runtime/permissions/tool_roots/notify…）＋`rules`（笔记注入口径）与 `prompts`（可调提示词文案）与三密钥（llm/hub_token/github）；新文件优先、旧文件回落（llm.json、prefer-hub.json、notify.json 等） | config.rs:27–49；cli/config.rs 备份迁移 |
 | `hub.json`、`prefer-hub.json` | Hub 启动元数据；客户端首选 Hub（回落链见 client/device/hub_config.rs，`DEFAULT_HUB_PORT = 8787`，L29） | cli/mod.rs:1163；client/device.rs |
 | `log/backups/`、`log/service/error.log` | 配置迁移/历史损坏备份；服务错误日志 | backups.rs；lib.rs `log_err` |
 
@@ -216,7 +216,7 @@ src/（rumi 应用）
 | `src/client/tui/term_links.rs` | 84 | 09-tui.md §`src/client/tui/term_links.rs` | 全文读取（当前 1–84 行） |
 | `src/client/tui/terminal.rs` | 289 | 09-tui.md §`src/client/tui/terminal.rs` | 全文读取（当前 1–289 行） |
 | `src/client/tui/transcript.rs` | 3194 | 09-tui.md §`src/client/tui/transcript.rs` | 全文读取（当前 1–3194 行） |
-| `src/config.rs` | 448 | 01-core-and-foundation.md §`src/config.rs` | 全文读取（当前 1–448 行） |
+| `src/config.rs` | 451 | 01-core-and-foundation.md §`src/config.rs` | 全文读取（当前 1–451 行） |
 | `src/device_rpc.rs` | 122 | 01-core-and-foundation.md §`src/device_rpc.rs` | 全文读取（当前 1–122 行） |
 | `src/device_state.rs` | 546 | 01-core-and-foundation.md §`src/device_state.rs` | 全文读取（当前 1–546 行） |
 | `src/executor.rs` | 1100 | 01-core-and-foundation.md §`src/executor.rs` | 全文读取（当前 1–1100 行） |
@@ -260,7 +260,7 @@ src/（rumi 应用）
 | `src/integrations/tailscale.rs` | 726 | 10-integrations.md §`src/integrations/tailscale.rs` | 部分读取（SSH 执行段；其余未逐行） |
 | `src/ledger/archive_clean.rs` | 490 | 06-ledger.md §`src/ledger/archive_clean.rs` | 全文读取（当前 1–490 行） |
 | `src/ledger/cache.rs` | 849 | 06-ledger.md §`src/ledger/cache.rs` | 全文读取（当前 1–849 行） |
-| `src/ledger/context.rs` | 233 | 06-ledger.md §`src/ledger/context.rs` | 全文读取（当前 1–233 行） |
+| `src/ledger/context.rs` | 271 | 06-ledger.md §`src/ledger/context.rs` | 全文读取（当前 1–271 行） |
 | `src/ledger/control.rs` | 189 | 06-ledger.md §`src/ledger/control.rs` | 全文读取（当前 1–189 行） |
 | `src/ledger/filing.rs` | 147 | 06-ledger.md §`src/ledger/filing.rs` | 全文读取（当前 1–147 行） |
 | `src/ledger/mod.rs` | 30 | 06-ledger.md §`src/ledger/mod.rs` | 全文读取（当前 1–30 行） |
@@ -297,14 +297,15 @@ src/（rumi 应用）
 | `src/process_util.rs` | 45 | 01-core-and-foundation.md §`src/process_util.rs` | 全文读取（当前 1–45 行） |
 | `src/prompts/cron.rs` | 128 | 03-agent-tools-and-prompts.md §`src/prompts/cron.rs` | 全文读取（当前 1–128 行） |
 | `src/prompts/duty.rs` | 39 | 03-agent-tools-and-prompts.md §`src/prompts/duty.rs` | 全文读取（当前 1–39 行） |
-| `src/prompts/mod.rs` | 21 | 03-agent-tools-and-prompts.md §`src/prompts/mod.rs` | 全文读取（当前 1–21 行） |
+| `src/prompts/mod.rs` | 22 | 03-agent-tools-and-prompts.md §`src/prompts/mod.rs` | 全文读取（当前 1–22 行） |
 | `src/prompts/runtime.rs` | 76 | 03-agent-tools-and-prompts.md §`src/prompts/runtime.rs` | 全文读取（当前 1–76 行） |
-| `src/prompts/system.rs` | 349 | 03-agent-tools-and-prompts.md §`src/prompts/system.rs` | 全文读取（当前 1–349 行） |
-| `src/prompts/task.rs` | 240 | 03-agent-tools-and-prompts.md §`src/prompts/task.rs` | 全文读取（当前 1–240 行） |
+| `src/prompts/system.rs` | 390 | 03-agent-tools-and-prompts.md §`src/prompts/system.rs` | 全文读取（当前 1–390 行） |
+| `src/prompts/task.rs` | 432 | 03-agent-tools-and-prompts.md §`src/prompts/task.rs` | 全文读取（当前 1–432 行） |
 | `src/prompts/task_history.rs` | 49 | 03-agent-tools-and-prompts.md §`src/prompts/task_history.rs` | 全文读取（当前 1–49 行） |
+| `src/prompts/texts.rs` | 194 | 03-agent-tools-and-prompts.md §`src/prompts/texts.rs` | 全文读取（当前 1–194 行） |
 | `src/prompts/tools.rs` | 75 | 03-agent-tools-and-prompts.md §`src/prompts/tools.rs` | 全文读取（当前 1–75 行） |
 | `src/reach.rs` | 30 | 01-core-and-foundation.md §`src/reach.rs` | 全文读取（当前 1–30 行） |
-| `src/repo_policy.rs` | 1556 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（当前 1–1556 行） |
+| `src/repo_policy.rs` | 1624 | 01-core-and-foundation.md §`src/repo_policy.rs` | 全文读取（当前 1–1624 行） |
 | `src/result_page.rs` | 19 | 01-core-and-foundation.md §`src/result_page.rs` | 全文读取（当前 1–19 行） |
 | `src/security/log_redaction.rs` | 253 | 07-cli-presentation-security.md §`src/security/log_redaction.rs` | 全文读取（当前 1–253 行） |
 | `src/security/mod.rs` | 2 | 07-cli-presentation-security.md §`src/security/mod.rs` | 全文读取（当前 1–2 行） |

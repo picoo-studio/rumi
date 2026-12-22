@@ -1014,9 +1014,10 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
         opts.task_id = job.context_task_id().map(str::to_owned);
     }
     let base = std::mem::take(&mut opts.prompt);
-    opts.prompt = crate::ledger::context::assemble(&base, state);
+    let cwd = opts.cwd.clone();
+    opts.prompt = crate::ledger::context::assemble(&base, state, &cwd);
     if let Some(logged) = opts.prompt_log.take() {
-        opts.prompt_log = Some(crate::ledger::context::assemble(&logged, state));
+        opts.prompt_log = Some(crate::ledger::context::assemble(&logged, state, &cwd));
     }
 }
 
