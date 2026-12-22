@@ -37,6 +37,10 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # hyper-util 0.1.21 要 rustc 1.85，Cargo.lock 钉在 0.1.20。
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+# 同端口复用 HTTP 派发：在已接受的 TcpStream 上直接跑 axum 路由。
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 url = "2"

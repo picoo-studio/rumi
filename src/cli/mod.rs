@@ -884,10 +884,10 @@ rumi — 多客户端聊天室，驱动本机 LLM
 
 服务端选项（rumi serve）
   --host HOST           监听地址，未指定时默认 0.0.0.0
-  --http-port PORT      HTTP 派发端口，默认 0（关闭）
+  --http-port PORT      HTTP 派发端口，默认 0（关闭）；等于 --port 时与 Hub 共用同一端口
   --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复
                         未配白名单时只监听 127.0.0.1，不限制客户端 IP；
-                        配置白名单后监听 0.0.0.0，仅放行指定 IP
+                        配置白名单后监听 0.0.0.0，仅放行指定 IP（同端口复用时按来源 IP 过滤）
 
 无界面执行（rumi runner）
   --name NAME          使用已有登录名，无须终端

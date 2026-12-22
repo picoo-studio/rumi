@@ -58,15 +58,15 @@
 - 关键类型/函数/常量：`CONNECT_TIMEOUT: Duration = Duration::from_secs(10)`（L9）；`write_msg_with_timeout`（L11）；`JoinFail`（L22）：`Transient`（连不上/写不出/等不到确认，换候选有意义）与 `Refused`（口令错/名字不合法，换候选只会掩盖配置错误），`is_transient`（L30）；`send_join_and_confirm`（L47，成功返回 `Vec<Backend>`）；`join_reply`（L58，Ok→欢迎、Err→Refused、其他→Transient）。
 - 上下游：依赖 `rumi_core::wire::{read_msg,write_msg}`、`rumi_core::protocol`、tokio；被 `runner.rs`（connection_once）与 `src/client/tui/reconnect.rs` 使用。
 
-### `src/client/http.rs`（761 行）
-- 读取深度：全文读取（1–761 行，分两页）。
-- 职责：本机 HTTP/Webhook 派发通道：`rumi serve --http-port` 起的 axum 服务，`POST /assign`、`POST /webhook` 对正在跑的 hub 各开一条静默 TCP 发 Assign，效果与 `rumi send` 相同；wait=true 同步等结果，否则认完系统通知即回 202。
+### `src/client/http.rs`（834 行）
+- 读取深度：全文读取（1–834 行，分两页）。
+- 职责：本机 HTTP/Webhook 派发通道：`rumi serve --http-port` 起的 axum 服务，`POST /assign`、`POST /webhook` 对正在跑的 hub 各开一条静默 TCP 发 Assign，效果与 `rumi send` 相同；wait=true 同步等结果，否则认完系统通知即回 202。`--http-port` 等于 `--port` 时不另开监听：`hub/mod.rs` 的 accept 路径先用 `looks_like_http` 窥探（不消费），HTTP 方法开头的连接进 `serve_connection`（hyper http1 + 同一 Router，token/白名单/wait 照旧），其余进帧协议 `handle`。
 - 关键类型/函数/常量：
   - 常量（实测）：`DEFAULT_FROM="HTTP"`（L27）、`WEBHOOK_FROM="Webhook"`（L28）、`TOKEN_HEADER="x-rumi-token"`（L29）、`WAIT_LIMIT = 600s`（L31，与 send 缺省一致）、`ACK_WAIT = 10s`（L32）、`DIAL_WAIT = 2s`（L33）、`JOB_ID_GRACE = 400ms`（L35，不等待时认完通知再留一会儿接 job id）。
   - 监听与鉴权：`serve`（L67，port=0 不监听；白名单空只绑 127.0.0.1，否则按传入 addr）；路由注册 L93–94；`authorize_ip`（L198）＋`canonical_ip`（L205，v6-mapped 折 v4）；`authorize`（L215，token 为空放行；来源＝Bearer 头 / x-rumi-token / `?token=`，L231–259）。
   - 请求解析：`DispatchReq{text,from,runner,to,wait}`（L39）；`parse_assign`（L282，严格 JSON 对象）；`parse_webhook`（L295，纯文本 / JSON 字符串 / 对象取 text|message|content）；`normalize`（L369，valid_source 校验 from）。
   - 派发与回执：`dispatch`（L534，每请求 `Client::connect_silent`＋`assign_task_with`；`Watch` 按 `dispatch_notice(from,text)` 全等认系统行，再按 asker/runner/列（Room 或 Dm+to）绑定首个 job_id）；`watch_step`（L664，Done/Accepted/Handoff→Done，Error/Blocked→Failed）；`poll_deadline`（L726，未 ack 超 ACK_WAIT→502；wait 超 WAIT_LIMIT→Timeout；不等待有 job_id 即回，否则等 grace）。`Outcome`→HTTP 码（L455）：Accepted 202 / Done 200 / Failed 409 / Timeout 504；JSON 体 `Api{ok,status,job_id,text,error}`（L509）。
-- 上下游：依赖 axum、`rumi_core::client::Client`、`rumi_core::protocol::{dispatch_notice,valid_source,Phase,Scope,ServerMsg}`；由 `src/hub/mod.rs:139` 在 hub 启动时调 `serve`。
+- 上下游：依赖 axum、hyper、`rumi_core::client::Client`、`rumi_core::protocol::{dispatch_notice,valid_source,Phase,Scope,ServerMsg}`；独立端口由 `src/hub/mod.rs` 的 `spawn_http` 调 `serve`；同端口复用由 accept 路径调 `looks_like_http` + `serve_connection`。
 
 ### `src/client/mention.rs`（123 行）
 - 读取深度：全文读取（1–123 行）。
@@ -129,6 +129,6 @@
 - **设备语义与设备 RPC 支撑**：`{data}/device` 存稳定标签（≤32 字符，首启抄 hostname）；name+device+session 三元组决定座位，重连替换旧 socket，不同 session 可同机多座位（runner＋人）。linked-devices.json 存设备/职责（role ≤64）/MCP 服务器（≤96）映射，供 `device_rpc.rs`、职责路由与权限判定；mcp.json ≤1 MiB、0o600，runner 入会即上报、缺省接受 Hub 下发。进程扫描用 pid+started_at 防 PID 复用。
 - **artifact 回执**：卡有 `delivery_state.dispatch_id`＋`dispatch.output.reference` 才建基线；shell 成功、未报写入、SHA-256 指纹变化（≤16 MiB，rustix O_NOFOLLOW 防链接逃逸）才补 `TaskEvent{写入文件,完成}`；私有临时产物只认 temp 下两级、0o700 目录、own uid、nlink=1 的新普通文件，事件目标记 `TMPDIR/…`。
 - **rumi send 静默派发**：`Client::connect_silent` 不进 peers；先按 `received_prefix(from)` 认系统通知，再按 asker/runner/列绑定首个 job_id；Done/Accepted/Handoff→0，Error/Blocked→1，超时（缺省 600s）→2；--no-wait 认完通知即退；--device 合成 `*/device/agent` 目标交 Hub 解析；旧修复卡旗标全部报错指向 `rumi task`。
-- **HTTP 通道**：hub 启动时挂 `client::http::serve`（`src/hub/mod.rs:139`）；无 IP 白名单只绑 127.0.0.1；鉴权 Bearer/x-rumi-token/?token=；/assign 严格 JSON、/webhook 兼容纯文本与 text|message|content；每请求一条静默 TCP，回执码 202/200/409/504，ack 10s、同步等待 600s、不等待时 400ms grace 接 job id。
+- **HTTP 通道**：hub 启动时挂 `client::http::spawn_http`（`src/hub/mod.rs`）；独立端口无 IP 白名单只绑 127.0.0.1，`--http-port == --port` 时同端口复用、在 accept 路径分流；鉴权 Bearer/x-rumi-token/?token=；/assign 严格 JSON、/webhook 兼容纯文本与 text|message|content；每请求一条静默 TCP，回执码 202/200/409/504，ack 10s、同步等待 600s、不等待时 400ms grace 接 job id。
 - **终端链接**：`rumi://term/v1/{option|explain|exception|reference|locate|defer}`，source＝32 hex 终端标识，经 `/tmp/rumi-term-{source}/open.sock`（0o700、3s 超时）回投来源 TUI，失败不自动重试；`rumi open` 只转发不直连 hub。
 - **共享判据不分叉**：@ 提及解析（mention）被客户端与 Hub 派发同源使用；登录握手/超时（handshake）被 runner 与 TUI 重连同源使用；主题色深（theme）与运行日志（run_log）是 TUI/执行端共享的纯函数件。

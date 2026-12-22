@@ -1635,6 +1635,20 @@ impl Inner {
         }
     }
 
+    /// 派单回执：只写给发起连接。`rumi send` 与 HTTP /assign 靠这条系统消息确认已收到，
+    /// 房间与 DM 对话流不再播报短回执（见 fd4cda74）。
+    fn ack_dispatch(&mut self, session: &str, from: &str, text: &str, task_id: &str) {
+        self.send_to(
+            session,
+            &ServerMsg::Sys {
+                text: rumi_core::protocol::dispatch_notice(from, text),
+                ts: now_ms(),
+                tag: rumi_core::protocol::TAG_DISPATCH.to_string(),
+                task_id: task_id.to_string(),
+            },
+        );
+    }
+
     pub(super) fn dispatch(
         &mut self,
         session: &str,
@@ -1705,6 +1719,8 @@ impl Inner {
             flags.priority = priority;
             flags.resources = resources.clone();
             flags.depends_on = depends_on.clone();
+            // 回执只发给派单连接（rumi send / HTTP 静默客户端等它确认），不进房间与 DM 历史。
+            self.ack_dispatch(session, &from, &text, "");
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
@@ -1740,7 +1756,14 @@ impl Inner {
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
-        let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
+        let assigned = self.assign(&runner, Scope::Room, &from, None, text.clone(), flags);
+        // 卡号就是 assign 落出来的 job id；回执只回派单方连接，不广播进房间。
+        self.ack_dispatch(
+            session,
+            &from,
+            &text,
+            assigned.as_deref().unwrap_or(""),
+        );
         if let (Some(job_id), Some(reason)) = (assigned.clone(), fallback_reason.as_deref()) {
             self.note_fallback_reason(&job_id, reason);
         }
