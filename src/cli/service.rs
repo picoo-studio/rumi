@@ -50,7 +50,8 @@ struct ServiceArgs {
     data: Option<String>,
     host: String,
     port: u16,
-    http_port: u16,
+    /// `None`＝没给这个参数，缺省跟随 `--port`（同端口复用）；`Some(0)`＝显式关闭。
+    http_port: Option<u16>,
     http_allow_ips: Vec<String>,
     token: String,
     token_file: Option<PathBuf>,
@@ -127,7 +128,7 @@ fn parse_args(raw: &[String]) -> Result<ServiceArgs, String> {
         data: None,
         host: crate::cli::DEFAULT_CLIENT_HOST.into(),
         port: 8787,
-        http_port: 0,
+        http_port: None,
         http_allow_ips: Vec::new(),
         token: String::new(),
         token_file: None,
@@ -158,9 +159,11 @@ fn parse_args(raw: &[String]) -> Result<ServiceArgs, String> {
             }
             "--http-port" => {
                 i += 1;
-                args.http_port = arg_value(raw, i, "--http-port")?
-                    .parse()
-                    .map_err(|_| "HTTP 端口不对".to_string())?;
+                args.http_port = Some(
+                    arg_value(raw, i, "--http-port")?
+                        .parse()
+                        .map_err(|_| "HTTP 端口不对".to_string())?,
+                );
             }
             "--http-allow-ip" => {
                 i += 1;
@@ -280,6 +283,8 @@ fn build_spec(target: Target, mut args: ServiceArgs) -> Result<ServiceSpec, Stri
     match target {
         Target::Hub => {
             let token_file = resolve_token_file_for_hub(&data, &mut args)?;
+            // 没给 --http-port 就跟随 --port（同端口复用）；显式 0 才是关闭。
+            let http_port = hub_http_port(&args);
             let mut argv = vec![
                 exe,
                 "serve".into(),
@@ -288,7 +293,7 @@ fn build_spec(target: Target, mut args: ServiceArgs) -> Result<ServiceSpec, Stri
                 "--port".into(),
                 args.port.to_string(),
                 "--http-port".into(),
-                args.http_port.to_string(),
+                http_port.to_string(),
                 "--data".into(),
                 data.display().to_string(),
                 "--token-file".into(),
@@ -563,5 +568,65 @@ fn ensure_macos() -> Result<(), String> {
 }
 
 fn usage() -> &'static str {
-    "用法: rumi service <install|uninstall|status> [hub|runner] [--data DIR] [--host HOST] [--port PORT] [--token-file FILE] [--name NAME] [--edit|--chat]\n       install hub 未指定 --host 时默认监听 0.0.0.0；install runner 未指定时默认连 127.0.0.1"
+    "用法: rumi service <install|uninstall|status> [hub|runner] [--data DIR] [--host HOST] [--port PORT] [--http-port PORT] [--token-file FILE] [--name NAME] [--edit|--chat]\n       install hub 未指定 --host 时默认监听 0.0.0.0，未指定 --http-port 时跟随 --port（同端口复用）；install runner 未指定时默认连 127.0.0.1"
+}
+
+/// install hub 写进服务定义的 `--http-port`：没给就跟随 `--port`（同端口复用）。
+fn hub_http_port(args: &ServiceArgs) -> u16 {
+    args.http_port.unwrap_or(args.port)
+}
+
+#[cfg(test)]
+mod http_port_default_tests {
+    use super::*;
+
+    fn parse(items: &[&str]) -> ServiceArgs {
+        parse_args(&items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn install_hub_without_http_port_follows_port() {
+        let args = parse(&["install", "hub", "--data", "/tmp/rumi-service-test"]);
+        assert_eq!(args.http_port, None);
+        assert_eq!(hub_http_port(&args), 8787);
+
+        let args = parse(&[
+            "install",
+            "hub",
+            "--port",
+            "18787",
+            "--data",
+            "/tmp/rumi-service-test",
+        ]);
+        assert_eq!(hub_http_port(&args), 18787);
+    }
+
+    #[test]
+    fn install_hub_explicit_zero_disables_http() {
+        let args = parse(&[
+            "install",
+            "hub",
+            "--http-port",
+            "0",
+            "--data",
+            "/tmp/rumi-service-test",
+        ]);
+        assert_eq!(args.http_port, Some(0));
+        assert_eq!(hub_http_port(&args), 0);
+    }
+
+    #[test]
+    fn install_hub_explicit_other_port_opens_separate_listener() {
+        let args = parse(&[
+            "install",
+            "hub",
+            "--port",
+            "8787",
+            "--http-port",
+            "9000",
+            "--data",
+            "/tmp/rumi-service-test",
+        ]);
+        assert_eq!(hub_http_port(&args), 9000);
+    }
 }

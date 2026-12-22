@@ -6,6 +6,7 @@
 //!
 //! `--http-port` 等于 `--port` 时不另开监听：hub 的 accept 路径先窥探连接首段，
 //! 以 HTTP 方法开头的连接直接交给这里的同一套路由（token、白名单、wait 语义照旧）。
+//! 这条路径监听的是 hub 自己的地址（默认 0.0.0.0），所以未配白名单时只放行本机回环来源。
 
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
@@ -52,6 +53,8 @@ struct HttpState {
     token: String,
     hub: SocketAddr,
     allow_ips: HashSet<IpAddr>,
+    /// 未配白名单时是否只放行本机回环来源（同端口复用路径为 true）。
+    local_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,15 +81,20 @@ pub async fn serve(
     }
     let allow_ips = parse_allow_ips(&allow_ips)?;
     let listener = bind_listener(addr, allow_ips.is_empty()).await?;
-    serve_listener(listener, token, hub, allow_ips).await
+    serve_listener(listener, token, hub, allow_ips, false).await
 }
 
-async fn bind_listener(addr: SocketAddr, local_only: bool) -> io::Result<TcpListener> {
-    let bind = bind_addr(addr, local_only);
+async fn bind_listener(addr: SocketAddr, loopback_bind: bool) -> io::Result<TcpListener> {
+    let bind = bind_addr(addr, loopback_bind);
     TcpListener::bind(bind).await.map_err(|e| bind_err(bind, e))
 }
 
-fn app_router(token: String, hub: SocketAddr, allow_ips: HashSet<IpAddr>) -> Router {
+fn app_router(
+    token: String,
+    hub: SocketAddr,
+    allow_ips: HashSet<IpAddr>,
+    local_only: bool,
+) -> Router {
     Router::new()
         .route("/assign", post(post_assign))
         .route("/webhook", post(post_webhook))
@@ -94,6 +102,7 @@ fn app_router(token: String, hub: SocketAddr, allow_ips: HashSet<IpAddr>) -> Rou
             token,
             hub,
             allow_ips,
+            local_only,
         })
 }
 
@@ -102,8 +111,9 @@ async fn serve_listener(
     token: String,
     hub: SocketAddr,
     allow_ips: HashSet<IpAddr>,
+    local_only: bool,
 ) -> io::Result<()> {
-    let app = app_router(token, hub, allow_ips);
+    let app = app_router(token, hub, allow_ips, local_only);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -160,8 +170,9 @@ pub async fn serve_connection(
     token: String,
     hub: SocketAddr,
     allow_ips: HashSet<IpAddr>,
+    local_only: bool,
 ) -> io::Result<()> {
-    let app = app_router(token, hub, allow_ips);
+    let app = app_router(token, hub, allow_ips, local_only);
     let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let app = app.clone();
         async move {
@@ -178,8 +189,8 @@ pub async fn serve_connection(
         .map_err(|e| io::Error::other(format!("HTTP 连接出错: {e}")))
 }
 
-fn bind_addr(addr: SocketAddr, local_only: bool) -> SocketAddr {
-    if local_only {
+fn bind_addr(addr: SocketAddr, loopback_bind: bool) -> SocketAddr {
+    if loopback_bind {
         SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()))
     } else {
         addr
@@ -231,7 +242,7 @@ async fn handle(
     query: &TokenQuery,
     body: &[u8],
 ) -> Response {
-    if let Err(err) = authorize_ip(&state.allow_ips, remote) {
+    if let Err(err) = authorize_ip(&state.allow_ips, state.local_only, remote) {
         return err.into_response();
     }
     if let Err(err) = authorize(&state.token, headers, query) {
@@ -268,11 +279,23 @@ pub(crate) fn parse_allow_ips(raw: &[String]) -> io::Result<HashSet<IpAddr>> {
     Ok(out)
 }
 
-fn authorize_ip(allow_ips: &HashSet<IpAddr>, remote: IpAddr) -> Result<(), HttpError> {
-    if allow_ips.is_empty() || allow_ips.contains(&canonical_ip(remote)) {
-        return Ok(());
+/// 白名单非空时按白名单过滤；白名单为空且 `local_only` 时只放行本机回环来源。
+fn authorize_ip(
+    allow_ips: &HashSet<IpAddr>,
+    local_only: bool,
+    remote: IpAddr,
+) -> Result<(), HttpError> {
+    if !allow_ips.is_empty() {
+        return if allow_ips.contains(&canonical_ip(remote)) {
+            Ok(())
+        } else {
+            Err(HttpError::new(StatusCode::FORBIDDEN, "来源 IP 不在白名单"))
+        };
     }
-    Err(HttpError::new(StatusCode::FORBIDDEN, "来源 IP 不在白名单"))
+    if local_only && !canonical_ip(remote).is_loopback() {
+        return Err(HttpError::new(StatusCode::FORBIDDEN, "来源不在本机"));
+    }
+    Ok(())
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -831,4 +854,37 @@ fn poll_deadline(
         }));
     }
     Idle::Keep(wait_deadline.saturating_duration_since(now))
+}
+
+#[cfg(test)]
+mod source_filter_tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn empty_whitelist_without_local_only_allows_any_source() {
+        let allow = HashSet::new();
+        assert!(authorize_ip(&allow, false, ip("203.0.113.5")).is_ok());
+    }
+
+    #[test]
+    fn empty_whitelist_with_local_only_allows_loopback_only() {
+        let allow = HashSet::new();
+        assert!(authorize_ip(&allow, true, ip("127.0.0.1")).is_ok());
+        assert!(authorize_ip(&allow, true, ip("::1")).is_ok());
+        assert!(authorize_ip(&allow, true, ip("::ffff:127.0.0.1")).is_ok());
+        assert!(authorize_ip(&allow, true, ip("203.0.113.5")).is_err());
+        assert!(authorize_ip(&allow, true, ip("192.168.1.20")).is_err());
+    }
+
+    #[test]
+    fn whitelist_still_filters_sources() {
+        let allow: HashSet<IpAddr> = [ip("203.0.113.5")].into_iter().collect();
+        assert!(authorize_ip(&allow, true, ip("203.0.113.5")).is_ok());
+        assert!(authorize_ip(&allow, true, ip("127.0.0.1")).is_err());
+        assert!(authorize_ip(&allow, false, ip("203.0.113.6")).is_err());
+    }
 }

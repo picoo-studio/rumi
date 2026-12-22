@@ -25,7 +25,8 @@ struct Args {
     service: Option<String>,
     host: String,
     port: u16,
-    http_port: u16,
+    /// `None`＝没给这个参数，缺省跟随 `--port`（同端口复用）；`Some(0)`＝显式关闭。
+    http_port: Option<u16>,
     http_allow_ips: Vec<String>,
     token: String,
     token_file: Option<PathBuf>,
@@ -163,7 +164,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.serve {
         let _runtime = crate::device_state::Registration::new(&data, "hub")?;
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
-        let http_port = args.http_port;
+        // 没给 --http-port 就跟随 --port（同端口复用）；显式 0 才是关闭。
+        let http_port = args.http_port.unwrap_or(args.port);
         hub.spawn_http(http_port, args.token, args.http_allow_ips.clone());
         if let Err(e) = publish_hub_meta(
             &data,
@@ -291,6 +293,54 @@ fn print_update_help() {
          --restart 才会立即重启本机过期 runner 和本机 hub。\n\
          永不重启 18787 hub，不代开/不强杀当前 TUI。"
     );
+}
+
+#[cfg(test)]
+mod http_port_default_tests {
+    use super::*;
+
+    fn parse(items: &[&str]) -> Args {
+        parse_args_from(items.iter().map(|s| (*s).to_string())).unwrap()
+    }
+
+    #[test]
+    fn serve_without_http_port_follows_port() {
+        let args = parse(&["serve", "--data", "/tmp/rumi-test-unused"]);
+        assert_eq!(args.http_port, None);
+        assert_eq!(args.http_port.unwrap_or(args.port), 8787);
+
+        let args = parse(&["serve", "--port", "18787", "--data", "/tmp/rumi-test-unused"]);
+        assert_eq!(args.http_port.unwrap_or(args.port), 18787);
+    }
+
+    #[test]
+    fn explicit_http_port_zero_keeps_http_off() {
+        let args = parse(&["serve", "--http-port", "0", "--data", "/tmp/rumi-test-unused"]);
+        assert_eq!(args.http_port, Some(0));
+        assert_eq!(args.http_port.unwrap_or(args.port), 0);
+    }
+
+    #[test]
+    fn explicit_other_http_port_opens_separate_listener() {
+        let args = parse(&[
+            "serve",
+            "--port",
+            "8787",
+            "--http-port",
+            "9000",
+            "--data",
+            "/tmp/rumi-test-unused",
+        ]);
+        assert_eq!(args.http_port.unwrap_or(args.port), 9000);
+    }
+
+    #[test]
+    fn auto_spawned_hub_reuses_port_for_http() {
+        let launch = auto_spawned_hub_launch(18787);
+        assert_eq!(launch.port, 18787);
+        assert_eq!(launch.http_port, 18787);
+        assert!(launch.http_allow_ips.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -662,7 +712,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         service: None,
         host: DEFAULT_CLIENT_HOST.into(),
         port: 8787,
-        http_port: 0,
+        http_port: None,
         http_allow_ips: Vec::new(),
         token: String::new(),
         token_file: None,
@@ -695,9 +745,11 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 explicit_port = true;
             }
             "--http-port" => {
-                args.http_port = next(&mut it, "--http-port")?
-                    .parse()
-                    .map_err(|_| "HTTP 端口不对".to_string())?;
+                args.http_port = Some(
+                    next(&mut it, "--http-port")?
+                        .parse()
+                        .map_err(|_| "HTTP 端口不对".to_string())?,
+                );
             }
             "--http-allow-ip" => args.http_allow_ips.push(next(&mut it, "--http-allow-ip")?),
             "--token" => {
@@ -884,10 +936,12 @@ rumi — 多客户端聊天室，驱动本机 LLM
 
 服务端选项（rumi serve）
   --host HOST           监听地址，未指定时默认 0.0.0.0
-  --http-port PORT      HTTP 派发端口，默认 0（关闭）；等于 --port 时与 Hub 共用同一端口
+  --http-port PORT      HTTP 派发端口，默认跟随 --port（与 Hub 共用同一端口）；
+                        显式 0 关闭，显式给别的端口另开监听
   --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复
                         未配白名单时只监听 127.0.0.1，不限制客户端 IP；
-                        配置白名单后监听 0.0.0.0，仅放行指定 IP（同端口复用时按来源 IP 过滤）
+                        配置白名单后监听 0.0.0.0，仅放行指定 IP（同端口复用时按来源 IP 过滤）；
+                        同端口复用且未配白名单时只放行来自 127.0.0.1 的连接
 
 无界面执行（rumi runner）
   --name NAME          使用已有登录名，无须终端
@@ -994,10 +1048,11 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
 fn auto_spawned_hub_launch(port: u16) -> HubLaunch {
     // 自动拉起判定仍看客户端连接地址（is_loopback(host)），
     // 本机 Hub 本身默认监听全部接口，客户端继续连 127.0.0.1。
+    // HTTP 派发跟随 --port 同端口复用；未配白名单时只放行本机回环来源。
     HubLaunch {
         host: DEFAULT_HUB_BIND_HOST.into(),
         port,
-        http_port: 0,
+        http_port: port,
         http_allow_ips: Vec::new(),
         token_file: None,
     }
