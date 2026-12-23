@@ -967,7 +967,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Option<Rect>) {
     let toc = view.toc;
     if toc_sidebar {
         draw_toc_sidebar(
-            frame, ui, inner.x, top_y, toc_w, body_h as usize, &toc, start, height,
+            frame, ui, inner.x, top_y, toc_w, body_h as usize, &toc, start,
         );
     }
     let body_area = Rect::new(body_x, top_y, body_w as u16, body_h);
@@ -1043,7 +1043,6 @@ fn draw_toc_sidebar(
     height: usize,
     toc: &[TocEntry],
     scroll: usize,
-    view_h: usize,
 ) {
     if width == 0 || height == 0 {
         return;
