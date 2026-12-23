@@ -133,6 +133,15 @@ rumi runner
 | `runner` | 只连已有 Hub、与同设备 TUI 共用一个执行端；断线任务回池、进程内指数退避重连、同 data 目录只跑一个实例 | `src/cli/mod.rs:843-848` |
 | 开机自起 | `service` 子命令装 `runner` 守护（Linux 为 systemd） | `src/cli/service.rs:26-35` |
 
+**临时 hub + runner 自测（不碰 `~/.rumi`）**：`scripts/tmp-hub.sh` 在 mktemp 出来的空 data 目录里一条命令起停 hub 与 runner：等端口可连后执行给它的命令，跑完（无论成败）收掉两个进程并删临时目录，不用 sleep，后台进程不跨命令残留。
+
+```bash
+scripts/tmp-hub.sh -- sh -c 'echo "$RUMI_TMP_HUB_URL $RUMI_DATA"'
+scripts/tmp-hub.sh -- <验收脚本或命令>   # 命令里用 $RUMI_DATA、$RUMI_TMP_HUB_PORT、$RUMI_TMP_HUB_TOKEN
+```
+
+`--bin`／`RUMI_BIN` 可指到当前分支构建的 rumi；缺省依次找 PATH 的 `rumi` → `target/release/rumi` → `target/debug/rumi`。端口默认取空闲端口，也可用 `--port` 指定。
+
 ### 2.3 跑通自检
 
 | 想验 | 怎么验 | 期望 |
