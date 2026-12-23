@@ -1,9 +1,10 @@
 use crate::integrations::cron::{CronDef, CronRun, Trigger};
 
 pub(crate) const REPORT: &str = r#"
-只返回一个完整闭合的 JSON 对象（一行，不要代码围栏）：{"kind":"checked|no_change|progress|blocked","reason":"结论","evidence":"核对依据","next_step":"下一步及负责人"}。
+结论这样收口：可以先用自然话（或模板／口径要求的三段结构）把结论写清楚，最后另起一行给出唯一一个完整闭合的 JSON 对象：{"kind":"checked|no_change|progress|blocked","reason":"结论","evidence":"核对依据","next_step":"下一步及负责人"}。
+结算只读取末尾这个 JSON 对象（不要代码围栏， JSON 后面不要再写任何内容）；前面的自然话保留给读者。progress 和 blocked 必须有 next_step。
 字段保持精简：reason 不超过 80 字，evidence 不超过 120 字，next_step 不超过 100 字；不要粘贴大段工具输出或罗列原文。
-checked 是核对完但业务没推进，no_change 是无变化，blocked 是受阻。例行核对不算 progress。progress 和 blocked 必须有 next_step。
+checked 是核对完但业务没推进，no_change 是无变化，blocked 是受阻。例行核对不算 progress。
 "#;
 
 pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {

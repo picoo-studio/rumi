@@ -171,11 +171,11 @@
 - 关键类型/函数/常量：仅 8 个 `pub(crate) mod` 声明：cron/duty/runtime/system/task/task_history/texts/tools（review 已随验收链路移除）。
 - 上下游：被 `crate::prompts` 引用；边界详见 docs/MAINTENANCE.md。
 
-### `src/prompts/cron.rs`（128 行）
+### `src/prompts/cron.rs`（136 行）
 - 读取深度：全文读取（1–127 行）
 - 职责：cron 巡检轮的固定提示词：REPORT 结论 JSON 契约（协议层）＋运行卡渲染与交付约束拼装（内核策略层，卡内容本身是数据由集成层传入）。
 - 关键类型/函数/常量：
-  - `REPORT`（L3，协议层）：单行完整闭合的 JSON 对象 `{"kind":"checked|no_change|progress|blocked","reason","evidence","next_step"}`（字段限长：reason≤80／evidence≤120／next_step≤100 字，防止输出被截断）；checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻；巡检/例行记账不算 progress；progress 和 blocked 必填 next_step。
+  - `REPORT`（L3，协议层）：结论先写自然话或模板要求的三段结构，末尾另起一行附完整闭合 JSON 对象 `{"kind":"checked|no_change|progress|blocked","reason","evidence","next_step"}`（字段限长：reason≤80／evidence≤120／next_step≤100 字，防止输出被截断；结算只取末尾 JSON，JSON 后不再写正文）；checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻；巡检/例行记账不算 progress；progress 和 blocked 必填 next_step。
   - `render_run`（L8）：渲染卡模板（标题/目标/正文/来源/类型/范围/禁区/已拍板/步骤，每步 check 渲染为「验收：…」）；固定口径「本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡」；dry-run 只做标 dry 的步骤、不改数据不建分支不开 PR。
   - `append_report`（L68）：progress 必须且只能提交一项交付——`task_id`（本轮实际新建的卡）或 `note`（限 run.output_versions 登记的输出笔记）；Dry 触发禁 progress；建卡成功须在 JSON 顶层填 task_id。
   - `watch_triggered_notice`（L64）：普通跟进环触发通知。
@@ -190,7 +190,7 @@
 ### `src/prompts/runtime.rs`（76 行）
 - 读取深度：全文读取（1–65 行）
 - 职责：运行期会话反馈的固定文案：会话进展播报口径、MCP 链接读取提示、任务结果历史行、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
-- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L5）；`task_result_history_line`（L14，标题截 40、首行截 80）；`followup_message_text`（L27）；`tool_activated_feedback`（L34）/`renamed_tool_feedback`（L39，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L43，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L53）/`missing_tool_feedback`（L59）/`unavailable_tool_feedback`（L63）。
+- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L5）；`task_result_history_line`（L14，标题截 40、首行截 80）；`followup_message_text`（L27）；`tool_activated_feedback`（L34，已按需装载并声明不是权限拒绝，请原样重发）/`renamed_tool_feedback`（L39，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L43，按需工具只列名字 schema 未展开，直接按名调用自动装载重试；首报 `unknown or disallowed tool` 属装载步骤不是权限拒绝，不要改用 shell／CLI 或宣布无接口）/`denied_tool_feedback`（L53）/`missing_tool_feedback`（L59）/`unavailable_tool_feedback`（L63）。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
 ### `src/prompts/system.rs`（390 行）

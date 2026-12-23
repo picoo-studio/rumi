@@ -144,7 +144,7 @@ src/（rumi 应用）
 | `src/agent/repeat_guard.rs` | 620 | 02-agent-runtime.md §`src/agent/repeat_guard.rs` | 部分读取（模块头、阈值常量、钩子骨架与测试入口；其余未逐行） |
 | `src/agent/rig_hook.rs` | 1180 | 02-agent-runtime.md §`src/agent/rig_hook.rs` | 全文读取（当前 1–1180 行） |
 | `src/agent/rig_inbox.rs` | 193 | 02-agent-runtime.md §`src/agent/rig_inbox.rs` | 全文读取（当前 1–193 行） |
-| `src/agent/rig_loop.rs` | 1896 | 02-agent-runtime.md §`src/agent/rig_loop.rs` | 全文读取（当前 1–1896 行） |
+| `src/agent/rig_loop.rs` | 1950 | 02-agent-runtime.md §`src/agent/rig_loop.rs` | 全文读取（当前 1–1950 行） |
 | `src/agent/rig_memory.rs` | 1356 | 02-agent-runtime.md §`src/agent/rig_memory.rs` | 全文读取（当前 1–1356 行） |
 | `src/agent/rig_rmcp.rs` | 1310 | 02-agent-runtime.md §`src/agent/rig_rmcp.rs` | 全文读取（当前 1–1310 行） |
 | `src/agent/rule_notes.rs` | 967 | 02-agent-runtime.md §`src/agent/rule_notes.rs` | 全文读取（当前 1–967 行） |
@@ -225,7 +225,7 @@ src/（rumi 应用）
 | `src/executor/process.rs` | 276 | 01-core-and-foundation.md §`src/executor/process.rs` | 全文读取（当前 1–276 行） |
 | `src/health.rs` | 76 | 01-core-and-foundation.md §`src/health.rs` | 全文读取（当前 1–76 行） |
 | `src/hub/clear.rs` | 230 | 05-hub-jobs-and-services.md §`src/hub/clear.rs` | 全文读取（当前 1–230 行） |
-| `src/hub/cron.rs` | 892 | 05-hub-jobs-and-services.md §`src/hub/cron.rs` | 全文读取（当前 1–892 行） |
+| `src/hub/cron.rs` | 916 | 05-hub-jobs-and-services.md §`src/hub/cron.rs` | 全文读取（当前 1–916 行） |
 | `src/hub/devices.rs` | 407 | 05-hub-jobs-and-services.md §`src/hub/devices.rs` | 全文读取（当前 1–407 行） |
 | `src/hub/dispatch.rs` | 2148 | 04-hub-dispatch.md §`src/hub/dispatch.rs` | 全文读取（当前 1–2148 行） |
 | `src/hub/dispatch/mention.rs` | 885 | 04-hub-dispatch.md §`src/hub/dispatch/mention.rs` | 全文读取（当前 1–885 行） |
@@ -280,7 +280,7 @@ src/（rumi 应用）
 | `src/ledger/task/store.rs` | 615 | 06-ledger.md §`src/ledger/task/store.rs` | 全文读取（当前 1–615 行） |
 | `src/ledger/task/tests.rs` | 1485 | 06-ledger.md §`src/ledger/task/tests.rs` | 全文读取（当前 1–1485 行） |
 | `src/ledger/task_fold.rs` | 392 | 06-ledger.md §`src/ledger/task_fold.rs` | 全文读取（当前 1–392 行） |
-| `src/lib.rs` | 394 | 01-core-and-foundation.md §`src/lib.rs` | 部分读取（模块声明段；其余未逐行） |
+| `src/lib.rs` | 520 | 01-core-and-foundation.md §`src/lib.rs` | 部分读取（模块声明段；其余未逐行） |
 | `src/limits.rs` | 139 | 01-core-and-foundation.md §`src/limits.rs` | 全文读取（当前 1–139 行） |
 | `src/links.rs` | 59 | 01-core-and-foundation.md §`src/links.rs` | 全文读取（当前 1–59 行） |
 | `src/main.rs` | 3 | 01-core-and-foundation.md §`src/main.rs` | 全文读取（当前 1–3 行） |
@@ -295,7 +295,7 @@ src/（rumi 应用）
 | `src/presentation/reply.rs` | 93 | 07-cli-presentation-security.md §`src/presentation/reply.rs` | 全文读取（当前 1–93 行） |
 | `src/presentation/table.rs` | 184 | 07-cli-presentation-security.md §`src/presentation/table.rs` | 全文读取（当前 1–184 行） |
 | `src/process_util.rs` | 45 | 01-core-and-foundation.md §`src/process_util.rs` | 全文读取（当前 1–45 行） |
-| `src/prompts/cron.rs` | 128 | 03-agent-tools-and-prompts.md §`src/prompts/cron.rs` | 全文读取（当前 1–128 行） |
+| `src/prompts/cron.rs` | 136 | 03-agent-tools-and-prompts.md §`src/prompts/cron.rs` | 全文读取（当前 1–136 行） |
 | `src/prompts/duty.rs` | 39 | 03-agent-tools-and-prompts.md §`src/prompts/duty.rs` | 全文读取（当前 1–39 行） |
 | `src/prompts/mod.rs` | 22 | 03-agent-tools-and-prompts.md §`src/prompts/mod.rs` | 全文读取（当前 1–22 行） |
 | `src/prompts/runtime.rs` | 76 | 03-agent-tools-and-prompts.md §`src/prompts/runtime.rs` | 全文读取（当前 1–76 行） |

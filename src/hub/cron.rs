@@ -548,7 +548,7 @@ impl Inner {
             crate::log_err(&self.data, &format!("定时运行 {} 找不到待收口记录", job.id));
             return;
         };
-        let structured = text.trim_start().starts_with(['{', '`']);
+        let structured = crate::model_report_present(text);
         let (status, reason) = if phase == Phase::Error && text == STOPPED {
             (RunStatus::Stopped, text.to_string())
         } else if phase == Phase::Error && text.starts_with(QUEUE_SKIPPED) {

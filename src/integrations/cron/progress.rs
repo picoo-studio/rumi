@@ -252,6 +252,23 @@ mod tests {
     }
 
     #[test]
+    fn prose_then_trailing_json_is_settled_as_checked() {
+        let run = CronRun::default();
+        // 12-22 23:10 那一轮被判失败的结论原文：自然话 + 末尾同一行 JSON。
+        let replayed = "目标1会话已接到并按下一批继续；目标2已从“纯重试”转入选路与静态降级取证，但仍无钉钉表事实源可读。按约束不建业务卡。{\"kind\":\"checked\",\"reason\":\"缺陷仍99条，已推B3；设计验收0/56闭环，仍卡模型构建与表格取证。\",\"evidence\":\"已读两会话及Issue清单；缺陷94待处理、2修复中、3待验证；设计线两次构建失败，37/53-56仅本地改。\",\"next_step\":\"缺陷会话续整批B3；设计会话做静态取证，待平台恢复构建，许倩复核。\"}";
+        let settled = settle(Path::new("."), &run, replayed).unwrap();
+        assert_eq!(settled.status, RunStatus::Checked);
+        assert!(settled.reason.contains("缺陷仍99条"));
+        assert!(settled.reason.contains("下一步：缺陷会话续整批B3"));
+
+        // 同样形制：自然话后附 ```json 围栏的结论也能结。
+        let same_shape = "另外说明：本轮无新交付。\n```json\n{\"kind\":\"no_change\",\"reason\":\"两目标缺口未变\",\"evidence\":\"会话仍在运行，Issue 清单无变化\",\"next_step\":\"下一轮再核对\"}\n```";
+        let settled = settle(Path::new("."), &run, same_shape).unwrap();
+        assert_eq!(settled.status, RunStatus::NoChange);
+        assert!(settled.reason.contains("两目标缺口未变"));
+    }
+
+    #[test]
     fn truncated_closing_brace_is_repaired_but_mid_string_truncation_is_rejected() {
         let run = CronRun::default();
         let full = json!({

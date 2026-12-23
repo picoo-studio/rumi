@@ -32,7 +32,7 @@ pub(crate) fn followup_message_text(text: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn tool_activated_feedback(tool_name: &str) -> String {
-    format!("【系统】工具 `{tool_name}` 已按需装载，现在可以直接调用它；请重新发起这次调用。")
+    format!("【系统】工具 `{tool_name}` 已按需装载（这不是权限拒绝）；请重新发起刚才这次调用，不要改用其他工具或宣布没有接口。")
 }
 
 /// 调用名是旧名／裸名，工具本身在：给出规范名让模型重发，别误报「不可用」。
@@ -45,7 +45,7 @@ pub(crate) fn deferred_tools_block(names: &[String]) -> String {
         return String::new();
     }
     format!(
-        "\n## 按需工具（只列名字，schema 未展开）：{}\n用到其中某个工具时直接按名字调用，系统会自动装载后重试，不需要事先申请。\n",
+        "\n## 按需工具（只列名字，schema 未展开）：{}\n用到其中某个工具时直接按名字调用，系统会自动装载后重试，不需要事先申请。首次调用会先报 `unknown or disallowed tool`：那是装载前的正常提示，不是权限拒绝；随后系统会发来「已按需装载」，看到就原样重发刚才那次调用，不要改用 shell／CLI 代替，也不要因此宣布本轮没有该接口。\n",
         names.join(",")
     )
 }

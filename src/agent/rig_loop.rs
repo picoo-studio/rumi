@@ -706,7 +706,18 @@ impl ToolFace {
 
         if let Some(canonical) = self.canonical_mcp_name(name) {
             if !self.active.contains(&canonical) {
-                self.active.insert(canonical.clone());
+                // 同一个 MCP 服务器的按需工具一次全部装载：一次首调代价就够，
+                // 不按工具逐个吃 unknown or disallowed 往返。
+                let group: Vec<String> = match mcp_server_prefix(&canonical) {
+                    Some(prefix) => self
+                        .mcp
+                        .iter()
+                        .map(|tool| tool.name().as_str().to_string())
+                        .filter(|tool| tool.starts_with(&prefix))
+                        .collect(),
+                    None => vec![canonical.clone()],
+                };
+                self.active.extend(group);
                 self.prepared = None;
                 return ToolCorrection::Activated(tool_activated_feedback(&canonical));
             }
@@ -744,6 +755,14 @@ impl ToolFace {
         let first = hits.next()?;
         hits.next().is_none().then(|| first.to_owned())
     }
+}
+
+/// MCP 工具名归组前缀：`mcp_<server>_<tool>` 取到服务器段。
+/// 不按服务器的工具（没有 `mcp_<server>_` 形制）不归组。
+fn mcp_server_prefix(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("mcp_")?;
+    let (server, _) = rest.split_once('_')?;
+    (!server.is_empty()).then(|| format!("mcp_{server}_"))
 }
 
 fn base_url_from_chat_url(url: &str) -> Result<String, String> {
@@ -939,6 +958,41 @@ mod tests {
         let (retry_tools, retry) = face.prepare().unwrap();
         assert_eq!(compose_tools_blob(&retry_tools).unwrap(), encoded);
         assert!(!retry.deferred_block.contains("fixture_mcp_0"));
+    }
+
+    #[test]
+    fn correct_unknown_activates_the_whole_mcp_server_group_on_first_call() {
+        let fixture = |name: &str| {
+            DynamicTool::new(
+                ToolName::new(name.to_string()).unwrap(),
+                "fixture",
+                json!({"type":"object"}),
+                |_| Box::pin(async { unreachable!() }),
+            )
+        };
+        let mut mcp: Vec<_> = (0..DEFER_MCP_TOOLS_MIN)
+            .map(|index| fixture(&format!("mcp_aide_tool{index}")))
+            .collect();
+        mcp.push(fixture("mcp_demo_send"));
+        let mut face = ToolFace::new(Vec::new(), mcp, Lane::Task);
+        assert!(face.prepare().unwrap().0.is_empty());
+        assert!(matches!(
+            face.correct_unknown("mcp_aide_tool0", |_| panic!("MCP policy already checked")),
+            ToolCorrection::Activated(_)
+        ));
+        let (tools, active) = face.prepare().unwrap();
+        assert!(tools
+            .iter()
+            .all(|tool| tool.name().as_str().starts_with("mcp_aide_")));
+        assert_eq!(tools.len(), DEFER_MCP_TOOLS_MIN);
+        assert_eq!(active.deferred_count, 1);
+        assert!(active.deferred_block.contains("mcp_demo_send"));
+        // 同服务器的其它工具已可直接调用，无需再次激活。
+        assert!(matches!(
+            face.correct_unknown("mcp_aide_tool1", |_| panic!("MCP policy already checked")),
+            ToolCorrection::Feedback(text)
+                if text == crate::prompts::runtime::unavailable_tool_feedback("mcp_aide_tool1")
+        ));
     }
 
     #[test]
