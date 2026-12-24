@@ -17,7 +17,6 @@ pub(super) struct JobReq {
     pub(super) runner: String,
     pub(super) scope: Scope,
     pub(super) asker: String,
-    pub(super) to: Option<String>,
     pub(super) text: String,
     pub(super) images: Vec<Image>,
     pub(super) transcript: Vec<rumi_core::protocol::Line>,
@@ -44,7 +43,7 @@ impl JobReq {
             job_id,
             scope,
             asker,
-            to,
+            to: _,
             text,
             images,
             mut transcript,
@@ -87,7 +86,6 @@ impl JobReq {
             },
             scope,
             asker,
-            to,
             text,
             images,
             transcript,
@@ -586,14 +584,14 @@ fn attach_session(opts: &mut Opts, job: &JobReq) {
         None if job.chat || job.foreground => crate::agent::rig_memory::history_key(
             job.scope,
             &job.asker,
-            job.to.as_deref(),
+            None,
             &job.runner,
         ),
         // 后台 lane（定时、任务执行、agent 派发）：一个 job 一条独立会话，
         // 不读 hist.json 里的房间历史，也不和别人抢同一条串行锁。
         None => crate::agent::task_thread::background_key(&job.job_id),
     };
-    opts.history_peer = job.to.clone().unwrap_or_default();
+    opts.history_peer = String::new();
     opts.asker = job.asker.clone();
     opts.runner = job.runner.clone();
 }
@@ -819,7 +817,7 @@ pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {
         job_id: job.job_id.clone(),
         scope: job.scope,
         asker: job.asker.clone(),
-        to: job.to.clone(),
+        to: None,
         phase,
         text,
     }

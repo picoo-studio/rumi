@@ -340,7 +340,7 @@ impl Inner {
                     chat: false,
                     runner: job.runner.clone(),
                     scope: job.scope,
-                    to: job.to.clone(),
+                    to: None,
                 });
             // 本进程自己跑的那轮：直接投进进程内收件箱，和对话线
             // `attach_chat_followup` 同一条路；别的执行端按连接投递。
@@ -422,7 +422,7 @@ impl Inner {
         let host = job_host(job).to_string();
         let runner = job.runner.clone();
         let scope = job.scope;
-        let to = job.to.clone();
+        let to = None;
         let followup_id = format!("fu-{}", nid());
         self.followups
             .entry(job_id.to_string())

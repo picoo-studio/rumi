@@ -65,8 +65,7 @@ impl Inner {
             !job.cron_only()
                 && (job.scope == Scope::Room
                     || job.asker == person
-                    || shown_runner(job) == person
-                    || job.to.as_deref() == Some(person))
+                    || shown_runner(job) == person)
         };
         let mut active: Vec<_> = self
             .jobs

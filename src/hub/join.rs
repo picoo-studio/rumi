@@ -277,7 +277,7 @@ impl Inner {
                 scope: job.scope,
                 asker: job.asker.clone(),
                 runner: public_runner(job),
-                to: job.to.clone(),
+                to: None,
                 phase: Phase::Thinking,
                 text: job.status.clone(),
                 ts: now_ms(),
@@ -481,9 +481,6 @@ impl Inner {
             if job.asker == old {
                 job.asker = new.clone();
             }
-            if job.to.as_deref() == Some(old) {
-                job.to = Some(new.clone());
-            }
             if job.watch.as_deref() == Some(old) {
                 job.watch = Some(new.clone());
             }
@@ -598,9 +595,6 @@ impl Inner {
             }
             if job.asker == old {
                 job.asker = new.to_string();
-            }
-            if job.to.as_deref() == Some(old) {
-                job.to = Some(new.to_string());
             }
             if let Some(target) = job.watch.as_ref().and_then(|key| host_map.get(key)) {
                 job.watch = Some(target.clone());

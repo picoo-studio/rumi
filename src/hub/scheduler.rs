@@ -791,7 +791,7 @@ impl Inner {
                 &job.runner,
                 job.scope,
                 &job.asker,
-                job.to.as_deref(),
+                None,
                 Some(&job.id),
             ) {
                 return Some(format!("等待同一会话 {} 收口", current.id));

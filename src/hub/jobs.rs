@@ -721,7 +721,7 @@ impl Inner {
             scope: job.scope,
             asker: job.asker.clone(),
             runner: public_runner(job),
-            to: job.to.clone(),
+            to: None,
             phase: Phase::Thinking,
             text: job.status.clone(),
             ts: now_ms(),
@@ -763,7 +763,7 @@ impl Inner {
         let asker = job.asker.clone();
         let runner = job.runner.clone();
         let scope = job.scope;
-        let to = job.to.clone();
+        let to = None;
         let id = job.id.clone();
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
@@ -1016,7 +1016,7 @@ impl Inner {
                     scope: job.scope,
                     asker: job.asker.clone(),
                     runner: public_runner(job),
-                    to: job.to.clone(),
+                    to: None,
                     phase,
                     text: display_text,
                     ts,
@@ -1097,7 +1097,7 @@ impl Inner {
                     && self.same_executor_target(&shown_runner(job), runner)
                     && job.scope == scope
                     && (job.asker == asker || scope == Scope::Room && job.chat)
-                    && job.to.as_deref() == to
+                    && to.is_none()
                     && job.chat == flags.is_none_or(|flags| flags.chat)
                     && job.text == text
                     && job.images == images
@@ -1224,7 +1224,7 @@ impl Inner {
             job.submission_id == id
                 && job.asker == who
                 && job.scope == scope
-                && job.to.as_deref() == to
+                && to.is_none()
         });
         if let Some(job) = job {
             let msg = stored
@@ -1234,7 +1234,7 @@ impl Inner {
                     id: id.into(),
                     scope: job.scope,
                     from: job.asker.clone(),
-                    to: job.to.clone(),
+                    to: None,
                     text: image_caption(&job.text, &job.images),
                     ts: now_ms(),
                     tag: String::new(),
@@ -2015,7 +2015,7 @@ impl Inner {
         let route = self
             .jobs
             .get(id)
-            .map(|job| (job.scope, job.asker.clone(), job.to.clone()))
+            .map(|job| (job.scope, job.asker.clone(), None))
             .map(|own| {
                 let record = crate::ledger::task::owner(&self.data, id)
                     .and_then(|card| crate::ledger::task::load(&self.data, &card));
@@ -2575,13 +2575,12 @@ impl Inner {
         let Some(card_id) = crate::ledger::task::owner(&self.data, job_id) else {
             return;
         };
-        let (scope, id, from, peer) = (
+        let (scope, id, from) = (
             job.scope,
             job.submission_id.clone(),
             job.asker.clone(),
-            job.to.clone(),
         );
-        self.retag_msg(scope, &id, &from, peer.as_deref(), &card_id, tag);
+        self.retag_msg(scope, &id, &from, None, &card_id, tag);
     }
 
     /// 客户端按 id 命中已有的那颗气泡，只换标记，正文与他人可见性不动。
@@ -2680,7 +2679,7 @@ impl Inner {
                     && job.runner == runner
                     && job.scope == scope
                     && job.asker == asker
-                    && job.to.as_deref() == to
+                    && to.is_none()
                     && interactive(&self.data, job)
             })
             .min_by_key(|job| job.seq)
@@ -2775,7 +2774,6 @@ impl Inner {
                 runner: runner.to_string(),
                 host,
                 execution_device: String::new(),
-                to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
                 room_context: flags.room_context,
@@ -3000,7 +2998,7 @@ impl Inner {
         };
         let scope = job.scope;
         let asker = job.asker.clone();
-        let to = job.to.clone();
+        let to = None;
         let mut text = job.text.clone();
         if let Some(context) = &job.room_context {
             text.push_str("\n\n【房间上下文，仅供参考】\n");
@@ -3200,7 +3198,7 @@ impl Inner {
         // 续问在原会话里能直接接上原卡。
         let (scope, asker, to) = self
             .origin_route(record.as_ref())
-            .unwrap_or_else(|| (job.scope, job.asker.clone(), job.to.clone()));
+            .unwrap_or_else(|| (job.scope, job.asker.clone(), None));
         self.publish(
             ServerMsg::Prog {
                 job_id: job.id.clone(),
@@ -3364,7 +3362,7 @@ impl Inner {
                 scope: job.scope,
                 asker: job.asker.clone(),
                 runner: public_runner(job),
-                to: job.to.clone(),
+                to: None,
                 phase: Phase::Error,
                 text: report,
                 ts,
@@ -3422,7 +3420,7 @@ impl Inner {
                     scope: job.scope,
                     asker: job.asker.clone(),
                     runner: public_runner(&job),
-                    to: job.to.clone(),
+                    to: None,
                     phase,
                     text,
                     ts,
@@ -3681,7 +3679,7 @@ impl Inner {
                 scope: job.scope,
                 asker: job.asker.clone(),
                 runner: public_runner(job),
-                to: job.to.clone(),
+                to: None,
                 phase,
                 text: text.to_string(),
                 ts: now_ms(),

@@ -16,7 +16,7 @@ pub(super) fn job_matches_clear(job: &Job, scope: Scope, a: &str, b: &str) -> bo
     if scope == Scope::Room {
         return true;
     }
-    let to = job.to.as_deref().unwrap_or("");
+    let to = "";
     (job.asker == a && to == b) || (job.asker == b && to == a)
 }
 

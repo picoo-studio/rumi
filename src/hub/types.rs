@@ -117,7 +117,6 @@ pub(super) struct Job {
     pub(super) host: String,
     #[serde(default)]
     pub(super) execution_device: String,
-    pub(super) to: Option<String>,
     pub(super) text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) room_context: Option<String>,
