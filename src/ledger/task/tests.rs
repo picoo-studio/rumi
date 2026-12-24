@@ -836,6 +836,45 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// skipped 是明确未完成，不能折进「已做」或触发自动结案。
+    #[test]
+    fn skipped_receipt_step_is_not_counted_as_done() {
+        let dir = scratch("receipt-skipped");
+        let id = "1a283a1d9d7-s1";
+        dispatched_card(&dir, id);
+        let todos = vec![
+            Todo {
+                n: Some(1),
+                status: TodoStatus::Skipped,
+                summary: "环境缺少依赖，本轮无法执行".into(),
+                ..Default::default()
+            },
+            Todo {
+                n: Some(2),
+                status: TodoStatus::Completed,
+                summary: "其余部分已核对".into(),
+                ..Default::default()
+            },
+        ];
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &receipt_with_todos(&todos),
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(finished.steps.len(), 1, "skipped 步骤应留在待办里");
+        assert_eq!(finished.steps[0].status, StepStatus::Skipped);
+        assert!(!finalize_ready(&finished), "跳过不能自动收尾为 done");
+        assert!(finished.result.contains("还差："), "结果应把跳过项留在还差里");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {

@@ -8,7 +8,8 @@
 //! - `result` 用三段：`本轮：`（这一轮的结论）、`已做：`（累积清单，每条带落点）、
 //!   `还差：`（还没做的）。三段任一为空就不写。
 //! - 幂等：清单的键是归一化后的正文（去空白、去项目符号），同一事实重复写回不新增行。
-//! - `steps` 里 done/skipped 的项移进清单，不再留在步骤里。
+//! - `steps` 里 done/no_change 的项移进清单，不再留在步骤里；skipped 留在待办
+//!   侧显示为未完成，不冒充已做。
 //! - 只对长卡生效（有计划步骤、或已经按三段式写过）；简单问答卡不动。
 //!
 //! 折写本身是纯内存动作，不单独落盘。
@@ -91,10 +92,7 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
     let mut kept: Vec<TaskStep> = Vec::new();
     let mut moved: Vec<u32> = Vec::new();
     for step in std::mem::take(&mut rec.steps) {
-        let settled = matches!(
-            step.status,
-            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
-        );
+        let settled = matches!(step.status, StepStatus::Done | StepStatus::NoChange);
         if !settled {
             kept.push(step);
             continue;

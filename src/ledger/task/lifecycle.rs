@@ -152,9 +152,11 @@ pub fn delivery_declares_no_change(rec: &TaskRecord) -> bool {
         .is_some_and(|note| note.is_substantiated())
 }
 
-/// 直接收尾触发前置：TODO 全了结，或回执提供了理由和依据的无改动声明。
+/// 自动收尾触发前置：没有跳过的步骤，且 TODO 全了结或回执提供了
+/// 理由和依据的无改动声明。跳过不等于已经完成，必须由提出人确认或先补做。
 pub fn finalize_ready(rec: &TaskRecord) -> bool {
-    todos_all_checked(rec) || delivery_declares_no_change(rec)
+    !rec.steps.iter().any(|step| step.status == StepStatus::Skipped)
+        && (todos_all_checked(rec) || delivery_declares_no_change(rec))
 }
 
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。

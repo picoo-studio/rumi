@@ -151,7 +151,9 @@ fn check_done_ready(
     rec: &TaskRecord,
     invalid: &impl Fn(String) -> std::io::Error,
 ) -> std::io::Result<()> {
-    if !finalize_ready(rec) {
+    // 提出人显式结案会把未做步骤关闭为 skipped；这是唯一允许带 skipped 进入
+    // done 的路径（Hub 自动收尾另由 finalize_ready 挡住 skipped）。
+    if !todos_all_checked(rec) && !delivery_declares_no_change(rec) {
         return Err(invalid(format!(
             "任务 {} 置 done 但仍有未了结 TODO，且未声明无事可做，拒绝写入",
             rec.id
