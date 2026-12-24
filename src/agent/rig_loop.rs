@@ -641,25 +641,14 @@ pub(crate) async fn run(
                 let PromptError::UnknownToolCall { tool_name, .. } = &error else {
                     return Err(message);
                 };
-                let feedback = match tool_face.correct_unknown(tool_name, |name| {
-                    crate::security::perm::load(crate::data_dir(), lane).allow(name)
-                }) {
-                    ToolCorrection::Activated(feedback) => {
-                        delivered_tool_feedback.lock().unwrap().clear();
-                        pending_feedback = Some(feedback);
-                        continue;
-                    }
-                    // Normally unreachable: the native hook either retried with
-                    // this feedback inside the run or failed on a duplicate.
-                    // Keep the fallback for providers/drivers that decline hooks.
-                    ToolCorrection::Feedback(feedback) => feedback,
-                };
-                let mut delivered = delivered_tool_feedback.lock().unwrap();
-                if delivered.contains(&feedback) {
+                // Feedback/repair already happened inside Rig's native hook.
+                // Reaching here with no deferred MCP group to activate means
+                // the correction was repeated or could not be applied: keep
+                // the terminal error instead of starting another outer run.
+                let Some(feedback) = tool_face.activate_unknown(tool_name) else {
                     return Err(message);
-                }
-                delivered.insert(feedback.clone());
-                drop(delivered);
+                };
+                delivered_tool_feedback.lock().unwrap().clear();
                 pending_feedback = Some(feedback);
             }
         }
@@ -740,11 +729,6 @@ struct ToolBudget {
     chars: usize,
 }
 
-enum ToolCorrection {
-    Activated(String),
-    Feedback(String),
-}
-
 impl ToolFace {
     fn new(core: Vec<DynamicTool>, mcp: Vec<DynamicTool>, lane: Lane) -> Self {
         let mut active = BTreeSet::new();
@@ -810,40 +794,34 @@ impl ToolFace {
         }
     }
 
-    /// 外层只负责需要重建工具面的激活；可原地重试/改名的情况已由
-    /// Rig 的 `UnknownToolHook` 在本次 run 内处理，这里保留同一分类器作为兜底。
-    fn correct_unknown(
-        &mut self,
-        name: &str,
-        allow_local: impl FnOnce(&str) -> bool,
-    ) -> ToolCorrection {
+    /// Outer loop only handles unknown calls that require a new tool face:
+    /// activating every deferred tool of the canonical MCP server group. All
+    /// feedback/repair cases are resolved inside Rig's invalid-call hook.
+    fn activate_unknown(&mut self, name: &str) -> Option<String> {
         use super::unknown_tool::{classify_unknown_tool, UnknownToolRecovery};
         let mcp_names: Vec<String> = self
             .mcp
             .iter()
             .map(|tool| tool.name().as_str().to_string())
             .collect();
-        match classify_unknown_tool(name, &mcp_names, &self.active, allow_local) {
-            UnknownToolRecovery::Activate(canonical) => {
-                // 同一个 MCP 服务器的按需工具一次全部装载：一次首调代价就够，
-                // 不按工具逐个吃 unknown or disallowed 往返。
-                let group: Vec<String> = match mcp_server_prefix(&canonical) {
-                    Some(prefix) => mcp_names
-                        .iter()
-                        .filter(|tool| tool.starts_with(&prefix))
-                        .cloned()
-                        .collect(),
-                    None => vec![canonical.clone()],
-                };
-                self.active.extend(group);
-                self.prepared = None;
-                ToolCorrection::Activated(crate::prompts::runtime::tool_activated_feedback(&canonical))
-            }
-            UnknownToolRecovery::Repair { from, to } => {
-                ToolCorrection::Feedback(crate::prompts::runtime::renamed_tool_feedback(&from, &to))
-            }
-            UnknownToolRecovery::Feedback(feedback) => ToolCorrection::Feedback(feedback),
-        }
+        let UnknownToolRecovery::Activate(canonical) =
+            classify_unknown_tool(name, &mcp_names, &self.active, |_| false)
+        else {
+            return None;
+        };
+        // 同一个 MCP 服务器的按需工具一次全部装载：一次首调代价就够，
+        // 不按工具逐个吃 unknown or disallowed 往返。
+        let group: Vec<String> = match mcp_server_prefix(&canonical) {
+            Some(prefix) => mcp_names
+                .iter()
+                .filter(|tool| tool.starts_with(&prefix))
+                .cloned()
+                .collect(),
+            None => vec![canonical.clone()],
+        };
+        self.active.extend(group);
+        self.prepared = None;
+        Some(crate::prompts::runtime::tool_activated_feedback(&canonical))
     }
 }
 
@@ -955,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_correction_checks_local_policy_only_for_known_local_tools() {
+    fn tool_face_activates_deferred_mcp_groups_and_keeps_session_line_fully_active() {
         let mcp = (0..DEFER_MCP_TOOLS_MIN)
             .rev()
             .map(|index| {
@@ -984,10 +962,7 @@ mod tests {
         assert!(initial
             .deferred_block
             .contains("fixture_mcp_0,fixture_mcp_1"));
-        assert!(matches!(
-            face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
-            ToolCorrection::Activated(_)
-        ));
+        assert!(face.activate_unknown("fixture_mcp_0").is_some());
         assert!(face.prepared.is_none());
         let (tools, active) = face.prepare().unwrap();
         assert_eq!(tools.len(), 1);
@@ -999,21 +974,10 @@ mod tests {
             (active.budget.tokens, active.budget.chars),
             (text_tokens(&encoded), encoded.chars().count())
         );
-        assert!(matches!(
-            face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
-            ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::unavailable_tool_feedback("fixture_mcp_0")
-        ));
-        assert!(matches!(
-            face.correct_unknown("fixture_missing", |_| panic!("no policy for missing tools")),
-            ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::missing_tool_feedback("fixture_missing")
-        ));
-        assert!(matches!(
-            face.correct_unknown("read", |name| { assert_eq!(name, "read"); false }),
-            ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::denied_tool_feedback("read")
-        ));
+        // Feedback/repair is the Rig hook's job; activation is idempotent and
+        // declines names that need no new tool face.
+        assert!(face.activate_unknown("fixture_mcp_0").is_none());
+        assert!(face.activate_unknown("fixture_missing").is_none());
         let (retry_tools, retry) = face.prepare().unwrap();
         assert_eq!(compose_tools_blob(&retry_tools).unwrap(), encoded);
         assert!(!retry.deferred_block.contains("fixture_mcp_0"));
@@ -1035,10 +999,7 @@ mod tests {
         mcp.push(fixture("mcp_demo_send"));
         let mut face = ToolFace::new(Vec::new(), mcp, Lane::Task);
         assert!(face.prepare().unwrap().0.is_empty());
-        assert!(matches!(
-            face.correct_unknown("mcp_aide_tool0", |_| panic!("MCP policy already checked")),
-            ToolCorrection::Activated(_)
-        ));
+        assert!(face.activate_unknown("mcp_aide_tool0").is_some());
         let (tools, active) = face.prepare().unwrap();
         assert!(tools
             .iter()
@@ -1047,11 +1008,7 @@ mod tests {
         assert_eq!(active.deferred_count, 1);
         assert!(active.deferred_block.contains("mcp_demo_send"));
         // 同服务器的其它工具已可直接调用，无需再次激活。
-        assert!(matches!(
-            face.correct_unknown("mcp_aide_tool1", |_| panic!("MCP policy already checked")),
-            ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::unavailable_tool_feedback("mcp_aide_tool1")
-        ));
+        assert!(face.activate_unknown("mcp_aide_tool1").is_none());
     }
 
     #[test]
@@ -1071,31 +1028,22 @@ mod tests {
         deferred.push(fixture("mcp_demo_send"));
         let mut face = ToolFace::new(Vec::new(), deferred, Lane::Task);
         assert!(face.prepare().unwrap().0.is_empty());
-        assert!(matches!(
-            face.correct_unknown("send", |_| panic!("MCP policy already checked")),
-            ToolCorrection::Activated(text)
-                if text == crate::prompts::runtime::tool_activated_feedback("mcp_demo_send")
-        ));
+        assert_eq!(
+            face.activate_unknown("send"),
+            Some(crate::prompts::runtime::tool_activated_feedback("mcp_demo_send"))
+        );
         let (tools, _) = face.prepare().unwrap();
         assert_eq!(tools[0].name().as_str(), "mcp_demo_send");
-        // 已装载后再用裸名：给规范名，不误报「不可用」。
-        assert!(matches!(
-            face.correct_unknown("send", |_| panic!("MCP policy already checked")),
-            ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::renamed_tool_feedback("send", "mcp_demo_send")
-        ));
+        // 已装载后再用裸名：由 in-run hook 修成规范名，不再需要外层激活。
+        assert_eq!(face.activate_unknown("send"), None);
 
-        // 两个服务器都有同名工具时不猜，仍按缺失反馈。
+        // 两个服务器都有同名工具时不猜，归属缺失反馈。
         let mut ambiguous = ToolFace::new(
             Vec::new(),
             vec![fixture("mcp_demo_send"), fixture("mcp_other_send")],
             Lane::Task,
         );
-        assert!(matches!(
-            ambiguous.correct_unknown("send", |_| panic!("no policy for missing tools")),
-            ToolCorrection::Feedback(text)
-                if text == crate::prompts::runtime::missing_tool_feedback("send")
-        ));
+        assert_eq!(ambiguous.activate_unknown("send"), None);
     }
 
     #[tokio::test]
