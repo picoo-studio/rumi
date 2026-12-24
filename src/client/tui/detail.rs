@@ -2850,15 +2850,21 @@ fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
     match TaskStatus::from_name(&task.status) {
         Some(status) => {
             let blocked = task.blocked && status != TaskStatus::Done;
+            let unfinished = status != TaskStatus::Done
+                && task.steps.iter().any(|step| {
+                    matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
+                });
             (
             if !task.await_owner && blocked {
                 "受阻".to_string()
+            } else if !task.await_owner && unfinished {
+                "未结案".to_string()
             } else {
                 public_state_label(status, task.await_owner).to_string()
             },
             if task.await_owner {
                 ui.palette.gold
-            } else if blocked {
+            } else if blocked || unfinished {
                 ui.palette.gold
             } else if status == TaskStatus::Done {
                 ui.palette.online

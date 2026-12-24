@@ -103,9 +103,15 @@ pub(super) fn classify_background_task(
         || task.result.contains("进程已不在")
         || task.result.contains("客户端断线")
         || task.result.contains("未自动排队");
+    let unfinished = task.steps.iter().any(|step| {
+        matches!(
+            step.status,
+            rumi_core::protocol::StepStatus::Failed | rumi_core::protocol::StepStatus::Skipped
+        )
+    });
     if is_anomaly {
         Some(StatusBadgeKind::Anomaly)
-    } else if task.await_owner || task.blocked {
+    } else if task.await_owner || task.blocked || unfinished {
         Some(StatusBadgeKind::Decision)
     } else if crate::ledger::task::TaskStatus::from_name(&task.status)
         == Some(crate::ledger::task::TaskStatus::Doing)
@@ -341,6 +347,26 @@ mod tests {
         }))
         .expect("卡");
         assert_eq!(classify_background_task(&blocked), Some(StatusBadgeKind::Decision));
+    }
+
+    #[test]
+    fn unfinished_failed_step_card_counts_as_waiting_for_decision() {
+        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t-failed-step",
+            "job_id": "t-failed-step",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "测试未通过",
+            "status": "doing",
+            "result": "仍有失败步骤",
+            "source": "slash",
+            "steps": [{"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}],
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+        }))
+        .expect("卡");
+        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Decision));
     }
 
     #[test]
