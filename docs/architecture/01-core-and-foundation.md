@@ -123,18 +123,6 @@
   - `report`：tokio 任务每 **30 秒**（`Duration::from_secs(30)`）采集并经 mpsc 发 `status_message`（附 `local_update_snapshot` 的 sha/update_state/update_error）；`Reporter` Drop 时 abort。
 - 上下游：依赖 `rumi_core::protocol`（BinaryState/DeploymentState/ProcessState/RepositoryState/ClientMsg）、`crate::client::device`（resolved_update_repo/scan_runtime_processes/local_update_snapshot）；被 `update.rs`（source_head_sha/worktree_status/collect_with_release/release_version/release_commit）与客户端设备上报调用。
 
-### `src/notify.rs`
-- 职责：任务**结案**事件的持久化 webhook 外发队列（`EventKind` 只剩 `TaskStatus`，`task_status`仅在 `Done` 时发，todo/doing 过程态不打扰订阅方；旧「待确认」事件已随确认链路移除）：事件按 hook 去重入队落盘，后台线程带指数退避投递，崩溃恢复后不确定态不盲重放；同时向桌面通知通道转发 TaskNotice。
-- 关键类型/函数/常量：
-  - **`MAX_ATTEMPTS: u32 = 6`**、**`REQUEST_TIMEOUT = 10s`**；HTTP 客户端禁 redirect。
-  - 配置 `Config{hooks: Vec<Hook>}`，`Hook{name,url,headers,events}`；`config`优先读合并配置 `rumi.config.json` 的 notify 节，无则回落 `notify.json`；URL 须无内嵌凭据的 http(s)，headers 标 sensitive，一切报错脱敏。事件名只有 `confirmation` / `task_status`。
-  - `Event{task_id, created_ms, hub, #[serde(flatten)] kind}`；`EventKind` 只剩 `TaskStatus{status,dispatch_id}`（旧 Confirmation 事件与 awaiting_verification/needs_orchestrator 字段已移除）。`Event::task_status`只在状态变化、未删除且未归档迁移、且新状态为 Done（结案）时产生；todo/doing 过程态不发通知。
-  - **队列路径 `outbox`：`<data>/runtime/notify/outbox/`，旧布局 `<data>/notify/outbox` 存在且新目录不存在时沿用**。文件名 = `sha256_hex(outbox_key)` + `.json`；confirmation 去重键 `[task_id,question_id,version,hook]`（保持旧格式），task_status 键含 status/dispatch_id/created_ms。目录 0o700、文件 0o600，写 `.tmp` + fsync + rename。
-  - `deliver`：每文件 `.lock` try_lock 防并发；状态机 pending→sending→delivered/failed；**sending 中断恢复为 `uncertain`，永不重发**；失败退避 `next_ms = updated_ms + 1000 * 2^(attempts-1)`，6 次后 failed。
-  - `saved`：账本保存钩子，经全局 `SUBSCRIBERS`（按 data 目录 keyed）把事件送 mpsc；`start`起 `rumi-notify` 专用线程；`run_worker`1 秒 recv_timeout 轮询，配置恢复后（recovery）从账本全量补建 confirmation 事件；hub 标识取 `stable_device`。
-  - `status`按 updated_ms 倒序取 **20** 条；CLI `entry`：`rumi notify status` / `rumi notify test [--name N] [--event confirmation|task_status]`，test 用 `notify-test-<nid>` 假卡同步投递到终态。
-- 上下游：依赖 `crate::ledger::task`（TaskRecord/TaskStatus/matching）、`crate::config`（NOTIFY 节）、`crate::client::device::stable_device`、reqwest；被账本写回路径（saved）与 CLI 调用，desktop 通道供 TUI 桌面通知。
-
 ### `src/update.rs`
 - 职责：CLI/TUI 共享的自更新与重载：从主仓 origin/main ff-only 更新源码、cargo release 编译、双重 sha 校验后原子替换 PATH/当前二进制，并按需重启过期 runner 与本机 hub；另提供延后重载 worker（等 hub 空闲）。
 - 关键类型/函数/常量：

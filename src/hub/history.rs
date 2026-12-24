@@ -6,35 +6,6 @@ pub(super) type LegacyReviewReceipts = HashMap<String, serde_json::Value>;
 pub(super) const TRANSCRIPT_LINES: usize = 8;
 
 impl Inner {
-    pub(super) fn send_task_notice(&mut self, notice: crate::notify::TaskNotice) {
-        use crate::ledger::task::TaskStatus;
-
-        let status = match notice.status {
-            TaskStatus::Done => "已完成",
-            _ => return,
-        };
-        let owner = super::util::person_hint(&notice.owner);
-        let title = crate::ledger::task::load(&self.data, &notice.task_id)
-            .map(|record| record.title.trim().to_string())
-            .unwrap_or_default();
-        let label = if title.is_empty() { "任务卡" } else { title.as_str() };
-        let message = ServerMsg::Sys {
-            text: format!("[{label}](rumi-task:{}) {status}", notice.task_id),
-            ts: notice.created_ms,
-            tag: rumi_core::protocol::TAG_TASK_STATUS.into(),
-            task_id: notice.task_id,
-        };
-        for key in self.keys_of(owner) {
-            if self
-                .seats
-                .get(&key)
-                .is_some_and(|seat| seat.kind == ClientKind::Desktop)
-            {
-                self.send_to(&key, &message);
-            }
-        }
-    }
-
     pub(super) fn reject_chat(&mut self, name: &str, id: &str, message: String) {
         let reply = if id.starts_with("chat-v1-") {
             ServerMsg::ChatRejected {
@@ -572,65 +543,6 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
-    #[tokio::test]
-    async fn task_status_reaches_only_requesters_online_desktop_without_webhook() {
-        use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
-        use std::time::Duration;
-
-        let data = std::env::temp_dir().join(format!("rumi-task-notice-{}", nid()));
-        std::fs::create_dir(&data).unwrap();
-        let hub = start_hub("127.0.0.1", 0, "test-token".into(), data.clone())
-            .await
-            .unwrap();
-        let (mut owner, _) = test_desktop(hub.addr, "owner").await;
-        let (other, _) = test_desktop(hub.addr, "other").await;
-        let mut card = TaskRecord {
-            id: nid(),
-            source: TaskSource {
-                from: "owner".into(),
-                ..TaskSource::default()
-            },
-            status: TaskStatus::Doing,
-            ..TaskRecord::default()
-        };
-        task::save(&data, &card).unwrap();
-        // doing 是过程态：重复保存不发通知。
-        card.updated_ms = now_ms();
-        task::save(&data, &card).unwrap();
-        card.status = TaskStatus::Done;
-        card.updated_ms = now_ms();
-        task::save(&data, &card).unwrap();
-        let id = &card.id;
-        let read_notice = move |mut socket: TcpStream| async move {
-            loop {
-                if let ServerMsg::Sys {
-                    text, task_id, tag, ..
-                } = read_msg::<ServerMsg>(&mut socket).await.unwrap()
-                {
-                    if tag == rumi_core::protocol::TAG_TASK_STATUS && task_id == *id {
-                        return (socket, text);
-                    }
-                }
-            }
-        };
-        let (socket, text) = tokio::time::timeout(Duration::from_secs(3), read_notice(owner))
-            .await
-            .unwrap();
-        owner = socket;
-        assert!(text.contains("已完成"));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), read_notice(other))
-                .await
-                .is_err()
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), read_notice(owner))
-                .await
-                .is_err()
-        );
-        hub.shutdown().await;
-        std::fs::remove_dir_all(&data).unwrap();
-    }
 
     #[test]
     fn room_and_private_history_repair_repeated_assignment_tags() {

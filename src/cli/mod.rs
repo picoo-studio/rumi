@@ -78,7 +78,6 @@ pub(crate) enum EntryCommand {
     ReloadHub,
     Worktree,
     Config,
-    Notify,
     Open,
     Send,
     Result,
@@ -96,7 +95,6 @@ pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
         "__reload-hub" => ReloadHub,
         "worktree" => Worktree,
         "config" => Config,
-        "notify" => Notify,
         "open" => Open,
         "send" => Send,
         "result" => Result,
@@ -128,7 +126,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ReloadHub => crate::update::worker(args).await.map_err(Into::into),
             Worktree => crate::repo_policy::worktree_entry(args),
             Config => std::process::exit(crate::cli::config::entry(args)),
-            Notify => crate::notify::entry(args).await,
             Open => crate::client::term_uri::entry(args)
                 .await
                 .map_err(Into::into),
@@ -890,8 +887,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi send [选项] TEXT 派发任务，默认等待执行完成
 
 命令
-  rumi notify test [--name NAME] [--event confirmation|task_status]
-                        测试本机出站 webhook；status 查看最近投递结果
   rumi config show      四个配置节与三个密钥各自由哪份文件在生效
   rumi config init      首次配置：写默认 rumi.config.json（session／task 分 lane 权限）与 rumi.key（生成 hub_token）
   rumi config llm       按引导配置模型后端（OpenAI 兼容网关或本机 headless CLI）

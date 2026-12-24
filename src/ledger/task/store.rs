@@ -265,7 +265,6 @@ fn save_snapshot(
         .as_ref()
         .is_none_or(|(status, dispatch)| *status != rec.status || *dispatch != rec.dispatch_id)
         .then(|| rec.id.clone());
-    crate::notify::saved(data, &rec, prior_dispatch.map(|(status, _)| status));
     ledger::cache::saved(data, rec);
     if let Some(id) = wake {
         notify_watchers(data, &id);

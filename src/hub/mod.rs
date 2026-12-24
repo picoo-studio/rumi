@@ -115,7 +115,6 @@ pub struct Hub {
     pub addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
-    _notify: crate::notify::Service,
     http_reuse: Arc<StdMutex<Option<HttpReuse>>>,
 }
 
@@ -127,7 +126,6 @@ impl Hub {
         crate::agent::tools::cron::clear_hub_dispatch();
         let _ = self.shutdown.send(true);
         self.task.abort();
-        self._notify.shutdown().await;
     }
 
     /// `--http-port` > 0 时提供派发，0 不启动。独立端口：无白名单时仅绑 127.0.0.1，
@@ -204,8 +202,6 @@ pub async fn start_hub(
         room.extend(crate::agent::archive::read_room_chat_tail(&data, HISTORY));
     }
     crate::executor::sync_duties(&data);
-    let (task_notice_tx, mut task_notice_rx) = mpsc::unbounded_channel();
-    let notify = crate::notify::start(data.clone(), Some(task_notice_tx))?;
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
     let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
@@ -313,9 +309,6 @@ pub async fn start_hub(
                         hub.on_local_job_event(event);
                     }
                 }
-                Some(notice) = task_notice_rx.recv() => {
-                    hub.lock().await.send_task_notice(notice);
-                }
                 accepted = listener.accept() => {
                     let Ok((sock, peer)) = accepted else { break };
                     let hub = hub.clone();
@@ -398,7 +391,6 @@ pub async fn start_hub(
         addr,
         shutdown,
         task,
-        _notify: notify,
         http_reuse,
     })
 }

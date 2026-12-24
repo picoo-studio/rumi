@@ -439,34 +439,7 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 只支持 `host`／`token` 字符串、`port` 整数（1-65535）、`fallback` 数组；写别的会报「仅支持 …」并指出行列（`src/client/device.rs`）。
 
-在 TUI 输入 `/hub` 可查看当前地址、fallback 和 Tailscale 发现；探测在后台刷新，再输入 `/hub` 查看结果。「在线」只表示 TCP 端口可达，不代表鉴权通过。用 `/hub <host[:port]>` 切换，IPv6 指定端口时用 `[addr]:port`。
-
-### 3.6 `notify` —— 出站 webhook，可选
-
-任务卡结案（`status` 变为 `done`）时，可按 `notify` 配置的 webhook 推送状态事件；todo/doing 过程态不推送。需要离线推送时配置 webhook。
-
-```json
-"notify": {
-  "hooks": [
-    { "name": "bridge", "url": "https://notify.example.com/rumi", "events": ["task_status"] }
-  ]
-}
-```
-
-| 要点 | 说明 | 来源 |
-|---|---|---|
-| `task_status` | 卡结案（`done`）时推送；todo/doing 过程态不发，同一状态反复保存不发，不补发历史状态 | `src/notify.rs` |
-| `name` 必须非空且唯一 | 重复会报错 | `notify.rs` |
-| URL 必须是无内嵌凭据的 HTTP(S) | 带用户名密码会被拒 | `notify.rs` |
-| 不配 | 不发通知 | `src/notify.rs`（`Default`） |
-
-```bash
-rumi notify test --name bridge --event task_status  # 测试状态事件
-rumi notify status                                 # 看最近投递结果
-```
-
-状态事件只发送任务号、状态、派单号、时间和 Hub 标识，不发送任务标题、正文或产物。接收端须接受 Rumi 的 JSON；若要发到聊天平台，应由桥接端转换成该平台的消息格式。
-失败投递会重试；接收端应按 Hub、任务号、派单号、状态和事件时间去重，并按 `created_ms` 判断新旧，不以 HTTP 到达顺序为准。
+在 TUI 输入 `/hub` 可查看当前地址、fallback 和端口探测；探测在后台刷新，再输入 `/hub` 查看结果。「在线」只表示 TCP 端口可达，不代表鉴权通过。用 `/hub <host[:port]>` 切换，IPv6 指定端口时用 `[addr]:port`。
 
 ### 3.7 `runtime` —— 调参，不填就用默认
 

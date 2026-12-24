@@ -442,9 +442,6 @@ fn command_denial(tokens: &[String]) -> Option<String> {
                 Some(EntryCommand::Executor) if !rumi_help_flag(tokens) => {
                     return Some("已拒绝 shell：rumi executor 仅供人工会话维护".into());
                 }
-                Some(EntryCommand::Notify) if !rumi_help_flag(tokens) => {
-                    return Some("已拒绝 shell：rumi notify 仅供人工通知维护".into());
-                }
                 _ => {}
             }
         }
@@ -1482,7 +1479,6 @@ mod tests {
             ("rumi --data /tmp", "不得拉起 TUI"),
             ("rumi channel cron", "仅供人工通道维护"),
             ("rumi config migrate", "仅供人工配置维护"),
-            ("rumi notify test", "仅供人工通知维护"),
             ("rumi __reload-hub", "禁止本地 hub 重启"),
         ] {
             let denial = reply(&Policy::AllowAll, &shell_request(command))
