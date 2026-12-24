@@ -70,7 +70,7 @@ fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: 
 }
 
 pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
-    use crate::ledger::task::{self, TaskStatus};
+    use crate::ledger::task;
 
     #[derive(Deserialize)]
     struct SavedJob {
@@ -143,23 +143,6 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
                 crate::log_err(data, &format!("跳过任务卡已收口的排队记录：{}", job.id));
                 continue;
             }
-        }
-        if let Some(card) = card.filter(|card| card.has_retired_adapter()) {
-            if !card.deleted
-                && !card.has_delivery()
-                && matches!(card.status, TaskStatus::Todo | TaskStatus::Doing)
-            {
-                let mut stopped = card.clone();
-                stopped.status = TaskStatus::Todo;
-                if !stopped.result.is_empty() {
-                    stopped.result.push_str("\n\n");
-                }
-                stopped.result.push_str(task::RETIRED_ADAPTER);
-                stopped.updated_ms = now_ms();
-                task::save(data, &stopped)?;
-            }
-            crate::log_err(data, &format!("{}：{}", job.id, task::RETIRED_ADAPTER));
-            continue;
         }
         queue.insert(job.id.clone(), job);
     }
@@ -396,7 +379,6 @@ impl Inner {
             !record.deleted
                 && record.status == TaskStatus::Todo
                 && !record.pause_req
-                && !record.has_retired_adapter()
         });
         if planned.is_empty() {
             return;

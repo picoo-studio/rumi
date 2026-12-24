@@ -43,9 +43,6 @@ pub(crate) fn normalize_check(text: &str) -> String {
 pub(crate) fn validate_dispatch_spec(
     spec: &rumi_core::protocol::TaskDispatchSpec,
 ) -> Result<(), String> {
-    if spec.executor.is_some() {
-        return Err(RETIRED_ADAPTER.into());
-    }
     let fields = [
         ("input.reference", &spec.input.reference),
         ("input.version", &spec.input.version),

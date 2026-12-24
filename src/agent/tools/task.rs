@@ -1796,9 +1796,6 @@ mod tests {
         });
         assert!(matches!(prepare(&data, &create, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _)) if spec.executor.is_none()));
-        create["dispatch"]["executor"] = json!("retired-v1");
-        assert_eq!(prepare(&data, &create, None).err().as_deref(), Some(crate::ledger::task::RETIRED_ADAPTER));
-        create["dispatch"]["executor"] = json!(null);
         create["dispatch"]["output"]["store_session"] = json!({});
         assert!(execute(&data, &create, None).unwrap_err().contains("unknown field `store_session`"));
         let duplicate = json!({"phase": "duplicate", "task_id": "matching-card",

@@ -2103,14 +2103,6 @@ impl Inner {
         };
         crate::ledger::control::check(action, status, alive)?;
         let rec = crate::ledger::task::load(&self.data, &task.id);
-        if matches!(action, TaskAction::Start | TaskAction::Resume) {
-            if rec
-                .as_ref()
-                .is_some_and(|record| record.has_retired_adapter())
-            {
-                return Err(crate::ledger::task::RETIRED_ADAPTER.into());
-            }
-        }
         match action {
             TaskAction::Delete => {
                 // 链上记 cleared（task_list / view / pending_tasks 都认），记录标 deleted；落盘后重启也不回来。
@@ -2428,12 +2420,6 @@ impl Inner {
             && !rumi_core::protocol::is_rumi(who)
         {
             return Err("只有工作区主人、任务发起人或 rumi 可以改派".into());
-        }
-        if rec
-            .as_ref()
-            .is_some_and(|record| record.has_retired_adapter())
-        {
-            return Err(crate::ledger::task::RETIRED_ADAPTER.into());
         }
         if rec.is_none() {
             return Err("旧任务缺少账本记录，无法安全改派；请按现行要求重新建卡".into());
@@ -3066,17 +3052,14 @@ impl Inner {
             let record = crate::ledger::task::owner(&self.data, id)
                 .and_then(|task_id| crate::ledger::task::load(&self.data, &task_id))
                 .or_else(|| crate::ledger::task::load(&self.data, id));
-            if record
-                .as_ref()
-                .is_some_and(|record| record.has_retired_adapter())
-                || (manual
+            if manual
                     && crate::task_ops::ContinueRequest::decode(&job.text)?.is_some_and(
                         |request| {
                             !matches!(request.kind.as_str(), "llm" | crate::task_ops::THREAD_KIND)
                         },
-                    ))
+                    )
             {
-                return Err(crate::ledger::task::RETIRED_ADAPTER.into());
+                return Err("旧版续跑适配器已退出，未新建会话".into());
             }
             if manual {
                 transcript.push(Line {

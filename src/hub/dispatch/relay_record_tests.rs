@@ -2539,9 +2539,7 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
         id,
         Phase::Done,
         "样本第一行原文".into());
-    let mut delivered = task::load(&inner.data, id).unwrap();
-    delivered.dispatch_spec.as_mut().unwrap().executor = Some("retired-v1".into());
-    task::save(&inner.data, &delivered).unwrap();
+    let delivered = task::load(&inner.data, id).unwrap();
     let receipt = delivered.receipt_ref().unwrap();
     // 执行 done 即直接结案；回执已落盘可回读。
     assert_eq!(delivered.status, TaskStatus::Done);
@@ -2555,46 +2553,6 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     let after = task::load(&inner.data, id).unwrap();
     assert_eq!(after.receipt_ref(), Some(receipt));
     assert_eq!(after.current_delivery_result(), "样本第一行原文");
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn restart_stops_only_tasks_with_a_retired_adapter() {
-    use crate::ledger::task::{self, TaskStatus, RETIRED_ADAPTER};
-
-    let mut inner = scratch_inner("restart-retired-adapter");
-    let old = create(&mut inner, "历史任务", None);
-    let id = old["task_id"].as_str().unwrap();
-    let current = create(&mut inner, "普通新任务", None);
-    let current_id = current["task_id"].as_str().unwrap();
-    let path = inner.data.join("log/task").join(format!("{id}.json"));
-    let mut snapshot = serde_json::to_value(task::load(&inner.data, id).unwrap()).unwrap();
-    snapshot["dispatch_spec"]["executor"] = json!("retired-v1");
-    snapshot["result"] = json!("原执行进度");
-    snapshot["historical_sessions"] = json!([{"id":"old-session","result":"原始证据"}]);
-    std::fs::write(&path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
-
-    let error = inner.job_request(id).err().unwrap();
-    assert_eq!(error, RETIRED_ADAPTER);
-    inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
-    assert!(!inner.jobs.contains_key(id));
-    assert!(inner.jobs.contains_key(current_id));
-    let card = task::load(&inner.data, id).unwrap();
-    assert_eq!(card.status, TaskStatus::Todo);
-    assert!(card.result.starts_with("原执行进度"));
-    assert!(card.result.ends_with(RETIRED_ADAPTER));
-    assert_eq!(
-        crate::task_ops::continue_request(&card, None)
-            .err()
-            .as_deref(),
-        Some(RETIRED_ADAPTER)
-    );
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(
-        saved["historical_sessions"],
-        snapshot["historical_sessions"]
-    );
-    assert_eq!(saved["dispatch_spec"], snapshot["dispatch_spec"]);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 

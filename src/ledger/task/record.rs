@@ -3,10 +3,6 @@
 use super::*;
 use crate::ledger;
 
-/// Shown when a task's assignee is an archived executor and work cannot start.
-pub const RETIRED_ADAPTER: &str =
-    "旧版执行适配器已退出，未启动任务；请用独立执行器新建任务，原回执保留";
-
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
 
 // Ignore retired data in saved records without accepting it on new requests.
@@ -373,12 +369,6 @@ pub(crate) struct ArtifactWrite {
 }
 
 impl TaskRecord {
-    pub(crate) fn has_retired_adapter(&self) -> bool {
-        self.dispatch_spec
-            .as_ref()
-            .is_some_and(|spec| spec.executor.is_some())
-    }
-
     /// 有可回读的回执：回执落盘不为复核，为出问题时能翻。
     pub(crate) fn has_delivery(&self) -> bool {
         !self.delivery_job.is_empty() && !self.delivery_result.trim().is_empty()

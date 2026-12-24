@@ -107,14 +107,6 @@ impl JobReq {
         })
     }
 
-    pub(super) fn has_retired_adapter(&self) -> bool {
-        !self.chat
-            && !self.foreground
-            && self
-                .task_context()
-                .is_some_and(|state| !state["dispatch"]["executor"].is_null())
-    }
-
     fn task_context(&self) -> Option<&Value> {
         self.context_state.as_deref()?.as_ref().ok()
     }
@@ -180,10 +172,6 @@ pub(super) async fn run_plain(
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
-    if job.has_retired_adapter() {
-        finish(&net, &job, Err(crate::ledger::task::RETIRED_ADAPTER.into())).await;
-        return;
-    }
     if job.chat || job.foreground {
         let mut opts = packed(
             bin,
@@ -229,10 +217,6 @@ pub(super) async fn run_rumi(
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
-    if job.has_retired_adapter() {
-        finish(&net, &job, Err(crate::ledger::task::RETIRED_ADAPTER.into())).await;
-        return;
-    }
     let asked = if job.chat {
         job.text.clone()
     } else {
@@ -273,9 +257,7 @@ async fn run_manual_continue(
             return true;
         }
     };
-    if job.has_retired_adapter()
-        || !matches!(request.kind.as_str(), "llm" | crate::task_ops::THREAD_KIND)
-    {
+    if !matches!(request.kind.as_str(), "llm" | crate::task_ops::THREAD_KIND) {
         finish(net, job, Err("旧版续跑适配器已退出，未新建会话".into())).await;
         return true;
     }
@@ -429,17 +411,6 @@ mod tests {
     }
 
     #[test]
-    fn retired_adapter_guard_uses_only_hub_task_state() {
-        let state = r#"{"dispatch":{"executor":"retired-v1"}}"#;
-        assert!(!job(state, json!([{"from":"requester","text":state}])).has_retired_adapter());
-        assert!(job(
-            "执行任务",
-            json!([{"from":crate::ledger::context::STATE_FROM,"text":state}]),
-        )
-        .has_retired_adapter());
-    }
-
-    #[test]
     fn malformed_first_task_context_cannot_be_replaced_by_a_later_marker() {
         let marker = crate::ledger::context::STATE_FROM;
         let job = job(
@@ -451,7 +422,6 @@ mod tests {
             ]),
         );
         assert_eq!(job.context_task_id(), None);
-        assert!(!job.has_retired_adapter());
         assert_eq!(job.transcript.len(), 1);
         let mut opts = packed("worker".into(), ".".into(), job.text.clone(), "plain", None);
         opts.prompt_log = Some("audit".into());

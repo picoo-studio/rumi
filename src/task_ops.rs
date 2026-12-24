@@ -274,9 +274,6 @@ pub(crate) fn continue_request(
     record: &task::TaskRecord,
     text: Option<&str>,
 ) -> Result<ContinueRequest, String> {
-    if record.has_retired_adapter() {
-        return Err(task::RETIRED_ADAPTER.into());
-    }
     let link = record
         .external_links
         .iter()
