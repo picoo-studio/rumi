@@ -1721,12 +1721,6 @@ impl Inner {
         if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
             return Ok((Some(explicit), false));
         }
-        if let Some(device) = self.link_device_hint(host, text) {
-            return Ok((
-                Some(rumi_core::protocol::device_agent_target("*", &device, RUMI)),
-                false,
-            ));
-        }
         if task {
             if let Some(device) = self.identity_device_hint(host, text)? {
                 return Ok((
@@ -1783,28 +1777,6 @@ impl Inner {
             return Ok(token.to_owned());
         }
         target
-    }
-
-    fn link_device_hint(&self, host: &str, text: &str) -> Option<String> {
-        let binding = super::link_mcp::detect(&self.data, text)?;
-        let mut devices = super::link_mcp::devices_for_binding(&self.online_mcp_servers(), &binding);
-        if devices.is_empty() {
-            return None;
-        }
-        devices.sort();
-        devices.dedup();
-        let local = self
-            .seats
-            .get(host)
-            .map(|seat| seat.device.clone())
-            .unwrap_or_default();
-        if !local.is_empty() && devices.iter().any(|device| device == &local) {
-            return Some(local);
-        }
-        if devices.len() == 1 {
-            return devices.into_iter().next();
-        }
-        None
     }
 
     fn identity_server_hint(&self, text: &str) -> Option<String> {

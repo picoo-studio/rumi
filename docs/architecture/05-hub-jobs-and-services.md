@@ -32,7 +32,7 @@
 - `assign` / `assign_checked`：核心入队。runner 归一（device/agent 三段名、RUMI）；`require_task_executor` 校验；纯 chat 复用 `running_session_job` 在途轮；`runner_host` 定位主机，外部执行器先做 `Backend::Process.argv` 预检；构造 `Job{life: Queued, seq, dispatch_id, …}` 插入 `self.jobs`；非交互 job `save_queue` 持久化（失败回滚）；`archive_card("queued", …)` 建卡，失败即撤 job；`schedule` 触发调度（cron/defer 除外）。旧「待回执复核的卡拒绝续派」已随验收链路移除。
 
 **执行位置选择（本机/headless/外部执行器/runner）**
-- `launch`→ `launch_eligible`：`eligible` 不过返回 Blocked；`job_request`组装 `ServerMsg::Job`（voice、transcript、任务状态 JSON、`dispatch_input_excerpt` 注入 input_body、执行器名册（duty 取在线执行器卡）、link_mcp 提示（读在线设备上报的 MCP server 表）、房间上下文）；不携带 duty/rules_scope/mcp_config（执行端本地读）；置 `Life::Inflight` 并写 `execution_device`（本机取 `local_execution_device`，远端取 seat.device）；非交互先 `save_queue` 出队（失败回滚为 Queued，返回 QueueWriteFailed）。分派：
+- `launch`→ `launch_eligible`：`eligible` 不过返回 Blocked；`job_request`组装 `ServerMsg::Job`（voice、transcript、任务状态 JSON、`dispatch_input_excerpt` 注入 input_body、执行器名册（duty 取在线执行器卡）、房间上下文）；不携带 duty/rules_scope/mcp_config（执行端本地读）；置 `Life::Inflight` 并写 `execution_device`（本机取 `local_execution_device`，远端取 seat.device）；非交互先 `save_queue` 出队（失败回滚为 Queued，返回 QueueWriteFailed）。分派：
   1. `request == None` 或 `job.chat` → `launch_local_chat`：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(235) 限流转 `LocalJobEvent`）。duty 缺省取 RUMI；`job.mention`（点名对话）改注入被点名执行器的 duty+usage，并在主人身份且执行器有登记动作时挂 `executor_action_prepare` 回调（`rumi_executor` prepare_action 经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub）。
   2. `host == HUB_CHAT_HOST` 非 chat → `launch_local_job`：`uses_external_executor`（非 rumi 且无本地 turn manifest）为真走 `external_backend`（`executor::local_process` → Process，否则 `python_adapter` → Python）交 `super::external_executor::run`；否则本机 headless 执行 `crate::client::execution::run_from_server_job`。
   3. 其他 host → `send_to(&host, &request)` 发给远端 runner 客户端。
@@ -74,7 +74,7 @@
 - **ledger**：`crate::ledger::{query, persist_meta, root, job_root_sender, load_plan, is_unfinished_task_phase}`；`ledger::task::{load, save, matching, owner, view, view_one, view_deleted, on_job, on_progress, merge_requirement, append_log, read_log, unsupported_completion, tool_history, tool_event_lines, paused_recovery_views, …}`；`ledger::control::{record, check, resume_prompt, same_requester_identity}`；`ledger::context::task_state`。旧 `on_job_with_acceptance`/`note_receipt_review`/`check_not_executed`/`ledger_checks`/`review_ledger_delivery`/`control::answer`/`pending_confirmation` 已随验收/确认链路移除。
 - **executor**：`crate::executor::{require_task_executor, is_archived_name, local_process, python_adapter, prompt_for, executor_prompt, read_duty, read_usage}`。
 - **archive/agent**：`crate::agent::archive::open_turn`（chat 归档）；`crate::agent::llm::{run, Opts, Ev, cwd, which_bin, STARTUP_FAILED, EXECUTION_TOOLS_REQUIRED}`；`crate::client::execution::run_from_server_job`（本机 headless）；`super::external_executor::{run, Backend}`。旧 `RECEIPT_REVIEW`/`ReviewReceipt`/`ReviewTool` 已随验收链路移除。
-- **dispatch**：`start_independent`/`control_task`/`reassign_task` 等被 `dispatch.rs`、`dispatch/workspace.rs` 调用；`session_route::visible_executor_tasks`、`room_result`、`link_mcp`、`util::pair` 为兄弟模块。旧 `queue_receipt_recheck`（dispatch.rs）已随验收链路移除。
+- **dispatch**：`start_independent`/`control_task`/`reassign_task` 等被 `dispatch.rs`、`dispatch/workspace.rs` 调用；`session_route::visible_executor_tasks`、`room_result`、`util::pair` 为兄弟模块。旧 `queue_receipt_recheck`（dispatch.rs）已随验收链路移除。
 - **task_publication**（`src/hub/task_publication.rs`）：`send_tasks`/`publish_tasks` 调 `queue_task_publication`/`publish_now`；`task_publication` 构造 `TaskPublication`/`TaskJobView` 并用 `queued_waiting_from_status`。投影只读 Hub 状态，调度权不动。
 - **调用点**：`mod.rs`（周期活性核对）、`mod.rs`（启动 `project_paused_task_jobs`）、`join.rs`（设备断线核对）；回归测试在 `dispatch/relay_record_tests.rs`。
 
@@ -178,15 +178,6 @@
   - 离场：`leave`；`drop_peer`（runner 对先 requeue；清理订阅集合；本人其余席位仍是 agent 则只 `cancel_host` 否则 `cancel_runner`；editor 身份无人接续则置空；presence fanout）。
   - 改名与合并：`rename`（占用校验；双方都有设备标签时走合并）；`can_merge_people`（双方席位都带非空 device 才可合并）；`merge_people`（逐席位搬 socket 换新键（冲突用 `merged-{gen}`），迁移订阅/draining、job 的 runner/host/asker/to/watch 与设备 target 重写、rekey_dms、save_queue，广播「已合并」）；`rekey_seat`；`rekey_dms`（contexts 与 dms 的 pair 键重排合并）；`rename_device_target`（三段 target 的 owner/agent 换名）。
 - 上下游：依赖 `crate::client::device::{normalize_device, normalize_session}`、`crate::client::runner::SESSION`（经 presence）、`rumi_core::protocol::device_agent_parts/target`、`editors::save_editors`、`clear::{cancel_host, cancel_runner}`、`runner_seats::requeue_runner_host`。调用方：`mod.rs`（连接首消息 join）、`mod.rs`（断线 leave）、`dispatch.rs`（Rename）；person_of/keys_of 等被 presence/dispatch 广泛使用。
-
-### `src/hub/link_mcp.rs`
-
-- 职责：链接→MCP 路由：按数据目录里的 `link-mcp-routes.json` 规则从消息文本的 URL 提取节点 ID 与能力要求，找出支持该能力的已链接设备，或给执行器生成提示句。内核不固化任何具体产品域名，全部来自配置。
-- 关键类型/函数/常量：
-  - `ROUTES_FILE: &str = "link-mcp-routes.json"`；`LinkMcpBinding{domain,node_id,capabilities}`；`RouteTable`/`RouteRule{domains,capabilities,path_marker,query_parameter}`（deny_unknown_fields）。
-  - `detect`（`crate::links::urls` 提取 URL，host 去尾点精确匹配域名规则，`extract_id` 取 ID，能力缺省按 host 首段推断 `{label}*`（首段去 `*` 后须 ≥2 字符））；`devices_for_binding`（扫 linked devices 的 mcp_servers 找支持者）；`device_supports_binding`；`executor_hint_sentence`（设备支持才生成 `prompts::runtime::link_mcp_hint`）。
-  - 内部：`load_routes`（域名/能力归一排序去重，规则缺域名或缺 ID 规则报错）；`extract_id`（path_marker 后一段或 query 参数，ID 只许 ASCII 字母数字与 `-_.:`）；`normalize_capability`（保留尾部 `*` 通配）；`supports`（前缀通配或全等）。
-- 上下游：依赖 `crate::links`、`crate::client::device::{load_linked_devices, device_mcp_servers, normalize_mcp_server}`、`crate::prompts::runtime`、reqwest::Url。调用方：`dispatch.rs`（聊天链接路由）、`jobs.rs`（执行器提示句）。
 
 ### `src/hub/presence.rs`
 

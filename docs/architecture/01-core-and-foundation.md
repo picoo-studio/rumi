@@ -90,7 +90,7 @@
 ### `src/links.rs`
 - 职责：文本中 URL 的提取与脱敏：剥去中英标点包裹后解析 http(s) 链接；query 键含敏感词时整段 query 丢弃。
 - 关键类型/函数/常量：`without_sensitive_query(link)`（敏感 needle 列表实测 `["token","secret","sig","signature","auth","key"]`，键小写 contains 匹配，links.rs）；`urls(text) -> impl Iterator<Item=reqwest::Url>`；私有 `clean_url_candidate`（trim 引号/括号/中英句读）。
-- 上下游：依赖 reqwest::Url；调用方：`src/ledger/task/record.rs`、`src/task_ops.rs`、`src/hub/link_mcp.rs`。
+- 上下游：依赖 reqwest::Url；调用方：`src/ledger/task/record.rs`、`src/task_ops.rs`。
 
 ### `src/note_name.rs`
 - 职责：笔记名前缀形状与归档判定：前缀须为 ASCII 字母 + `-` + 非空主题；`Archive-` 识别为归档。`is_rule` 识别 `R-`，只为旧规则的排序与词典展示保留；当前哪些前缀注入由 `rules.inject` 决定（缺省 `Rule-` 全文、`A-` 目录）。

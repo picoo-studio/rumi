@@ -2,15 +2,6 @@ pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
 
 pub(crate) const SESSION_PROGRESS: &str = "\n\n没有新进展就只调用工具，不报开工或等待。";
 
-pub(crate) fn link_mcp_hint(domain: &str, capabilities: &[String], node_id: &str) -> String {
-    format!(
-        "【系统】执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，资源 ID 为 {}，按工具参数填写；若读取失败，须回报 MCP 返回的错误。",
-        domain,
-        capabilities.join(" / "),
-        node_id
-    )
-}
-
 pub(crate) fn task_result_history_line(task_id: &str, title: &str, text: &str) -> String {
     let first = text
         .lines()

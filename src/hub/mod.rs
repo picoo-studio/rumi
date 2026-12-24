@@ -10,7 +10,7 @@
 //! 整表任务快照排在对话与进度之后写出：只留最新一份，内容没变就不重发。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -435,7 +435,6 @@ mod editors;
 mod history;
 mod jobs;
 mod join;
-mod link_mcp;
 mod outbox;
 mod presence;
 mod room_result;

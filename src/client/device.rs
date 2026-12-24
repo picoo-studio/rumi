@@ -454,31 +454,6 @@ pub(crate) fn set_device_roles(
     Ok(())
 }
 
-pub(crate) fn normalize_mcp_server(raw: &str) -> String {
-    let mut out = String::new();
-    let mut sep = false;
-    for c in raw.trim().chars() {
-        if c.is_control() || c == '/' {
-            continue;
-        }
-        if c.is_whitespace() {
-            if !out.is_empty() {
-                sep = true;
-            }
-            continue;
-        }
-        if sep {
-            out.push('-');
-            sep = false;
-        }
-        out.push(c.to_ascii_lowercase());
-        if out.len() >= 96 {
-            break;
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
 pub(crate) fn mcp_config_path(data: &Path) -> PathBuf {
     data.join("mcp.json")
 }

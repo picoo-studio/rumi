@@ -591,7 +591,6 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 `model` 取 `<供应商名>/<模型 id>`；需要密钥时在 provider 里加 `apiKey`。此例不要带 `--no-auto-update`：实测该参数会让 CLI 1.0.127 拒绝会话里声明的供应商，报 `Model … is not available`。
 
-链接不再按品牌自动选执行设备。需要按链接绑定 MCP 能力时，在 Hub 的 `{data}/link-mcp-routes.json` 显式配置，例如 `{"routes":[{"domains":["docs.example"],"capabilities":["document-reader*"],"path_marker":"items","query_parameter":"id"}]}`。路径规则取 `/items/` 后一段，无匹配时才读 `id` 查询参数；两项至少填一项。能力名精确匹配，末尾 `*` 才表示前缀；省略 `capabilities` 时按域名首段自动推断（`wiki.example` → `wiki*`），匹配设备自报的同名 MCP server，显式配置优先。旧规则须改为这两个字段，未配置则不做链接路由；工具仍可按既有权限调用。
 
 **升级旧安装**：旧内置身份不再自动可派单。升级前把实际使用的职责从旧仓库软链保存为普通文件，按需登记原 ID；已经升级可从上个版本取回原文，再替换失效软链。对原来依靠名字直启 CLI 的身份，应先配置 `command` 再重新派单。旧卡和回执不改写。
 

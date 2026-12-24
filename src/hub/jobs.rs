@@ -3255,24 +3255,6 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
-        let runner_device = self
-            .seats
-            .get(&host)
-            .map(|seat| seat.device.trim().to_string())
-            .filter(|device| !device.is_empty())
-            .or_else(|| {
-                rumi_core::protocol::device_agent_parts(&runner).map(|(_, device, _)| device)
-            })
-            .unwrap_or_default();
-        if let Some(hint) = super::link_mcp::executor_hint_sentence(
-            &self.data,
-            &self.online_mcp_servers(),
-            &runner_device,
-            &text,
-        ) {
-            text.push_str("\n\n");
-            text.push_str(&hint);
-        }
         if let Some(context) = &job.room_context {
             text.push_str("\n\n【房间上下文，仅供参考】\n");
             text.push_str(context);
