@@ -8,7 +8,7 @@
 //! 修改前在 `log/backups/config-migrate/` 按批备份原始文件，保留原文件名；
 //! `llm.key`／`hub.token`／`llm.token` 原地不动（外部消费者与 `--token-file` 仍在读）。
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -27,11 +27,10 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       （llm／hub_token／github）各自由哪份文件在生效。
   rumi config init [--data DIR]
       首次配置：写出默认 rumi.config.json（session／task 分 lane 权限）和 rumi.key（生成 hub_token，0600）。
-      已存在的文件不覆盖；自动探测本机网关写入 llm.json、探测本机已有 MCP 写入 mcp.json，随后打印还缺哪些配置。
+      已存在的文件不覆盖；随后打印还缺哪些配置。
   rumi config llm [--data DIR]
-      引导配置 OpenAI 兼容模型网关（写 llm.json + rumi.key 密钥）。
-      非交互：rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]，
-      或 rumi config llm --detect（探测本机常用网关端口并自动写入第一个）。
+      显式配置 OpenAI 兼容模型网关（写 llm.json + rumi.key 密钥）：
+      rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]。
   rumi config migrate [--data DIR] [--force]
       把 prefer-hub.json／notify.json 并进 rumi.config.json，
       llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
@@ -156,12 +155,6 @@ fn init(data: &Path) -> Result<Vec<String>, String> {
     if notes.is_empty() {
         notes.push("配置与口令已存在，未改动".into());
     }
-    if llm_unconfigured(data) {
-        if let Ok(gateway_notes) = auto_detect_gateway(data) {
-            notes.push("未配置模型后端，已自动识别本机网关并写入 llm.json：".into());
-            notes.extend(gateway_notes);
-        }
-    }
     notes.push(
         "下一步：重新运行 `rumi`。若之前有旧 hub 还在运行，先 `rumi service uninstall hub` 或 `pkill -f 'rumi serve'`。"
             .into(),
@@ -222,15 +215,6 @@ pub(crate) fn ensure_base_setup(data: &Path) -> Result<Vec<String>, String> {
     Ok(notes)
 }
 
-fn llm_unconfigured(data: &Path) -> bool {
-    !data.join("llm.json").exists()
-}
-
-/// 自动网关探测已移除；未配置模型后端时返回 Ok(None)，交给显式配置。
-pub(crate) fn auto_configure_llm(_data: &Path) -> Result<Option<Vec<String>>, String> {
-    Ok(None)
-}
-
 fn random_token() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
@@ -250,13 +234,11 @@ fn llm_entry(args: &[String]) -> i32 {
     let mut gateway: Option<String> = None;
     let mut model: Option<String> = None;
     let mut key: Option<String> = None;
-    let mut detect = false;
     let mut help = false;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
         match flag {
-            "--detect" => detect = true,
             "--data" | "--gateway" | "--url" | "--model" | "--key" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
@@ -285,23 +267,12 @@ fn llm_entry(args: &[String]) -> i32 {
     }
     let data = data_dir(data_flag.as_deref());
     let requested = gateway.is_some() || model.is_some() || key.is_some();
-    let result = if detect {
-        if requested {
-            Err("--detect 不能与 --gateway/--model/--key 同用".into())
-        } else {
-            auto_detect_gateway(&data)
-        }
-    } else if !requested {
-        if std::io::stdin().is_terminal() {
-            llm_wizard(&data)
-        } else {
-            let mut notes = llm_status(&data);
-            notes.push(
-                "非交互环境请用：`rumi config llm --detect`，或 `rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]`"
-                    .into(),
-            );
-            Ok(notes)
-        }
+    let result = if !requested {
+        let mut notes = llm_status(&data);
+        notes.push(
+            "显式配置：`rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]`".into(),
+        );
+        Ok(notes)
     } else {
         match (gateway, model) {
             (Some(gateway), Some(model)) => set_gateway(&data, &gateway, &model, key.as_deref()),
@@ -334,50 +305,8 @@ fn llm_status(data: &Path) -> Vec<String> {
         }
     ));
     lines.push("Rig 模型网关是唯一本地执行后端；未配置 llm.json 时 Rumi agent 无法开始回合".into());
-    lines.push("可运行 `rumi config llm` 手动配置模型网关".into());
+    lines.push("可运行 `rumi config llm --gateway <URL> --model <MODEL>` 显式配置模型网关".into());
     lines
-}
-
-fn llm_wizard(data: &Path) -> Result<Vec<String>, String> {
-    for line in llm_status(data) {
-        println!("{line}");
-    }
-    println!("配置 OpenAI 兼容模型网关（写 llm.json；密钥存 rumi.key）");
-    let defaults = crate::agent::model_gateway::ChatConfig::default();
-    let default_url = defaults.url.as_str();
-    let default_model = defaults.model.as_str();
-    let url = ask("网关 URL", default_url)?;
-    let model = ask("模型名", default_model)?;
-    let key = ask("API 密钥（本机网关留空即可）", "")?;
-    let mut notes = set_gateway(
-        data,
-        &url,
-        &model,
-        (!key.trim().is_empty()).then_some(key.as_str()),
-    )?;
-    notes.push("配置完成：重新发送消息或重启 rumi 后生效。".into());
-    Ok(notes)
-}
-
-fn ask(prompt: &str, default: &str) -> Result<String, String> {
-    if default.is_empty() {
-        print!("{prompt}: ");
-    } else {
-        print!("{prompt} [{default}]: ");
-    }
-    std::io::stdout()
-        .flush()
-        .map_err(|error| format!("写终端失败：{error}"))?;
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|error| format!("读终端失败：{error}"))?;
-    let answer = line.trim();
-    Ok(if answer.is_empty() {
-        default.to_string()
-    } else {
-        answer.to_string()
-    })
 }
 
 fn is_local_gateway_url(url: &str) -> bool {
@@ -385,16 +314,6 @@ fn is_local_gateway_url(url: &str) -> bool {
     lower.starts_with("http://127.0.0.1")
         || lower.starts_with("http://localhost")
         || lower.starts_with("http://[::1]")
-}
-
-fn auto_detect_gateway(data: &Path) -> Result<Vec<String>, String> {
-    match auto_configure_llm(data)? {
-        Some(notes) => Ok(notes),
-        None => Err(
-            "本机常用端口未发现 OpenAI 兼容网关（3425/11434/1234/4000/8000/8080）；请运行 `rumi config llm` 手动配置"
-                .into(),
-        ),
-    }
 }
 
 fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
