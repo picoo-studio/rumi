@@ -4228,6 +4228,53 @@ fn continue_appends_to_running_card_and_restarts_without_new_card() {
 }
 
 #[test]
+fn failed_wake_job_returns_original_card_conclusion_and_link() {
+    use rumi_core::protocol::{Hist, Phase};
+    let mut inner = scratch_inner("wake-failure-fallback");
+    let origin = crate::ledger::task::TaskOrigin {
+        session: "room".into(),
+        anchor_job: "chat-room-1".into(),
+    };
+    let created = create_from_session(&mut inner, "把导出改成 CSV", origin);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    {
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+    }
+    let mut card = crate::ledger::task::load(&inner.data, &id).unwrap();
+    card.conclusion = "已改完并验证。".into();
+    crate::ledger::task::save(&inner.data, &card).unwrap();
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into());
+    let wake_id = inner
+        .jobs
+        .values()
+        .find(|job| job.submission_id == format!("task-wake:{id}"))
+        .expect("卡收尾应起唤醒轮")
+        .id
+        .clone();
+    {
+        let job = inner.jobs.get_mut(&wake_id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+    }
+    inner.finish_inflight(HUB_CHAT_HOST, &wake_id, Phase::Error, "模型请求失败（HTTP 500）".into());
+    let report = inner
+        .room
+        .iter()
+        .rev()
+        .find_map(|line| match line {
+            Hist::Prog { job_id, text, phase: Phase::Error, .. } if job_id == &wake_id => Some(text.clone()),
+            _ => None,
+        })
+        .expect("失败的唤醒轮应把错误汇报回房间");
+    assert!(report.contains("模型请求失败"), "{report}");
+    assert!(report.contains("已改完并验证。"), "应带回原卡结论：{report}");
+    assert!(report.contains(&format!("rumi-task:{id}")), "应带回任务卡链接：{report}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn finalized_card_wakes_origin_session_with_card_and_result() {
     use rumi_core::protocol::{Hist, Phase, Scope, RUMI, TAG_RESULT};
     let mut inner = scratch_inner("wake-origin-session");
