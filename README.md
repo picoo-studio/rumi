@@ -48,7 +48,7 @@ Rumi 有六种产品原语：
 | 任务卡 Task | 目标 + TODO；三态 `todo` / `doing` / `done`，执行结束 ≠ 结案 |
 | 两条 lane | 会话 lane（chat／foreground）负责沟通和编排，默认不给 `read`／`search`／`shell`／MCP；执行要建卡派给任务 lane。默认名单与授权写法见[配置与权限](docs/GETTING-STARTED.md) |
 | 笔记五前缀 | `Rule-`／`A-`／`R-`／`P-`／`Archive-` |
-| 工作台工具 | `rumi_task` 查改任务账本、`rumi_note` 读写笔记、`rumi_skill` 读技能手册、`rumi_cron` 管定时任务、`rumi_reach` 派远程命令、`rumi_executor` 查执行器身份、`rumi_dsbot` 给 DS-Bot 发通知或任务 |
+| 工作台工具 | `rumi_task` 查改任务账本、`rumi_note` 读写笔记、`rumi_skill` 读技能手册、`rumi_cron` 管定时任务、`rumi_reach` 派远程命令、`rumi_executor` 查执行器身份 |
 | `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 
 ## 接下来读哪里

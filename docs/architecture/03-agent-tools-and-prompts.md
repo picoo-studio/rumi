@@ -1,6 +1,6 @@
 # 03 · Agent 工具与提示词
 
-本组覆盖 rumi 的模型工具面与固定提示词层。工具侧由 `src/agent/tools/` 提供内置工具：headless 桥（LLM CLI `session.create`）广告 `rumi_task`/`rumi_note`/`rumi_cron`/`rumi_skill`/`rumi_dsbot`/`rumi_reach` 六件核心工具，rig 会话桥另加 `rumi_executor` 与工作区五件编码工具 `read`/`write`/`edit`/`search`/`shell`（search 为本地扩展版；会话 lane 默认权限不含 `read`/`search`，显式授权后同样可用）。每次调用先过 `crate::security::perm::PermissionPolicy`（`rumi.config.json` 的 `permissions` 节，按 session/task lane 区分）；写操作统一路由到 Hub（进程内 dispatch 闭包或 TCP 回落），不自建第二本账。提示词侧 `src/prompts/` 按 mod.rs 头注释明确三层划界：**协议**（决策 JSON、机器标记，冻结）、**内核策略与口径**（路由判据、进程证据、修复指令等内核固定持有）、**数据**（duty/usage、链接规则、规则笔记、cron 卡内容等运行期可调，不在 prompts 维护）。回复口径常量 `REPLY_STYLE` 定义在 `src/presentation/reply.rs`，prompts/system.rs 仅引用拼装。
+本组覆盖 rumi 的模型工具面与固定提示词层。工具侧由 `src/agent/tools/` 提供内置工具：headless 桥（LLM CLI `session.create`）广告 `rumi_task`/`rumi_note`/`rumi_cron`/`rumi_skill`/`rumi_reach` 五件核心工具，rig 会话桥另加 `rumi_executor` 与工作区五件编码工具 `read`/`write`/`edit`/`search`/`shell`（search 为本地扩展版；会话 lane 默认权限不含 `read`/`search`，显式授权后同样可用）。每次调用先过 `crate::security::perm::PermissionPolicy`（`rumi.config.json` 的 `permissions` 节，按 session/task lane 区分）；写操作统一路由到 Hub（进程内 dispatch 闭包或 TCP 回落），不自建第二本账。提示词侧 `src/prompts/` 按 mod.rs 头注释明确三层划界：**协议**（决策 JSON、机器标记，冻结）、**内核策略与口径**（路由判据、进程证据、修复指令等内核固定持有）、**数据**（duty/usage、链接规则、规则笔记、cron 卡内容等运行期可调，不在 prompts 维护）。回复口径常量 `REPLY_STYLE` 定义在 `src/presentation/reply.rs`，prompts/system.rs 仅引用拼装。
 
 ### `src/agent/tools/mod.rs`
 - 职责：本地工具注册与两条执行桥（headless CLI 协议 v3 与 rig 会话）的公共入口；负责权限门、lane 选择、工作区根目录约束、shell 参数归一与超时、让位后写锁拒绝，以及工具描述字节预算测试。
@@ -8,7 +8,7 @@
   - `trait Tool`：`name/description/parameters/call`，另有 `call_task(args, task_ctx)` 默认转发；工具名须过 CLI 校验 `^[a-zA-Z0-9_-]+$`（`cli_name_ok`）。
   - `SESSION_TASK`：会话 sid→任务 id 进程内绑定（`register_session_task` / `unregister_session_task` / `session_task`），查不到 fail open。
   - `Registry`：先注册的同名工具保留；`definitions(policy)` 只导出 `cli_name_ok && policy.allow` 的工具。
-  - `core_builtin`：注册 `task::Task`、`note::Note`、`cron::Cron`、`skill::Skill`、`dsbot::Dsbot`、`reach::Reach` 六件；`advertised_for(policy)`生成 headless `session.create` 的 tools 数组。
+  - `core_builtin`：注册 `task::Task`、`note::Note`、`cron::Cron`、`skill::Skill`、`reach::Reach` 五件；`advertised_for(policy)`生成 headless `session.create` 的 tools 数组。
   - `CODING_TOOL_NAMES: [&str; 5] = ["read","write","edit","search","shell"]`；`tool_exists_in_system` 另认 `executor::NAME`。
   - `advertised_rig_for_session`：会话桥工具面；`task_read::Access::for_turn` 成立时按 policy 追加 `executor::rig` 并用 `task_read::rig` 替换同名 `rumi_task`（读侧优先）。`advertised_rig_for_session_with_policy`：`allow_tools=false` 返回空；否则按 `Lane::for_turn(kind)` 定权限线走 `advertised_rig_for_at`（旧 RECEIPT_REVIEW 只读工具面已随验收链路移除）。
   - 权限门三处：广告过滤（`rig_tools_for`、`push_coding_tool`、`push_multi_root_coding_tool` 均 `policy.allow`）；执行入口 `invoke`（先 `policy.allow` 再查注册表，未知/拒绝均不 `call`）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。`invoke_builtin_async`对 `rumi_task` 走 `task::call_async_task`。
@@ -112,11 +112,6 @@
   - 测试：缺参先拒、ssh 超时缺省与上下限、assign 装配成 create（assignee/text/acceptance/dispatch 对齐）、未知动作/未知字段拒、schema 只广告四个动作。
 - 上下游：use `crate::reach`、`prompts::tools::reach`、`super::{run_async_in_new_thread, task::call_async_task}`；被 mod.rs `core_builtin` 注册（两条桥都广告，会话 lane 默认放行）。
 
-### `src/agent/tools/dsbot.rs`
-- 职责：`rumi_dsbot` 工具：给 DS-Bot 发消息，区分通知（写 Bot 长期记忆，静默不唤醒）与任务（走 chat 接口唤醒 Bot 跑一轮）。本文件只管参数面与校验；信封前缀、两个端点与配置读取都在 `crate::dsbot`。
-- 关键类型/函数/常量：`NAME = "rumi_dsbot"`；`Action{Bots,Notice,Task,Run}`（serde lowercase）；`Args`（`deny_unknown_fields`）：必填 `action`，可选 `bot`/`text`/`title`/`wait_secs`/`run_id`；schema `additionalProperties=false`、`required=["action"]`；`Request` 与 `prepare`（notice/task 缺 text、run 缺 run_id 直接拒；`wait_secs` 默认 0、`clamp` 到 60）；`call` 在 `run_async_in_new_thread` 里读 `crate::dsbot::settings` 后分发。
-- 上下游：use `crate::dsbot`、`prompts::tools::dsbot`、`super::run_async_in_new_thread`；被 mod.rs `core_builtin` 注册（会话 lane 默认放行）。
-
 ### `src/agent/tools/read_url.rs`
 - 职责：`read` 工具的 URL 输入支持：`file://` 读本机路径（与 shell 能读的范围一致，不经工作区根目录边界），`http(s)://` 直接下载；按内容而非后缀/命名判断返回类型——图片按图片返回（上限同 `rig_tools::attach`），其余按文本给行，`offset`/`limit` 照用。
 - 关键类型/函数/常量：`IMAGE_MAX_BYTES`（5 MB 的 3/4）、`TEXT_MAX_BYTES = rig_tools::MAX_FILE_BYTES`、`TIMEOUT = 20s`；`url_arg(args) -> Option<&str>`（只认 `http://`/`https://`/`file://` 前缀）；`read(args, url)`（异步：`http(s)` 走下载、`file` 读本地、其它协议报错），下载与大小上限在 `fetch`。
@@ -194,7 +189,7 @@
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
   - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；排障、查代码、改代码用 `rumi_task create` 建卡交给执行器，会话不自己翻源码，除非权限明确开放 `read`/`search`；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
-  - `TASK_TOOL_GUIDE`（内核策略，文案可调）：接卡执行侧的工具指引——先用六个内置工具（rumi_task、rumi_note、rumi_cron、rumi_skill、rumi_reach、rumi_dsbot）与 MCP 会话直达，够不到才用 shell；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。占用开场 8KiB 预算的字节靠两处腾位：`NOTE_PARA_BLOCK` 措辞精简、`rule_notes::FALLBACK_SUMMARY_MAX_CHARS` 55（无手写 summary 的兜底摘要）；技能清单保持不被挤掉（测试 `task_lane_opening_carries_tool_guide_within_budget`）。
+  - `TASK_TOOL_GUIDE`（内核策略，文案可调）：接卡执行侧的工具指引——先用五个内置工具（rumi_task、rumi_note、rumi_cron、rumi_skill、rumi_reach）与 MCP 会话直达，够不到才用 shell；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。占用开场 8KiB 预算的字节靠两处腾位：`NOTE_PARA_BLOCK` 措辞精简、`rule_notes::FALLBACK_SUMMARY_MAX_CHARS` 55（无手写 summary 的兜底摘要）；技能清单保持不被挤掉（测试 `task_lane_opening_carries_tool_guide_within_budget`）。
   - `system_prompt`：preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block(scope)` 的可用技能清单（scope 取 `opts.rules_scope` 非空否则 `executor_scope`，与规则笔记同口径，只收窄清单不改可读范围）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs`，task 轮不附加**（测试 验证）。
   - `compose_prompt`/`rule_notes_block`（cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`/`duty_body_in`（opts.duty→盘上 duty→内嵌）/`executor_scope`（rumi-tui 归一到 RUMI）/`for_chat_reply`（kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`agent::skills`（技能清单）；被 agent::llm 各轮与 Hub 房间路由/联想调用。
@@ -227,7 +222,7 @@
 - 上下游：use `serde::Deserialize`、`crate::config::{section,PROMPTS}`；被 `prompts::system`（task_tool_guide）、`prompts::task`（四条）、`agent::tools::task`（create_reminder）调用。
 
 ### `src/prompts/tools.rs`
-- 职责：工具描述与参数说明的固定文案库，按工具分六个子模块：note、cron、skill、dsbot、reach、workspace。属内核策略层（描述是内核固定的工具契约口径）。
+- 职责：工具描述与参数说明的固定文案库，按工具分五个子模块：note、cron、skill、reach、workspace。属内核策略层（描述是内核固定的工具契约口径）。
 - 关键类型/函数/常量：
   - `mod note`：DESCRIPTION＝「管理持久笔记和长期规则；一篇到 5KB 就按概念拆篇（禁开「名-续」），写入过 5KB 回执里告警，32KB 硬拒。名字只从 `R-`/`P-`/`A-`/`Archive-` 起头；`P-`/`A-`/`Archive-` 正文写「管什么／现在到哪／下一步」三行。」＋ACTION/NAME/NEW_NAME/SOURCES/TARGET/CONTENT/OLD_TEXT/EXPECTED_SHA256（「edit 必填：先 get，原样传入该次回执的 sha256」）/NEW_TEXT。
   - `mod cron`：DESCRIPTION（list/show 查，create/update 建改，run/dry 运行试跑，pause/resume/delete 启停删；仅发起人或主人可改删；machine 缺省本机；dry 只出清单分析不改数据）＋ACTION/ID/FROM/DEF/PATCH。

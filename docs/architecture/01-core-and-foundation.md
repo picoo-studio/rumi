@@ -127,11 +127,6 @@
 - 关键类型/函数/常量：`list`＝可达目标名册（含可派单的 agents target）；`probe(target)`先走 Hub，只有「未配置 Hub 地址」直接报错，其余失败回落 ssh 探一次，回执带 `route: hub|ssh_fallback`（回落时附 `hub_error`）；`ssh(target,command,timeout)`带硬超时的远端命令。
 - 上下游：依赖 `crate::device_rpc`（list/probe）与 `crate::integrations::tailscale`（reach_probe/ssh_exec）；被 `agent/tools/reach.rs`（模型工具面）与 `cli/channel/mod.rs`（人工通道）共用，路由策略只此一份。
 
-### `src/dsbot.rs`
-- 职责：DS-Bot 通道——从 Rumi 往 DS-Bot 发消息，并区分两类：通知写 Bot 长期记忆（`POST /v1/bots/{bot}/memory`，静默不唤醒）；任务走 chat 接口（`POST /v1/bots/{bot}/messages`，唤醒 Bot 跑一轮，回一个 run）。信封前缀 `[通知]`／`[任务]` 在本模块统一加；`GET /v1/bots` 列 Bot，`GET /v1/runs/{id}` 查任务结果。**不带 `mode: task`**：DS-Bot 已退役该模式，带上会被 410 拒。
-- 关键类型/函数/常量：`SECTION = ("dsbot", None)`（`rumi.config.json` 的 `dsbot` 节：`base_url` 必填、`bot` 可选默认目标）；令牌 `rumi.key` 的 `dsbot` 键；环境变量 `DS_BOT_API_BASE`／`DS_BOT_API_TOKEN` 可覆盖。`Settings`、`settings(dir)`、`resolve(…)`（纯函数，缺项报错指名写哪里）、`resolve_bot`（参数优先、其次配置）、`TASK_PREFIX`／`NOTICE_PREFIX`／`NOTICE_TOPIC`、`enveloped`（已有前缀不重复加）、`task_body`（wait ≤ 60s，无 `mode`）、`notice_body`、`encode_segment`（路径段 %XX）、`error_summary`（取 api code/message，否则截 300 字）；`bots`／`notice`／`task`／`run` 四个 async 调用，30s 超时、不跟随重定向、Bearer 鉴权。
-- 上下游：依赖 `crate::config::{section, secret}`、`reqwest`；被 `agent/tools/dsbot.rs` 使用；单测含 axum 起的本地 mock 网关（两端口径、Bearer 头、403 回执）。
-
 ### `src/device_state.rs`
 - 职责：采集本机部署状态（仓库 HEAD/脏度/落后 origin/main 计数、release 二进制版本与 sha、runtime 进程注册表），生成 `DeploymentState` 并作为 `ClientMsg::DeviceStatus` 周期上报 Hub；同时提供进程注册（写 `runtime/<pid>.json`，Drop 时删除）。
 - 关键类型/函数/常量：

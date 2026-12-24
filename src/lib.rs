@@ -5,7 +5,6 @@ mod client;
 mod config;
 mod device_rpc;
 mod device_state;
-mod dsbot;
 mod executor;
 mod health;
 mod hub;

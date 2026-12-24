@@ -27,16 +27,6 @@ pub(crate) mod skill {
         "技能目录内的相对路径（如 references/routing.md）；省略读 SKILL.md 正文";
 }
 
-pub(crate) mod dsbot {
-    pub(crate) const DESCRIPTION: &str = "给 DS-Bot 发消息，分通知与任务：notice 写 Bot 长期记忆（静默，不唤醒），task 走 chat 唤醒 Bot 跑一轮，bots 列 Bot，run 查任务结果。正文自动带 [通知]/[任务] 信封，不要自己加。";
-    pub(crate) const ACTION: &str = "bots 列 Bot；notice 通知（写记忆）；task 任务（唤醒 Bot）；run 查任务结果";
-    pub(crate) const BOT: &str = "task／notice 必填：Bot 的 id 或名字（先 bots 查）；缺省取配置的默认 Bot";
-    pub(crate) const TEXT: &str = "notice／task 必填：要发出去的正文";
-    pub(crate) const TITLE: &str = "task 可选：这轮任务的短标题";
-    pub(crate) const WAIT_SECS: &str = "task 可选：等结果秒数，0（默认）立即回 run，上限 60";
-    pub(crate) const RUN_ID: &str = "run 必填：task 回执里的 run_id";
-}
-
 pub(crate) mod reach {
     pub(crate) const DESCRIPTION: &str = "reach：list 列可达目标，probe 探活，assign 派任务，ssh 在目标上跑命令。target 取 list 回执里 agents 的 target；ssh 默认 60s 超时。";
     pub(crate) const ACTION: &str = "list 名册；probe 探活；assign 派单；ssh 远端命令";

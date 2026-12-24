@@ -73,7 +73,6 @@ EXPECTED_DEFAULT_SESSION_TOOLS = [
     "rumi_executor",
     "rumi_cron",
     "rumi_skill",
-    "rumi_dsbot",
     "rumi_reach",
 ]
 
