@@ -142,7 +142,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
-    crate::presentation::links::install(crate::executor::load_link_resolver(&data));
     if args.serve {
         let _runtime = crate::device_state::Registration::new(&data, "hub")?;
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;

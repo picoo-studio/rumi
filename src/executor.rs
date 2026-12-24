@@ -10,7 +10,6 @@ use rumi_core::protocol::{is_rumi, valid_name, RUMI};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::presentation::links::{LinkResolver, LinkRule};
 
 pub(crate) use duty::{executor_prompt, prompt_for, sync_duties};
 
@@ -26,47 +25,10 @@ struct Manifest {
     usage: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     rules_scope: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    link_rules: Vec<LinkRule>,
     local: bool,
     archived: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
-}
-
-pub(crate) fn load_link_resolver(data: &Path) -> LinkResolver {
-    let mut declarations = Vec::new();
-    for id in logged(data, manifest_ids(data)) {
-        let Some(entry) = logged(data, read_manifest(data, &id)) else {
-            continue;
-        };
-        if entry.link_rules.is_empty() {
-            continue;
-        }
-        let path = directory(data, &id).join("executor.json");
-        match fs::metadata(&path).and_then(|meta| meta.modified()) {
-            Ok(modified) => declarations.push((modified, id, entry.link_rules)),
-            Err(error) => {
-                crate::log_err(
-                    data,
-                    &format!("读取 {} 的声明时间失败：{error}", path.display()),
-                );
-            }
-        }
-    }
-    declarations.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let mut resolver = LinkResolver::default();
-    for (_, id, rules) in declarations {
-        for (index, rule) in rules.into_iter().enumerate() {
-            if let Err(error) = resolver.add(rule) {
-                crate::log_err(
-                    data,
-                    &format!("执行器 {id} 的 link_rules[{index}] 无效：{error}"),
-                );
-            }
-        }
-    }
-    resolver
 }
 
 pub(crate) fn safe_id(id: &str) -> bool {

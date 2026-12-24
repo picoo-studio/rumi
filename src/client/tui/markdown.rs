@@ -8,7 +8,7 @@ use rumi_core::protocol::{valid_name, RUMI};
 
 use crate::presentation::glossary::{hash_term_start, marked_term_at};
 use crate::presentation::links::{
-    bare_link_at, cron_name_at, dict_link_from_dest, note_name_at, rule_code_link,
+    bare_link_at, cron_name_at, dict_link_from_dest, note_name_at,
     task_id_at, DictLink, LinkKind,
 };
 use crate::presentation::markdown::DisplayMarkdown;
@@ -777,13 +777,10 @@ pub(super) fn append_inline_code_mode(
     // 名字只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
     let target = if note_links {
         let trimmed = text.trim();
-        rule_code_link(trimmed)
-            .or_else(|| {
-                ui.note_named(&text).map(|name| DictLink {
-                    kind: LinkKind::Note,
-                    target: name,
-                })
-            })
+        ui.note_named(&text).map(|name| DictLink {
+            kind: LinkKind::Note,
+            target: name,
+        })
             .or_else(|| {
                 ui.cron_items
                     .iter()
