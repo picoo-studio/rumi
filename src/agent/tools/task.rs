@@ -1108,7 +1108,12 @@ async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Val
             let hub = configured_hub().ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
             request_inner(hub, req).await
         }
-        TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
+        TaskRoute::HubLocal { owner } => {
+            let req = req.with_default_owner(owner);
+            tokio::task::spawn_blocking(move || request_from_hub_dispatch(req))
+                .await
+                .map_err(|error| format!("rumi_task 执行任务失败：{error}"))?
+        }
         TaskRoute::PreferredHub { data, owner } => {
             let req = req.with_default_owner(owner);
             request_from_data_async(&data, req).await
