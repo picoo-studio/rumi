@@ -986,6 +986,10 @@ mod no_change_protocol_tests {
         let report = crate::ledger::task::task_chat_conclusion(&card);
         assert!(report.contains("受阻：缺少生产接口凭据"), "{report}");
         assert!(!report.contains("已收尾"), "{report}");
+        assert_eq!(
+            crate::ledger::task::blocked_conclusion(&card),
+            "受阻：缺少生产接口凭据，无法完成验证"
+        );
     }
 
     /// 受阻声明即使缺依据也不能被自动收尾洗成完成。
