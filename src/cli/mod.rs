@@ -15,7 +15,6 @@ use rumi_core::protocol::valid_name;
 #[cfg(test)]
 use rumi_core::protocol::now_ms;
 
-mod channel;
 pub(crate) mod config;
 pub(crate) mod device;
 mod room_result;
@@ -119,7 +118,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(Into::into),
             Send => std::process::exit(crate::client::send::entry(args).await),
             Result => room_result::entry(args).await,
-            Channel => channel::entry(args).await.map_err(Into::into),
+            Channel => Err("rumi channel 已移除；请使用 TUI 定时页或 rumi_cron 工具".into()),
             Device => std::process::exit(crate::cli::device::entry(args).await),
             Service => std::process::exit(crate::cli::service::entry(args)),
             Removed(message) => Err(message.into()),
@@ -478,7 +477,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi config init      首次配置：写默认 rumi.config.json（session／task 分 lane 权限）与 rumi.key（生成 hub_token）
   rumi config llm       按引导配置模型后端（OpenAI 兼容网关或本机 headless CLI）
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
-  rumi channel --help   定时和可达性的人工维护入口
   rumi result <id>      读取房间长回复全文
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）

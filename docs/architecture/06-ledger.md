@@ -18,7 +18,7 @@
   - 选择与判定：`last_phases`（扫 `log/jobs` 取每个 job 最后 phase）、`eligible`（已删除拒、Todo/Doing 进行中拒、Done 放行；旧「末 phase 须 accepted/owner_closed 豁免」判据已随验收链路移除，phases 参数保留但未用）、`own_files`（`task/<id>.json|.log|.filing.jsonl|.lock` + `t/<ts>-<job>` + `out/<ts>-<job>-<n>`）、`plan`（按 updated_ms 升序取最久 limit 条，只读）。
   - 归档与移除：`archive`（复制到 `log/archive/<date>/<id>/`，文件名 `/`→`__`，写 `index.json`（tmp+rename），`jobs`/`chat` 摘录为 `<id>/jobs.excerpt`，最后 `verify`）、`load_index`、`verify`（副本 sha256 与索引一致、未移除源文件与副本一致）、`remove_verified`（复用已校验索引；hub 已删记录只补 archived 标记与文件清理，不重验源文件）。
   - 辅助：`excerpt`、`redact`（sk-/ghp_/gho_/github_pat_/xox/AKIA/Bearer 前缀且长度>12、≥32 位混合字母数字串、token=/password=/secret= 一律 `[已脱敏]`）、`home`（`/Users/`、`/home/` 用户名→`<user>`）、`builtin`（CronDef：`0 3 * * *`、machine=Studio、不自动安装）、`date_of`（YYYYMMDD）。
-- 上下游：依赖 `super::task`（TaskRecord/TaskStatus、load/save/list）、`crate::agent::archive::job_log_id_and_phase`、`crate::integrations::cron`（CronDef/Schedule/CardTemplate、expr::tz_offset/civil_from_days）、`crate::sha256_hex`、serde。调用方：`src/cli/channel/cron.rs`（内置 cron 流程）、`src/ledger/task/record.rs`（archived 相关）。
+- 上下游：依赖 `super::task`（TaskRecord/TaskStatus、load/save/list）、`crate::agent::archive::job_log_id_and_phase`、`crate::integrations::cron`（CronDef/Schedule/CardTemplate、expr::tz_offset/civil_from_days）、`crate::sha256_hex`、serde。调用方：（内置 cron 流程）、`src/ledger/task/record.rs`（archived 相关）。
 
 ### `src/ledger/cache.rs`
 - 职责：Hub 与 TUI 的派发热读缓存；其他 CLI 读者直接读盘。维护两套按数据目录隔离的缓存注册表：Hub 侧 `stores`（含任务快照、owner、plan、事件与折叠行，写路径同步入账）与 TUI 侧 `tui_stores`（只缓存 jobs/hist 折叠行，必须观察 hub/runner 的外部写入）。核心是 `log/jobs` 的增量解析：用 (len, mtime) stamp + 尾部指纹判断可否续读，否则全量重建。

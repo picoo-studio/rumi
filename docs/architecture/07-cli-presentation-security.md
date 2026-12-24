@@ -37,16 +37,6 @@
 - 关键类型/函数/常量：`entry`（唯一函数；默认 host 127.0.0.1、port 8787；连接与每页请求均 10s 超时（`Duration::from_secs(10)`）；`next_offset` 未前进报错，`None` 结束）。
 - 上下游：依赖 `rumi_core::client::Client`（connect_silent）与 `rumi_core::protocol::{ClientMsg, ServerMsg}`；被 `cli/mod.rs` 的 `Result` 分流调用；host/port/token 由 `client_args_with_preferred_hub` 预先注入偏好。
 
-### `src/cli/channel/mod.rs`
-- 职责：`rumi channel cron` 人工通道维护入口：从 stdin 读一个 JSON 对象（TTY 直接拒绝），cron 转 `cron::call`。模型与任务执行进程被 `security/perm.rs` 硬拒调用此入口。
-- 关键类型/函数/常量：`HELP`（列出 cron 的 list/show/create/update/run/dry/pause/resume/delete/builtin 与归档 clean_* 动作）、`entry`（仅接受 `[channel]` 或 `[channel,--data,dir]`）。
-- 上下游：依赖 `super::data_dir`、`crate::set_data`；被 `cli/mod.rs` 的 `Channel` 分流调用；`perm.rs::command_denial` 对 `rumi channel` 一律拒绝（人工专用）。
-
-### `src/cli/channel/cron.rs`
-- 职责：channel cron 的实现：定时定义的 CRUD/控制走 hub RPC（`CronSave`/`CronControl`），本地只读 `log/` 下的定义做 list/show/patch 预演；另承担归档维护四步 clean_plan/clean_archive/clean_verify/clean_remove（先校验、hub 逐卡删除成功后才移除源文件）。
-- 关键类型/函数/常量：`WAIT: Duration = 10s`、`Action` 枚举 14 种与 `Action::parse`、`Args`（`deny_unknown_fields`：action/id/from/date/name/def/patch）、`call`（create/update 补 from（缺省取 def.created_by.from），update 用 `edit::update_def` 本地预演再 `with_update_receipt`；builtin 仅 `daily-archive` 模板（`ledger::archive_clean::builtin`）；clean_archive 默认日期取 `Asia/Shanghai`；clean_remove 先 `verify` 再逐卡 `TaskControl::Delete`，失败即停）、`require_id`、`archive_root`（`{data}/log/archive/{date}`，日期仅允许数字和 `-`）、`request`（`rpc_target` + `connect_silent`，等 `ServerMsg::Ok` 登录后发消息，收 `Sys` 作为回执；旧 hub 不认 cron 消息时报需升级）。
-- 上下游：依赖 `rumi_core::client/protocol`（CronAction/TaskAction）、`crate::integrations::cron::{self, edit}`、`crate::ledger::archive_clean`、`crate::client::device::rpc_target`、`crate::data_dir_or_default`；被 `channel/mod.rs` 调用。
-
 ### `src/presentation/mod.rs`
 - 职责：呈现层门面：声明 glossary/links/markdown/reply/table 五个子模块，re-export `final_text`/`split_reasoning`/`trim_owned`/`REPLY_STYLE`/`TableIntent`；定位是「共享回复呈现：输出约定与文本语义，不含 UI 状态」。
 - 关键类型/函数/常量：`pub(crate) use reply::{final_text, split_reasoning, trim_owned, REPLY_STYLE}`、`pub(crate) use table::TableIntent`；glossary/links/markdown 为 pub(crate) 模块，reply/table 私有仅经 re-export。

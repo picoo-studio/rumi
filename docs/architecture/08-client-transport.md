@@ -35,7 +35,7 @@
   - `rpc_target`：prefer-hub host → `crate::cli::read_hub_meta` 的 launch 地址；`rpc_host`把未指定 IP（0.0.0.0/）折成 127.0.0.1；口令＝prefer-hub token → `crate::config::hub_token`（含 keychain/合并密钥）→ 空。
   - `hub_candidates`：主地址恒在链首＋fallback 按序，(host,port) 去重；每轮重连从链首重跑，主 hub 恢复自然回切。`fallback_token`：候选自带 token → 回环候选用 `local_hub_token` → 主 prefer-hub token → 入参主 token。
   - `load_preferred_hub`：合并配置 `rumi.config.json` 的 `prefer_hub` 节优先，无节才读 `prefer-hub.json`（NotFound＝默认空）；`validate_preferred_hub`（host 须合法、port≠0）；`local_hub_token`（先 `{data}/hub.token` 再 `{data}/token`）；`valid_hub_host`（IP 或主机名：总长 ≤253、每段 ≤63、字母数字与 `-`、不以 `-` 开头结尾）；`save_preferred_hub`（只换 host/port/token、fallback 原样保留、tmp+rename、0o600）。
-- 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/cli/channel/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
+- 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
 
 ### `src/client/execution.rs`
 - 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备工作目录（任务 worktree）、执行上下文（卡快照拼 prompt、外部执行器命令）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。

@@ -17,7 +17,7 @@
   - `CronDef`：id/name/schedule/tz（默认 `"Asia/Shanghai"`）/runner/card/on_miss/on_overlap/on_fail/time_budget_minutes（单轮时间预算分钟数，0 = 按节拍自动取 70%）/enabled/dry_run/next_run（ms 缓存）/last_due（跨重启去重）/fail_streak/paused_reason/`legacy_self_heal`（保留旧标记防旧门控定义变无门控）/watch/runs；任务线忙不再是字段：cron 占独立 cron 槽，到点即派（旧 `defer_when_busy` 退役，磁盘上带这个键的旧定义照旧可读、写出时丢掉）。
   - 方法：`from_input`（拒收带 self_heal 的新输入）、`retired`、`round_budget_ms`（单轮时间预算：显式分钟数优先，否则按本轮节拍 70%）、`human_duration` / `timeout_reason`（收尾结论文案，写明单轮超时与已到进度）、`last`、`record`（按终态维护 fail_streak 与自动暂停：stalled 累加并到 pause_after 暂停，其余 observed 清零；同 run_id 覆盖否则追加；淘汰超出 RECENT_RUNS 的旧摘要但不淘汰未结束的 Started 运行）。
   - 落盘函数：`safe_id`（非空、≤128 字符、仅 ASCII 字母数字/`-`/`_`）；`dir(log)`（返回 `log/cron`）；`save`（tmp+rename）；`load`（retired 定义强制停用并写 paused_reason）；`load_all`（按 id 排序、坏文件跳过）；`append_run`（追加 `log/cron/runs/<id>.jsonl`）；`load_runs`/`read_runs`（同 run_id 后写为准、保持首次出现顺序）。
-- 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）、`src/cli/channel/cron.rs`（人工通道）、`src/ledger/archive_clean.rs`、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明。
+- 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）（人工通道）、`src/ledger/archive_clean.rs`、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明。
 
 ### `src/integrations/cron/edit.rs`
 - 职责：定时定义的建改与读侧投影。人工通道（`rumi channel cron`）与对话工具（`rumi_cron`）共用同一套合并/校验逻辑，不开第二套；只加工定义数据，不派发、不写盘（落盘由调用方交给 Hub）。
@@ -28,7 +28,7 @@
   - `normalize_patch`（顶层别名与嵌套 card 归一，同字段两处写拒收，self_heal 拒收，`defer_when_busy` 已退役直接报错）；`inspect_card_patch`（card 子键值校验 + 回执现值摘要；`acceptance` 键直接拒收（已随验收链路删除，不再可写）；text 空串合法表示清正文）；`validate_steps`（pub(crate)，供 Hub 创建期静态干跑校验复用；n 从 1 起连续唯一、deps 指向存在的 n 且不许自依赖、title/target/check 不能全空）。
   - `update_def`（load → retired 拒 → normalize → inspect → merge → 反序列化校验 → 回执贴改后现值；校验不过盘上不动；watch 从无到有时先铺 `Watch::default` 再合并，`watch: null` 可整体清除）。
   - 测试（`mod tests`）：扁平/嵌套写法等价、text 透传与旧定义缺省、步骤连续性与 deps 校验、acceptance 键拒绝（`acceptance_patch_rejected_and_empty_no_go_items_rejected`，已随验收链路删除）、未知/分层/运行期键拒绝、watch 增量合并与清除。
-- 上下游：依赖 `super`（load/load_all/read_runs/CardStep/CronDef/Watch/SELF_HEAL_RETIRED）；被 `src/agent/tools/cron.rs`、`src/cli/channel/cron.rs`、`src/hub/cron.rs`（`cron_tool_local`）与 `src/hub/dispatch/relay_record_tests.rs` 使用。
+- 上下游：依赖 `super`（load/load_all/read_runs/CardStep/CronDef/Watch/SELF_HEAL_RETIRED）；被 `src/agent/tools/cron.rs`、`src/hub/cron.rs`（`cron_tool_local`）与 `src/hub/dispatch/relay_record_tests.rs` 使用。
 
 ### `src/integrations/cron/expr.rs`
 - 职责：cron 表达式解析与下次运行计算。支持 5 段（分 时 日 月 周）`*`/`n`/`a-b`/列表/`*/n`/`a-b/n`，周 0 与 7 都是周日，日与周同时受限按标准 cron 取「或」；简写 `@yearly/@monthly/@weekly/@daily/@midnight/@hourly/@every 1h30m`；时区只支持固定偏移，不涉及夏令时。纯计算，无 IO。
