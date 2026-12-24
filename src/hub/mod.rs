@@ -99,22 +99,10 @@ pub(super) struct Inner {
     cron_settling: HashSet<String>,
 }
 
-/// 同端口复用 HTTP 派发口的配置：`--http-port == --port` 时由 `spawn_http` 装入，
-/// accept 路径据此把以 HTTP 方法开头的连接交给现有 axum 路由。
-#[derive(Clone)]
-struct HttpReuse {
-    token: String,
-    allow_ips: HashSet<IpAddr>,
-    /// 没配白名单时为 true：同端口复用的监听地址是 hub 自己的（默认 0.0.0.0），
-    /// 只放行本机回环来源。
-    local_only: bool,
-}
-
 pub struct Hub {
     pub addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
-    http_reuse: Arc<StdMutex<Option<HttpReuse>>>,
 }
 
 impl Hub {
@@ -127,44 +115,6 @@ impl Hub {
         self.task.abort();
     }
 
-    /// `--http-port` > 0 时提供派发，0 不启动。独立端口：无白名单时仅绑 127.0.0.1，
-    /// 有白名单时按端口监听并做来源 IP 校验。等于 `--port` 时不开新监听，直接在 hub
-    /// 自己的 accept 路径上分流（见 `accept_conn`）；无白名单时只放行本机回环来源。
-    pub(crate) fn spawn_http(&self, port: u16, token: String, allow_ips: Vec<String>) {
-        if port == 0 {
-            return;
-        }
-        if port == self.addr.port() {
-            match crate::client::http::parse_allow_ips(&allow_ips) {
-                Ok(allow_ips) => {
-                    let local_only = allow_ips.is_empty();
-                    match self.http_reuse.lock() {
-                        Ok(mut slot) => {
-                            *slot = Some(HttpReuse {
-                                token,
-                                allow_ips,
-                                local_only,
-                            });
-                        }
-                        Err(_) => crate::log_err_here("http: 同端口开关状态损坏"),
-                    }
-                }
-                Err(e) => crate::log_err_here(&format!("http: {e}")),
-            }
-            return;
-        }
-        let addr = if allow_ips.is_empty() {
-            SocketAddr::from(([127, 0, 0, 1], port))
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], port))
-        };
-        let hub = self.addr;
-        tokio::spawn(async move {
-            if let Err(e) = crate::client::http::serve(addr, token, hub, allow_ips).await {
-                crate::log_err_here(&format!("http: {e}"));
-            }
-        });
-    }
 }
 
 fn spawn_session_keepalive(inner: &Arc<Mutex<Inner>>) {
@@ -289,9 +239,6 @@ pub async fn start_hub(
     }
     let (shutdown, mut flag) = watch::channel(false);
     let hub = inner.clone();
-    let http_reuse: Arc<StdMutex<Option<HttpReuse>>> = Arc::new(StdMutex::new(None));
-    let accept_http = Arc::clone(&http_reuse);
-    let accept_addr = addr;
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -310,8 +257,7 @@ pub async fn start_hub(
                 accepted = listener.accept() => {
                     let Ok((sock, peer)) = accepted else { break };
                     let hub = hub.clone();
-                    let http = Arc::clone(&accept_http);
-                    tokio::spawn(accept_conn(sock, peer, hub, http, accept_addr));
+                    tokio::spawn(accept_conn(sock, peer, hub));
                 }
             }
         }
@@ -389,38 +335,11 @@ pub async fn start_hub(
         addr,
         shutdown,
         task,
-        http_reuse,
     })
 }
 
-/// accept 后分流：同端口开了 HTTP 派发且首段像 HTTP 请求就交给现有 axum 路由，
-/// 其余照旧进帧协议的 `handle`（窥探不消费字节）。
-async fn accept_conn(
-    sock: TcpStream,
-    peer: SocketAddr,
-    hub: Arc<Mutex<Inner>>,
-    http_reuse: Arc<StdMutex<Option<HttpReuse>>>,
-    hub_addr: SocketAddr,
-) {
-    let reuse = http_reuse.lock().ok().and_then(|slot| slot.clone());
-    if let Some(reuse) = reuse {
-        if crate::client::http::looks_like_http(&sock).await {
-            rumi_core::tcp::tune_socket(&sock);
-            if let Err(e) = crate::client::http::serve_connection(
-                sock,
-                peer,
-                reuse.token,
-                hub_addr,
-                reuse.allow_ips,
-                reuse.local_only,
-            )
-            .await
-            {
-                crate::log_err_here(&format!("http: {e}"));
-            }
-            return;
-        }
-    }
+async fn accept_conn(sock: TcpStream, peer: SocketAddr, hub: Arc<Mutex<Inner>>) {
+    let _ = peer;
     handle(sock, hub).await;
 }
 

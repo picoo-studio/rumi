@@ -6,7 +6,6 @@ mod artifact_receipt;
 pub(crate) mod device;
 pub(crate) mod execution;
 pub(crate) mod handshake;
-pub(crate) mod http;
 pub(crate) mod mention;
 mod run_log;
 pub(crate) mod runner;

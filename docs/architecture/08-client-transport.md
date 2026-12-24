@@ -52,15 +52,6 @@
 - 关键类型/函数/常量：`CONNECT_TIMEOUT: Duration = Duration::from_secs(10)`；`write_msg_with_timeout`；`JoinFail`：`Transient`（连不上/写不出/等不到确认，换候选有意义）与 `Refused`（口令错/名字不合法，换候选只会掩盖配置错误），`is_transient`；`send_join_and_confirm`（成功返回 `Vec<Backend>`）；`join_reply`（Ok→欢迎、Err→Refused、其他→Transient）。
 - 上下游：依赖 `rumi_core::wire::{read_msg,write_msg}`、`rumi_core::protocol`、tokio；被 `runner.rs`（connection_once）与 `src/client/tui/reconnect.rs` 使用。
 
-### `src/client/http.rs`
-- 职责：本机 HTTP/Webhook 派发通道：`rumi serve --http-port` 起的 axum 服务，`POST /assign`、`POST /webhook` 对正在跑的 hub 各开一条静默 TCP 发 Assign，效果与 `rumi send` 相同；wait=true 同步等结果，否则认完系统通知即回 202。`--http-port` 等于 `--port` 时不另开监听：`hub/mod.rs` 的 accept 路径先用 `looks_like_http` 窥探（不消费），HTTP 方法开头的连接进 `serve_connection`（hyper http1 + 同一 Router，token/白名单/wait 照旧），其余进帧协议 `handle`。
-- 关键类型/函数/常量：
-  - 常量（实测）：`DEFAULT_FROM="HTTP"`、`WEBHOOK_FROM="Webhook"`、`TOKEN_HEADER="x-rumi-token"`、`WAIT_LIMIT = 600s`（与 send 缺省一致）、`ACK_WAIT = 10s`、`DIAL_WAIT = 2s`、`JOB_ID_GRACE = 400ms`（不等待时认完通知再留一会儿接 job id）。
-  - 监听与鉴权：`serve`（port=0 不监听；白名单空只绑 127.0.0.1，否则按传入 addr）；路由注册；`authorize_request`（准入顺序固定：白名单 > token > 回环限制；白名单非空时表外来源一律 403、token 对了也不放行；token 已配置时缺失/不对 401、带对则不再要求本机回环；token 为空时白名单空＋`local_only` 只放行回环来源）＋`canonical_ip`（v6-mapped 折 v4）；`authorize`（token 为空放行；来源＝Bearer 头 / x-rumi-token / `?token=`）。
-  - 请求解析：`DispatchReq{text,from,runner,to,wait}`；`parse_assign`（严格 JSON 对象）；`parse_webhook`（纯文本 / JSON 字符串 / 对象取 text|message|content）；`normalize`（valid_source 校验 from）。
-  - 派发与回执：`dispatch`（每请求 `Client::connect_silent`＋`assign_task_with`；`Watch` 按 `dispatch_notice(from,text)` 全等认系统行，再按 asker/runner/列（Room 或 Dm+to）绑定首个 job_id）；`watch_step`（Done/Accepted/Handoff→Done，Error/Blocked→Failed）；`poll_deadline`（未 ack 超 ACK_WAIT→502；wait 超 WAIT_LIMIT→Timeout；不等待有 job_id 即回，否则等 grace）。`Outcome`→HTTP 码：Accepted 202 / Done 200 / Failed 409 / Timeout 504；JSON 体 `Api{ok,status,job_id,text,error}`。
-- 上下游：依赖 axum、hyper、`rumi_core::client::Client`、`rumi_core::protocol::{dispatch_notice,valid_source,Phase,Scope,ServerMsg}`；独立端口由 `src/hub/mod.rs` 的 `spawn_http` 调 `serve`；同端口复用由 accept 路径调 `looks_like_http` + `serve_connection`。
-
 ### `src/client/mention.rs`
 - 职责：无状态的 @ 路由 token 解析，execution 与 TUI、Hub 派发共用：识别行首房间提及、多目标群发、正文中定位一个可寻址提及，并把 @rumi 从 prompt 里剥掉。
 - 关键类型/函数/常量：`leading_room_mention`（行首 `@名字`，分隔符＝空白或中英标点）；`room_mention_group`（连续 ≥2 个提及才算群发，rumi 别名归一为 RUMI）；`Mention{token,start,end}`；`locate_mention`（边界检查＋引用行跳过；已知名字优先，否则认 `is_device_agent_target` 或 `valid_name` 的裸 token）；`prompt_text`（剥 @rumi/@llm）；`mention_body`（挖掉提及段拼余文）；`in_quote_line`（`protocol::is_quote_line`）；`lead_boundary`/`trail_boundary`/`token_start`；`name_cont`（字母数字与 `_ - . /`）；`skip_punct`。

@@ -681,8 +681,6 @@ fn rumi_option_takes_value(token: &str) -> bool {
         token,
         "--host"
             | "--port"
-            | "--http-port"
-            | "--http-allow-ip"
             | "--token"
             | "--token-file"
             | "--name"

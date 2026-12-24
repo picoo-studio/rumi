@@ -28,8 +28,6 @@ struct Args {
     host: String,
     port: u16,
     /// `None`＝没给这个参数，缺省跟随 `--port`（同端口复用）；`Some(0)`＝显式关闭。
-    http_port: Option<u16>,
-    http_allow_ips: Vec<String>,
     token: String,
     token_file: Option<PathBuf>,
     name: Option<String>,
@@ -152,30 +150,19 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.serve {
         let _runtime = crate::device_state::Registration::new(&data, "hub")?;
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
-        // 没给 --http-port 就跟随 --port（同端口复用）；显式 0 才是关闭。
-        let http_port = args.http_port.unwrap_or(args.port);
-        hub.spawn_http(http_port, args.token, args.http_allow_ips.clone());
         if let Err(e) = publish_hub_meta(
             &data,
             HubLaunch {
                 host: args.host.clone(),
                 port: hub.addr.port(),
-                http_port,
-                http_allow_ips: args.http_allow_ips.clone(),
+                http_port: 0,
+                http_allow_ips: Vec::new(),
                 token_file: args.token_file.clone(),
             },
         ) {
             crate::log_err_here(&format!("写 hub.json 失败: {e}"));
         }
         println!("rumi hub {}:{}", hub.addr.ip(), hub.addr.port());
-        if http_port > 0 {
-            let http_host = if args.http_allow_ips.is_empty() {
-                "127.0.0.1"
-            } else {
-                "0.0.0.0"
-            };
-            println!("rumi http {http_host}:{http_port}");
-        }
         let _ = std::io::stdout().flush();
         let stopped = wait_serve_stop().await;
         // 端口先占着，把已经到套接字里的 Say 写进历史，再退出。调用方要等端口空出来才起新 hub。
@@ -348,8 +335,6 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         service: None,
         host: DEFAULT_CLIENT_HOST.into(),
         port: 8787,
-        http_port: None,
-        http_allow_ips: Vec::new(),
         token: String::new(),
         token_file: None,
         name: None,
@@ -379,14 +364,6 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .map_err(|_| "端口不对".to_string())?;
                 explicit_port = true;
             }
-            "--http-port" => {
-                args.http_port = Some(
-                    next(&mut it, "--http-port")?
-                        .parse()
-                        .map_err(|_| "HTTP 端口不对".to_string())?,
-                );
-            }
-            "--http-allow-ip" => args.http_allow_ips.push(next(&mut it, "--http-allow-ip")?),
             "--token" => {
                 args.token = next(&mut it, "--token")?;
                 explicit_token = true;
@@ -556,17 +533,10 @@ rumi — 多客户端聊天室，驱动本机 LLM
   --edit                作为 rumi 工作空间（默认）
   --chat                只聊天，不占 rumi 工作空间
   --allow-tools         允许改文件、跑命令（默认开启，仍受权限控制）
-  --no-accept-dm        不接受私信触发本机 LLM
   -h, --help            显示帮助
 
 服务端选项（rumi serve）
   --host HOST           监听地址，未指定时默认 0.0.0.0
-  --http-port PORT      HTTP 派发端口，默认跟随 --port（与 Hub 共用同一端口）；
-                        显式 0 关闭，显式给别的端口另开监听
-  --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复
-                        未配白名单时只监听 127.0.0.1，不限制客户端 IP；
-                        配置白名单后监听 0.0.0.0，仅放行指定 IP（同端口复用时按来源 IP 过滤）；
-                        同端口复用且未配白名单时只放行来自 127.0.0.1 的连接
 
 无界面执行（rumi runner）
   --name NAME          使用已有登录名，无须终端
@@ -671,11 +641,10 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
 fn auto_spawned_hub_launch(port: u16) -> HubLaunch {
     // 自动拉起判定仍看客户端连接地址（is_loopback(host)），
     // 本机 Hub 本身默认监听全部接口，客户端继续连 127.0.0.1。
-    // HTTP 派发跟随 --port 同端口复用；未配白名单时只放行本机回环来源。
     HubLaunch {
         host: DEFAULT_HUB_BIND_HOST.into(),
         port,
-        http_port: port,
+        http_port: 0,
         http_allow_ips: Vec::new(),
         token_file: None,
     }
@@ -1106,13 +1075,8 @@ fn serve_command(
         .arg(launch.port.to_string())
         .arg("--host")
         .arg(&launch.host)
-        .arg("--http-port")
-        .arg(launch.http_port.to_string())
         .arg("--data")
         .arg(data);
-    for ip in &launch.http_allow_ips {
-        cmd.arg("--http-allow-ip").arg(ip);
-    }
     cmd.arg("--token-file").arg(&token_file);
     cmd.stdin(std::process::Stdio::null())
         .stdout(log_file)
