@@ -967,6 +967,27 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 未结案的受阻卡在对话汇报里不能写成“已收尾”，应展示受阻原因。
+    #[test]
+    fn blocked_card_report_is_honest_before_closure() {
+        let mut card = TaskRecord {
+            id: "blocked-report".into(),
+            title: "等待生产凭据".into(),
+            status: TaskStatus::Doing,
+            ..Default::default()
+        };
+        card.self_check = Some(crate::ledger::task::DeliverySelfCheck {
+            blocked: Some(NoChangeNote {
+                reason: "缺少生产接口凭据，无法完成验证".into(),
+                evidence: "已检查本机配置与账号权限".into(),
+            }),
+            ..Default::default()
+        });
+        let report = crate::ledger::task::task_chat_conclusion(&card);
+        assert!(report.contains("受阻：缺少生产接口凭据"), "{report}");
+        assert!(!report.contains("已收尾"), "{report}");
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {

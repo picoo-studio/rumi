@@ -390,10 +390,20 @@ pub(crate) fn task_card_link(card: &crate::ledger::task::TaskRecord) -> String {
 /// 对话里一条卡的汇报：单独保存的结论 + 任务卡链接。
 pub(crate) fn task_chat_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
     let conclusion = stored_conclusion(card);
-    let conclusion = if conclusion.is_empty() {
+    let conclusion = if !conclusion.is_empty() {
+        conclusion
+    } else if let Some(reason) = card
+        .self_check
+        .as_ref()
+        .and_then(|check| check.blocked.as_ref())
+        .filter(|note| note.is_substantiated())
+        .map(|note| crate::clip_head(note.reason.trim(), 160))
+    {
+        format!("受阻：{reason}")
+    } else if card.status == crate::ledger::task::TaskStatus::Done {
         "已收尾，卡上没有单独写出的结论。".to_string()
     } else {
-        conclusion
+        "本轮尚未结案，卡上没有单独写出的结论。".to_string()
     };
     format!("{conclusion}\n{}", task_card_link(card))
 }
