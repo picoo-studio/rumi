@@ -476,7 +476,7 @@ rumi notify status                                 # 看最近投递结果
 | `card_goal_max_chars` | 4000（`0` ＝ 关掉检查） | 建卡目标字数提醒线 |
 | `turn_log_active_max_bytes` | 50 MiB | 单轮日志活动目录上限，超了自动压缩轮转 |
 | `turn_log_archive_max_bytes` | 200 MiB | 归档上限，超了删最旧 |
-| `log_total_max_bytes` | 200 MiB（`src/hub/prune.rs`） | `log/` 目录总量上限，超了按类回收最旧可删数据（见[清理安全性](MAINTENANCE.md#一目录语义与清理安全性)）；`0` 视为无效回落缺省 |
+| `log_total_max_bytes` | 200 MiB（旧清理器（已移除）） | `log/` 目录总量上限，超了按类回收最旧可删数据（见[清理安全性](MAINTENANCE.md#一目录语义与清理安全性)）；`0` 视为无效回落缺省 |
 | `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
 | `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
 | `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
@@ -485,7 +485,7 @@ rumi notify status                                 # 看最近投递结果
 | `shell_timeout_max_secs` | 600 | shell 工具超时上限 |
 | `llm_bin` | 不再使用 | 旧 headless 命令字段，仅保留读取兼容；唯一后端为 `llm.json` 的 Rig 模型网关 |
 
-来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`、`src/hub/prune.rs`。
+来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`。
 
 规则笔记按 `rules.inject` 列出的前缀决定注入形态：缺省 `Rule-` 全文注入、`A-` 只把 summary 放进常驻目录；`R-`、`P-`、`Archive-` 默认不注入。对列入注入表的篇，只注入当前执行器匹配的笔记和显式全局项：用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名中的域推导），用 `scope: global` 标记所有执行器共用；无法判断归属的旧笔记不自动注入，仍可查询和阅读。
 

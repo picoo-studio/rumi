@@ -94,8 +94,6 @@ pub(super) struct Inner {
     seq: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
     machine: Vec<String>,
-    /// 最近一次数据清理时间（ms）。
-    last_prune_ms: i64,
     /// 到点但没法拉起的定时任务：id → due，本进程内下个 tick 再试，不记 skipped。
     cron_deferred: HashMap<String, i64>,
     /// 正在等 Rig typed prompt 抽取结论的定时运行 run_id；期间 cron_refresh 不按「执行已中断」收口。
@@ -217,12 +215,6 @@ pub async fn start_hub(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
-    // 事件目录按类型分家：启动即搬迁存量旧平铺文件；读路径仍兼容旧位置。
-    let moved = prune::migrate_event_layout(&data);
-    if moved > 0 {
-        let _ = crate::log_err(&data, &format!("事件目录已按类型分家：搬迁 {moved} 个文件"));
-    }
-    let last_prune_ms = prune::last_run_ms(&data);
     let inner = Arc::new(Mutex::new(Inner {
         chat_epoch: crate::agent::llm::session_id(),
         chat_receipts: HashMap::new(),
@@ -259,7 +251,6 @@ pub async fn start_hub(
         worktree_repo: None,
         seq,
         machine: cron::machine_names(),
-        last_prune_ms,
         cron_deferred: HashMap::new(),
         cron_settling: HashSet::new(),
     }));
@@ -267,15 +258,6 @@ pub async fn start_hub(
         let mut state = inner.lock().await;
         crate::ledger::enable_with_history(&state.data, Some(replay));
         state.reconcile_running_task_liveness(None, now_ms());
-        state.run_data_prune(now_ms() as i64);
-        // 总量上限不等每日清理：启动即回收，超上限的存量目录立刻回落。
-        let cap_reclaimed = prune::enforce_log_total_cap(&state.data, now_ms());
-        if cap_reclaimed > 0 {
-            let _ = crate::log_err(
-                &state.data,
-                &format!("日志总量上限回收：{cap_reclaimed} 个文件"),
-            );
-        }
     }
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
@@ -547,7 +529,6 @@ mod join;
 mod link_mcp;
 mod outbox;
 mod presence;
-mod prune;
 mod room_result;
 mod scheduler;
 mod session_route;

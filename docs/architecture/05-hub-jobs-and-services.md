@@ -198,20 +198,6 @@
   - 执行位置：`runner_host`（限定 target 走 qualified_host；归档拒；在线席位经 `execution_host` 归一；rumi/注册执行器兜底 `HUB_CHAT_HOST`（`types.rs`，`"__hub_chat__"`））；`runner_host_unselected`（rumi 找主人的 editor 席位空闲 host，其他找 agent_socket 或名字键）；`presence`（组装 `ServerMsg::Presence`）。
 - 上下游：依赖 `crate::executor`（is_registered_active/is_archived_name/list_active_names/has_local_turn_manifest）、`crate::client::device::load_linked_devices`、`crate::security::perm`、`crate::agent::rig_rmcp`、`devices.rs`（qualified_host/device_backends）。调用方：join.rs greet/deliver_ok/drop_peer 的 presence fanout；scheduler/dispatch/jobs 的 runner_host 与指派校验；cron.rs 的 runner_host 解析执行设备。
 
-### `src/hub/prune.rs`
-
-- 职责：数据目录的周期性清理（由 cron_tick 每日驱动）：死进程注册、过期 stderr/outbox、日志轮转、`log/chat` 截尾、`log/jobs` 与任务产物按留存卡集裁剪、工具事件按引用核对回收（留证据回执）、后台 lane checkpoint 按天回收、旧布局迁移、`log/` 总量上限回收。原则：只收无引用数据，回收必留可回读证据；需保留数据永不按总量回收。
-- 关键类型/函数/常量（按功能块）：
-  - 常量：`DAY_MS: u64 = 24*3600*1000`；`OUTBOX_TTL_MS = 7*DAY_MS`；`CHAT_MAX_BYTES: u64 = 10*1024*1024`；`LOG_ROTATE_BYTES: u64 = 1024*1024`；`SPAWN_STDERR_TTL_MS = DAY_MS`；`RUNTIME_BATCH_MIN: usize = 8`；`LOG_TOTAL_MAX_BYTES: u64 = 200*1024*1024`（`log/` 总量缺省上限）；`LOG_INDEX_KEEP_BYTES: u64 = 1024*1024`（index 截尾保留量）；`LANE_CHECKPOINT_TTL_MS = DAY_MS`；`LAST_RUN_FILE = "log/prune-ms"`；写回 BufWriter 容量 `64*1024`。
-  - 汇总与入口：`Summary`（13 项计数含 `log_cap_reclaimed`，`changed`/`describe`）；`last_run_ms`/`mark_run`（tmp+rename 跨进程保留）；`run`（总编排：留存集来自 `ledger::task::retention_ids`——按落盘卡快照而非投影状态；末尾跑总量上限回收）。
-  - 进程与文件：`cleanup_runtime`（`runtime/<pid>.json` 与文件名 pid 交叉核对，≥8 个注册走一次全量 `process_starts` 否则逐个 `process_start` 探测，started_at 不符即死）；`cleanup_spawn_stderr`（`hub-spawn-*.stderr` 超 1 天）；`cleanup_outbox`（delivered/failed 超 7 天连 lock 一起收，空 lock 直接收）；`rotate_file`（error.log/reload.log 超 1MiB 轮转两代 `.1`/`.2`，data 根与 `log/service` 各一份）；`truncate_chat`（`log/chat` 超 10MiB 保尾部，UTF-8 续字节对齐 + 跳到下一整行）。
-  - 任务侧裁剪：`include_queued_job_ids`（并入 `log/queue.json` 的 job）；`prune_jobs`（`log/jobs` 按留存卡 jobs + 排队 job 裁剪；同一 job 连续 inflight 进度行只保留最后一行（折叠语义不变）；非 UTF-8 不动；无 id 的行保留；保留集为空不动）；`cleanup_task_artifacts`（`log/task/*.log/.filing.jsonl/.lock` 与事件侧车（新 `event/sidecar/` + 旧平铺）只收不在留存卡集的）。
-  - 事件迁移与回收：`migrate_event_layout`（启动时把旧平铺 `event/*.jsonl`→`tool/`、`*.json`→`sidecar/`，只搬不删）；`ReclaimEvidence`（路径/字节数/sha256/首行 job_id/归属卡/删除标记）；`cleanup_tool_events`（引用四重核对：留存卡 job 集、排队 job、清理后 log/jobs 行、job→task 归属索引指向活跃卡；首行 job_id 与存储键不符只搬迁不回收；回收前后数量与逐文件证据追加 `log/event-reclaim.jsonl`，写不进则整条进错误日志）。
-  - 总量上限：`log_total_cap`（生效值＝`runtime.log_total_max_bytes` > `llm.json` 同名字段 > 200MiB，0 视为无效回落缺省）；`enforce_log_total_cap`（每日清理与 Hub 启动各跑一次）→ `enforce_log_total_cap_with`（超限时按类最旧优先回收：`log/out`→`log/t-archive`→`log/archive`→`log/t`（只收文件名毫秒时间戳早于一天、不递归碰 `t/event/`）→`log/plan`，仍超再截尾 index；需保留数据不在名单；收尽仍超只记错误日志）；`dir_total_size`（递归累计普通文件字节，不跟随符号链接）；`collect_files`/`collect_turn_files`；`truncate_index_tail`（保尾部整行，UTF-8 续字节对齐 + 跳到下一整行）。
-  - 收尾：`cleanup_lane_checkpoints`（`memory/checkpoints/bg-*.json` 超 1 天收；房间/私信/任务线 checkpoint 必留）；`cleanup_legacy_files`（删 `hub.restart.log`）。
-  - 测试：CRLF 归一、非 UTF-8 不动、prune-ms 跨重启、UTF-8 边界截尾、空留存集只认排队、软删除/自动收口卡保留而归档搬走才回收、runtime 只探注册文件、事件回收回执可回读且第二轮不追加空回执；总量上限四例（类内最旧优先且够了就停、需保留与近轮数据不动、runtime/llm.json 覆盖与 0 回落、index 截尾保整行）＋一例 `#[ignore]` 的 200MiB 缺省上限实测（构造 272MiB 回落到 ≤200MiB，显式 `--ignored` 跑）。
-- 上下游：依赖 `crate::ledger::task`（retention_ids/owner/safe/migrate_legacy_*/tool_event_dir 等）、`crate::agent::archive`（CHAT_LOG_PATH/job_log_utf8/job_log_id）、`crate::config`（runtime 节读总量上限）、`crate::device_state`（process_start/process_starts）、`crate::notify::outbox`。调用方：`cron.rs`（run_data_prune 每日）；`mod.rs`（启动 migrate_event_layout 与 last_run_ms）、`mod.rs`（启动即总量回收，不等每日清理）。
-
 ### `src/hub/room_result.rs`
 
 - 职责：超长房间回复/查询回执的落盘与分页回读：超过内联上限的文本存 `log/room-results/<id>`，聊天里只留预览与 `rumi result <id>` 指引；CLI/工作区按 offset 分页读全文。

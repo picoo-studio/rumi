@@ -57,7 +57,6 @@ KEY_SYMBOLS = [
     "assign_checked",
     "reconcile_running_task_liveness",
     "settle_lost_task",
-    "run_data_prune",
     "cron_tick",
     "cron_fire",
     "settle_cron_job",

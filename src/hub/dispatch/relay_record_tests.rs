@@ -45,7 +45,6 @@ fn scratch_inner(tag: &str) -> Inner {
         worktree_repo: None,
         seq: 1,
         machine: Vec::new(),
-        last_prune_ms: 0,
         cron_deferred: HashMap::new(),
         cron_settling: HashSet::new(),
     }
