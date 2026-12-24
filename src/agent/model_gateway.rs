@@ -69,8 +69,6 @@ pub(crate) struct ChatConfig {
 pub(crate) struct ModelRouting {
     pub session: Option<String>,
     pub background: Option<String>,
-    #[serde(rename = "classifier_shadow")]
-    _retired_classifier_shadow: Option<serde_json::Value>,
 }
 
 impl ModelRouting {

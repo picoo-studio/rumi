@@ -208,39 +208,11 @@ fn read_disk(dir: &Path) -> std::io::Result<Disk> {
     }
 }
 
-fn normalize_disk(dir: &Path, disk: Disk) -> HistoryState {
+fn normalize_disk(_dir: &Path, disk: Disk) -> HistoryState {
     let mut room = disk.room;
     room.retain(settled_hist);
     trim(&mut room);
-    repair_assignment_tags(dir, room.iter_mut());
     (room, disk.contexts)
-}
-
-/// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。
-fn repair_assignment_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
-    let mut assignments = HashMap::new();
-    for item in items {
-        let Hist::Msg { tag, task_id, .. } = item else {
-            continue;
-        };
-        if tag == rumi_core::protocol::TAG_ASSIGN {
-            let card = assignments.entry(task_id.clone()).or_insert_with(|| {
-                if crate::ledger::task::load(dir, task_id).is_some() {
-                    Some(task_id.clone())
-                } else {
-                    crate::ledger::task::owner(dir, task_id)
-                }
-            });
-            match card {
-                Some(real) if real != task_id => task_id.clone_from(real),
-                Some(_) => {}
-                None => {
-                    tag.clear();
-                    task_id.clear();
-                }
-            }
-        }
-    }
 }
 
 fn drop_peer_on_delivery_fail(msg: &ServerMsg) -> bool {
