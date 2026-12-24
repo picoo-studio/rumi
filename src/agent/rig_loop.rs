@@ -403,7 +403,17 @@ pub(crate) async fn run(
     // Shared with Rig's invalid-call hook: the hook delivers the first
     // correction inside the run, the outer loop only owns MCP activation.
     let delivered_tool_feedback = Arc::new(Mutex::new(HashSet::new()));
-    let mut tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
+    let tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
+    // First-turn schema JSON encoding and token budgeting can be sizable with
+    // many MCP tools; keep it off the async worker that serves Hub/TUI events.
+    let mut tool_face = tokio::task::spawn_blocking(move || {
+        let mut face = tool_face;
+        face.prepare()
+            .map_err(|error| format!("工具预算编码失败：{error}"))?;
+        Ok::<_, String>(face)
+    })
+    .await
+    .map_err(|error| format!("工具准备任务失败：{error}"))??;
     let session_progress = opts.source_role == "hub" && opts.kind == "chat";
     let turn_progress = Arc::new(super::rig_hook::TurnProgress::default());
 
