@@ -71,7 +71,7 @@ src/（rumi 应用）
 | `runtime/` | 进程注册表 `<pid>.json`、通知 outbox、SSH 隧道、共享编译目录与更新标记 | device_state.rs、notify.rs、hub_tunnel.rs、update.rs |
 | `rumi.config.json`、`rumi.key`、`hub.json`、`prefer-hub.json` | 配置/密钥/启动元数据/客户端首选 Hub；配置还有 `rules`、`prompts` 等节 | config.rs、cli/config.rs、client/device/hub_config.rs |
 
-仓库侧：代码任务在 `<主仓>/.worktrees/<task_id>`、分支 `task/<id>` 中执行，登记与锁在 git 公共目录；卡落成 done 时由收尾路径自动回收：无未提交改动即删目录与本地分支，脏目录只保留并记内部日志。`rumi worktree prune` 仅作运维盘点/清理入口。
+仓库侧：代码任务在 `<主仓>/.worktrees/<task_id>`、分支 `task/<id>` 中执行，登记与锁在 git 公共目录；卡落成 done 时由收尾路径自动回收：无未提交改动即删目录与本地分支，脏目录只保留并记内部日志。
 
 ## 4. 四条主链路
 

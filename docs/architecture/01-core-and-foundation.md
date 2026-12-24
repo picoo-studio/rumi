@@ -149,7 +149,6 @@
   - 交付物读侧：`registered_worktree_output`（内部 `registered_worktree_output_from`）严格校验登记归属+preflight+canonicalize 后路径不逃逸，任一校验不过返回 None；旧 `registered_worktree_output_lenient` 宽松回落已移除。
   - **done 自动回收 `reclaim_done_worktree`**：由 `hub/jobs.rs::maybe_finalize` 与 `ledger/control.rs::record`（stop 结案）在卡落成 done 后调用。按登记反查仓库与 worktree，校验归属+preflight；`status --porcelain --untracked-files=all` 非空则保留目录与分支，只记一条内部日志；干净则非阻塞取 worktree 锁后 `git worktree remove`、删登记、`git branch -D task/<id>`。任何失败只记 `log/service/error.log`，不阻塞 done 落盘、不发房间消息、不进巡检或回执正文。
   - `land`：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
-  - `worktree_entry`CLI：`rumi worktree land` / `rumi worktree prune [--repo 主仓] [--apply]`；prune 是运维盘点/清理入口，日常回收已由 done 收尾自动完成。prune 默认 dry-run 不联网，`--apply` 才 fetch --all --prune 并二次核 `prune_reason`（归属匹配、任务快照 `log/task/<id>.json` 状态为 done/cancelled/failed、`lsof -d cwd` 无活跃工作目录、`status --porcelain --untracked-files=all` 干净（不带 --ignored）、HEAD 已被某远端分支包含）后 `git worktree remove` 并删登记；未登记 worktree 一律保留。
 - 上下游：依赖 `crate::cli::data_dir`、`crate::sha256_hex`、`crate::log_err`、外部 git/lsof；被 hub 派发（建 worktree）、hub 收尾与 ledger control（done 自动回收）、执行端（preflight/llm_cargo_target）、交付读侧（registered_worktree_output）、`update.rs`（prune_build_caches）与 CLI worktree 命令调用。
 
 ### `src/task_ops.rs`

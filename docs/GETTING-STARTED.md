@@ -694,7 +694,6 @@ rumi serve              # 启动 Hub
 rumi --edit             # 连接桌面端（可编辑）
 rumi runner             # 无界面执行端
 rumi send               # 向 agent 派发任务
-rumi worktree land/prune # 任务 worktree 落地 / 运维盘点（日常 done 自动回收）
 rumi update             # 拉取、编译并安装更新
 rumi open URI           # 把终端词条链接交回来源窗口
 rumi notify test/status # 测试/查看 webhook

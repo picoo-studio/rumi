@@ -75,7 +75,6 @@ fn removed_command(command: &str) -> Option<&'static str> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryCommand {
-    Worktree,
     Config,
     Open,
     Send,
@@ -90,7 +89,6 @@ pub(crate) enum EntryCommand {
 pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
     use EntryCommand::*;
     Some(match name {
-        "worktree" => Worktree,
         "config" => Config,
         "open" => Open,
         "send" => Send,
@@ -119,7 +117,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = raw.first().and_then(|name| entry_command(name)) {
         let args = &raw[1..];
         return match command {
-            Worktree => crate::repo_policy::worktree_entry(args),
             Config => std::process::exit(crate::cli::config::entry(args)),
             Open => crate::client::term_uri::entry(args)
                 .await
@@ -538,8 +535,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
   rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
-  rumi worktree land    在任务 worktree 内 rebase 到 origin/main 并推远端（主 checkout 不做 merge）
-  rumi worktree prune   只读盘点登记任务 worktree；--apply 安全移除
   rumi --version        显示版本
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
