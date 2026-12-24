@@ -374,11 +374,23 @@ impl AgentHook for ContextBudgetHook {
     }
 }
 
+#[cfg(test)]
 fn estimate_tokens(history: &[Arc<Message>]) -> u64 {
     history
         .iter()
         .map(|message| message_tokens(message))
         .fold(0u64, u64::saturating_add)
+}
+
+fn exceeds_token_budget(history: &[Arc<Message>], limit: u64) -> bool {
+    let mut total = 0u64;
+    for message in history {
+        total = total.saturating_add(message_tokens(message));
+        if total > limit {
+            return true;
+        }
+    }
+    false
 }
 
 /// 超出预算返回压过的历史，否则 `None`。尾部按 token 预算原样保留；
@@ -390,7 +402,7 @@ fn trim_history(
     keep_recent_tokens: u64,
     head_chars: usize,
 ) -> Option<Vec<Arc<Message>>> {
-    if estimate_tokens(history) <= trim_at_tokens {
+    if !exceeds_token_budget(history, trim_at_tokens) {
         return None;
     }
     let mut tail = history.len();
