@@ -51,7 +51,6 @@ mod paint;
 mod progress;
 mod status;
 mod suggest;
-mod term_links;
 mod transcript;
 
 use frame::draw;

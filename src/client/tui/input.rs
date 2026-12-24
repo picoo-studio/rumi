@@ -781,12 +781,7 @@ fn follow_link(
 ) {
     use crate::presentation::links::LinkKind;
     match &link.kind {
-        LinkKind::Url => {
-            ui.toast = match super::term_links::open_in_browser(&link.target) {
-                Ok(()) => format!("已打开 {}", link.target),
-                Err(error) => error,
-            };
-        }
+        LinkKind::Url => ui.toast = format!("链接：{}", link.target),
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
         LinkKind::Note => {
             super::detail::open_note(ui, link.target.trim());

@@ -23,15 +23,6 @@
   - **测试**：夹具常量 `CARD/TITLE/TEXT/TS`，覆盖私信回放、`/hub` 渲染、本轮详情折叠、cron/追问/自派单折叠、执行器动作确认点击只发 confirmation_id、缺失卡/笔记标记、待拍板通知的黄色标识与缓存刷新、已删卡链接保留可读标题且不出现裸卡号等。
 - **上下游**：依赖 `super::paint`（fit/pad_spans/push_side/span_width/wrap_spans/PROMPT）、`super::progress::TaskIndex`、`super::activity`、`super::task_view`、`super::attachments`、`super::terminal`、`super::markdown`、`super::notes::link_cells`、`super::{visible,Bubble,Kind,UiState}`；`crate::client::theme::Palette`、`crate::presentation::links::{task_id_at,DictLink,LinkKind}`、`crate::ledger::phase_name`、`crate::task_ops`/`crate::data_dir`、`crate::agent::llm::one_line`、`rumi_core::protocol`。被 `frame.rs`（`transcript::layout`，158 行）驱动；缓存挂 `UiState.transcript_cache`（state.rs 152），展开态 `UiState.notice_open`、行内链接开关 `UiState.note_links`；热区经 frame/input 换算成屏幕命中。
 
-### `src/client/tui/term_links.rs`
-
-- **职责**：终端外部链接层——网址交给系统默认浏览器、本地命令在新终端窗口打开。旧版的待决词条/说明抽屉/二次确认作答机制（`Confirmation`/`TermKind`/`TermTarget`/`TermMark`/`TermHit`/`TermCard`/`DrawerPage`/`PendingList`/`State`、`FULLWIDTH_OPEN`/`OPTION_SEP`/`DRAWER_DEPTH`/`ACTIVE_QUESTIONS`/`CONFIRM_WAIT` 常量、`is_term_question`/`osc8_uri`/`banner_line`/`confirmation_*`/`append_cards`/`paint_card`/`wrap_terms`/`open_uri`/`activate`/`validate_target`/`submit_option`/`open_drawer`/`draw_pending_list`/`draw_drawer`/`key`/`cycle_focus` 等）已整体删除。
-- **关键类型/函数/常量**：
-  - **注入点**：`ExternalLinkOps`（`open_command_in_terminal` 函数指针）、`EXTERNAL_LINK_OPS`（便于测试替换）。
-  - **外部打开**：`is_external_url`（http/https/ws/wss）、`open_in_browser`（笔记正文网址交系统浏览器）、`open_registered_link`（拦截 http/https/rumi-note/rumi-task/javascript/data/file/vbscript 及带凭据/空 host）、`open_system_link`（拒控制字符）、`open_system_link_platform`（Windows ShellExecuteW / macOS `open`、其余 `xdg-open`）、`open_task_external`/`_with`（外部 URL 提示 Cmd/Ctrl+点击、本地命令走新终端）、`spawn_command`（Linux/Windows）、`open_command_new_terminal`（macOS osascript 等 Apple event 结果 / Linux 候选终端 / Windows cmd / 其他不支持）。
-  - **屏幕链接**：恒空的 `screen_links` 收集已随 OSC 8 下发链删除。
-- **上下游**：依赖 `url::Url`、`std::process::Command`、`windows_sys`（Windows）。被 `tasks.rs`（`open_task_external`/`open_in_browser`/`open_registered_link`）调用。旧 `UiState.term_links` 状态字段已移除。
-
 ### `src/client/tui/notes.rs`
 
 - **职责**：笔记页的笔记段——列表（日期分类 + 二级域词 + 全文搜索）与只读详情渲染；按秒节流扫目录、异步读正文并缓存；登记笔记↔任务外链；把正文词条、相关任务换算成可点命中。笔记内容本身只读，写入走 Hub 或 `task_ops`。
