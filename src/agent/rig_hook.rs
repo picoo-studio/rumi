@@ -439,44 +439,69 @@ fn trim_history(
     changed.then_some(trimmed)
 }
 
+fn shrink_user_item(item: &UserContent, head_chars: usize) -> Option<UserContent> {
+    let UserContent::ToolResult(result) = item else {
+        return None;
+    };
+    let mut parts: Option<Vec<ToolResultContent>> = None;
+    for (index, part) in result.content.iter().enumerate() {
+        let replacement = match part {
+            ToolResultContent::Text(text)
+                if text.text.chars().count() > head_chars
+                    && !is_clipped_tool_text(&text.text) =>
+            {
+                Some(ToolResultContent::Text(Text::new(clipped_tool_text(
+                    &text.text, head_chars,
+                ))))
+            }
+            ToolResultContent::Image(_) => Some(ToolResultContent::Text(Text::new(
+                "[早先的工具图片已省略]",
+            ))),
+            _ => None,
+        };
+        match replacement {
+            Some(replacement) => {
+                if parts.is_none() {
+                    parts = Some(result.content[..index].to_vec());
+                }
+                parts.as_mut().expect("parts initialized").push(replacement);
+            }
+            None => {
+                if let Some(parts) = parts.as_mut() {
+                    parts.push(part.clone());
+                }
+            }
+        }
+    }
+    parts.map(|content| {
+        UserContent::ToolResult(ToolResult {
+            content,
+            ..result.clone()
+        })
+    })
+}
+
 fn shrunken_message(message: &Message, head_chars: usize) -> Option<Message> {
     let Message::User { content } = message else {
         return None;
     };
-    let mut changed = false;
-    let content = content
-        .iter()
-        .map(|item| {
-            let UserContent::ToolResult(result) = item else {
-                return item.clone();
-            };
-            let parts = result
-                .content
-                .iter()
-                .map(|part| match part {
-                    ToolResultContent::Text(text)
-                        if text.text.chars().count() > head_chars
-                            && !is_clipped_tool_text(&text.text) =>
-                    {
-                        changed = true;
-                        ToolResultContent::Text(Text::new(clipped_tool_text(
-                            &text.text, head_chars,
-                        )))
-                    }
-                    ToolResultContent::Image(_) => {
-                        changed = true;
-                        ToolResultContent::Text(Text::new("[早先的工具图片已省略]"))
-                    }
-                    other => other.clone(),
-                })
-                .collect();
-            UserContent::ToolResult(ToolResult {
-                content: parts,
-                ..result.clone()
-            })
-        })
-        .collect();
-    changed.then_some(Message::User { content })
+    let mut out: Option<Vec<UserContent>> = None;
+    for (index, item) in content.iter().enumerate() {
+        match shrink_user_item(item, head_chars) {
+            Some(replacement) => {
+                if out.is_none() {
+                    out = Some(content[..index].to_vec());
+                }
+                out.as_mut().expect("out initialized").push(replacement);
+            }
+            None => {
+                if let Some(out) = out.as_mut() {
+                    out.push(item.clone());
+                }
+            }
+        }
+    }
+    out.map(|content| Message::User { content })
 }
 
 fn clipped_tool_text(text: &str, head_chars: usize) -> String {
