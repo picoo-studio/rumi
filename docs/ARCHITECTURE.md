@@ -15,7 +15,7 @@ Rumi 是「单 Hub 多客户端」的房间式协作系统，同时也是围绕�
 | **Hub** | `rumi serve`（缺省端口 8787） | 房间/DM 路由、任务账本、队列调度、执行收口、cron 到点调度、权限门控；可选 HTTP 派发通道 | `src/hub/mod.rs::start_hub`；启动元数据写 `{data}/hub.json` |
 | **TUI 客户端** | `rumi`（交互界面；`--edit` 控制工作区编辑能力，缺省 true） | 人用的聊天/任务/笔记/cron 面板；只渲染与发命令，**本地不做任务状态机**；本机无 Hub 时可自动拉起 | `src/client/tui/mod.rs`；`src/cli/mod.rs::run` |
 | **runner 执行端** | `rumi runner` | 领 `ServerMsg::Job`、在本机跑 headless 执行（LLM 回合 + 工具）、上报进度、交回执；占执行位（seat） | `src/client/runner.rs`、`src/client/execution.rs` |
-| **外部执行器** | 不启动 rumi 二进制；按 `rumi-executor-python` 适配器契约接入 | 内核不固化执行器 ID/业务路由；执行器归设备持有，清单存本机 `executors/<id>/executor.json` + 职责文件，入会后由设备上报摘要；Hub 只在内存 Seat 保存在线投影、不落盘不同步 | `src/executor.rs`、`src/hub/external_executor.rs` |
+| **执行器身份** | 仅保留轻量身份/职责/展示，任务统一走 Agent Rig 会话；外部 process/Python 后端已移除 | 执行器归设备持有，AIDE 等外部产品通过 MCP 工具接入 | `src/executor.rs` |
 
 辅助姿态：`rumi send`（静默派发客户端，名字固定 `send`，只可派单）；手机 chat-only 入会（不跑模型、不编辑工作区）；`rumi channel cron`、`rumi device`、`rumi notify`、`rumi result` 等命令行入口。旧命令 `fix/task/jobs/log/cron/prefs/agent` 与旧会话命令已移除并给出改用指引。
 

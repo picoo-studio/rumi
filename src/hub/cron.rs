@@ -774,20 +774,6 @@ impl Inner {
         if let Some(why) = self.assignee_rejection(&runner) {
             return Err(format!("创建校验失败：{why}"));
         }
-        // 与 assign_checked 同款：本进程拉起的外部执行器，后端配置必须可解析。
-        if self.runner_host(&runner).as_deref() == Some(HUB_CHAT_HOST)
-            && self.uses_external_executor(&runner)
-        {
-            let backend = self.external_backend(&runner).map_err(|error| {
-                format!("创建校验失败：执行器 {runner} 后端不可用：{error}")
-            })?;
-            if let super::external_executor::Backend::Process(_, process) = backend {
-                let text = crate::prompts::cron::render_run(def, &CronRun::default(), false);
-                process.argv(&text).map_err(|error| {
-                    format!("创建校验失败：执行器 {runner} 无法接收定时正文：{error}")
-                })?;
-            }
-        }
         Ok(())
     }
 

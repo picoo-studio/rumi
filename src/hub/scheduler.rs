@@ -804,17 +804,6 @@ impl Inner {
             .values()
             .filter(|other| other.id != job.id && other.life == Life::Inflight)
             .collect();
-        if !job.chat
-            && host.as_deref() == Some(HUB_CHAT_HOST)
-            && self.uses_external_executor(runner)
-        {
-            if let Some(other) = active
-                .iter()
-                .find(|other| !other.chat && shown_runner(other) == *runner)
-            {
-                return Some(format!("rumi 正在处理任务 {}", other.id));
-            }
-        }
         if foreground {
             if let Some(current) = self.running_session_job(
                 &job.runner,

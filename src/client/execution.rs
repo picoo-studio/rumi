@@ -783,7 +783,6 @@ pub(super) fn packed(
         executor_task_lookup: None,
         duty: String::new(),
         rules_scope: String::new(),
-        session_options: None,
     }
 }
 
@@ -911,7 +910,6 @@ async fn prepare_execution_context(
     };
     if let Some(command) = job.local_command(data)? {
         opts.bin = command.bin;
-        opts.session_options = command.session_options;
     }
     // 执行器身份 = 显式 voice 或本机登记的执行器；空 voice 的收端 job 跑的是内置 rumi，
     // 收端登录名/设备名不能当执行器身份，否则规则范围判成设备名而漏掉 Rule- 总则。

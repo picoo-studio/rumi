@@ -59,13 +59,10 @@ pub struct Opts {
     pub runner: String,
     pub task_id: Option<String>,
     pub(crate) executor_task_lookup: Option<task_read::TaskLookup>,
-    /// 点名对话：把执行器写动作的草稿准备交回 Hub；仅主人身份挂载。
     /// Hub 按执行器选择的职责正文。
     pub duty: String,
     /// 执行器规则范围；空时用运行配置或当前执行器名。
     pub rules_scope: String,
-    /// 执行器清单声明的会话参数，原样并入会话创建/续接请求。
-    pub(crate) session_options: Option<Value>,
 }
 
 
@@ -144,7 +141,6 @@ impl Opts {
             executor_task_lookup: None,
             duty: String::new(),
             rules_scope: String::new(),
-            session_options: None,
         }
     }
 }
@@ -528,24 +524,6 @@ fn record_gateway_outcome(
 
 fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
     rec.section(name, &gateway_log(body));
-}
-
-pub(crate) fn kill_pid(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    #[cfg(unix)]
-    unsafe {
-        // SAFETY: pid is the leader of a group we created with process_group(0).
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        kill(-(pid as i32), 9);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-    }
 }
 
 /// Compatibility label only: the active backend is always the in-process Rig gateway.

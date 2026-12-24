@@ -861,7 +861,6 @@ impl Inner {
                 executor_task_lookup: Some(executor_task_lookup),
                 duty,
                 rules_scope,
-                session_options: None,
             };
             let forward = forward_local_chat(&id, ev_rx, &event_tx);
             let work = crate::agent::llm::run(opts, ev_tx, cancel_rx);
@@ -2890,20 +2889,6 @@ impl Inner {
                 String::new()
             }
         };
-        if !flags.chat && host == HUB_CHAT_HOST && self.uses_external_executor(runner) {
-            let check = self
-                .external_backend(runner)
-                .and_then(|backend| match backend {
-                    super::external_executor::Backend::Process(_, process) => {
-                        process.argv(&text).map(|_| ())
-                    }
-                    super::external_executor::Backend::Python(_) => Ok(()),
-                });
-            if let Err(error) = check {
-                self.review_error(asker, &error);
-                return Err(error);
-            }
-        }
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
@@ -3107,20 +3092,6 @@ impl Inner {
         LaunchResult::Handled
     }
 
-    pub(super) fn uses_external_executor(&self, executor: &str) -> bool {
-        !rumi_core::protocol::is_rumi(executor) && !self.has_local_turn_manifest(executor)
-    }
-
-    pub(super) fn external_backend(&self, runner: &str) -> Result<super::external_executor::Backend, String> {
-        use super::external_executor::Backend;
-        if let Some((directory, process)) = crate::executor::local_process(&self.data, runner)? {
-            return Ok(Backend::Process(directory, process));
-        }
-        crate::executor::python_adapter(&self.data, runner)?
-            .map(Backend::Python)
-            .ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
-    }
-
     fn launch_local_job(&mut self, id: &str, request: ServerMsg) {
         let Some(job) = self.jobs.get(id) else {
             return;
@@ -3131,30 +3102,6 @@ impl Inner {
         let runner = job.runner.clone();
         let execution_device = job.execution_device.clone();
         let edit = job.edit;
-        if self.uses_external_executor(&runner) {
-            let backend = self.external_backend(&runner);
-            let (rumi, voice) = match &request {
-                ServerMsg::Job { rumi, voice, .. } => (*rumi, voice.clone()),
-                _ => (false, String::new()),
-            };
-            let duty = crate::executor::executor_prompt(&self.data, rumi, &voice, &runner)
-                .map(|(duty, _)| duty)
-                .unwrap_or_default();
-            tokio::spawn(with_local_heartbeat(
-                id.into(),
-                event_tx.clone(),
-                super::external_executor::run(
-                    id.into(),
-                    backend,
-                    request,
-                    duty,
-                    cancel_rx,
-                    event_tx,
-                ),
-                std::time::Duration::from_secs(30),
-            ));
-            return;
-        }
         tokio::spawn(with_local_heartbeat(
             id.into(),
             event_tx.clone(),
@@ -3229,10 +3176,7 @@ impl Inner {
         } else {
             Vec::new()
         };
-        if scope == Scope::Room
-            && !chat
-            && !(host == HUB_CHAT_HOST && self.uses_external_executor(&runner))
-        {
+        if scope == Scope::Room && !chat {
             let owner = crate::ledger::job_root_sender(&self.data, id);
             let agents: Vec<_> = self
                 .backend_rows()

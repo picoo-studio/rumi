@@ -147,16 +147,6 @@
 - 关键类型/函数/常量：`guard_reason`（JSON `kind=="guard"` 提取 reason，空则用固定文案「已忽略守卫结果（kind=guard）」）。not_executed_report（未执行回执校验）已随验收链路移除。
 - 上下游：依赖 serde_json（直接 `serde_json::from_str::<Value>`）。调用方：`cron.rs`（settle_cron_job）、`jobs.rs`（guard）。
 
-### `src/hub/external_executor.rs`
-
-- 职责：外部执行器的进程内拉起与线协议桥接：把 `ServerMsg::Job` 转成子进程输入，读帧式回执转成 `LocalJobEvent`，是 rumi-executor-python 适配器契约的 Hub 侧实现。
-- 关键类型/函数/常量：
-  - `Backend`：`Process(PathBuf, Process)` 本地命令适配器 / `Python(PythonAdapter)`。
-  - `Reply`（`#[serde(tag="kind",content="text")]`：Note/Done/Error 三种帧）。
-  - `run`：只接普通文本任务（chat/foreground/带图一律拒「未执行」）；Process 直接 `process.run`；Python 过滤 transcript 只留 `STATE_FROM`/`CONTINUE_FROM` 行，JSON 输入 `{job_id,text,transcript,duty}` 写 stdin，`python3 -IB -c include_str!("external_executor.py")` 加 runtime/script 参数、`env_files` 注入环境、stderr 丢弃、`kill_on_drop` + Unix `process_group(0)`；`rumi_core::wire::read_msg` 循环读 Note→Prog 事件、Done/Error 收口；无有效回执/异常退出报「请核对远端状态，勿盲目重发」；取消 watch 优先（biased select），超时 `Duration::from_secs(3600)`。
-  - `ProcessGroup`（Drop 时 `crate::agent::llm::kill_pid` 杀整组）。
-- 上下游：依赖 `crate::executor::{Process, PythonAdapter}`、`rumi_core::wire`/`protocol::{Phase, ServerMsg}`、`crate::ledger::context::STATE_FROM`、`crate::task_ops::CONTINUE_FROM`、同目录 `external_executor.py`（include_str 内嵌）。调用方：`jobs.rs`（本地执行槽 tokio::spawn）。
-
 ### `src/hub/history.rs`
 
 - 职责：对话历史的内存队列、`hist.json` 落盘与启动回放，以及 Hub 的通用发消息底座（send_to/send_person/fanout）。聊天先落盘成功才发收件回执；损坏的 hist.json 按事故备份后从空历史启动。

@@ -3321,7 +3321,6 @@ fn resuming_a_pinned_local_command_uses_the_same_executor_without_a_remote_seat(
     assert!(hub.eligible(resumed));
     let (host, request) = hub.job_request(&resumed.id).unwrap().unwrap();
     assert_eq!(host, HUB_CHAT_HOST);
-    assert!(!hub.uses_external_executor(&resumed.runner));
     assert!(matches!(request, Some(ServerMsg::Job { voice, .. }) if voice == "beta"));
     assert!(hub.runner_host("*/other-mac/beta").is_none());
     assert!(hub.runner_host("other/fixture-mac/beta").is_none());

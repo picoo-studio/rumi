@@ -105,7 +105,7 @@
 ### `src/process_util.rs`
 - 职责：进程/命令相关小工具：输出截断、shell 安全引用、可执行文件判定。
 - 关键类型/函数/常量：`clip_output(bytes, max_chars)`（lossy UTF-8 + trim，超长截断加 `...(truncated)`）；`shell_quote`（单引号包裹，内部 `'` → `'\''`）；`shell_word`（纯 `[A-Za-z0-9-_./=:,@%+]` 免引号，否则 quote）；`is_executable_file`（unix 查 mode & 0o111，非 unix 恒 true）。
-- 上下游：无 crate 内依赖；调用方：`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`、`src/executor/process.rs`。
+- 上下游：无 crate 内依赖；调用方：`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`。
 
 ### `src/device_rpc.rs`
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
@@ -151,19 +151,9 @@
 - 上下游：依赖 `crate::ledger::{task, control, task_fold}`、`crate::agent::llm::one_line`、`crate::prompts::task`、`crate::links`、`rumi_core::protocol`；被 `agent/tools`（rumi_task）、hub 派发与 TUI 共用。
 
 ### `src/executor.rs`
-- 职责：执行器身份与配置的核心：`executors/<id>/executor.json` 清单的读写、身份投影（backend 分类）、职责/用法/权限动作、headless 命令与 Python 适配器解析、link_rules 汇总与运行时探活；清单由设备持有，设备入会用 `cards`/`card` 生成摘要上报；Hub 只在内存保存投影并决定派发与运行位置。
-- 关键类型/函数/常量：
-  - **`HEADLESS_TRANSPORT_ARGS = ["--headless", "--stdio"]`**：command 为裸程序名时自动补的传输参数。
-  - **`Manifest`即 executor.json 结构**：`id`（须与目录一致）、`display_name`（≤40 字）、`description`（≤200 字）、`usage`（展示时截 1000 字）、`rules_scope`（小写无空白）、`command: Option<HeadlessCommand>`（Program 裸路径或 Argv 数组，untagged）、`inherit_mcp: Option<bool>`（缺省：Program 形式 true、Argv 形式 false）、`process: Option<Process>`、`version: Option<Vec<String>>`（探活 argv，任何后端可用，≤32 参数、单参 ≤2048 字节、禁 NUL）、`actions: BTreeMap<String, ExecutorAction{description, command}>`、`session_only: Option<bool>`、`link_rules: Vec<LinkRule>`、`local: bool`、`archived: bool`，`#[serde(flatten)] extra` 收纳 **`adapter`（Python 脚本相对路径）、`env_files`（名称→相对路径映射）、`duty`（职责文件相对路径）、`session_options`（原样透传给执行器会话的 JSON 对象，内核不解释）**。
-  - **后端种类（`Identity::from`）**：`session_only` → **"session"**；local+command → **"headless"**；local 无 command → **"turn"**（本机回合）；非 local 有 process → **"process"**；extra 含 adapter → **"adapter"**（Python）；否则 **"external"**（外部席位）。内置 `RUMI` 缺省 local turn（`builtin`），不可归档、必须保留本机回合后端。
-  - 清单读写：`directory`= `<data>/executors/<id>`；`read_manifest`校验 `safe_id`（禁 `.`/`..`/反斜杠/控制字符）；`write_manifest`0o600 临时文件 + rename（更新）或 hard_link（新建防覆盖）。
-  - `executor_actions`：动作须显式权限 **`executor_action/<id>/<name>`**（`perm::load(Lane::Session).explicitly_allows`）且 command[0] 为绝对路径。
-  - `change_identity`：Update（duty/rules_scope/display_name/description/version，`Some([])` 清 version）/ Process / Archive；`create_identity`拒绝保留 id；`require_task_executor`session-only 执行器禁止建卡派单。
-  - `test_runtime`探活优先级：version argv 实跑 → process.probe 实跑 → headless 只查命令文件存在（返回 transport_argv，不启动）→ adapter 只验文件解析 → 其余报未配置本机运行方式。
-  - **Python 适配器契约**：`PythonAdapter{directory, script, runtime, env_files}`；`resolve_python_adapter`要求 adapter/env_files 都是实例目录内相对文件（canonicalize 后不得逃逸），通用执行端固定为 **`<data>/executors/_runner/executor.py`**（缺失即「任务未执行」）。
-  - `ExecutorCommand{bin, args, inherit_mcp, session_options}`+ `execution_command`：headless 会话启动参数；session_options 须为对象否则报错。`local_process`：非 local 未归档且仅配置 process 一种方式。
-  - `load_link_resolver`：汇总所有清单的 link_rules，按 executor.json mtime+id 排序决定优先级，无效规则记日志跳过；`identities`注入内置 RUMI；`list_active_names`/`is_registered_active`/`is_archived_name`/`has_local_turn_manifest`供派发与展示查询。
-- 上下游：依赖 `rumi_core::protocol`（is_rumi/valid_name/RUMI）、`crate::presentation::links`（LinkResolver/LinkRule）、`crate::security::perm`、`crate::prompts::duty`、`crate::process_util`；子模块 configuration/duty/process；被 hub 派发（execution_command/python_adapter/local_process）、agent 工具层（executor 工具接口）、TUI 展示调用。
+- 职责：执行器身份、职责/使用说明与展示卡片的最小读取层；外部 process/Python/动作执行后端已移除，任务统一由 Agent Rig 会话执行。
+- 关键类型/函数/常量：`Manifest`（id/display_name/description/usage/rules_scope/command/local/archived/link_rules）；`load_link_resolver`、`list_active_names`/`cards`/`card`/`is_registered_active`/`is_archived_name`/`has_local_turn_manifest`/`job_identity`、`execution_command`（仅保留 headless 命令解析，不回传 session_options）。
+- 上下游：依赖 `rumi_core::protocol`、`crate::presentation::links`、`crate::prompts::duty`；被 hub 派发/展示、client execution、TUI 候选链调用。
 
 ### `src/executor/duty.rs`
 - 职责：执行器职责文件（duty.md）的读写与提示词组装：职责路径可由清单 `extra.duty` 指定但必须在实例目录内；内置 Rumi 职责优先软链到源码仓文件，否则写内嵌文本。
@@ -173,14 +163,4 @@
   - `sync_duties`：Rumi 无职责时，Unix 下先试软链 `<repo>/prompts duty 路径（duty::RUMI_DUTY_PATH）`（仓库根经 `primary_repo(CARGO_MANIFEST_DIR)` 或 cwd 解析，须含该文件且 Cargo.toml 有 `name = "rumi"`），失败回落写 `EMBEDDED_RUMI_DUTY`。
   - `prompt_for`/`executor_prompt`：组合 `(duty 正文, rules_scope)` 交给 `prompts::duty::prompt_for`；rules_scope 取未归档清单字段。
 - 上下游：依赖 `crate::prompts::duty`（EMBEDDED_RUMI_DUTY/RUMI_DUTY_PATH/executor_name/prompt_for）、`crate::client::device`（primary_repo/resolved_update_repo）；被父模块 re-export（read_duty/sync_duties/prompt_for/executor_prompt）供 Hub 与执行端组提示词。
-
-### `src/executor/process.rs`
-- 职责：process 后端的受控命令通道：程序绝对路径 + 白名单操作模板（位置占位符 `{0}`/`{1}` 与吞余参 `{@}`），不经 shell 原样 argv 执行并收集回执；也提供通用 `run_command` 供 version 探活复用。
-- 关键类型/函数/常量：
-  - **`MAX_OUTPUT: u64 = 64 * 1024`（回执上限 64 KiB）**、**`TIMEOUT = 60s`**、**`REST_SLOT = "{@}"`**。
-  - `Process{program: PathBuf, probe: Option<Vec<String>>, operations: BTreeMap<String, Vec<String>>}`（deny_unknown_fields）；`validate`：program 须可执行绝对路径；**操作 1–32 个**，名称 1–32 字符小写字母/数字/`-`；每模板 ≤32 参数、单参 ≤2048 字节、禁 NUL。
-  - `argv`：任务文本首词为操作名，其余空白切分填模板；`{@}` 至多一个、吃掉剩余全部参数；**参数含 `--yes` 直接拒绝（确认由 Rumi 完成）**；多余/缺失参数、无占位符带参均报错不静默。
-  - `run_command`：tokio Command，stdin null、stderr null、env `TASK_ENV=1`、kill_on_drop、Unix 独立进程组（`ProcessGroup` Drop 时 kill）；60 秒超时、超 64 KiB 报错、非零退出/空回执/非 UTF-8 均报错，失败文案提醒「如有外部副作用，先核对再重试」。
-  - `probe`：未配置 process.probe 则拒绝运行。
-- 上下游：依赖 `crate::process_util::is_executable_file`、`crate::security::perm::TASK_ENV`、`crate::agent::llm::kill_pid`；被父模块（test_runtime/local_process/set_process）与 hub 的 process 执行路径调用。
 

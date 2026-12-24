@@ -1,7 +1,6 @@
 //! Executor identity and configuration. The Hub owns dispatch and runtime placement.
 
 mod duty;
-mod process;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,7 +13,6 @@ use serde_json::Value;
 use crate::presentation::links::{LinkResolver, LinkRule};
 
 pub(crate) use duty::{executor_prompt, prompt_for, sync_duties};
-pub(crate) use process::Process;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -58,8 +56,6 @@ struct Manifest {
     command: Option<HeadlessCommand>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inherit_mcp: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    process: Option<Process>,
     /// 探活命令 argv（[程序, 参数...]），任何后端都可用；test 优先执行它。
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<Vec<String>>,
@@ -126,25 +122,6 @@ pub(crate) fn load_link_resolver(data: &Path) -> LinkResolver {
         }
     }
     resolver
-}
-
-pub(crate) fn local_process(data: &Path, id: &str) -> Result<Option<(PathBuf, Process)>, String> {
-    let Some(entry) = read_manifest(data, id)?.filter(|entry| !entry.archived && !entry.local)
-    else {
-        return Ok(None);
-    };
-    let Some(process) = entry.process else {
-        return Ok(None);
-    };
-    if entry.command.is_some() || entry.extra.contains_key("adapter") {
-        return Err(format!("执行器 {id} 同时配置了多个执行方式"));
-    }
-    process.validate()?;
-    let dir = directory(data, id);
-    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-        return Err(format!("执行器 {id} 目录不是普通目录"));
-    }
-    Ok(Some((dir, process)))
 }
 
 pub(crate) fn safe_id(id: &str) -> bool {
@@ -290,83 +267,11 @@ pub(crate) fn job_identity(data: &Path, rumi: bool, voice: &str, runner: &str) -
     }
 }
 
-pub(crate) struct PythonAdapter {
-    pub(crate) directory: PathBuf,
-    pub(crate) script: PathBuf,
-    pub(crate) runtime: PathBuf,
-    pub(crate) env_files: BTreeMap<String, PathBuf>,
-}
-
-pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapter>, String> {
-    let Some(entry) = read_manifest(data, id)?.filter(|entry| !entry.archived && !entry.local)
-    else {
-        return Ok(None);
-    };
-    resolve_python_adapter(data, &entry).map(Some)
-}
-
-fn resolve_python_adapter(data: &Path, entry: &Manifest) -> Result<PythonAdapter, String> {
-    let id = &entry.id;
-    let script = entry
-        .extra
-        .get("adapter")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("执行器 {id} 未配置 adapter，任务未执行"))?;
-    let directory = directory(data, id)
-        .canonicalize()
-        .map_err(|error| format!("读取执行器 {id} 的实例目录失败：{error}"))?;
-    let resolve = |value: &str| {
-        let value = Path::new(value);
-        if !value
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(format!("执行器 {id} 的配置须使用实例目录内的相对文件"));
-        }
-        directory
-            .join(value)
-            .canonicalize()
-            .ok()
-            .filter(|file| file.starts_with(&directory) && file.is_file())
-            .ok_or_else(|| format!("执行器 {id} 的实例文件缺失或指向目录外"))
-    };
-    let script = resolve(script)?;
-    let mut env_files = BTreeMap::new();
-    if let Some(files) = entry.extra.get("env_files") {
-        let files = files
-            .as_object()
-            .ok_or_else(|| format!("执行器 {id} 的 env_files 须为对象"))?;
-        for (key, file) in files {
-            if key.is_empty() || key.contains(['=', '\0']) {
-                return Err(format!("执行器 {id} 的 env_files 键无效"));
-            }
-            let file = file
-                .as_str()
-                .ok_or_else(|| format!("执行器 {id} 的 env_files 须指定文件路径"))?;
-            env_files.insert(key.clone(), resolve(file)?);
-        }
-    }
-    let runtime = data
-        .join("executors/_runner/executor.py")
-        .canonicalize()
-        .ok()
-        .filter(|file| file.is_file())
-        .ok_or("未安装通用 Python 执行端 executors/_runner/executor.py，任务未执行")?;
-    Ok(PythonAdapter {
-        directory,
-        script,
-        runtime,
-        env_files,
-    })
-}
-
 #[derive(Debug, PartialEq)]
 pub(crate) struct ExecutorCommand {
     pub(crate) bin: PathBuf,
     pub(crate) args: Option<Vec<String>>,
     pub(crate) inherit_mcp: bool,
-    /// 清单里原样透传给执行器会话的参数，内核不解释内容。
-    pub(crate) session_options: Option<Value>,
 }
 
 pub(crate) fn execution_command(
@@ -382,16 +287,10 @@ pub(crate) fn execution_command(
         return Ok(None);
     };
     let (bin, args) = command.parts(name)?;
-    let session_options = match entry.extra.get("session_options") {
-        None => None,
-        Some(Value::Object(fields)) => Some(Value::Object(fields.clone())),
-        Some(_) => return Err(format!("执行器 {name} 的 session_options 须为对象")),
-    };
     Ok(Some(ExecutorCommand {
         bin: bin.to_path_buf(),
         args: args.map(<[String]>::to_vec),
         inherit_mcp: entry.inherits_mcp(),
-        session_options,
     }))
 }
 
