@@ -212,6 +212,7 @@ pub(crate) fn prepare_task_worktree(repo_root: &Path, task_id: &str) -> Result<P
     prepare_with_data(repo_root, task_id, &data)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_local_task_worktree(
     cwd: &Path,
     task_id: &str,

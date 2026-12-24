@@ -36,8 +36,9 @@ pub enum Ev {
 
 #[derive(Default)]
 pub struct Opts {
-    pub bin: PathBuf,
     pub cwd: PathBuf,
+    #[allow(dead_code)]
+    pub bin: PathBuf,
     pub prompt: String,
     pub images: Vec<Image>,
     /// Turn log stand-in for `prompt`. Set when the prompt carries a role file
@@ -120,9 +121,9 @@ impl Opts {
     /// 只给单测：字段全默认，按需改。
     pub(crate) fn for_test() -> Self {
         Self {
-            bin: PathBuf::from("rumi"),
             cwd: PathBuf::from("."),
-            prompt: String::new(),
+            bin: PathBuf::from("rumi"),
+        prompt: String::new(),
             images: Vec::new(),
             prompt_log: None,
             kind: "chat",

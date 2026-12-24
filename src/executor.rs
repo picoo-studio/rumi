@@ -14,32 +14,6 @@ use crate::presentation::links::{LinkResolver, LinkRule};
 
 pub(crate) use duty::{executor_prompt, prompt_for, sync_duties};
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub(crate) enum HeadlessCommand {
-    Program(PathBuf),
-    Argv(Vec<String>),
-}
-
-impl HeadlessCommand {
-    fn parts(&self, name: &str) -> Result<(&Path, Option<&[String]>), String> {
-        let (bin, args) = match self {
-            Self::Program(bin) => (bin.as_path(), None),
-            Self::Argv(argv) => {
-                let (bin, args) = argv
-                    .split_first()
-                    .ok_or_else(|| format!("执行器 {name} 的 command 数组不能为空"))?;
-                if args.iter().any(|arg| arg.contains('\0')) {
-                    return Err(format!("执行器 {name} 的 command 参数不能含 NUL"));
-                }
-                (Path::new(bin), Some(args))
-            }
-        };
-        validate_command(name, bin)?;
-        Ok((bin, args))
-    }
-}
-
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Manifest {
@@ -52,41 +26,12 @@ struct Manifest {
     usage: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     rules_scope: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<HeadlessCommand>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inherit_mcp: Option<bool>,
-    /// 探活命令 argv（[程序, 参数...]），任何后端都可用；test 优先执行它。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    actions: BTreeMap<String, ExecutorAction>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_only: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     link_rules: Vec<LinkRule>,
     local: bool,
     archived: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExecutorAction {
-    pub(crate) description: String,
-    pub(crate) command: Vec<String>,
-}
-
-impl Manifest {
-    fn is_session_only(&self) -> bool {
-        self.session_only.unwrap_or(false)
-    }
-
-    fn inherits_mcp(&self) -> bool {
-        self.inherit_mcp
-            .unwrap_or(matches!(self.command, Some(HeadlessCommand::Program(_))))
-    }
 }
 
 pub(crate) fn load_link_resolver(data: &Path) -> LinkResolver {
@@ -231,7 +176,7 @@ fn card_of(data: &Path, entry: &Manifest) -> rumi_core::protocol::ExecutorCard {
         description: entry.description.clone(),
         usage: entry.usage.clone(),
         rules_scope: entry.rules_scope.clone(),
-        session_only: entry.is_session_only(),
+        session_only: false,
         archived: entry.archived,
         duty: logged(data, duty::load(data, &entry.id)).unwrap_or_default(),
     }
@@ -265,46 +210,5 @@ pub(crate) fn job_identity(data: &Path, rumi: bool, voice: &str, runner: &str) -
     } else {
         RUMI.to_string()
     }
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) struct ExecutorCommand {
-    pub(crate) bin: PathBuf,
-    pub(crate) args: Option<Vec<String>>,
-    pub(crate) inherit_mcp: bool,
-}
-
-pub(crate) fn execution_command(
-    data: &Path,
-    name: &str,
-) -> Result<Option<ExecutorCommand>, String> {
-    let Some(entry) =
-        read_manifest(data, name.trim())?.filter(|entry| entry.local && !entry.archived)
-    else {
-        return Ok(None);
-    };
-    let Some(command) = &entry.command else {
-        return Ok(None);
-    };
-    let (bin, args) = command.parts(name)?;
-    Ok(Some(ExecutorCommand {
-        bin: bin.to_path_buf(),
-        args: args.map(<[String]>::to_vec),
-        inherit_mcp: entry.inherits_mcp(),
-    }))
-}
-
-fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
-    let text = bin.as_os_str().to_string_lossy();
-    if text.is_empty()
-        || text.chars().any(char::is_control)
-        || (!bin.is_absolute()
-            && (bin.file_name() != Some(bin.as_os_str()) || text.chars().any(char::is_whitespace)))
-    {
-        return Err(format!(
-            "执行器 {name} 的 command 程序须为 PATH 裸名或绝对路径；参数请用数组单独填写"
-        ));
-    }
-    Ok(())
 }
 

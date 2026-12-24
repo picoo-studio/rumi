@@ -39,17 +39,6 @@ pub(super) struct JobReq {
 }
 
 impl JobReq {
-    pub(super) fn is_command_task(&self) -> bool {
-        self.task && !self.chat && !self.foreground && !self.cron
-    }
-
-    pub(super) fn local_command(
-        &self,
-        data: &std::path::Path,
-    ) -> Result<Option<crate::executor::ExecutorCommand>, String> {
-        crate::executor::execution_command(data, &self.voice)
-    }
-
     pub(super) fn from_server(msg: ServerMsg, name: &str) -> Option<Self> {
         let ServerMsg::Job {
             job_id,
@@ -523,88 +512,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn configured_command_uses_its_own_worktree_before_any_tool_runs() {
-        let root = std::env::temp_dir().join(format!(
-            "rumi-command-worktree-{}",
-            rumi_core::protocol::nid()
-        ));
-        let repo = root.join("repo");
-        let data = root.join("data");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir(&data).unwrap();
-        let registry = data.join("executors/sample-worker");
-        std::fs::create_dir_all(&registry).unwrap();
-        std::fs::write(
-            registry.join("executor.json"),
-            r#"{"id":"sample-worker","local":true,"command":["test-worker","serve","--rpc-stdio"]}"#,
-        )
-        .unwrap();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout).unwrap()
-        };
-        git(&["init", "-b", "main"]);
-        std::fs::write(repo.join("README.md"), "base").unwrap();
-        git(&["add", "README.md"]);
-        git(&[
-            "-c",
-            "user.name=Rumi Test",
-            "-c",
-            "user.email=rumi@example.invalid",
-            "commit",
-            "-m",
-            "baseline",
-        ]);
-        let mut job = job(
-            "改一行 README",
-            json!([{"from": crate::ledger::context::STATE_FROM, "text": r#"{"id":"card-1"}"#}]),
-        );
-        job.voice = "sample-worker".into();
-        job.rumi = true;
-        job.edit = true;
-        let mut other_executor = job.clone();
-        other_executor.voice.clear();
-        assert!(super::super::runner::initial_job_dir(&other_executor, &repo, &data).is_err());
-        let cwd = super::super::runner::initial_job_dir(&job, &repo, &data).unwrap();
-        let mut opts = packed(
-            "default-worker".into(),
-            cwd,
-            job.text.clone(),
-            "plain",
-            None,
-        );
-        opts.mcp_config = Some("requester MCP".into());
-        prepare_execution_context(&mut opts, &job, Some(&data))
-            .await
-            .unwrap();
-        assert_eq!(
-            opts.cwd.canonicalize().unwrap(),
-            repo.canonicalize().unwrap().join(".worktrees/card-1")
-        );
-        crate::repo_policy::preflight(&opts.cwd, "card-1").unwrap();
-        std::fs::write(opts.cwd.join("README.md"), "task change").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(repo.join("README.md")).unwrap(),
-            "base"
-        );
-        assert_eq!(git(&["branch", "--show-current"]).trim(), "main");
-        assert!(git(&["remote"]).is_empty());
-        job.context_state = None;
-        assert!(prepare_execution_context(&mut opts, &job, Some(&data))
-            .await
-            .is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 
 async fn run_rumi_turn(
@@ -908,9 +815,6 @@ async fn prepare_execution_context(
             &default_data
         }
     };
-    if let Some(command) = job.local_command(data)? {
-        opts.bin = command.bin;
-    }
     // 执行器身份 = 显式 voice 或本机登记的执行器；空 voice 的收端 job 跑的是内置 rumi，
     // 收端登录名/设备名不能当执行器身份，否则规则范围判成设备名而漏掉 Rule- 总则。
     opts.runner = crate::executor::job_identity(data, job.rumi, &job.voice, &job.runner);
@@ -922,21 +826,6 @@ async fn prepare_execution_context(
         Err(error) => crate::log_err_here(&error),
     }
     prepare_task_context(opts, job);
-    if !opts.allow_tools || !job.is_command_task() || job.local_command(data)?.is_none() {
-        return Ok(());
-    }
-    let task_id = job
-        .context_task_id()
-        .ok_or("命令执行任务缺少卡号，未启动执行器")?
-        .to_owned();
-    let cwd = opts.cwd.clone();
-    let data = data.to_owned();
-    opts.cwd = tokio::task::spawn_blocking(move || {
-        crate::repo_policy::prepare_local_task_worktree(&cwd, &task_id, &data)
-    })
-    .await
-    .map_err(|error| format!("worktree 准备线程退出：{error}"))?
-    .map_err(|error| format!("worktree 准备失败，未启动执行器：{error}"))?;
     Ok(())
 }
 

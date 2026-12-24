@@ -214,12 +214,9 @@ impl Drop for Running {
 pub(super) fn initial_job_dir(
     job: &JobReq,
     base_dir: &Path,
-    data: &Path,
+    _data: &Path,
 ) -> Result<PathBuf, String> {
     if job.rumi && job.edit && !job.has_retired_adapter() {
-        if job.is_command_task() && job.local_command(data)?.is_some() {
-            return Ok(base_dir.to_owned());
-        }
         if let Some(task_id) = job.context_task_id() {
             return crate::repo_policy::prepare_task_worktree(base_dir, task_id);
         }
