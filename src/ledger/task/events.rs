@@ -412,10 +412,7 @@ pub(crate) fn blocked_conclusion(card: &crate::ledger::task::TaskRecord) -> Stri
 /// 其余情况沿用执行器单独写出的短结论。
 pub(crate) fn public_task_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
     if card.status != crate::ledger::task::TaskStatus::Done && delivery_declares_blocked(card) {
-        let blocked = blocked_conclusion(card);
-        if !blocked.is_empty() {
-            return blocked;
-        }
+        return blocked_conclusion(card);
     }
     let explicit = stored_conclusion(card);
     if !explicit.is_empty() {
