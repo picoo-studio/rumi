@@ -660,8 +660,8 @@ impl Inner {
                 );
                 return name.into();
             }
-            ClientMsg::Executors { list, mcp_servers } => {
-                self.set_executors(name, list, mcp_servers);
+            ClientMsg::Executors { mcp_servers } => {
+                self.set_executors(name, mcp_servers);
                 return name.into();
             }
             ClientMsg::RunnerDrain { id } => {

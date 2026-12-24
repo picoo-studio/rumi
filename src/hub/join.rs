@@ -113,7 +113,6 @@ impl Inner {
                 editor: editor && !claimed,
                 gen,
                 session: session.to_string(),
-                executors: Vec::new(),
                 mcp_servers: Vec::new(),
             },
         );
@@ -158,7 +157,6 @@ impl Inner {
                 editor: editor && !claimed,
                 gen,
                 session: session.to_string(),
-                executors: Vec::new(),
                 mcp_servers: Vec::new(),
             },
         );
@@ -211,7 +209,6 @@ impl Inner {
                 editor: editor && !claimed,
                 gen,
                 session: session.to_string(),
-                executors: Vec::new(),
                 mcp_servers: Vec::new(),
             },
         );

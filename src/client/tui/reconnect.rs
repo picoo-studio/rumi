@@ -176,7 +176,6 @@ pub(super) async fn dial(
     crate::client::handshake::write_msg_with_timeout(
         &mut w,
         &ClientMsg::Executors {
-            list: crate::executor::cards(data),
             mcp_servers: crate::agent::rig_rmcp::local_server_names(data),
         },
     )

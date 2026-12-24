@@ -940,7 +940,6 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
             editor: false,
             gen: 1,
             session: String::new(),
-            executors: Vec::new(),
             mcp_servers: Vec::new(),
         },
     );
@@ -4463,7 +4462,6 @@ fn session_mcp_grant_covers_owner_aliases_and_authorized_editors() {
             editor: true,
             gen: 1,
             session: String::new(),
-            executors: Vec::new(),
             mcp_servers: Vec::new(),
         },
     );
@@ -4652,109 +4650,6 @@ fn task_link_writes_note_link_to_hub_ledger() {
     let _ = std::fs::remove_dir_all(&hub.data);
 }
 
-fn make_seat(person: &str, device: &str, agent: bool) -> super::super::types::Seat {
-    super::super::types::Seat {
-        person: person.into(),
-        device: device.into(),
-        kind: rumi_core::protocol::ClientKind::Desktop,
-        sha: String::new(),
-        update_state: String::new(),
-        update_error: String::new(),
-        deployment: None,
-        agent,
-        editor: false,
-        gen: 1,
-        session: String::new(),
-        executors: Vec::new(),
-        mcp_servers: Vec::new(),
-    }
-}
-
-#[test]
-fn device_declared_executors_route_and_supply_duty() {
-    use rumi_core::protocol::ExecutorCard;
-
-    let mut hub = scratch_inner("device-declared-executors");
-    hub.clients.insert("mac".into(), Outbox::new());
-    hub.seats
-        .insert("mac".into(), make_seat("mac", "laptop", true));
-    hub.set_executors(
-        "mac",
-        vec![ExecutorCard {
-            id: "demo".into(),
-            duty: "设备职责".into(),
-            usage: "会话直达".into(),
-            ..Default::default()
-        }],
-        vec!["Demo".into()],
-    );
-    assert_eq!(hub.runner_host("demo").as_deref(), Some("mac"));
-    assert_eq!(hub.runner_host("mac/laptop/demo").as_deref(), Some("mac"));
-    assert!(hub.runner_host("other/laptop/demo").is_none());
-    assert_eq!(hub.executor_prompt("demo").0, "设备职责");
-    assert_eq!(hub.executor_usage("demo").as_deref(), Some("会话直达"));
-    assert!(hub.executor_names().contains(&"demo".to_string()));
-    assert_eq!(
-        hub.online_mcp_servers()
-            .get("laptop")
-            .cloned()
-            .unwrap_or_default(),
-        vec!["demo".to_string()]
-    );
-    assert!(hub.assignee_rejection("demo").is_none());
-
-    let mut flags = AskFlags::task(None);
-    flags.task = true;
-    let id = hub
-        .assign_checked("demo", Scope::Room, "smc", None, "跑一下".into(), flags)
-        .unwrap();
-    let (host, request) = hub.job_request(&id).unwrap().unwrap();
-    assert_eq!(host, "mac");
-    let request = request.expect("task job request");
-    let value = serde_json::to_value(&request).unwrap();
-    assert_eq!(value["voice"], json!("demo"));
-    assert!(value.get("duty").is_none());
-    assert!(value.get("rules_scope").is_none());
-    assert!(value.get("mcp_config").is_none());
-
-    // 第二台设备也上报同名执行器：系统自动定死首选设备，不再拒掉逼模型猜身份写法。
-    hub.clients.insert("/mac/other".into(), Outbox::new());
-    hub.seats
-        .insert("/mac/other".into(), make_seat("mac", "other", true));
-    hub.set_executors(
-        "/mac/other",
-        vec![ExecutorCard {
-            id: "demo".into(),
-            ..Default::default()
-        }],
-        Vec::new(),
-    );
-    assert!(hub.assignee_rejection("demo").is_none());
-    assert!(hub.runner_host("demo").is_some());
-    assert_eq!(hub.runner_host("mac/laptop/demo").as_deref(), Some("mac"));
-
-    // 设备断线即从名单消失；归档按已归档拒绝。
-    hub.clients.remove("/mac/other");
-    hub.seats.remove("/mac/other");
-    assert_eq!(hub.runner_host("demo").as_deref(), Some("mac"));
-    hub.set_executors(
-        "mac",
-        vec![ExecutorCard {
-            id: "demo".into(),
-            archived: true,
-            ..Default::default()
-        }],
-        Vec::new(),
-    );
-    assert!(hub.assignee_missing("demo"));
-    assert!(hub
-        .assignee_rejection("demo")
-        .unwrap()
-        .contains("已归档"));
-    assert!(hub.runner_host("demo").is_none());
-    let _ = std::fs::remove_dir_all(&hub.data);
-}
-
 fn create_from_session(
     inner: &mut Inner,
     text: &str,
@@ -4774,6 +4669,8 @@ fn create_from_session(
         })
         .expect("工具建卡应成功")
 }
+
+
 
 #[test]
 fn session_handoff_reuses_card_for_same_origin_turn_without_waiting() {

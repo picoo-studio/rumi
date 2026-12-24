@@ -49,7 +49,7 @@ impl Inner {
     /// 执行器发出的通知带机器标记，人工发言留空。
     /// 不能按 agent 席位判：TUI 自己也是 agent 席位连上来的，那样人的话会被当成通知折起来。
     pub(super) fn source_tag(&self, who: &str) -> &'static str {
-        if crate::executor::is_registered_active(&self.data, who) || self.is_online_executor(who) {
+        if crate::executor::is_registered_active(&self.data, who) {
             rumi_core::protocol::TAG_EXECUTOR
         } else {
             ""

@@ -600,10 +600,8 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
     },
-    /// 设备上报本机执行器清单与可用的 MCP server 名；设备持有，Hub 不落盘。
+    /// 设备上报可用的 MCP server 名；设备持有，Hub 不落盘。
     Executors {
-        #[serde(default)]
-        list: Vec<ExecutorCard>,
         #[serde(default)]
         mcp_servers: Vec<String>,
     },

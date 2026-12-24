@@ -44,7 +44,6 @@ impl Inner {
             return None;
         }
         let mut executors = crate::executor::list_active_names(&self.data);
-        executors.extend(self.announced_executor_names());
         executors.sort();
         executors.dedup();
         Some(format!(
@@ -61,7 +60,6 @@ impl Inner {
             return false;
         }
         crate::executor::is_archived_name(&self.data, name)
-            || self.announced_executor_archived(name)
     }
 
     pub(super) fn peers(&self) -> Vec<String> {
@@ -237,7 +235,6 @@ impl Inner {
 
     pub(super) fn executor_names(&self) -> Vec<String> {
         let mut names = crate::executor::list_active_names(&self.data);
-        names.extend(self.announced_executor_names());
         if let Ok(servers) = self.session_mcp_names() {
             names.extend(servers);
         }
@@ -248,103 +245,25 @@ impl Inner {
         names
     }
 
-    /// 在线设备上报的未归档执行器名。
-    fn announced_executor_names(&self) -> Vec<String> {
-        self.seats
-            .iter()
-            .filter(|(key, _)| self.clients.contains_key(*key))
-            .flat_map(|(_, seat)| {
-                seat.executors
-                    .iter()
-                    .filter(|card| !card.archived)
-                    .map(|card| card.id.clone())
-            })
-            .collect()
-    }
-
-    fn announced_executor_archived(&self, name: &str) -> bool {
-        self.seats
-            .iter()
-            .filter(|(key, _)| self.clients.contains_key(*key))
-            .any(|(_, seat)| {
-                seat.executors
-                    .iter()
-                    .any(|card| card.id == name && card.archived)
-            })
-    }
-
-    /// 某个名字是否是某台在线设备上报的执行器。
-    pub(super) fn is_online_executor(&self, name: &str) -> bool {
-        self.seats
-            .iter()
-            .filter(|(key, _)| self.clients.contains_key(*key))
-            .any(|(_, seat)| {
-                seat.executors
-                    .iter()
-                    .any(|card| card.id == name && !card.archived)
-            })
-    }
-
-    /// 某个执行器名能落到的全部宿主：在线设备上报 + Hub 本机目录。
+    /// 某个执行器名能落到的宿主：仅 Hub 本机目录登记的执行器。
     pub(super) fn executor_hosts(&self, name: &str) -> Vec<String> {
-        // 与 Hub 本机 TUI/runner 同数据目录的设备标签；同标签的上报归 Hub 本机执行。
-        let local_device = crate::client::device::stable_device(&self.data);
-        let mut hosts: Vec<String> = Vec::new();
-        for (key, seat) in &self.seats {
-            if !self.clients.contains_key(key)
-                || !seat
-                    .executors
-                    .iter()
-                    .any(|card| card.id == name && !card.archived)
-            {
-                continue;
-            }
-            if !local_device.is_empty() && seat.device == local_device {
-                hosts.push(HUB_CHAT_HOST.into());
-            } else {
-                hosts.push(self.execution_host(key.clone(), false));
-            }
-        }
         if crate::executor::is_registered_active(&self.data, name) {
-            hosts.push(HUB_CHAT_HOST.into());
+            vec![HUB_CHAT_HOST.into()]
+        } else {
+            Vec::new()
         }
-        hosts.sort();
-        hosts.dedup();
-        hosts
     }
 
-    /// 执行器摘要卡：Hub 本机读本地目录，远端读设备上报。
+    /// 执行器摘要卡：只读 Hub 本机目录，不再接受设备上报的远端执行器投影。
     pub(super) fn executor_card(
         &self,
         runner: &str,
     ) -> Option<rumi_core::protocol::ExecutorCard> {
         let name = runner.trim();
-        if let Some((_, device, id)) = rumi_core::protocol::device_agent_parts(name) {
-            let announced = self
-                .seats
-                .iter()
-                .filter(|(key, seat)| {
-                    self.clients.contains_key(*key)
-                        && seat.device.eq_ignore_ascii_case(device.as_str())
-                })
-                .find_map(|(_, seat)| {
-                    seat.executors
-                        .iter()
-                        .find(|card| card.id == id && !card.archived)
-                });
-            return announced
-                .cloned()
-                .or_else(|| crate::executor::card(&self.data, &id));
-        }
-        let host = self.runner_host(name)?;
-        if host == HUB_CHAT_HOST {
-            return crate::executor::card(&self.data, name);
-        }
-        let seat = self.seats.get(&host)?;
-        seat.executors
-            .iter()
-            .find(|card| card.id == name && !card.archived)
-            .cloned()
+        let id = rumi_core::protocol::device_agent_parts(name)
+            .map(|(_, _, id)| id)
+            .unwrap_or_else(|| name.to_string());
+        crate::executor::card(&self.data, &id)
     }
 
     /// 点名会话注入用的 (duty, rules_scope)：Hub 本机读本地目录，远端读上报卡。
@@ -397,22 +316,15 @@ impl Inner {
         map
     }
 
-    /// 设备席位上报执行器摘要（只存内存；断线随 seat 一起消失）。
+    /// 设备席位上报 MCP server 名（只存内存；断线随 seat 一起消失）。
     pub(super) fn set_executors(
         &mut self,
         name: &str,
-        list: Vec<rumi_core::protocol::ExecutorCard>,
         mcp_servers: Vec<String>,
     ) {
         let Some(seat) = self.seats.get_mut(name) else {
             return;
         };
-        let mut seen = std::collections::HashSet::new();
-        seat.executors = list
-            .into_iter()
-            .filter(|card| valid_name(&card.id) && seen.insert(card.id.clone()))
-            .take(128)
-            .collect();
         let mut servers: Vec<String> = mcp_servers
             .into_iter()
             .map(|server| server.trim().to_ascii_lowercase())
@@ -473,34 +385,16 @@ impl Inner {
         hosts.into_iter().next()
     }
 
-    /// 为裸执行器名挑选唯一首选设备：优先 Hub 本机，其次首个在线上报该执行器的设备。
+    /// 为裸执行器名挑选首选设备：只有本机登记的执行器可用本机设备。
     pub(super) fn preferred_executor_device(&self, name: &str) -> Option<String> {
         let name = name.trim();
         if name.is_empty() || rumi_core::protocol::is_rumi(name) {
             return self.local_execution_device().map(str::to_owned);
         }
-        let hosts = self.executor_hosts(name);
-        if hosts.iter().any(|host| host == HUB_CHAT_HOST) {
-            if let Some(device) = self.local_execution_device() {
-                return Some(device.to_string());
-            }
+        if crate::executor::is_registered_active(&self.data, name) {
+            return self.local_execution_device().map(str::to_owned);
         }
-        let mut devices: Vec<String> = self
-            .seats
-            .iter()
-            .filter(|(key, seat)| {
-                self.clients.contains_key(*key)
-                    && !seat.device.is_empty()
-                    && seat
-                        .executors
-                        .iter()
-                        .any(|card| card.id == name && !card.archived)
-            })
-            .map(|(_, seat)| seat.device.clone())
-            .collect();
-        devices.sort();
-        devices.dedup();
-        devices.into_iter().next()
+        None
     }
 
     /// 规范化执行者目标：不同身份前缀（mac/、hub/）统一收成 */device/agent；

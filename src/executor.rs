@@ -155,15 +155,6 @@ pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 本机执行器摘要（设备入会上报用；按 id 排序）。
-pub(crate) fn cards(data: &Path) -> Vec<rumi_core::protocol::ExecutorCard> {
-    logged(data, manifests(data))
-        .into_values()
-        .filter(|entry| safe_id(&entry.id))
-        .map(|entry| card_of(data, &entry))
-        .collect()
-}
-
 pub(crate) fn card(data: &Path, id: &str) -> Option<rumi_core::protocol::ExecutorCard> {
     let entry = logged(data, read_manifest(data, id))?;
     Some(card_of(data, &entry))

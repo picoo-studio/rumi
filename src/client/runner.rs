@@ -370,7 +370,6 @@ pub(crate) async fn connection_once(
     write_msg_with_timeout(
         &mut write,
         &ClientMsg::Executors {
-            list: crate::executor::cards(&opts.data),
             mcp_servers: crate::agent::rig_rmcp::local_server_names(&opts.data),
         },
     )
