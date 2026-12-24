@@ -130,7 +130,14 @@ impl ObservabilityHook {
     }
 
     async fn emit(&self, ev: Ev) {
-        let _ = self.tx.send(ev).await;
+        // Tool outcomes feed durable task progress and must not be dropped.
+        // Status/reasoning updates are UI-only: keep the model loop moving even
+        // when a slow UI consumer has a full channel.
+        if matches!(ev, Ev::ToolEvent { .. }) {
+            let _ = self.tx.send(ev).await;
+        } else {
+            let _ = self.tx.try_send(ev);
+        }
     }
 }
 
