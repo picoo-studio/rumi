@@ -30,10 +30,8 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       首次配置：写出默认 rumi.config.json（session／task 分 lane 权限）和 rumi.key（生成 hub_token，0600）。
       已存在的文件不覆盖；自动探测本机网关写入 llm.json、探测本机已有 MCP 写入 mcp.json，随后打印还缺哪些配置。
   rumi config llm [--data DIR]
-      引导配置模型后端：可交互选择 OpenAI 兼容网关（写 llm.json + rumi.key 密钥）
-      或本机 headless CLI（写 rumi.config.json 的 runtime.llm_bin）。
-      非交互：rumi config llm --bin <命令>，
-      或 rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]，
+      引导配置 OpenAI 兼容模型网关（写 llm.json + rumi.key 密钥）。
+      非交互：rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]，
       或 rumi config llm --detect（探测本机常用网关端口并自动写入第一个）。
   rumi config migrate [--data DIR] [--force]
       把 prefer-hub.json／notify.json 并进 rumi.config.json，
@@ -333,8 +331,6 @@ pub(crate) fn ensure_base_setup(data: &Path) -> Result<Vec<String>, String> {
 
 fn llm_unconfigured(data: &Path) -> bool {
     !data.join("llm.json").exists()
-        && crate::config::llm_bin(data).is_none()
-        && std::env::var_os("RUMI_LLM_BIN").is_none()
 }
 
 /// 未配置模型后端且探测到本机网关时，自动写入第一个；返回写入说明，未探测到返回 Ok(None)。
@@ -376,7 +372,6 @@ fn random_token() -> String {
 
 fn llm_entry(args: &[String]) -> i32 {
     let mut data_flag: Option<String> = None;
-    let mut bin: Option<String> = None;
     let mut gateway: Option<String> = None;
     let mut model: Option<String> = None;
     let mut key: Option<String> = None;
@@ -387,7 +382,7 @@ fn llm_entry(args: &[String]) -> i32 {
         let flag = args[index].as_str();
         match flag {
             "--detect" => detect = true,
-            "--data" | "--bin" | "--gateway" | "--url" | "--model" | "--key" => {
+            "--data" | "--gateway" | "--url" | "--model" | "--key" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("{flag} 缺少参数\n\n{USAGE}");
@@ -395,7 +390,6 @@ fn llm_entry(args: &[String]) -> i32 {
                 };
                 match flag {
                     "--data" => data_flag = Some(value.clone()),
-                    "--bin" => bin = Some(value.clone()),
                     "--gateway" | "--url" => gateway = Some(value.clone()),
                     "--model" => model = Some(value.clone()),
                     "--key" => key = Some(value.clone()),
@@ -415,10 +409,10 @@ fn llm_entry(args: &[String]) -> i32 {
         return 0;
     }
     let data = data_dir(data_flag.as_deref());
-    let requested = bin.is_some() || gateway.is_some() || model.is_some() || key.is_some();
+    let requested = gateway.is_some() || model.is_some() || key.is_some();
     let result = if detect {
         if requested {
-            Err("--detect 不能与 --bin/--gateway/--model/--key 同用".into())
+            Err("--detect 不能与 --gateway/--model/--key 同用".into())
         } else {
             auto_detect_gateway(&data)
         }
@@ -428,16 +422,10 @@ fn llm_entry(args: &[String]) -> i32 {
         } else {
             let mut notes = llm_status(&data);
             notes.push(
-                "非交互环境请用：`rumi config llm --detect`，或 `rumi config llm --bin <命令>`，或 `rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]`"
+                "非交互环境请用：`rumi config llm --detect`，或 `rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]`"
                     .into(),
             );
             Ok(notes)
-        }
-    } else if let Some(bin) = bin {
-        if gateway.is_some() || model.is_some() || key.is_some() {
-            Err("--bin 不能与 --gateway/--model/--key 同用".into())
-        } else {
-            set_headless_bin(&data, &bin)
         }
     } else {
         match (gateway, model) {
@@ -470,18 +458,7 @@ fn llm_status(data: &Path) -> Vec<String> {
             "未配置".into()
         }
     ));
-    lines.push(format!(
-        "runtime.llm_bin：{}",
-        crate::config::llm_bin(data).as_deref().unwrap_or("未配置")
-    ));
-    lines.push(format!(
-        "RUMI_LLM_BIN 环境变量：{}",
-        std::env::var("RUMI_LLM_BIN").unwrap_or_else(|_| "未设置".into())
-    ));
-    lines.push(
-        "生效顺序：有 llm.json 时走网关；否则走 headless：RUMI_LLM_BIN > runtime.llm_bin > PATH 中的 llm"
-            .into(),
-    );
+    lines.push("Rig 模型网关是唯一本地执行后端；未配置 llm.json 时 Rumi agent 无法开始回合".into());
     let detected = crate::onboarding::detect_gateways();
     if detected.is_empty() {
         lines.push("本机常用端口未发现 OpenAI 兼容网关".into());
@@ -500,44 +477,24 @@ fn llm_wizard(data: &Path) -> Result<Vec<String>, String> {
     for line in llm_status(data) {
         println!("{line}");
     }
-    println!(
-        "选择模型后端：\n  1) OpenAI 兼容网关（写 llm.json；密钥存 rumi.key）\n  2) 本机 headless CLI（如 copilot；写 rumi.config.json 的 runtime.llm_bin）"
-    );
-    let choice = ask("输入 1 或 2", "1")?;
-    let mut notes = match choice.as_str() {
-        "1" => {
-            let defaults = crate::agent::model_gateway::ChatConfig::default();
-            let detected_first = detected.first();
-            let default_url = detected_first
-                .map(|gateway| gateway.chat_url.as_str())
-                .unwrap_or(&defaults.url);
-            let default_model = detected_first
-                .and_then(|gateway| gateway.default_model())
-                .unwrap_or(&defaults.model);
-            let url = ask("网关 URL", default_url)?;
-            let model = ask("模型名", default_model)?;
-            let key = ask("API 密钥（本机网关留空即可）", "")?;
-            set_gateway(
-                data,
-                &url,
-                &model,
-                (!key.trim().is_empty()).then_some(key.as_str()),
-            )?
-        }
-        "2" => {
-            let default_bin = if command_in_path("copilot") {
-                "copilot"
-            } else {
-                "llm"
-            };
-            let bin = ask(
-                "headless 命令（只填程序名或路径，须支持 --headless --stdio）",
-                default_bin,
-            )?;
-            set_headless_bin(data, &bin)?
-        }
-        other => return Err(format!("无效选择：{other}")),
-    };
+    println!("配置 OpenAI 兼容模型网关（写 llm.json；密钥存 rumi.key）");
+    let defaults = crate::agent::model_gateway::ChatConfig::default();
+    let detected_first = detected.first();
+    let default_url = detected_first
+        .map(|gateway| gateway.chat_url.as_str())
+        .unwrap_or(&defaults.url);
+    let default_model = detected_first
+        .and_then(|gateway| gateway.default_model())
+        .unwrap_or(&defaults.model);
+    let url = ask("网关 URL", default_url)?;
+    let model = ask("模型名", default_model)?;
+    let key = ask("API 密钥（本机网关留空即可）", "")?;
+    let mut notes = set_gateway(
+        data,
+        &url,
+        &model,
+        (!key.trim().is_empty()).then_some(key.as_str()),
+    )?;
     notes.push("配置完成：重新发送消息或重启 rumi 后生效。".into());
     Ok(notes)
 }
@@ -578,13 +535,6 @@ fn auto_detect_gateway(data: &Path) -> Result<Vec<String>, String> {
                 .into(),
         ),
     }
-}
-
-fn command_in_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths)
-            .any(|dir| crate::process_util::is_executable_file(&dir.join(name)))
-    })
 }
 
 fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
@@ -657,49 +607,6 @@ pub(crate) fn set_gateway(
                 "还没有 LLM 密钥：可重新运行 `rumi config llm` 填密钥，或写 rumi.key 的 llm / llm.key。"
                     .into(),
             );
-        }
-    }
-    Ok(notes)
-}
-
-pub(crate) fn set_headless_bin(data: &Path, bin: &str) -> Result<Vec<String>, String> {
-    let bin = bin.trim();
-    if bin.is_empty() {
-        return Err("headless 命令不能为空".into());
-    }
-    let llm_json = data.join("llm.json");
-    if llm_json.exists() {
-        return Err(format!(
-            "已存在 {}，网关会优先于 headless 命令；要改用 headless 请先移走 llm.json，或继续配置网关。",
-            llm_json.display()
-        ));
-    }
-    let path = config_path(data);
-    let mut doc = read_json_object(&path)?.unwrap_or_else(|| {
-        let mut map = Map::new();
-        map.insert("permissions".into(), default_permissions());
-        map
-    });
-    if !doc.contains_key("runtime") {
-        doc.insert("runtime".into(), Value::Object(Map::new()));
-    }
-    let Some(Value::Object(runtime)) = doc.get_mut("runtime") else {
-        return Err(format!(
-            "{} 的 runtime 节不是对象，未改动；先修好它",
-            path.display()
-        ));
-    };
-    runtime.insert("llm_bin".into(), Value::String(bin.to_string()));
-    write_private(&path, &pretty(&Value::Object(doc)), false)?;
-    let mut notes = vec![format!(
-        "已写 {} 的 runtime.llm_bin = {bin}",
-        path.display()
-    )];
-    if let Ok(env_bin) = std::env::var("RUMI_LLM_BIN") {
-        if !env_bin.trim().is_empty() {
-            notes.push(format!(
-                "注意：当前环境设置了 RUMI_LLM_BIN={env_bin}，它会覆盖 runtime.llm_bin；取消该变量后生效。"
-            ));
         }
     }
     Ok(notes)
@@ -957,10 +864,6 @@ mod tests {
         assert_eq!(keys["github"], "test-github");
         assert!(dir.join("hub.token").exists(), "hub.token 文件原地保留");
         assert_eq!(crate::config::hub_token(&dir).as_deref(), Some("hub-token"));
-        assert_eq!(
-            crate::config::github_token(&dir).as_deref(),
-            Some("test-github")
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1068,27 +971,6 @@ mod tests {
         let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).unwrap()).unwrap();
         assert_eq!(keys["hub_token"], "my-token");
         assert_eq!(keys["llm"], "keep");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn headless_bin_is_written_to_runtime_and_detected() {
-        let dir = temp_dir("llm-bin");
-        set_headless_bin(&dir, "copilot").expect("写 headless bin");
-        assert_eq!(crate::config::llm_bin(&dir).as_deref(), Some("copilot"));
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
-        assert_eq!(config["runtime"]["llm_bin"], "copilot");
-        assert!(config["permissions"]["session"]["allow"].is_array());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn headless_bin_refuses_when_gateway_configured() {
-        let dir = temp_dir("llm-bin-gateway");
-        set_gateway(&dir, "http://127.0.0.1:9999/v1/chat/completions", "m", None).unwrap();
-        let error = set_headless_bin(&dir, "copilot").expect_err("应拒绝");
-        assert!(error.contains("llm.json"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

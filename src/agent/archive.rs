@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rumi_core::protocol::{now_ms, Hist, Phase, Scope};
@@ -24,52 +24,14 @@ pub(crate) const CHAT_LOG_PATH: &str = "log/chat";
 pub struct Rec {
     file: Mutex<BufWriter<File>>,
     headed: AtomicBool,
-    n: AtomicUsize,
     turn_path: PathBuf,
-    /// 大输出落盘目录 `log/out` 与本轮 id。
-    out_dir: std::path::PathBuf,
-    id: String,
-    spills: AtomicUsize,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
-
-/// 单条输出超过这么多字节就整段落盘，日志/上下文只留头尾。
-pub const SPILL_BYTES: usize = 256 * 1024;
-const SPILL_KEEP: usize = 2048;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct TurnLogCap {
     pub active_max_bytes: u64,
     pub archive_max_bytes: u64,
-}
-
-fn floor_char(s: &str, mut i: usize) -> usize {
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// 超阈值：完整写到 `out_dir/<id>-<n>.txt`，返回头尾摘要 + 路径提示（提示在中间，尾部原样保留）。
-/// 未超阈值或写盘失败：原样返回，不丢信息。
-fn spill(out_dir: &Path, id: &str, n: usize, text: String) -> String {
-    if !safe_id(id) {
-        return text;
-    }
-    let path = out_dir.join(format!("{id}-{n}.txt"));
-    if std::fs::create_dir_all(out_dir)
-        .and_then(|_| std::fs::write(&path, &text))
-        .is_err()
-    {
-        return text;
-    }
-    let head = &text[..floor_char(&text, SPILL_KEEP)];
-    let tail = &text[floor_char(&text, text.len() - SPILL_KEEP)..];
-    format!(
-        "{head}\n…（省略 {} 字节）完整输出已存 {}，用 grep/head/tail 取需要的部分…\n{tail}",
-        text.len() - head.len() - tail.len(),
-        path.display()
-    )
 }
 
 impl Drop for Rec {
@@ -113,65 +75,7 @@ impl Rec {
         self.relay(section);
     }
 
-    /// 大段文本落盘，返回摘要；小的原样。
-    pub fn spill_text(&self, text: String) -> String {
-        if text.len() <= SPILL_BYTES {
-            return text;
-        }
-        let n = self.spills.fetch_add(1, Ordering::Relaxed) + 1;
-        spill(&self.out_dir, &self.id, n, text)
-    }
 
-    pub fn event(&self, event: &serde_json::Value) {
-        let kind = event
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        if kind.ends_with("_delta") {
-            return;
-        }
-        let line = event.to_string();
-        let line = if matches!(
-            kind,
-            "hook.start"
-                | "user.message"
-                | "system.message"
-                | "model.message"
-                | "messages_snapshot"
-        ) || kind.ends_with(".messages_snapshot")
-        {
-            let head_end = floor_char(&line, line.len().min(SPILL_KEEP));
-            let tail_start = floor_char(&line, line.len().saturating_sub(SPILL_KEEP)).max(head_end);
-            serde_json::json!({
-                "type": kind,
-                "rumi_prompt": {
-                    "sha256": crate::sha256_hex(line.as_bytes()),
-                    "bytes": line.len(),
-                    "head": &line[..head_end],
-                    "tail": &line[tail_start..],
-                }
-            })
-            .to_string()
-        } else if line.len() > SPILL_BYTES {
-            serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(line)}).to_string()
-        } else {
-            line
-        };
-        let mut relayed = String::new();
-        let mut w = self.file.lock().unwrap();
-        if !self.headed.swap(true, Ordering::Relaxed) {
-            let _ = w.write_all(b"\n--- events\n");
-            relayed.push_str("\n--- events\n");
-        }
-        let _ = w.write_all(line.as_bytes());
-        let _ = w.write_all(b"\n");
-        relayed.push_str(&line);
-        relayed.push('\n');
-        if self.n.fetch_add(1, Ordering::Relaxed) % 32 == 31 {
-            let _ = w.flush();
-        }
-        self.relay(relayed);
-    }
 }
 
 pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Rec>> {
@@ -234,11 +138,7 @@ pub fn open_turn_with_relay(
     Some(Arc::new(Rec {
         file: Mutex::new(w),
         headed: AtomicBool::new(false),
-        n: AtomicUsize::new(0),
         turn_path: path,
-        out_dir: root.join("out"),
-        id: id.to_string(),
-        spills: AtomicUsize::new(0),
         relay,
     }))
 }
@@ -1532,57 +1432,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn reply_spill_keeps_short_buffer_and_archives_long_text() {
-        let dir = temp_dir("reply-spill");
-        let rec = open_turn(&dir, "probe", "tester", "hi").unwrap();
-        let short = "a".repeat(SPILL_BYTES);
-        let buffer = short.as_ptr();
-        let short = rec.spill_text(short);
-        assert_eq!(short.as_ptr(), buffer);
-        assert!(!rec.out_dir.exists());
-
-        let long = short + "界";
-        let preview = rec.spill_text(long.clone());
-        assert!(preview.len() < long.len());
-        let path = rec.out_dir.join(format!("{}-1.txt", rec.id));
-        assert!(preview.contains(path.to_str().unwrap()));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), long);
-        drop(rec);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn decoded_events_keep_archive_shape_and_skip_stream_deltas() {
-        let dir = temp_dir("decoded-events");
-        let rec = open_turn(&dir, "probe", "tester", "hi").unwrap();
-        let path = rec.turn_path().to_path_buf();
-        rec.event(&serde_json::json!({
-            "type": "assistant.message_delta", "data": {"deltaContent": "not-archived"}
-        }));
-        let message = serde_json::json!({"type": "assistant.message", "data": {"content": "结果"}});
-        rec.event(&message);
-        let prompt = serde_json::json!({"type": "user.message", "data": {"content": "输入"}});
-        rec.event(&prompt);
-        drop(rec);
-
-        let archive = std::fs::read_to_string(path).unwrap();
-        let mut events = archive.split_once("\n--- events\n").unwrap().1.lines();
-        assert_eq!(events.next(), Some(message.to_string().as_str()));
-        let summary: serde_json::Value = serde_json::from_str(events.next().unwrap()).unwrap();
-        let encoded = prompt.to_string();
-        assert_eq!(
-            summary,
-            serde_json::json!({"type": "user.message", "rumi_prompt": {
-                "sha256": crate::sha256_hex(encoded.as_bytes()),
-                "bytes": encoded.len(),
-                "head": encoded,
-                "tail": ""
-            }})
-        );
-        assert!(!archive.contains("not-archived"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     /// 目录或 `log/t` 不存在：直接 Ok，不报错也不建空目录。
     #[test]

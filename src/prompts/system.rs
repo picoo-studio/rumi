@@ -1,4 +1,4 @@
-use std::{borrow::Cow, path::Path};
+use std::path::Path;
 
 use crate::agent::llm::Opts;
 use crate::agent::model_gateway::ChatConfig;
@@ -86,15 +86,6 @@ pub(crate) fn sections(parts: impl IntoIterator<Item = String>) -> String {
         .join("\n\n")
 }
 
-/// 会话尾段：进程证据 → 回复口径 → 本轮正文。rig 与 headless 两条桥共用。
-pub(crate) fn chat_tail(prompt: &str) -> String {
-    sections([
-        format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"),
-        format!("{HEAD_REPLY}{REPLY_STYLE}"),
-        prompt.to_string(),
-    ])
-}
-
 #[cfg(test)]
 pub(crate) fn compose_prompt(
     notes: &Path,
@@ -159,14 +150,6 @@ fn join_note_para(text: &str) -> String {
         NOTE_PARA_BLOCK.to_string()
     } else {
         format!("{NOTE_PARA_BLOCK}\n\n{note}")
-    }
-}
-
-pub(crate) fn attach_rules<'a>(rules: &str, prompt: &'a str) -> Cow<'a, str> {
-    if rules.is_empty() {
-        Cow::Borrowed(prompt)
-    } else {
-        Cow::Owned(format!("{}\n\n{prompt}", rules.trim_end()))
     }
 }
 
@@ -286,7 +269,6 @@ mod tests {
         assert!(!prompt.lines().any(|line| line.starts_with("# ")), "分区标题统一二级：{prompt}");
         assert!(!prompt.contains("查进展：") && !prompt.contains("任务用 rumi_task"), "重复句应已删除：{prompt}");
         assert!(!prompt.contains("## 会话进展"), "会话进展不再带独立标题：{prompt}");
-        assert_eq!(chat_tail("本轮正文").lines().last(), Some("本轮正文"));
         assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
         assert!(REPLY_STYLE.contains("没有新进展就只调用工具，不报开工或等待。"));
         opts.allow_tools = false;

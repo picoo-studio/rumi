@@ -196,26 +196,6 @@ fn default_for_lane(lane: Lane) -> Policy {
     }
 }
 
-/// 给人或日志看的当前策略，一行中文。
-pub fn describe(policy: &Policy) -> String {
-    match policy {
-        Policy::AllowAll => "不限制工具名称；硬拒规则仍生效".into(),
-        Policy::AllowList { patterns, .. } if patterns.is_empty() => {
-            "permissions 允许名单是空的，工具调用全部拒绝".into()
-        }
-        Policy::AllowList { patterns, shell } => {
-            let mut line = format!("工具允许名单：{}", patterns.join("、"));
-            if !shell.is_empty() {
-                line.push_str(&format!("；shell 仅限命令：{}", shell.join("、")));
-            }
-            line
-        }
-        Policy::Broken { message } => {
-            format!("permissions 配置无效，工具调用全部拒绝：{message}")
-        }
-    }
-}
-
 /// 只读合并配置的 permissions 节。缺省保留任务能力，会话使用安全默认名单。
 pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
     let Some(dir) = dir else {
@@ -1151,19 +1131,6 @@ fn request_objects(value: &Value) -> Vec<&Value> {
     out
 }
 
-pub(crate) fn custom_tool_name(request: &Value) -> Option<&str> {
-    request_objects(request).into_iter().find_map(|value| {
-        let map = value.as_object()?;
-        if field(map, "kind") != Some("custom-tool")
-            || field(map, "serverName").is_some()
-            || field(map, "mcpToolName").is_some()
-        {
-            return None;
-        }
-        field(map, "toolName")
-    })
-}
-
 fn collect_objects<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
     if depth > 3 {
         return;
@@ -1836,7 +1803,6 @@ mod tests {
             for lane in [Lane::Session, Lane::Task] {
                 let policy = load(Some(&dir), lane);
                 assert!(!policy.allow("shell"));
-                assert!(describe(&policy).contains("旧 shell 配置已移除"));
             }
         };
         check();

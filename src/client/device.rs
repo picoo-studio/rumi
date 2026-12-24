@@ -567,14 +567,6 @@ fn read_mcp_config_file(path: &Path) -> Result<String, String> {
     Ok(config)
 }
 
-pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from) {
-        return Some(path);
-    }
-    let managed = mcp_config_path(&crate::data_dir_or_default());
-    managed.is_file().then_some(managed)
-}
-
 fn normalize_devices(devices: Vec<String>) -> Vec<String> {
     let mut list: Vec<String> = devices
         .into_iter()

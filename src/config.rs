@@ -313,11 +313,6 @@ pub(crate) fn llm_key(dir: Option<&Path>, key_file: &str) -> Result<String, Stri
         .ok_or_else(|| "llm.key 为空".into())
 }
 
-/// GitHub 令牌：先 `rumi.key` 的 `github`，再 `{dir}/llm.token`（原先唯一的来源）。
-pub(crate) fn github_token(dir: &Path) -> Option<String> {
-    secret_or_legacy(dir, GITHUB_TOKEN)
-}
-
 fn secret_or_legacy(dir: &Path, (key, legacy): (&str, &str)) -> Option<String> {
     secret(dir, key).or_else(|| read_legacy_key(&dir.join(legacy)))
 }

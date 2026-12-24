@@ -1,11 +1,7 @@
-//! 本地自定义工具。工作台在这里加工具，不必分叉 LLM CLI。
+//! 本地自定义工具与 Rig 适配。
 //!
-//! `session.create` 带上 [`advertised`]。CLI 回调 `external_tool.requested`
-//! 时在这里执行，再由 无界面执行协议回
-//! `session.tools.handlePendingToolCall`。
-//!
-//! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（`rumi.config.json` 的 `permissions` 节）。
-//! 未配置时按 lane 默认策略放行。名单里没有的工具不进 `session.create`，也不执行。
+//! 工具注册、Rig `DynamicTool` 转换与权限过滤在这里；每次调用先问
+//! `PermissionPolicy`（`rumi.config.json` 的 `permissions` 节），名单外的工具不下发、不执行。
 
 pub(crate) mod executor;
 pub(crate) mod hub_link;
@@ -19,13 +15,12 @@ mod search;
 pub(crate) mod task;
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::{collections::HashMap, future::Future, thread};
+use std::sync::Arc;
+use std::{future::Future, thread};
 
 use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
-use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{json, Value};
 
 use crate::agent::shell_timeout::ShellTimeoutSettings;
@@ -45,49 +40,6 @@ pub trait Tool: Send + Sync {
     fn call_task(&self, args: &Value, _task_ctx: Option<&str>) -> Result<Value, String> {
         self.call(args)
     }
-}
-
-/// 会话（引擎 sid）→ 任务 id 的进程内绑定。任务会话的工具调用从这里取上下文；
-/// 查不到就 fail open，不当产品取舍。
-static SESSION_TASK: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn session_task_map() -> &'static Mutex<HashMap<String, String>> {
-    SESSION_TASK.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) fn register_session_task(sid: &str, task_id: &str) {
-    session_task_map()
-        .lock()
-        .unwrap()
-        .insert(sid.to_string(), task_id.to_string());
-}
-
-pub(crate) fn unregister_session_task(sid: &str) {
-    session_task_map().lock().unwrap().remove(sid);
-    session_origin_map().lock().unwrap().remove(sid);
-}
-
-pub(crate) fn session_task(sid: &str) -> Option<String> {
-    session_task_map().lock().unwrap().get(sid).cloned()
-}
-
-/// 会话（引擎 sid）→ 来源会话标识：对话轮里用 rumi_task 开卡时按它记下来源会话与定位。
-static SESSION_ORIGIN: OnceLock<Mutex<HashMap<String, crate::ledger::task::TaskOrigin>>> =
-    OnceLock::new();
-
-fn session_origin_map() -> &'static Mutex<HashMap<String, crate::ledger::task::TaskOrigin>> {
-    SESSION_ORIGIN.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) fn register_session_origin(sid: &str, origin: crate::ledger::task::TaskOrigin) {
-    session_origin_map()
-        .lock()
-        .unwrap()
-        .insert(sid.to_string(), origin);
-}
-
-pub(crate) fn session_origin(sid: &str) -> Option<crate::ledger::task::TaskOrigin> {
-    session_origin_map().lock().unwrap().get(sid).cloned()
 }
 
 /// 当前这一轮所属的来源会话与定位（`history_key` + 这一轮 job id）。
@@ -131,26 +83,6 @@ impl Registry {
             .map(Box::as_ref)
     }
 
-    /// 当前策略放行、且名字能过 CLI 校验的工具。形状与 `session.create` 的 `tools` 项一致。
-    pub fn definitions(&self, policy: &dyn PermissionPolicy) -> Vec<Value> {
-        self.tools
-            .iter()
-            .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
-            .map(|tool| headless_definition(tool.name(), &tool.description(), tool.parameters()))
-            .collect()
-    }
-}
-
-fn headless_definition(name: &str, description: &str, parameters: Value) -> Value {
-    let parameters = match parameters {
-        Value::Object(_) => parameters,
-        _ => Value::Object(serde_json::Map::new()),
-    };
-    Value::Object(serde_json::Map::from_iter([
-        ("name".into(), name.into()),
-        ("description".into(), description.into()),
-        ("parameters".into(), parameters),
-    ]))
 }
 
 fn core_builtin() -> Registry {
@@ -236,14 +168,6 @@ fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
         opts.kind = kind;
         assert!(!advertised(&opts, &Policy::AllowAll));
     }
-    assert!(!advertised_for(&Policy::AllowAll)
-        .iter()
-        .any(|tool| tool["name"] == executor::NAME));
-}
-
-/// 用给定策略生成 `session.create` 的 `tools` 数组。
-pub fn advertised_for(policy: &dyn PermissionPolicy) -> Vec<Value> {
-    core_builtin().definitions(policy)
 }
 
 fn advertised_rig_for_at(
@@ -401,7 +325,6 @@ fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
 #[test]
 fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     let policy = crate::security::perm::Policy::AllowAll;
-    let workerone = advertised_for(&policy);
     let rig = advertised_rig_for_session_with_policy(
         &policy,
         "workspace",
@@ -418,9 +341,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         "rumi_skill",
         "rumi_reach",
     ];
-    assert_eq!(workerone.len(), common.len());
     for name in common {
-        assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
         assert!(
             rig.iter().any(|tool| tool.name().as_str() == name),
             "{name}"
@@ -440,44 +361,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         assert_eq!(reply.result_type, "failure");
         assert_eq!(reply.text, format!("未知工具: {name}"));
     }
-}
-
-#[cfg(test)]
-#[test]
-fn task_action_catalog_is_the_only_definition_on_both_bridges() {
-    let policy = crate::security::perm::Policy::AllowList {
-        patterns: vec!["rumi_task".to_owned()],
-        shell: Vec::new(),
-    };
-    let workerone = advertised_for(&policy);
-    let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task, None);
-    assert_eq!(workerone.len(), 1);
-    assert_eq!(rig.len(), 1);
-    assert_eq!(workerone[0]["name"], "rumi_task");
-    assert_eq!(rig[0].name().as_str(), "rumi_task");
-    let schema = &workerone[0]["parameters"];
-    assert_eq!(&rig[0].definition().parameters, schema);
-    assert!(
-        crate::security::perm::reply(&policy, &json!({"toolName": "rumi_task"}))
-            .denial
-            .is_none()
-    );
-    let fields = &schema["properties"];
-    // 名单唯一来源是 task.rs 的 ACTION_CATALOG，动作面由 task.allow 派生；这里只核对派生一致。
-    assert_eq!(
-        fields["action"]["enum"],
-        json!(task::default_advertised_names())
-    );
-    assert!(fields["dispatch"]["properties"]["output"]["properties"]
-        .get("store_session")
-        .is_none());
-    for field in ["from", "to", "priority", "resources"] {
-        assert!(fields.get(field).is_none(), "{field} is legacy-only");
-    }
-    let bytes = schema.to_string().len();
-    // 动作面默认全开（整个 ACTION_CATALOG 都广告），schema 比旧的最小展示面大；
-    // 预算放宽到 2800，仍守住默认 schema 的量级。
-    assert!(bytes <= 2_800, "task schema exceeds 2800 bytes: {bytes}");
 }
 
 #[cfg(test)]
@@ -1070,11 +953,10 @@ fn shell_segments(command: &str) -> Vec<&str> {
     segments
 }
 
-/// 一次调用的结果。`result_type` 是 `"success"` 或 `"failure"`。
+/// 一次本地工具调用的文本结果。
 pub struct ToolReply {
     pub text: String,
     pub result_type: &'static str,
-    pub error: Option<String>,
 }
 
 impl ToolReply {
@@ -1082,38 +964,13 @@ impl ToolReply {
         Self {
             text: text.into(),
             result_type: "success",
-            error: None,
         }
     }
 
     fn failure(text: impl Into<String>) -> Self {
-        let text = text.into();
         Self {
-            text: text.clone(),
+            text: text.into(),
             result_type: "failure",
-            error: Some(text),
-        }
-    }
-
-    fn wire(&self) -> Value {
-        let rmcp = self.rmcp_result();
-        let mut result = json!({
-            "textResultForLlm": self.text,
-            "resultType": self.result_type,
-            "isError": rmcp.is_error.unwrap_or(false),
-            "content": rmcp.content,
-        });
-        if let Some(err) = &self.error {
-            result["error"] = Value::String(err.clone());
-        }
-        result
-    }
-
-    fn rmcp_result(&self) -> CallToolResult {
-        if self.result_type == "failure" {
-            CallToolResult::error(vec![ContentBlock::text(self.text.clone())])
-        } else {
-            CallToolResult::success(vec![ContentBlock::text(self.text.clone())])
         }
     }
 }
@@ -1144,10 +1001,6 @@ pub fn invoke(
         Ok(value) => ToolReply::success(text_of(value)),
         Err(err) => ToolReply::failure(err),
     }
-}
-
-fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>, lane: Lane) -> ToolReply {
-    invoke(&core_builtin(), &current_policy(lane), name, args, task_ctx)
 }
 
 async fn invoke_builtin_async(
@@ -1303,66 +1156,6 @@ mod outside_root_guidance_tests {
         let _ = fs::remove_dir_all(shot_dir);
         let _ = fs::remove_dir_all(root);
     }
-}
-
-/// 协议 v3：`external_tool.requested` → `session.tools.handlePendingToolCall` 的参数。
-/// 会话与请求 id 在执行工具前校验；坏请求必须显式失败，不能留下悬空等待。
-pub(crate) const HEADLESS_TOOLS_DISABLED: &str = "当前执行会话未启用该工具";
-
-pub async fn handle_event(
-    sid: &str,
-    event: &Value,
-    lane: Option<Lane>,
-    read_access: Option<&task_read::Access>,
-) -> Result<Option<Value>, String> {
-    if event.get("type").and_then(Value::as_str) != Some("external_tool.requested") {
-        return Ok(None);
-    }
-    if sid.trim().is_empty() {
-        return Err("Missing sessionId in session.tools.handlePendingToolCall".into());
-    }
-    let data = event.get("data").ok_or("external_tool.requested 缺 data")?;
-    let request_id = data
-        .get("requestId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .ok_or("external_tool.requested 缺 requestId")?;
-    let name = data
-        .get("toolName")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .ok_or("external_tool.requested 缺 toolName")?;
-    let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-    let session_result = match (read_access, name) {
-        (Some(_), executor::NAME) => Some(executor::call_session(&args)),
-        (Some(access), task_read::NAME) => task_read::call_if_read(access, &args).await,
-        _ => None,
-    };
-    let reply = if let Some(result) = session_result {
-        match result {
-            Ok(value) => ToolReply::success(text_of(value)),
-            Err(error) => ToolReply::failure(error),
-        }
-    } else if let Some(lane) = lane {
-        let name = name.to_owned();
-        let task = session_task(sid);
-        if task::is_task_tool(&name) {
-            // 任务工具走异步路径，才带得上这一轮的来源会话标识（开卡时记到卡上）。
-            let origin = session_origin(sid);
-            invoke_builtin_async(&name, &args, task.as_deref(), lane, origin.as_ref()).await
-        } else {
-            tokio::task::spawn_blocking(move || invoke_builtin(&name, &args, task.as_deref(), lane))
-                .await
-                .map_err(|error| format!("本地工具执行失败：{error}"))?
-        }
-    } else {
-        ToolReply::failure(HEADLESS_TOOLS_DISABLED)
-    };
-    Ok(Some(json!({
-        "sessionId": sid,
-        "requestId": request_id,
-        "result": reply.wire(),
-    })))
 }
 
 /// 描述长度预算：描述是发给模型的常驻上下文，加句子前先看这里还有没有余量。

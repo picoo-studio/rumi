@@ -1,17 +1,6 @@
-use std::borrow::Cow;
-
 #[cfg(unix)]
 pub(crate) const RUMI_DUTY_PATH: &str = "src/prompts/duties/rumi/duty.md";
 pub(crate) const EMBEDDED_RUMI_DUTY: &str = include_str!("duties/rumi/duty.md");
-
-pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
-    let duty = duty.trim();
-    if duty.is_empty() {
-        Cow::Borrowed(prompt)
-    } else {
-        Cow::Owned(format!("执行器职责：\n{duty}\n\n{prompt}"))
-    }
-}
 
 pub(crate) fn prompt_for(executor: &str, scope: String, duty: Option<String>) -> (String, String) {
     let executor = executor.trim();

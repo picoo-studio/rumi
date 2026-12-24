@@ -275,7 +275,6 @@ pub(crate) enum SetupPrompt {
     GatewayUrl,
     GatewayModel { url: String },
     GatewayKey { url: String, model: String },
-    HeadlessBin,
 }
 
 #[derive(Debug, Clone)]
@@ -297,11 +296,10 @@ impl SetupWizard {
 
     pub(crate) fn question(&self) -> String {
         match &self.prompt {
-            SetupPrompt::ChooseBackend => "未检测到本机模型网关，请在输入框选择模型后端并回车：\n1) OpenAI 兼容网关（填 URL、模型名、密钥）\n2) 本机 headless CLI（如 copilot）".into(),
+            SetupPrompt::ChooseBackend => "未检测到本机模型网关，请配置 OpenAI 兼容网关并回车：\n1) OpenAI 兼容网关（填 URL、模型名、密钥）".into(),
             SetupPrompt::GatewayUrl => "输入网关 URL（例如 http://127.0.0.1:3425/v1/chat/completions）：".into(),
             SetupPrompt::GatewayModel { url } => format!("输入模型名（网关 {url}）："),
             SetupPrompt::GatewayKey { .. } => "输入 API 密钥（本机网关可直接回车跳过）：".into(),
-            SetupPrompt::HeadlessBin => "输入 headless 命令（只填程序名或路径，须支持 --headless --stdio，例如 copilot）：".into(),
         }
     }
 
@@ -313,11 +311,7 @@ impl SetupWizard {
                     self.prompt = SetupPrompt::GatewayUrl;
                     Ok(WizardReply::Next)
                 }
-                "2" => {
-                    self.prompt = SetupPrompt::HeadlessBin;
-                    Ok(WizardReply::Next)
-                }
-                other => Err(format!("请输入 1 或 2（收到 {other:?}）")),
+                other => Err(format!("请输入 1（收到 {other:?}）")),
             },
             SetupPrompt::GatewayUrl => {
                 if answer.is_empty() {
@@ -346,19 +340,6 @@ impl SetupWizard {
                 let notes = crate::cli::config::set_gateway(data, &url, &model, key)?;
                 Ok(WizardReply::Done(notes))
             }
-            SetupPrompt::HeadlessBin => {
-                let bin = if answer.is_empty() {
-                    if command_in_path("copilot") {
-                        "copilot"
-                    } else {
-                        return Err("headless 命令不能为空".into());
-                    }
-                } else {
-                    answer
-                };
-                let notes = crate::cli::config::set_headless_bin(data, bin)?;
-                Ok(WizardReply::Done(notes))
-            }
         }
     }
 }
@@ -369,13 +350,6 @@ pub(crate) fn setup_wizard(data: &Path) -> Option<SetupWizard> {
     } else {
         Some(SetupWizard::new())
     }
-}
-
-fn command_in_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths)
-            .any(|dir| crate::process_util::is_executable_file(&dir.join(name)))
-    })
 }
 
 /// 当前数据目录还缺哪些首次配置；配置齐了返回 None。
@@ -399,8 +373,7 @@ pub(crate) fn setup_guide(data: &Path) -> Option<String> {
             ));
         } else {
             steps.push(format!(
-                "配置模型后端：运行 `rumi config llm` 按引导选择（OpenAI 兼容网关，或本机 headless CLI 如 copilot），详见 [LLM 配置说明]({LLM_GUIDE_URL})。当前默认调用 `{} --headless --stdio`，普通 `llm` CLI 如 datasette llm 不支持",
-                crate::agent::llm::which_bin().display()
+                "配置模型后端：运行 `rumi config llm` 配置 OpenAI 兼容网关，详见 [LLM 配置说明]({LLM_GUIDE_URL})"
             ));
         }
     }
@@ -418,8 +391,6 @@ pub(crate) fn setup_guide(data: &Path) -> Option<String> {
 
 fn llm_configured(data: &Path) -> bool {
     data.join("llm.json").exists()
-        || std::env::var_os("RUMI_LLM_BIN").is_some()
-        || crate::config::llm_bin(data).is_some()
 }
 
 fn direct_gateway_warning(data: &Path) -> Option<String> {
@@ -474,29 +445,6 @@ pub(crate) fn explain_connect_error(data: &Path, error: &str, loopback: bool) ->
         );
     }
     Some(lines.join("\n"))
-}
-
-/// llm 子进程 stderr 显示不支持 `--headless` 时，给出后端配置指引。
-pub(crate) fn llm_protocol_hint(stderr: &str) -> Option<String> {
-    let lower = stderr.to_ascii_lowercase();
-    let unsupported = lower.contains("--headless")
-        && (lower.contains("no such option")
-            || lower.contains("unknown option")
-            || lower.contains("unrecognized")
-            || lower.contains("invalid option")
-            || lower.contains("usage: llm prompt"));
-    if !unsupported {
-        return None;
-    }
-    let last = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(stderr)
-        .trim();
-    Some(format!(
-        "模型后端不兼容：当前 `llm` 命令不支持 rumi 需要的 `--headless --stdio`（例如装的是普通 datasette llm）。\n运行 `rumi config llm` 按引导配置模型后端（OpenAI 兼容网关，或本机 headless CLI 如 copilot），或看 [LLM 配置说明]({LLM_GUIDE_URL})。\n原始错误：{last}"
-    ))
 }
 
 #[cfg(test)]
@@ -623,34 +571,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn wizard_configures_headless_bin() {
-        let dir = temp_dir("wizard-bin");
-        let mut wizard = SetupWizard::new();
-        assert!(matches!(
-            wizard.accept(&dir, "2").unwrap(),
-            WizardReply::Next
-        ));
-        assert!(matches!(
-            wizard.accept(&dir, "copilot").unwrap(),
-            WizardReply::Done(_)
-        ));
-        assert_eq!(crate::config::llm_bin(&dir).as_deref(), Some("copilot"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn datasette_llm_error_maps_to_guidance() {
-        let stderr = "Usage: llm prompt [OPTIONS] [PROMPT]\nTry 'llm prompt --help' for help.\n\nError: No such option '--headless'. Did you mean '--help'?";
-        let hint = llm_protocol_hint(stderr).expect("datasette error recognised");
-        assert!(hint.contains("rumi config llm"));
-        assert!(hint.contains("GETTING-STARTED.md"));
-        assert!(hint.contains("](https://"));
-        assert!(
-            !hint.contains("Usage: llm prompt"),
-            "不要把整段 usage 糊给用户"
-        );
-        assert!(hint.contains("No such option '--headless'"));
-        assert!(llm_protocol_hint("connection reset").is_none());
-    }
 }

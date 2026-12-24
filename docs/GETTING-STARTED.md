@@ -358,14 +358,13 @@ chmod 600 ~/.rumi/rumi.key
 
 ### 3.4 Rumi agent 回合后端
 
-最省事：直接启动 `rumi`，TUI 会自动探测本机常用网关端口（3425 magpie、11434 Ollama、1234 LM Studio、4000 LiteLLM、8000、8080）并写入 `llm.json`（首次生成默认 `enable_rig_loop: true`，让模型能正常调用工具）；探测不到时在 TUI 输入框里依次选择“OpenAI 兼容网关”或“本机 headless CLI”完成配置。也可以在命令行运行 `rumi config llm` 按提示二选一；非交互可用 `rumi config llm --bin <命令>`、`rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]` 或 `rumi config llm --detect`。本机网关不需要密钥时写入占位密钥 `local`。
+最省事：直接启动 `rumi`，TUI 会自动探测本机常用网关端口（3425 magpie、11434 Ollama、1234 LM Studio、4000 LiteLLM、8000、8080）并写入 `llm.json`（首次生成默认 `enable_rig_loop: true`，让模型能正常调用工具）；探测不到时在 TUI 输入框配置 OpenAI 兼容网关。也可以在命令行运行 `rumi config llm` 引导配置；非交互可用 `rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]` 或 `rumi config llm --detect`。本机网关不需要密钥时写入占位密钥 `local`。
 
 | 后端 | 默认选择条件 | 职责 |
 |---|---|---|
-| 模型网关 | 数据目录存在 `llm.json` | 通过 HTTP 调用 OpenAI 兼容端点；网关可以在本机，也可以在远端 |
-| headless 命令 | 没有 `llm.json` | 启动 `RUMI_LLM_BIN`（其次 `runtime.llm_bin`）指定的程序，都未指定则找 `llm`；程序须兼容 headless JSON-RPC |
+| Rig 模型网关 | 数据目录存在 `llm.json`（唯一本地执行后端） | 经 `rumi-runtime` 的 Rig-native 模型层调用 OpenAI 兼容网关；网关可以在本机，也可以在远端 |
 
-`src/agent/llm.rs` 是回合入口，`src/agent/model_gateway.rs` 只管网关配置和私网代理提示；所有模型传输统一走 `crates/rumi-runtime` 的 Rig-native 模型层。`llm.json`、`llm` 命令和外部执行器 ID 是三件事：网关和命令是回合后端，外部执行器走 Hub 任务协议（§4.4）。显式登记的 `command` 不回退到网关；原 headless 会话不能切到网关续接。
+`src/agent/llm.rs` 是回合入口，`src/agent/model_gateway.rs` 只管网关配置和私网代理提示；所有模型传输统一走 `crates/rumi-runtime` 的 Rig-native 模型层。旧的 headless CLI / JSON-RPC 子进程后端、`runtime.llm_bin`/`RUMI_LLM_BIN` 和 `rumi config llm --bin` 已删除；依赖旧无界面 JSON-RPC 协议的 `command` 执行器也不再受支持。外部执行器应使用登记的 Python 适配器 / MCP 工具接入。
 
 最小 `~/.rumi/llm.json`：
 
@@ -484,7 +483,7 @@ rumi notify status                                 # 看最近投递结果
 | `rule_notes_scope` | 空 ＝ 用执行器名 | 实例未设 `rules_scope` 时使用的规则范围 |
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600 | shell 工具超时上限 |
-| `llm_bin` | 空 ＝ `llm` | 没有 `llm.json` 时启动的 headless 命令（程序名或路径）；环境变量 `RUMI_LLM_BIN` 优先 |
+| `llm_bin` | 不再使用 | 旧 headless 命令字段，仅保留读取兼容；唯一后端为 `llm.json` 的 Rig 模型网关 |
 
 来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`、`src/hub/prune.rs`。
 
@@ -776,7 +775,7 @@ rumi config show/migrate/init/llm
 
 ### Q7 agent 起不来
 
-Rumi agent 没找到回合后端：若没有 `llm.json`，确认 `RUMI_LLM_BIN` 指向可执行的 headless 程序，或 PATH 中有兼容的 `llm` 命令（§3.4）。
+Rumi agent 没找到回合后端：确认数据目录存在有效 `llm.json`（§3.4）；本版本不再支持 headless 命令后端。
 
 ### Q8 磁盘一直涨
 

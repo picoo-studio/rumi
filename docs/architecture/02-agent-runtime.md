@@ -1,29 +1,18 @@
 # 02 · Agent 运行时（模型网关、rig 循环、归档与记忆）
 
-本册覆盖 `src/agent/` 运行时全部 17 个文件：回合入口 llm、模型网关、rig 循环与钩子、通道闸门与重复失败保护、归档、记忆压缩、追问注入、MCP 装载、规则笔记、技能发现与任务线程。
+本册覆盖 `src/agent/` 运行时的 Rig 回合入口、模型网关、rig 循环与钩子、重复失败保护、归档、记忆压缩、追问注入、MCP 装载、规则笔记、技能发现与任务线程。
 本组覆盖 rumi agent 运行时的四个核心文件。`llm.rs` 是回合统一入口：Hub 派下来的每一轮（chat/foreground/task/workspace/continue 等 kind）都从这里选择传输——配置了 `llm.json` 网关就走 `run_gateway_turn`（Rig 工具循环，或关闭工具时的 Rig 单发），否则拉起 headless `llm --stdio` 子进程走 JSON-RPC；两条路都统一产出 `Ev` 事件流回给 Hub。`model_gateway.rs` 只负责网关配置（`ChatConfig`，含上下文窗口/压缩/日志限额）和私网代理提示；所有模型传输、协议编解码和错误分类已收口到独立 crate `crates/rumi-runtime`（Rig）。`rig_loop.rs` 是 rig 多轮工具循环：装配 preamble、工具面（两级 MCP 加载）、历史与压缩，驱动 `AgentBuilder` 流式执行，处理上下文溢出重试、未知工具纠正与建卡转交（handoff）收口。`rig_hook.rs` 实现 `AgentHook` 拦截点（completion 前/派发/结果/推理 delta），把 rig 内部事件翻译成 `Ev` 与轮次日志，并在 handoff 批次完成时停止循环。
 
 ### `src/agent/llm.rs`
-- 职责：agent 回合入口与事件翻译层。选择模型网关或 headless JSON-RPC 子进程，把两路的原始事件统一折叠成 `Ev`（状态、增量、里程碑、工具回执、执行态、TurnStats）流回 Hub；管理 headless 引擎池、权限桥、工具桥与会话生命周期；另承载房间 @ 提及的结构化路由（`resolve_room_mention`）与会话模型单发（`SessionCompletion`）。
-- 关键类型/函数/常量：
-  - `Ev`：回合事件枚举——`Status/Delta/Replace/Milestone/SessionProgress/Activity/TurnStats/ToolEvent/ReviewReceipt/Execution/Trace`；`Trace` 只进运行日志不进房间。
-  - `Opts`：回合参数——bin、command_only/command_args（外部执行器 argv）、cwd、prompt/images、kind、allow_tools、mcp_config、rec（归档）、source_device/role/job_id、history_key/peer、task_id、duty、rules_scope、session_options（执行器清单声明的会话参数，原样并入并覆盖钉死模型）。
-  - `TurnBudget::default`：`request: 20s`（session.create/send 的 RPC 预算）、`model: 86_400s`、`tool: 86_400s`——模型/工具等待实质不限时；`compact` kind 不触发 deadline（`std::future::pending`）。
-  - `TurnClock`：按事件切分模型等待/工具等待相位，统计 model_calls/tool_calls/input_tokens/cache_read_tokens，产出 `timing` 报告与 `ExecutionState`。
-  - `feed(acc, event, out)`：headless 事件 → `Ev` 的核心折叠器；处理 `assistant.turn_start/message_delta/message`、`tool.execution_start/complete`、`permission.requested/denied`、`session.error/idle` 等；带 toolRequests 的正文不作为终稿流式扇出。
-  - `run`/`resume`/`run_side`/`run_voice`→ `drive_turn`：`Entry::{Default,Side,Voice,Resume}` 决定引擎池 key；有网关配置走 `run_gateway_turn`。旧 `RECEIPT_REVIEW`（receipt-review）入口已随验收链路移除。
-  - `run_gateway_turn`：按 `is_session_lane(kind)` 选 `model_routing.session/background` 覆盖 `config.model`；`enable_rig_loop` 时调 `rig_loop::run`，否则走 `OneShotGateway::complete_summary` 的 Rig 无工具单发；`record_gateway_outcome` 写 result/error/timing 并执行 turn log 限额。
-  - `SessionCompletion`：会话模型单发，固定走 `OneShotGateway`（Rig-native），保留文本+多图输入，整体 `tokio::time::timeout(self.timeout)`；旧的 Direct 手写 HTTP 分支已删除。`extract_typed<T>` 是它当前唯一入口，走 Rig 原生 typed prompt（目标类型派生 `schemars::JsonSchema`），由 Rig 做 JSON Schema、解析和重试；旧的纯文本 `complete` 已无调用方并删除。
-  - `resolve_room_mention`：房间 @ 提及的结构化决定（`RoomMentionDecision`：write/reply/read/task，`TableIntent` 也派生 JsonSchema）。通过 `SessionCompletion::extract_typed::<RoomMentionDecision>(..., retries=1)` 交给 `rumi_runtime::model::complete_typed`：Rig 原生 typed prompt 发送 JSON Schema、无宿主工具、temperature 0，空答或反序列化失败由 Rig 从零重试一次；手写 retry_system 与 `request_room_mention_decision` 已删除。失败只返回脱敏后的“会话模型请求失败／结构化提交不符合协议；未执行”，不回显模型原文。
-  - `Engine`/`Rpc`：headless 子进程与 Content-Length 帧 JSON-RPC。`Engine::spawn`设 `TASK_ENV=1`、`process_group(0)`、`kill_on_drop`，启动 `ping` 预算 20s；监视循环 200ms 检活。`Rpc::call/write/pump/dispatch`；`answer`响应 `permission.request`（按 `perm::Policy` 决定）、`hooks.invoke`（返回 `{}`）、`systemMessage.transform`；`tool.call` v2 协议显式拒绝（-32601）。
-  - `Rpc::on_event`：`permission.requested` → `session.permissions.handlePendingPermissionRequest`（20s 预算）；`external_tool.requested` → `tools::handle_event` 执行本地工具 → `session.tools.handlePendingToolCall`（20s）；任务建卡成功注入 `rumi.task_created` 事件。
-  - `Engine::turn_session`：preflight 权限校验 → `session.create`/`session.resume`（校验返回 sessionId 匹配，不匹配不另建）→ `session.send` → 事件循环（cancel/deadline/1s pulse/0.5s 追问轮询）；追问轮询按 `opts.source_job_id` 取 `followup::drain`，逐条 `session.send`（`mode:"immediate"`）插进本轮，见 `user.message` 回显匹配才发 `followup_injected` 确认，未确认的由 hub 轮末续跑；中止时 `session.abort`（2s）；chat/steer/compact 结束后 `session.delete`（2s）；超大终稿 `rec.spill_text` 落盘只回头尾+路径。
-  - `pinned_worker_params`：kind 为 `plain|workspace` 且 allow_tools 时读 `<cwd>/agent-models.json`（`HashMap<String,String>`），按 voice→`default`→`rumi` 顺序取模型 id 钉进 `params["model"]`；id 只允许 `[A-Za-z0-9-_./]`；`worker_params`最后并入 `session_options` 覆盖。
-  - `with_local_tools`：会话参数 `requestPermission:true`、`streaming:true`、`hooks:true`、`infiniteSessions.enabled:false`；非 native 工具时 `availableTools` 只广告 `custom:<name>` 放行名单。
-  - 常量：`STARTUP_FAILED = "llm 未就绪，任务未发送："`；`EXECUTION_TOOLS_REQUIRED = "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力"`；`ACT_W = 32`（公开动作显示宽度）；帧缓冲上限 `8 * 1024 * 1024`；stderr tail 800/600 字节。
-  - 展示卫生：`secretish`（sk-/ghp_/token= 等）、`safe_report_path`（≤96 字符、禁绝对路径/`..`/隐藏目录）、`safe_tool_name`（≤96 ASCII）、display label ≤24 字符、keyword ≤32 显示宽。
-  - 引擎池：`pool`/`key_lock`，key = bin+full/chat+mcp 指纹（`bin_key`），voice 加仓库身份（`repo_policy::voice_engine_anchor`：同仓主 checkout 与全部 worktree 共用一个热进程，进程锚定主 checkout，会话目录由 `session.create` 的 `workingDirectory` 逐会话下发；非仓库目录回落原 cwd），command_args 再加 argv 哈希；`resolve_spawn_bin`PATH→缓存→登录 shell→常见安装目录逐级找 llm 可执行文件；`RUMI_LLM_BIN` 可覆盖。
-- 上下游：use `model_gateway`（ChatConfig/gateway_timeout/config_from）、`rig_loop::OneShotGateway`、`rig_rmcp::MentionTools`、`rig_hook::{tool_action_name,tool_event_target}`、`tools::{task_read,handle_event,advertised_for}`、`archive::Rec`、`security::perm`、`prompts::{system,duty,task}`、`rumi_core::protocol`。调用方为 Hub 的 jobs/dispatch（run/resume/run_side/run_voice）与会话路由（SessionCompletion/resolve_room_mention）；`warm`预热引擎。
+- 职责：Rig 模型网关是唯一本地执行后端。`llm.rs` 只保留回合入口、网关回合调用、房间 @ 路由、会话模型单发和少量公共文本/进程辅助；旧的 headless 子进程、JSON-RPC 帧传输、引擎池、权限桥与 `external_tool.requested` 工具桥已整体删除。
+- 关键入口：
+  - `run` / `run_side` / `run_voice` → `gateway_entry`：读取 `llm.json`，构造一次 `run_gateway_turn`；`run_side` 关闭工具。没有网关配置时直接返回明确错误，不再回落子进程。`resume` 保留入口但明确拒绝旧 headless 会话。
+  - `warm`：网关是进程内 Rust 调用，没有子进程可预热，直接成功。
+  - `run_gateway_turn`：仍按会话/后台 lane 选模型路由；`enable_rig_loop` 开启时走 `rig_loop::run`，关闭时走 `OneShotGateway::complete_summary` 的 Rig 单发；`record_gateway_outcome` 写 result/error/timing 并执行 turn log 限额。
+  - `SessionCompletion`：单发模型调用，固定走 `rig_loop::OneShotGateway`（Rig-native）；`extract_typed<T>` 走 Rig 原生 typed prompt，目标类型派生 `schemars::JsonSchema`。
+  - `resolve_room_mention`：房间 @ 的结构化决定，经 `SessionCompletion::extract_typed::<RoomMentionDecision>` 交给 `rumi-runtime`。
+  - `Ev` / `Opts` 保留为上游共享事件与回合参数；`Ev` 中仅旧子进程使用的变体不再生产但仍兼容现有模式匹配。保留 `STARTUP_FAILED`、`EXECUTION_TOOLS_REQUIRED`、`prompt_for`、`one_line`、`secretish`、`safe_tool_name`、`kill_pid`、`which_bin` 等仍被其他模块引用的辅助。
+- 上下游：use `model_gateway`、`rig_loop::OneShotGateway`、`rig_rmcp::MentionTools`、`archive::Rec`、`prompts::system`；供 Hub 任务与客户端执行统一调用。`tools` 不再有 headless schema/bridge，只保留 Rig `DynamicTool` 注册与权限过滤。
 
 ### `src/agent/model_gateway.rs`
 - 职责：只保留网关配置与产品诊断。定义 `ChatConfig`（llm.json + rumi.config.json runtime 节覆盖）、上下文/压缩/日志限额默认值和 `gateway_hint`。模型传输、provider 构造、请求/响应编解码、超时与错误分类全部由 `crates/rumi-runtime/src/model.rs` 交给 Rig 的 provider 客户端；主 crate 不再直接构造 `OpenAIConfig`。

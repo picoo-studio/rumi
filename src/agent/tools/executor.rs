@@ -70,10 +70,6 @@ impl Tool for Executor {
     }
 }
 
-pub(crate) fn definition() -> Value {
-    super::headless_definition(NAME, DESCRIPTION, Executor.parameters())
-}
-
 pub(super) fn call_session(args: &Value) -> Result<Value, String> {
     let data = crate::data_dir_or_default();
     execute(&data, &perm::load(Some(&data), Lane::Session), args, false)

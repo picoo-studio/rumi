@@ -106,10 +106,6 @@ fn parameters() -> Value {
     parameters
 }
 
-pub(crate) fn definition() -> Value {
-    super::headless_definition(NAME, prompt::DESCRIPTION, parameters())
-}
-
 pub(super) async fn call_if_read(access: &Access, args: &Value) -> Option<Result<Value, String>> {
     let action = args.get("action")?.as_str()?.trim();
     if !["board", "show", "tasks"].iter().any(|read| action.eq_ignore_ascii_case(read)) {
