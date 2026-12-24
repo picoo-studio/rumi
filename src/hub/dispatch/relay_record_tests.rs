@@ -3806,11 +3806,10 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
     let cards = [first, last];
     let handoff = session_handoff_reply();
     let extra_prose = format!("笔记已改完，另外把 {last} 转后台继续跑。");
-    let fallback = session_handoff_reply();
     for (answer, expected) in [
         (handoff.clone(), handoff),
         (extra_prose.clone(), extra_prose),
-        (String::new(), fallback),
+        (String::new(), String::new()),
     ] {
         let id = inner
             .assign(
@@ -4880,6 +4879,9 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
         job.host = HUB_CHAT_HOST.into();
         job.life = Life::Inflight;
     }
+    let mut card = crate::ledger::task::load(&inner.data, &id).unwrap();
+    card.conclusion = "已改完并验证。".into();
+    crate::ledger::task::save(&inner.data, &card).unwrap();
     // 会话那一轮已经让位（anchor job 不在跑）→ 卡收尾应唤醒来源会话。
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into());
 
@@ -4904,8 +4906,8 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
         wake.text
     );
 
-    // 已交付的投递路径不回归：结果行照旧带 result 标记 + 卡号回来源会话。
-    assert!(inner.room.iter().any(|item| matches!(
+    // 唤醒轮接手后，系统不再同时向房间直出另一条结果行。
+    assert!(!inner.room.iter().any(|item| matches!(
         item,
         Hist::Prog { tag, task_id, .. } if tag == TAG_RESULT && task_id == &id
     )));
