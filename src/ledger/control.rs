@@ -7,8 +7,8 @@
 //!   若卡带待提出人拍板标记（owner_decision），stop 即结案（close）：卡置 done。
 //! - start / resume：重新入队（todo），保留进度；resume 从 cursor 接着跑；
 //!   对待拍板卡即「继续」（continue），清除 owner_decision 并清零收尾失败计数；
-//!   同时清掉上一终止周期遗留的 result（`clear_terminated_result`），
-//!   免得新一周期转 doing 后结果栏还显示上一轮的「已停止」。
+//!   同时清掉上一终止周期遗留的 result、短结论与自验声明（`clear_terminated_result`），
+//!   免得新一周期转 doing 后结果栏还显示上一轮的「已停止」或「受阻」。
 //! - delete：软删，仅限不在执行中的任务。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
@@ -92,10 +92,13 @@ fn clear_inflight_marks(rec: &mut TaskRecord) {
     rec.delivery_result.clear();
 }
 
-/// 重跑收尾：start/resume 重新进入运行前，清掉上一终止周期遗留的 result（如「已停止」），
-/// 免得卡转 doing 后结果栏还挂着上一轮的终止文案。与 `clear_inflight_marks` 同一处口径。
+/// 重跑收尾：start/resume 重新进入运行前，清掉上一终止周期遗留的 result、短结论
+/// 与结构化自验/受阻声明，免得卡转 doing 后仍显示上一轮的「已停止」或「受阻」。
+/// 与 `clear_inflight_marks` 同一处口径。
 fn clear_terminated_result(rec: &mut TaskRecord) {
     rec.result.clear();
+    rec.conclusion.clear();
+    rec.self_check = None;
 }
 
 /// 记一次控制动作：状态与原因落盘 + 过程记录。
@@ -168,6 +171,26 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_clears_stale_blocked_and_self_check() {
+        let mut rec = TaskRecord {
+            result: "上一轮结果".into(),
+            conclusion: "受阻：等待凭据".into(),
+            self_check: Some(crate::ledger::task::DeliverySelfCheck {
+                blocked: Some(rumi_core::protocol::NoChangeNote {
+                    reason: "等待凭据".into(),
+                    evidence: "已核对".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        clear_terminated_result(&mut rec);
+        assert!(rec.result.is_empty());
+        assert!(rec.conclusion.is_empty());
+        assert!(rec.self_check.is_none());
+    }
 
     #[test]
     fn done_card_cannot_start_stop_pause_or_resume() {
