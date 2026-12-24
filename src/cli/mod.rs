@@ -253,15 +253,6 @@ fn version_text() -> String {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RunnerRestartPlan {
-    pid: u32,
-    started_at: String,
-    data: PathBuf,
-    args: Vec<String>,
-    reason: String,
-}
-
 fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
     let exe = crate::reload::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
