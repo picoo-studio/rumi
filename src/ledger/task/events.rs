@@ -421,19 +421,15 @@ pub(crate) fn public_task_conclusion(card: &crate::ledger::task::TaskRecord) -> 
     if !explicit.is_empty() {
         return explicit;
     }
-    if card.status != crate::ledger::task::TaskStatus::Done {
-        let blocked = blocked_conclusion(card);
-        if !blocked.is_empty() {
-            return blocked;
-        }
-        if card.steps.iter().any(|step| {
+    if card.status != crate::ledger::task::TaskStatus::Done
+        && card.steps.iter().any(|step| {
             matches!(
                 step.status,
                 crate::ledger::task::StepStatus::Failed | crate::ledger::task::StepStatus::Skipped
             )
-        }) {
-            return "本轮尚未结案，仍有失败或跳过的步骤。".to_string();
-        }
+        })
+    {
+        return "本轮尚未结案，仍有失败或跳过的步骤。".to_string();
     }
     String::new()
 }
@@ -444,13 +440,6 @@ pub(crate) fn task_chat_conclusion(card: &crate::ledger::task::TaskRecord) -> St
     if conclusion.is_empty() {
         conclusion = if card.status == crate::ledger::task::TaskStatus::Done {
             "已收尾，卡上没有单独写出的结论。".to_string()
-        } else if card.steps.iter().any(|step| {
-            matches!(
-                step.status,
-                crate::ledger::task::StepStatus::Failed | crate::ledger::task::StepStatus::Skipped
-            )
-        }) {
-            "本轮尚未结案，仍有失败或跳过的步骤。".to_string()
         } else {
             "本轮尚未结案，卡上没有单独写出的结论。".to_string()
         };
