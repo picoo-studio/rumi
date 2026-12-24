@@ -152,11 +152,12 @@ pub fn delivery_declares_no_change(rec: &TaskRecord) -> bool {
         .is_some_and(|note| note.is_substantiated())
 }
 
-/// 交付回执是否声明本轮受阻无法完成；即使待办都标完也不能自动结案。
+/// 交付回执是否声明本轮受阻无法完成；只要存在受阻声明就不能自动结案，
+/// 依据不完整时留给人工核对，而不是把缺失证据当作完成。
 pub fn delivery_declares_blocked(rec: &TaskRecord) -> bool {
     rec.self_check
         .as_ref()
-        .is_some_and(|check| check.blocked.as_ref().is_some_and(NoChangeNote::is_substantiated))
+        .is_some_and(|check| check.blocked.is_some())
 }
 
 /// 自动收尾触发前置：没有失败或跳过的步骤、回执没有声明受阻，且 TODO 全了结

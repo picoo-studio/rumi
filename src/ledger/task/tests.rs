@@ -988,6 +988,37 @@ mod no_change_protocol_tests {
         assert!(!report.contains("已收尾"), "{report}");
     }
 
+    /// 受阻声明即使缺依据也不能被自动收尾洗成完成。
+    #[test]
+    fn weak_blocked_declaration_still_prevents_auto_done() {
+        let dir = scratch("receipt-blocked-weak");
+        let id = "1a283a1d9d7-b0";
+        dispatched_card(&dir, id);
+        let receipt = serde_json::json!({
+            "blocked": {"reason": "卡住了", "evidence": ""},
+            "todos": [
+                {"n": 1, "status": "completed", "summary": "部分完成"},
+                {"n": 2, "status": "completed", "summary": "部分完成二"}
+            ]
+        });
+        let result = format!("本轮收工。\nRUMI_SELFCHECK {receipt}");
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &result,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(delivery_declares_blocked(&finished));
+        assert!(!finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {
