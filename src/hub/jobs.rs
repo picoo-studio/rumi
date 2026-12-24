@@ -3233,7 +3233,7 @@ impl Inner {
             || rec.pause_req
             || rec.status != TaskStatus::Doing
             || !finalize_ready(&rec)
-            || (rec.result.trim().is_empty() && rec.delivery_result.trim().is_empty())
+            || (rec.conclusion.trim().is_empty() && rec.delivery_result.trim().is_empty())
         {
             return false;
         }
