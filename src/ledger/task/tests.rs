@@ -1060,6 +1060,44 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 用户给受阻任务追加新要求后，旧受阻声明与短结论应清理，等待新回执。
+    #[test]
+    fn requirement_append_clears_stale_blocked_declaration() {
+        let dir = scratch("blocked-requirement");
+        let id = "1a283a1d9d7-rq1";
+        let mut card = TaskRecord {
+            id: id.into(),
+            goal: "完成交付".into(),
+            title: "完成交付".into(),
+            scope: "room".into(),
+            status: TaskStatus::Doing,
+            conclusion: "受阻：等待凭据".into(),
+            ..Default::default()
+        };
+        card.self_check = Some(DeliverySelfCheck {
+            blocked: Some(NoChangeNote {
+                reason: "等待凭据".into(),
+                evidence: "已核对配置".into(),
+            }),
+            ..Default::default()
+        });
+        save(&dir, &card).unwrap();
+        let updated = crate::ledger::task::merge_requirement(
+            &dir,
+            id,
+            RequirementUpdate {
+                source: "alice".into(),
+                text: "凭据已经补到环境里，请继续完成验证".into(),
+            },
+        )
+        .unwrap();
+        assert!(updated.self_check.is_none());
+        assert!(updated.conclusion.is_empty());
+        assert!(!delivery_declares_blocked(&updated));
+        assert!(updated.requirement_updates.iter().any(|u| u.text.contains("请继续完成验证")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 公共投影的 blocked 随未结案状态派生，owner 显式结案后不再显示受阻。
     #[test]
     fn public_task_blocked_flag_follows_open_state() {
