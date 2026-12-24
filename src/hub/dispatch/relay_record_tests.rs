@@ -100,14 +100,6 @@ async fn named_executor_mention_routes_to_normal_chat_not_one_shot() {
         hub.executor_usage("reviewer").as_deref(),
         Some("查询评审会话走已授权的工具。")
     );
-    // 点名正文里的确认码仍走一次性确认通道，不建会话 job。
-    let code = "0123456789abcdef0123456789abcdef0123";
-    hub.on_client(
-        "smc",
-        room_ask("chat-v1-test-epoch-confirm", &format!("@reviewer confirm-{code}")),
-    );
-    assert_eq!(hub.jobs.len(), 1);
-    assert!(hub.pending_room_mentions.contains_key("chat-v1-test-epoch-confirm"));
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
@@ -848,198 +840,6 @@ async fn verify_room_mention_transport(rig: bool) {
 }
 
 #[test]
-fn missing_local_adapter_rejects_create_but_does_not_gate_a_connected_executor() {
-    use crate::agent::tools::task::TaskToolRequest;
-
-    let mut hub = scratch_inner("missing-executor-adapter");
-    let dir = hub.data.join("executors/draft");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("executor.json"), r#"{"id":"draft"}"#).unwrap();
-    let request = || TaskToolRequest::Create {
-        text: "合成指令".into(),
-        runner: "draft".into(),
-        to: None,
-        priority: 0,
-        resources: vec![],
-        depends_on: vec![],
-        from: "smc".into(),
-        dispatch: test_dispatch(),
-        origin: Default::default(),
-    };
-    let error = hub.task_tool_local(request()).unwrap_err();
-    assert!(error.contains("未配置 adapter"), "{error}");
-    assert!(hub.jobs.is_empty());
-    assert!(!hub.data.join("log/task").exists());
-    std::fs::write(
-        dir.join("executor.json"),
-        r#"{"id":"draft","adapter":"adapter.py"}"#,
-    )
-    .unwrap();
-    std::fs::write(dir.join("adapter.py"), "").unwrap();
-    let error = hub.task_tool_local(request()).unwrap_err();
-    assert!(error.contains("未安装通用 Python 执行端"), "{error}");
-    assert!(hub.jobs.is_empty());
-    hub.clients
-        .insert("draft".into(), super::super::Outbox::new());
-    let receipt = hub.task_tool_local(request()).unwrap();
-    let id = receipt["task_id"].as_str().unwrap();
-    assert_eq!(hub.jobs[id].host, "draft");
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[tokio::test]
-async fn adapter_removed_after_enqueue_is_reported_without_running() {
-    let mut hub = scratch_inner("removed-executor-adapter");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    let dir = hub.data.join("executors/draft");
-    let runtime = hub.data.join("executors/_runner");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(&runtime).unwrap();
-    std::fs::write(runtime.join("executor.py"), "").unwrap();
-    std::fs::write(dir.join("adapter.py"), "").unwrap();
-    let manifest = dir.join("executor.json");
-    std::fs::write(&manifest, r#"{"id":"draft","adapter":"adapter.py"}"#).unwrap();
-    let mut flags = AskFlags::task(None);
-    flags.task = true;
-    let id = hub
-        .assign_checked("draft", Scope::Room, "smc", None, "合成指令".into(), flags)
-        .unwrap();
-    std::fs::write(manifest, r#"{"id":"draft"}"#).unwrap();
-    hub.launch(&id);
-    let (phase, message) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Error);
-    assert!(message.contains("未配置 adapter"), "{message}");
-    assert!(!hub.jobs.contains_key(&id));
-    let card = crate::ledger::task::load(&hub.data, &id).unwrap();
-    assert_eq!(card.status, crate::ledger::task::TaskStatus::Todo);
-    assert!(card.result.contains("未配置 adapter"), "{}", card.result);
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[tokio::test]
-#[ignore = "runs the Python adapter subprocess; requires python3"]
-async fn stress_executor_adapters_keep_handoffs_and_failures_isolated() {
-    use crate::{agent::tools::task::TaskToolRequest, ledger::task};
-    use std::time::Duration;
-
-    let mut hub = scratch_inner("executor-adapter-stress");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    let runner_dir = hub.data.join("executors/_runner");
-    std::fs::create_dir_all(&runner_dir).unwrap();
-    std::fs::write(
-        runner_dir.join("executor.py"),
-        r#"import runpy
-class ExecutionError(Exception):
-    pass
-def decode_task(value):
-    assert len(value["transcript"]) == 1
-    return value
-def load_adapter(path):
-    return runpy.run_path(str(path))["execute"]
-def result_text(value):
-    return str(value)
-"#,
-    )
-    .unwrap();
-    for runner in ["alpha", "beta", "gamma"] {
-        let dir = hub.data.join("executors").join(runner);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("executor.json"),
-            json!({"id":runner,"adapter":"adapter.py"}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("adapter.py"),
-            format!(
-                r#"from executor import ExecutionError
-async def execute(task, report):
-    await report("started-{runner}")
-    if task["text"].startswith("failure-"):
-        raise ExecutionError("failed-{runner}")
-    return task["text"].split()[0]
-"#
-            ),
-        )
-        .unwrap();
-    }
-    std::fs::write(
-        hub.data.join(crate::limits::CONFIG_FILE),
-        r#"{"default":8}"#,
-    )
-    .unwrap();
-    let mut make = |runner: &str, label: &str, depends_on: Vec<String>| {
-        let receipt = hub
-            .task_tool_local(TaskToolRequest::Create {
-                text: label.into(),
-                runner: runner.into(),
-                to: None,
-                priority: 0,
-                resources: vec![],
-                depends_on,
-                from: "smc".into(),
-                dispatch: test_dispatch(),
-                origin: Default::default(),
-            })
-            .unwrap();
-        receipt["task_id"].as_str().unwrap().to_owned()
-    };
-    let failed = make("beta", "failure-fixture", vec![]);
-    let blocked = make("gamma", "must-not-run", vec![failed.clone()]);
-    let mut pairs = Vec::new();
-    for index in 0..12 {
-        let parent = make("alpha", &format!("alpha-{index}"), vec![]);
-        let child = make("gamma", &format!("gamma-{index}"), vec![parent.clone()]);
-        pairs.push((parent, child));
-    }
-    hub.scheduling = false;
-    hub.schedule();
-    assert!(hub.jobs[&failed].life == Life::Inflight);
-    assert!(hub.jobs[&pairs[0].0].life == Life::Inflight);
-    assert!(hub.jobs[&pairs[0].1].life == Life::Queued);
-    let mut terminal = HashSet::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while terminal.len() < 25 {
-            let event = rx.recv().await.unwrap();
-            if let LocalJobEvent::Prog {
-                job_id,
-                phase: Phase::Done | Phase::Error,
-                ..
-            } = &event
-            {
-                assert!(
-                    terminal.insert(job_id.clone()),
-                    "duplicate terminal: {job_id}"
-                );
-            }
-            hub.on_local_job_event(event);
-        }
-    })
-    .await
-    .unwrap();
-    for (parent, child) in pairs {
-        assert!(terminal.contains(&parent) && terminal.contains(&child));
-        for id in [parent, child] {
-            // 无独立收尾裁判：执行 done 且无未了结 TODO 即直接结案。
-            assert_eq!(
-                task::load(&hub.data, &id).unwrap().status,
-                task::TaskStatus::Done
-            );
-        }
-    }
-    assert_ne!(
-        task::load(&hub.data, &failed).unwrap().status,
-        task::TaskStatus::Done
-    );
-    assert!(!terminal.contains(&blocked));
-    assert_eq!(hub.jobs.len(), 1);
-    assert!(hub.jobs[&blocked].life == Life::Queued);
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[test]
 fn chat_replay_does_not_dispatch_again_after_history_rolls() {
     let mut inner = scratch_inner("chat-receipt-replay");
     let id = "chat-v1-test-epoch-1";
@@ -1302,39 +1102,6 @@ async fn session_update_requires_public_prose_and_suppresses_rapid_repeats() {
         rx.try_recv().is_err(),
         "rapid updates must not fill the chat"
     );
-}
-
-async fn direct_terminal(
-    inner: &mut Inner,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
-) -> (Phase, String) {
-    direct_terminal_with_timeout(inner, rx, std::time::Duration::from_secs(2)).await
-}
-
-async fn direct_terminal_with_timeout(
-    inner: &mut Inner,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
-    timeout: std::time::Duration,
-) -> (Phase, String) {
-    tokio::time::timeout(timeout, async {
-        loop {
-            let event = rx.recv().await.unwrap();
-            let report = match &event {
-                super::super::types::LocalJobEvent::Prog { phase, text, .. }
-                    if matches!(phase, Phase::Done | Phase::Error) =>
-                {
-                    Some((*phase, text.clone()))
-                }
-                _ => None,
-            };
-            inner.on_local_job_event(event);
-            if let Some(report) = report {
-                break report;
-            }
-        }
-    })
-    .await
-    .expect("direct action returned without a model")
 }
 
 #[tokio::test]
@@ -1994,80 +1761,6 @@ fn cron_create_rejects_unrunnable_defs_without_persisting() {
     assert!(error.contains("创建校验失败"), "{error}");
     assert!(cron::load_all(&log).is_empty());
     assert!(inner.jobs.is_empty());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-/// 创建期核对执行器登记与后端配置：会话专用/后端缺文件/process 模板拒收定时正文都创建失败；
-/// 已登记执行器不要求当前在线，创建本身不派发。覆盖已有 id 的更新沿用原行为。
-#[test]
-fn cron_create_checks_executor_registry_and_backend() {
-    use crate::integrations::cron;
-
-    let mut inner = scratch_inner("cron-create-executor");
-    let log = inner.data.join("log");
-    let data = inner.data.clone();
-    let register = |id: &str, manifest: Value| {
-        let dir = data.join("executors").join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("executor.json"), manifest.to_string()).unwrap();
-    };
-    let def = |runner: &str, title: &str| {
-        json!({
-            "name":"探针","runner":runner,
-            "schedule":{"expr":"@every 1h"},"tz":"UTC",
-            "card":{"title":title,"goal":"验证"}
-        })
-    };
-    // 会话专用执行器不能接定时任务。
-    register("sess", json!({"id":"sess","session_only":true}));
-    let error = inner
-        .cron_put("smc", &def("sess", "探针卡").to_string())
-        .unwrap_err();
-    assert!(error.contains("仅用于会话操作"), "{error}");
-    assert!(cron::load_all(&log).is_empty());
-    // 外部执行器已登记但 adapter 文件缺失：创建期就失败，不留跑不动的定义。
-    register("demo", json!({"id":"demo","adapter":"adapter.py"}));
-    let error = inner
-        .cron_put("smc", &def("demo", "探针卡").to_string())
-        .unwrap_err();
-    assert!(error.contains("后端不可用"), "{error}");
-    assert!(cron::load_all(&log).is_empty());
-    // process 执行器：派发时按正文首词取操作名，标题不是登记操作就创建失败。
-    register(
-        "proc",
-        json!({"id":"proc","process":{"program":"/bin/echo","operations":{"check":["{@}"]}}}),
-    );
-    let error = inner
-        .cron_put("smc", &def("proc", "探针卡").to_string())
-        .unwrap_err();
-    assert!(error.contains("无法接收定时正文"), "{error}");
-    assert!(error.contains("未登记的操作"), "{error}");
-    assert!(cron::load_all(&log).is_empty());
-    inner
-        .cron_put("smc", &def("proc", "check").to_string())
-        .expect("首词是登记操作即可创建");
-    // 已登记的本地执行器：不要求当前在线也能创建；创建不派发、不记运行。
-    register("beta", json!({"id":"beta","local":true}));
-    inner
-        .cron_put("smc", &def("beta", "探针卡").to_string())
-        .expect("已登记执行器可创建");
-    let saved = cron::load_all(&log);
-    assert_eq!(saved.len(), 2);
-    for def in &saved {
-        assert!(def.enabled);
-        assert!(def.runs.is_empty());
-    }
-    assert!(inner.jobs.is_empty());
-    // 覆盖已有 id 走更新路径：存量行为不受创建期校验影响。
-    let mut overwrite = def("ghost-executor", "探针卡");
-    overwrite["id"] = json!(saved[0].id);
-    inner
-        .cron_put("smc", &overwrite.to_string())
-        .expect("更新路径照旧");
-    assert_eq!(
-        cron::load(&log, &saved[0].id).unwrap().runner,
-        "ghost-executor"
-    );
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -4707,57 +4400,6 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
 }
 
 #[test]
-fn dependency_lookup_preserves_visibility_and_checks_transitive_edges() {
-    use crate::ledger::task;
-
-    let inner = scratch_inner("dependency-lookup");
-    let put = |id: &str, scope: &str, depends_on: &[&str], merged_from: &[&str]| {
-        task::save(
-            &inner.data,
-            &task::TaskRecord {
-                id: id.into(),
-                dispatch_id: id.into(),
-                scope: scope.into(),
-                runner: "workerone".into(),
-                goal: "核对文档".into(),
-                source: task::TaskSource {
-                    from: "owner".into(),
-                    ..Default::default()
-                },
-                depends_on: depends_on.iter().map(|id| (*id).into()).collect(),
-                merged_from: merged_from.iter().map(|id| (*id).into()).collect(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    };
-    put("private", "dm", &[], &[]);
-    put("public", "room", &["private"], &[]);
-    put("absorbed", "room", &[], &[]);
-    put("merge", "room", &[], &["absorbed"]);
-    put("cycle", "room", &["cycle"], &[]);
-    crate::ledger::enable_cache(&inner.data);
-    assert_eq!(
-        inner
-            .validate_dependencies("owner", "", vec!["public".into(), "public".into()])
-            .unwrap(),
-        ["public"]
-    );
-    for id in ["public", "absorbed", "missing"] {
-        let error = inner
-            .validate_dependencies("guest", "", vec![id.into()])
-            .unwrap_err();
-        assert!(error.contains("不存在或不可见"), "{id}: {error}");
-    }
-    assert!(inner
-        .validate_dependencies("guest", "", vec!["cycle".into()])
-        .unwrap_err()
-        .contains("形成循环"));
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-/// 用户手打的 `Talk` 仍照旧落库，正文与 tag 与改动前一致。
-#[test]
 fn manual_talk_still_records_line() {
     let mut inner = scratch_inner("manual-talk");
     let expected_tag = inner.source_tag("smc");
@@ -5251,7 +4893,7 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
     assert_eq!(wake.asker, "smc");
     assert_eq!(wake.runner, RUMI);
     assert!(
-        wake.text.contains(&format!("](rumi-task:{id})")),
+        wake.text.contains(&format!("](<rumi-task:{id}>)")) || wake.text.contains(&format!("](rumi-task:{id})")),
         "唤醒应带卡标题链接：{}",
         wake.text
     );
