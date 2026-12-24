@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumi_core::client::Client;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use rumi_core::protocol::{ClientMsg, DeviceAction, ServerMsg};
 
@@ -22,32 +22,8 @@ pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
 }
 
-pub(crate) async fn list_devices() -> Result<Value, String> {
-    request_with_route(DeviceAction::List, String::new()).await
-}
 
-pub(crate) async fn reach_connection_status(target: &str) -> Result<Value, String> {
-    let target = target.trim();
-    if target.is_empty() {
-        return Err("连接状态需要从设备列表取得精确 target".into());
-    }
-    let result = request_with_route(DeviceAction::Ping, target.to_string()).await?;
-    Ok(json!({"hub_authenticated":true,"device":result}))
-}
 
-async fn request_with_route(action: DeviceAction, target: String) -> Result<Value, String> {
-    let owner = crate::client::saved_name()
-        .unwrap_or_else(|| rumi_core::protocol::DEFAULT_SOURCE.to_string());
-    let dispatch = HUB_DISPATCH.lock().unwrap().clone();
-    if let Some(dispatch) = dispatch {
-        return dispatch(action, target, String::new(), owner);
-    }
-    let route = match crate::agent::tools::hub_link::current() {
-        Some(route) => route,
-        None => rpc_target(&crate::data_dir_or_default(), "设备工具不可用")?,
-    };
-    request(route, owner, action, target).await
-}
 
 pub(crate) async fn device_status(data: &Path, target: &str) -> Result<Value, String> {
     let mut result = request(
@@ -67,9 +43,6 @@ pub(crate) async fn device_status(data: &Path, target: &str) -> Result<Value, St
     Ok(result)
 }
 
-pub(crate) fn is_hub_unconfigured_error(error: &str) -> bool {
-    error.contains("未配置 Hub 地址")
-}
 
 async fn request(
     hub: HubCandidate,

@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::ledger;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::watch;
 
@@ -349,21 +349,6 @@ pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> 
 /// `log/jobs` 的身份是执行历史，不是活跃索引：只要卡片快照仍在原处（含软删除、
 /// 自动收口），它的 job 行与产物就保留。唯一的自动回收路径是归档清理把文件搬走
 /// （`archive_moved`，摘录已校验落盘），此后才允许 prune 丢弃对应行。
-pub(crate) fn retention_ids(data: &Path) -> (HashSet<String>, HashSet<String>) {
-    let mut tasks = HashSet::new();
-    let mut jobs = HashSet::new();
-    let mut retain = |record: &TaskRecord| {
-        if !record.archive_moved() {
-            tasks.insert(record.id.clone());
-            jobs.insert(record.id.clone());
-            jobs.extend(record.jobs.iter().cloned());
-        }
-    };
-    if ledger::cache::with(data, |state| state.records.values().for_each(&mut retain)).is_none() {
-        all_disk(data).iter().for_each(retain);
-    }
-    (tasks, jobs)
-}
 
 pub(super) fn all(data: &Path) -> Vec<TaskRecord> {
     matching(data, |_| true)

@@ -378,9 +378,6 @@ pub(crate) fn handoff_request(args: &str) -> Option<bool> {
     .then_some(true)
 }
 
-pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    execute_async(&crate::data_dir_or_default(), args, task_ctx).await
-}
 
 /// 带来源会话标识的任务工具调用：对话轮里开卡时把来源会话记到卡上。
 pub(super) async fn call_async_task_from(
