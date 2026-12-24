@@ -297,11 +297,43 @@ pub(crate) async fn run(
         .as_deref()
         .or_else(|| crate::data_dir());
     let policy = crate::security::perm::load(mcp_data, lane);
-    let rmcp = if opts.allow_tools {
-        crate::agent::rig_rmcp::load(mcp_data, opts.mcp_config.as_deref(), &policy, lane).await
-    } else {
-        crate::agent::rig_rmcp::Loaded::default()
+    let settings = MemorySettings::from_config(config);
+    let data = crate::data_dir();
+    let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
+    // MCP discovery may wait on child-process handshakes or remote servers; overlap
+    // it with loading/decoding this conversation's durable history.
+    let rmcp_future = async {
+        if opts.allow_tools {
+            crate::agent::rig_rmcp::load(mcp_data, opts.mcp_config.as_deref(), &policy, lane).await
+        } else {
+            crate::agent::rig_rmcp::Loaded::default()
+        }
     };
+    let turns_future = async {
+        match (data, thread_task.as_deref()) {
+            (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
+                dir,
+                task_id,
+                &opts.asker,
+                opts.source_job_id.as_deref(),
+            ),
+            (Some(dir), None) if !opts.asker.is_empty() || !opts.history_key.is_empty() => {
+                load_turns(
+                    &dir.join("hist.json"),
+                    if opts.history_key.is_empty() {
+                        "room"
+                    } else {
+                        &opts.history_key
+                    },
+                    &opts.asker,
+                    &opts.history_peer,
+                    &opts.runner,
+                )
+            }
+            _ => Vec::new(),
+        }
+    };
+    let (rmcp, turns) = tokio::join!(rmcp_future, turns_future);
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
@@ -316,29 +348,6 @@ pub(crate) async fn run(
     for warning in &rmcp.warnings {
         crate::log_err_here(warning);
     }
-    let settings = MemorySettings::from_config(config);
-    let data = crate::data_dir();
-    let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
-    let turns = match (data, thread_task.as_deref()) {
-        (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
-            dir,
-            task_id,
-            &opts.asker,
-            opts.source_job_id.as_deref(),
-        ),
-        (Some(dir), None) if !opts.asker.is_empty() || !opts.history_key.is_empty() => load_turns(
-            &dir.join("hist.json"),
-            if opts.history_key.is_empty() {
-                "room"
-            } else {
-                &opts.history_key
-            },
-            &opts.asker,
-            &opts.history_peer,
-            &opts.runner,
-        ),
-        _ => Vec::new(),
-    };
     // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
     let inbox = Arc::new(RigInbox::for_job(opts.source_job_id.clone()));
     let _inbox = TurnInboxGuard(opts.source_job_id.as_deref());
