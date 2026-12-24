@@ -729,16 +729,24 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
 /// 阅读页的行内代码降到辅助层级：去掉黑底胶囊、字色压到灰，别抢正文的眼。
 /// 代码同时挂了链接时（整名笔记／任务号），统一成正文链接的蓝 + 下划线。
 fn soften_inline_code(ui: &UiState, out: &mut [RenderedLine]) {
-    if matches!(ui.palette.code_bg, Color::Reset) {
-        return;
-    }
+    let no_code_background = matches!(ui.palette.code_bg, Color::Reset);
     for line in out.iter_mut() {
         let links = &line.links;
         for (idx, span) in line.spans.iter_mut().enumerate() {
+            let linked = links.get(idx).is_some_and(|link| link.is_some());
+            if no_code_background {
+                // Palettes without a capsule background still need linked inline
+                // code (note names/task ids) to carry the unified link style.
+                if linked {
+                    span.style = Style::default()
+                        .fg(ui.palette.mention)
+                        .add_modifier(Modifier::UNDERLINED);
+                }
+                continue;
+            }
             if span.style.bg != Some(ui.palette.code_bg) {
                 continue;
             }
-            let linked = links.get(idx).is_some_and(|link| link.is_some());
             span.style = if linked {
                 Style::default()
                     .fg(ui.palette.mention)
