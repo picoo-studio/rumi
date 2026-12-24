@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use reqwest::Url;
 use rig_agent::completion::PromptError;
@@ -17,7 +17,7 @@ use crate::agent::llm::{Ev, Opts};
 use crate::agent::model_gateway::ChatConfig;
 use crate::agent::rig_memory::{
     checkpoint_dir, compact_with_gateway, is_context_overflow, load_checkpoint, load_turns,
-    log_memory, plan_context, text_tokens_and_chars, MemorySettings,
+    plan_context, text_tokens_and_chars, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::presentation::final_text;
@@ -452,7 +452,6 @@ pub(crate) async fn run(
         let (tools, prepared_tools) = tool_face
             .prepare()
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
-        let tools_advertised = tools.len();
         let mut preamble = system_prompt(config, opts);
         if session_progress {
             preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
@@ -497,7 +496,6 @@ pub(crate) async fn run(
         };
         let agent = builder.build();
 
-        let started = Instant::now();
         let mut prepared = plan_context(
             settings,
             &preamble,
@@ -539,16 +537,6 @@ pub(crate) async fn run(
                 .history
                 .push(rig_core::message::Message::user(feedback));
         }
-        prepared.elapsed_ms = started.elapsed().as_millis() as u64;
-        log_memory(
-            opts.rec.as_ref(),
-            &prepared,
-            overflowed,
-            tools_advertised,
-            prepared_tools.deferred_count,
-            prepared_tools.budget.chars,
-        );
-
         // The hook itself stops repeated identical feedback; the large Rig
         // budget only replaces the old outer-loop retry ceiling for distinct
         // recoverable invalid tool calls.
@@ -735,13 +723,11 @@ struct ToolFace {
 struct PreparedToolFace {
     active_mcp: Vec<usize>,
     deferred_block: String,
-    deferred_count: usize,
     budget: ToolBudget,
 }
 
 struct ToolBudget {
     tokens: u64,
-    chars: usize,
 }
 
 impl ToolFace {
@@ -783,14 +769,13 @@ impl ToolFace {
                 deferred.sort();
                 let tools = collect_tools(&active_mcp);
                 let blob = compose_tools_blob(&tools)?;
-                let (tokens, chars) = text_tokens_and_chars(&blob);
+                let (tokens, _) = text_tokens_and_chars(&blob);
                 Ok((
                     tools,
                     slot.insert(PreparedToolFace {
                         active_mcp,
                         deferred_block: crate::prompts::runtime::deferred_tools_block(&deferred),
-                        deferred_count: deferred.len(),
-                        budget: ToolBudget { tokens, chars },
+                        budget: ToolBudget { tokens },
                     }),
                 ))
             }
@@ -966,14 +951,11 @@ mod tests {
         assert!(tools
             .iter()
             .any(|tool| tool.name().as_str() == "fixture_mcp_0"));
-        assert_eq!(initial.deferred_count, 0);
         assert!(initial.deferred_block.is_empty());
 
         let mut face = ToolFace::new(Vec::new(), mcp, Lane::Task);
         let (tools, initial) = face.prepare().unwrap();
         assert!(tools.is_empty());
-        assert_eq!(initial.budget.chars, 2);
-        assert_eq!(initial.deferred_count, DEFER_MCP_TOOLS_MIN);
         assert!(initial
             .deferred_block
             .contains("fixture_mcp_0,fixture_mcp_1"));
@@ -982,13 +964,9 @@ mod tests {
         let (tools, active) = face.prepare().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name().as_str(), "fixture_mcp_0");
-        assert_eq!(active.deferred_count, DEFER_MCP_TOOLS_MIN - 1);
         assert!(!active.deferred_block.contains("fixture_mcp_0"));
         let encoded = compose_tools_blob(&tools).unwrap();
-        assert_eq!(
-            (active.budget.tokens, active.budget.chars),
-            (text_tokens(&encoded), encoded.chars().count())
-        );
+        assert_eq!(active.budget.tokens, text_tokens(&encoded));
         // Feedback/repair is the Rig hook's job; activation is idempotent and
         // declines names that need no new tool face.
         assert!(face.activate_unknown("fixture_mcp_0").is_none());
@@ -1020,7 +998,6 @@ mod tests {
             .iter()
             .all(|tool| tool.name().as_str().starts_with("mcp_aide_")));
         assert_eq!(tools.len(), DEFER_MCP_TOOLS_MIN);
-        assert_eq!(active.deferred_count, 1);
         assert!(active.deferred_block.contains("mcp_demo_send"));
         // 同服务器的其它工具已可直接调用，无需再次激活。
         assert!(face.activate_unknown("mcp_aide_tool1").is_none());

@@ -4,8 +4,6 @@
 //! files such as `hist.json` are never rewritten.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
 
 use rig_core::catalog::ModelSpec;
 use rig_core::completion::{AssistantContent, Message};
@@ -19,7 +17,6 @@ use rig_memory::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::agent::archive::Rec;
 use crate::agent::model_gateway::{
     ChatConfig, DEFAULT_COMPACT_AT_TOKENS, DEFAULT_CONTEXT_WINDOW_TOKENS,
     DEFAULT_HISTORY_TRIM_AT_TOKENS, DEFAULT_KEEP_HEAD_TOKENS, DEFAULT_KEEP_RECENT_TOKENS,
@@ -144,13 +141,8 @@ pub(crate) struct Checkpoint {
 pub(crate) struct PreparedContext {
     pub history: Vec<Message>,
     pending: Option<PendingCompact>,
-    pub history_messages: usize,
-    pub checkpoint_hit: bool,
-    pub compacted: bool,
-    pub checkpoint_updated: bool,
     pub tokens_before: u64,
     pub tokens_after: u64,
-    pub elapsed_ms: u64,
 }
 
 impl PreparedContext {
@@ -598,7 +590,6 @@ pub(crate) fn plan_context<'a>(
     checkpoint: impl FnOnce() -> Option<&'a Checkpoint>,
     overflowed: bool,
 ) -> PreparedContext {
-    let started = Instant::now();
     let selected = prior_turns(turns, asker, current_prompt);
     let raw_messages: Vec<_> = selected
         .iter()
@@ -614,13 +605,8 @@ pub(crate) fn plan_context<'a>(
         return PreparedContext {
             history: raw_messages,
             pending: None,
-            history_messages: selected.len(),
-            checkpoint_hit: false,
-            compacted: false,
-            checkpoint_updated: false,
             tokens_before,
             tokens_after: tokens_before,
-            elapsed_ms: started.elapsed().as_millis() as u64,
         };
     }
 
@@ -648,13 +634,8 @@ pub(crate) fn plan_context<'a>(
         return PreparedContext {
             history: seeded_history,
             pending: None,
-            history_messages: selected.len(),
-            checkpoint_hit,
-            compacted: false,
-            checkpoint_updated: false,
             tokens_before,
             tokens_after: tokens_seeded,
-            elapsed_ms: started.elapsed().as_millis() as u64,
         };
     }
 
@@ -695,26 +676,16 @@ pub(crate) fn plan_context<'a>(
                 covered,
                 history_key: history_key.to_string(),
             }),
-            history_messages: selected.len(),
-            checkpoint_hit,
-            compacted: false,
-            checkpoint_updated: false,
             tokens_before,
             tokens_after: tokens_seeded,
-            elapsed_ms: started.elapsed().as_millis() as u64,
         };
     }
 
     PreparedContext {
         history: seeded_history,
         pending: None,
-        history_messages: selected.len(),
-        checkpoint_hit,
-        compacted: false,
-        checkpoint_updated: false,
         tokens_before,
         tokens_after: tokens_seeded,
-        elapsed_ms: started.elapsed().as_millis() as u64,
     }
 }
 
@@ -895,7 +866,6 @@ fn apply_compact(
     let mut history = pending.head;
     history.extend(messages_of(&pending.conversation));
     prepared.history = history;
-    prepared.compacted = true;
     prepared.tokens_after = estimate_tokens_of_history(&prepared.history);
     if let Some((covered_id, covered_ts)) = pending.covered {
         if let Some(dir) = checkpoint_dir {
@@ -909,7 +879,7 @@ fn apply_compact(
                 updated_at_ms: now_ms(),
             };
             match save_checkpoint(dir, &checkpoint) {
-                Ok(()) => prepared.checkpoint_updated = true,
+                Ok(()) => {}
                 Err(error) => eprintln!("{error}"),
             }
         }
@@ -938,34 +908,6 @@ pub(crate) fn is_context_overflow(error: &str) -> bool {
 
 /// 记一条上下文预算事件。工具面三项（下发数、按需数、schema 字符数）一并落盘，
 /// 用来发现“schema 又长胖但估算没跟上”的回退。
-pub(crate) fn log_memory(
-    rec: Option<&Arc<Rec>>,
-    prepared: &PreparedContext,
-    overflow_retry: bool,
-    tools_advertised: usize,
-    tools_deferred: usize,
-    tools_schema_chars: usize,
-) {
-    let Some(rec) = rec else {
-        return;
-    };
-    let body = serde_json::json!({
-        "type": "rig.memory",
-        "history_messages": prepared.history_messages,
-        "checkpoint_hit": prepared.checkpoint_hit,
-        "compacted": prepared.compacted,
-        "checkpoint_updated": prepared.checkpoint_updated,
-        "tokens_before": prepared.tokens_before,
-        "tokens_after": prepared.tokens_after,
-        "tools_advertised": tools_advertised,
-        "tools_deferred": tools_deferred,
-        "tools_schema_chars": tools_schema_chars,
-        "elapsed_ms": prepared.elapsed_ms,
-        "overflow_retry": overflow_retry,
-    });
-    rec.event(&body);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,7 +1030,6 @@ mod tests {
         assert_eq!(without_checkpoint.tokens_after, raw.tokens_before);
 
         let retry = plan(settings, true, Some(&checkpoint));
-        assert!(retry.checkpoint_hit);
         assert_eq!(checkpoint_reads.get(), 2);
         assert_eq!(retry.tokens_before, raw.tokens_before);
         assert_eq!(
@@ -1104,7 +1045,6 @@ mod tests {
             false,
             Some(&checkpoint),
         );
-        assert!(compacted.checkpoint_hit);
         assert_eq!(checkpoint_reads.get(), 3);
         let dir = std::env::temp_dir().join(format!(
             "rumi-replay-checkpoint-{}",
@@ -1217,7 +1157,6 @@ mod tests {
             || Some(&saved),
             false,
         );
-        assert!(replay.checkpoint_hit);
         assert!(!replay.needs_compaction());
         assert_eq!(replay.history, compacted.history);
 
@@ -1249,7 +1188,6 @@ mod tests {
             || Some(&saved),
             false,
         );
-        assert!(again.checkpoint_hit);
         assert!(apply_compact(
             &mut again,
             "中间段摘要二。".into(),
