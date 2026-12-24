@@ -813,10 +813,13 @@ impl Inner {
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
-            ClientMsg::ExecutorActionConfirm { confirmation_id } => {
-                if let Err(message) = self.confirm_executor_action(&who, confirmation_id) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                }
+            ClientMsg::ExecutorActionConfirm { .. } => {
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "执行器动作确认流程已移除；未执行".into(),
+                    },
+                );
             }
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
@@ -1279,8 +1282,7 @@ impl Inner {
                     // （历史、全量会话工具），另着重该执行器的 duty/usage 与工具。
                     // 确认码与会话 MCP 名目标仍走原一次性通道。
                     let executor_mention = self.resolve_room_mention_target(&runner).is_ok();
-                    let confirm = mention::confirmation_code(&body).is_some();
-                    if executor_mention && !confirm {
+                    if executor_mention {
                         let mut flags = AskFlags::task(None);
                         flags.images = images;
                         flags.submission_id = id.clone();

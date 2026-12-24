@@ -8,7 +8,6 @@
 //! 边界：这里只负责任务状态和执行批次的落盘、恢复与查询；
 //! hub 侧实时调度与执行在 `src/hub/jobs.rs`。
 
-pub mod archive_clean;
 mod cache;
 pub mod context;
 pub mod control;

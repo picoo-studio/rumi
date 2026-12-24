@@ -13,7 +13,6 @@ fn scratch_inner(tag: &str) -> Inner {
         chat_epoch: "test-epoch".into(),
         chat_receipts: HashMap::new(),
         pending_room_mentions: HashMap::new(),
-        pending_executor_actions: HashMap::new(),
         token: String::new(),
         clients: HashMap::new(),
         silent: HashSet::new(),
@@ -69,121 +68,6 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
         runner: Some(RUMI.into()),
         id: id.into(),
     }
-}
-
-#[tokio::test]
-async fn room_executor_action_requires_owner_confirmation_and_commits_once() {
-    let mut hub = scratch_inner("executor-action");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    let sender = Outbox::new();
-    hub.clients.insert("smc".into(), sender.clone());
-    let executor = hub.data.join("executors/bridge");
-    std::fs::create_dir_all(&executor).unwrap();
-    let calls = hub.data.join("calls");
-    let script = hub.data.join("adapter.sh");
-    std::fs::write(
-        &script,
-        r#"set -eu
-request=$(/bin/cat)
-case "$request" in
-  *'"phase":"prepare"'*) printf '%s' '{"preview":{"text":"hello"},"draft":{"text":"hello","target":"resolved"}}' ;;
-  *'"phase":"commit"'*) printf '%s' "$request" >> "$1"; printf '%s' '{"message_id":"fixture"}' ;;
-  *) exit 1 ;;
-esac
-"#,
-    )
-    .unwrap();
-    let argv = vec![
-        "/bin/sh".into(),
-        script.display().to_string(),
-        calls.display().to_string(),
-    ];
-    std::fs::write(
-        executor.join("executor.json"),
-        json!({"id":"bridge","actions":{"send":{"description":"Send a message","command":argv}}})
-            .to_string(),
-    )
-    .unwrap();
-    let permissions = hub.data.join("rumi.config.json");
-    std::fs::write(
-        &permissions,
-        r#"{"permissions":{"allow":["executor_action/bridge/send"]}}"#,
-    )
-    .unwrap();
-
-    // 点名注册执行器：走正常 chat 循环（mention 标记），不再是一次性 JSON 决策。
-    hub.on_client(
-        "smc",
-        room_ask("chat-v1-test-epoch-write", "@bridge please send hello"),
-    );
-    let job_id = hub.jobs.values().next().unwrap().id.clone();
-    assert!(hub.jobs[&job_id].mention && hub.jobs[&job_id].chat);
-    assert_eq!(hub.jobs[&job_id].runner, "bridge");
-    assert!(hub.pending_room_mentions.is_empty());
-    // 会话工具准备草稿：把 job 置为在途，模拟 rumi_executor prepare_action 交回 Hub。
-    let job = hub.jobs.get_mut(&job_id).unwrap();
-    job.life = Life::Inflight;
-    job.host = HUB_CHAT_HOST.into();
-    let (reply, ack) = tokio::sync::oneshot::channel();
-    hub.prepare_executor_action_from_session(
-        job_id.clone(),
-        "send".into(),
-        serde_json::Map::from_iter([("text".into(), json!("hello"))]),
-        reply,
-    );
-    assert!(ack.await.unwrap().is_ok());
-    hub.on_local_job_event(next_local_event(&mut rx).await);
-    let code = hub.pending_executor_actions.keys().next().unwrap().clone();
-    assert!(!calls.exists(), "preparing is not committing");
-    let confirmation = format!("@bridge confirm-{code}");
-    let click = ClientMsg::ExecutorActionConfirm {
-        confirmation_id: code.clone(),
-    };
-    hub.on_client("guest", click.clone());
-    assert!(rx.try_recv().is_err());
-    assert!(!calls.exists());
-    assert!(hub.pending_executor_actions.contains_key(&code));
-
-    hub.on_client("smc", click.clone());
-    hub.on_client("smc", click);
-    hub.on_local_job_event(next_local_event(&mut rx).await);
-    let sent = std::fs::read(&calls).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&sent).unwrap(),
-        json!({"phase":"commit","confirmation_id":code,"draft":{"text":"hello","target":"resolved"}})
-    );
-    hub.on_client(
-        "smc",
-        room_ask("chat-v1-test-epoch-repeated-confirm", &confirmation),
-    );
-    hub.on_local_job_event(next_local_event(&mut rx).await);
-    assert_eq!(std::fs::read(&calls).unwrap(), sent);
-
-    // 再准备一份草稿，随后撤销授权：确认码不得再提交。
-    let (reply, ack) = tokio::sync::oneshot::channel();
-    hub.prepare_executor_action_from_session(
-        job_id.clone(),
-        "send".into(),
-        serde_json::Map::from_iter([("text".into(), json!("hello"))]),
-        reply,
-    );
-    assert!(ack.await.unwrap().is_ok());
-    hub.on_local_job_event(next_local_event(&mut rx).await);
-    let revoked = hub.pending_executor_actions.keys().next().unwrap().clone();
-    std::fs::write(&permissions, r#"{"allow":[]}"#).unwrap();
-    hub.on_client(
-        "smc",
-        ClientMsg::ExecutorActionConfirm {
-            confirmation_id: revoked,
-        },
-    );
-    hub.on_local_job_event(next_local_event(&mut rx).await);
-    assert_eq!(std::fs::read(&calls).unwrap(), sent);
-    hub.jobs.clear();
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
-
-    std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[tokio::test]

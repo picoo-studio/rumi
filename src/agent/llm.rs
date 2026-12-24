@@ -60,7 +60,6 @@ pub struct Opts {
     pub task_id: Option<String>,
     pub(crate) executor_task_lookup: Option<task_read::TaskLookup>,
     /// 点名对话：把执行器写动作的草稿准备交回 Hub；仅主人身份挂载。
-    pub(crate) executor_action_prepare: Option<crate::agent::tools::executor::ActionPrepare>,
     /// Hub 按执行器选择的职责正文。
     pub duty: String,
     /// 执行器规则范围；空时用运行配置或当前执行器名。
@@ -143,7 +142,6 @@ impl Opts {
             runner: String::new(),
             task_id: None,
             executor_task_lookup: None,
-            executor_action_prepare: None,
             duty: String::new(),
             rules_scope: String::new(),
             session_options: None,
@@ -160,16 +158,6 @@ pub(crate) enum RoomMentionRoute {
     Write {
         action: String,
         arguments: serde_json::Map<String, Value>,
-    },
-    PreparedAction {
-        action: String,
-        command: Vec<String>,
-        preview: serde_json::Map<String, Value>,
-        draft: serde_json::Map<String, Value>,
-    },
-    ActionResult {
-        action: String,
-        body: String,
     },
     Reply {
         text: String,
@@ -265,8 +253,8 @@ pub(crate) async fn resolve_room_mention(
         .extract_typed(&system, prompt, images, 1)
         .await?;
     match decision {
-        RoomMentionDecision::Write { action, arguments } => {
-            Ok(RoomMentionRoute::Write { action, arguments })
+        RoomMentionDecision::Write { .. } => {
+            Err("执行器写动作与确认流程已移除；未执行".into())
         }
         RoomMentionDecision::Reply { text } => {
             let text = text.trim();

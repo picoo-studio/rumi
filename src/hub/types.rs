@@ -85,13 +85,6 @@ pub(super) enum LocalJobEvent {
         channel: Option<String>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::task_read::ExecutorTask>>,
     },
-    /// 点名会话请求准备执行器写动作草稿；reply 回即时校验回执，草稿另经确认码流程。
-    ExecutorActionPrepare {
-        job_id: String,
-        action: String,
-        arguments: serde_json::Map<String, serde_json::Value>,
-        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
-    },
     Prog {
         job_id: String,
         phase: Phase,

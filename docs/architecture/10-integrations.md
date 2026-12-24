@@ -17,7 +17,7 @@
   - `CronDef`：id/name/schedule/tz（默认 `"Asia/Shanghai"`）/runner/card/on_miss/on_overlap/on_fail/time_budget_minutes（单轮时间预算分钟数，0 = 按节拍自动取 70%）/enabled/dry_run/next_run（ms 缓存）/last_due（跨重启去重）/fail_streak/paused_reason/`legacy_self_heal`（保留旧标记防旧门控定义变无门控）/watch/runs；任务线忙不再是字段：cron 占独立 cron 槽，到点即派（旧 `defer_when_busy` 退役，磁盘上带这个键的旧定义照旧可读、写出时丢掉）。
   - 方法：`from_input`（拒收带 self_heal 的新输入）、`retired`、`round_budget_ms`（单轮时间预算：显式分钟数优先，否则按本轮节拍 70%）、`human_duration` / `timeout_reason`（收尾结论文案，写明单轮超时与已到进度）、`last`、`record`（按终态维护 fail_streak 与自动暂停：stalled 累加并到 pause_after 暂停，其余 observed 清零；同 run_id 覆盖否则追加；淘汰超出 RECENT_RUNS 的旧摘要但不淘汰未结束的 Started 运行）。
   - 落盘函数：`safe_id`（非空、≤128 字符、仅 ASCII 字母数字/`-`/`_`）；`dir(log)`（返回 `log/cron`）；`save`（tmp+rename）；`load`（retired 定义强制停用并写 paused_reason）；`load_all`（按 id 排序、坏文件跳过）；`append_run`（追加 `log/cron/runs/<id>.jsonl`）；`load_runs`/`read_runs`（同 run_id 后写为准、保持首次出现顺序）。
-- 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）（人工通道）、`src/ledger/archive_clean.rs`、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明。
+- 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）（人工通道）、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明。
 
 ### `src/integrations/cron/edit.rs`
 - 职责：定时定义的建改与读侧投影。人工通道（`rumi channel cron`）与对话工具（`rumi_cron`）共用同一套合并/校验逻辑，不开第二套；只加工定义数据，不派发、不写盘（落盘由调用方交给 Hub）。
@@ -39,7 +39,7 @@
   - 时区与历法：`tz_offset`（UTC=0、上海/港台/新加坡等=480 分钟、东京/首尔=540，或 `±HH:MM` 且 h≤14、m<60）；`civil_from_days`（Howard Hinnant civil-from-days 算法，1970 纪元 → 年月日）。
   - 匹配与计算：`Fields::day_ok/time_ok/first_at_or_after/last_at_or_before`（按日扫描位图匹配，1970-01-01 是周四）；`next_after`（严格晚于 after_ms 的下次运行；Every 从 anchor 对齐）；`last_at_or_before`；`missed`（`(last_due,now]` 内有应运行时刻则只补最近一个；last_due=0 从未触发不补）。
   - 展示：`single`；`human`（「每天 03:00」「工作日 09:30」「每 2 小时」等，认不出回落原表达式）。
-- 上下游：无内部依赖（纯 std）；被 `src/hub/cron.rs`（作为 cron_expr 计算 next_run/补跑）、`src/integrations/cron/mod.rs` 声明、`src/ledger/archive_clean.rs`（借 tz_offset/civil_from_days 做日期换算）使用。
+- 上下游：无内部依赖（纯 std）；被 `src/hub/cron.rs`（作为 cron_expr 计算 next_run/补跑）、`src/integrations/cron/mod.rs` 声明（借 tz_offset/civil_from_days 做日期换算）使用。
 
 ### `src/integrations/cron/progress.rs`
 - 职责：watch Cron 的输入观察与运行结论收口：校验 Watch 配置、对任务卡快照与笔记内容做版本指纹（sha256）判定是否需要复查，以及对 Rig typed prompt 抽出的结构化结论做证据核验（推进必须有真实交付回执）。

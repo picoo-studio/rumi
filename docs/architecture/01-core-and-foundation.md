@@ -58,7 +58,7 @@
 ### `src/lib.rs`
 - 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
 - 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`；`set_data`/`data_dir -> Option<&'static Path>`（必须已设置）/`data_dir_or_default -> PathBuf`（回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
-- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 notify、ledger/archive_clean、agent/tools/note、integrations/cron/progress 等用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
+- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 notify、agent/tools/note、integrations/cron/progress 等用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
 
 ### `src/main.rs`
 - 职责：二进制入口，仅调 `rumi::cli_main`。

@@ -6,19 +6,9 @@
 ### `src/ledger/mod.rs`
 - 职责：账本模块入口与文档注释。声明子模块并 re-export 缓存、计划、执行批次查询的公共 API；模块头注释明确单账本边界——`hist.json` 只留最近会话，`log/jobs` 一行一条快照是执行历史，`log/task` 是任务快照不是第三套执行历史，实时调度在 `src/hub/jobs.rs`。
 - 关键类型/函数/常量：
-  - 子模块声明：`pub mod archive_clean / context / control / filing / step_summary / task / task_fold`；私有 `mod cache / plan / run`。
+  - 子模块声明：`pub mod context / control / filing / step_summary / task / task_fold`；私有 `mod cache / plan / run`。
   - re-export：`pub(crate) use cache::{enable as enable_cache, enable_with_history, HistoryReplay, TuiJobsCache}`；`plan::{load_plan, save_plan}`；`run::{find, format_ts, is_unfinished_task_phase, job_results, job_root_sender, local_day, pending_tasks, phase_name, root, task_list, Found}`；`pub use run::{persist_meta, persist_progress, query, JobQuery, JobRecord}`。
 - 上下游：聚合本目录全部子模块；被 `crate::ledger::*` 的所有调用方使用（hub、cli、client/tui、agent/tools 等）。
-
-### `src/ledger/archive_clean.rs`
-- 职责：内置定时任务「每日归档清理+分析+PR」的数据部分：选清单 → 归档（复制 + sha256 索引 + 回读校验）→ 校验通过才移除。只选未删除的 Done 卡（todo/doing 进行中不选）；共享日志（`log/jobs`、`log/chat`）只摘录不改，移除只删任务自己的 `t/`、`out/`、`task/` 文件并把记录标 `deleted + archived`。
-- 关键类型/函数/常量：
-  - 常量：`BUILTIN_ID: &str = "c-daily-archive"`；`DEFAULT_LIMIT: usize = 10`；`date_of` 时区偏移兜底 `unwrap_or(480)` 分钟；标题脱敏前截断 `clip_head(&rec.title, 80)`。
-  - 类型：`FileEntry`（src/dst/sha256/bytes/excerpt）、`Entry`（任务条目含 jobs 与 files）、`Plan`（entries + skipped 原因计数 + anomaly）。
-  - 选择与判定：`last_phases`（扫 `log/jobs` 取每个 job 最后 phase）、`eligible`（已删除拒、Todo/Doing 进行中拒、Done 放行；旧「末 phase 须 accepted/owner_closed 豁免」判据已随验收链路移除，phases 参数保留但未用）、`own_files`（`task/<id>.json|.log|.filing.jsonl|.lock` + `t/<ts>-<job>` + `out/<ts>-<job>-<n>`）、`plan`（按 updated_ms 升序取最久 limit 条，只读）。
-  - 归档与移除：`archive`（复制到 `log/archive/<date>/<id>/`，文件名 `/`→`__`，写 `index.json`（tmp+rename），`jobs`/`chat` 摘录为 `<id>/jobs.excerpt`，最后 `verify`）、`load_index`、`verify`（副本 sha256 与索引一致、未移除源文件与副本一致）、`remove_verified`（复用已校验索引；hub 已删记录只补 archived 标记与文件清理，不重验源文件）。
-  - 辅助：`excerpt`、`redact`（sk-/ghp_/gho_/github_pat_/xox/AKIA/Bearer 前缀且长度>12、≥32 位混合字母数字串、token=/password=/secret= 一律 `[已脱敏]`）、`home`（`/Users/`、`/home/` 用户名→`<user>`）、`builtin`（CronDef：`0 3 * * *`、machine=Studio、不自动安装）、`date_of`（YYYYMMDD）。
-- 上下游：依赖 `super::task`（TaskRecord/TaskStatus、load/save/list）、`crate::agent::archive::job_log_id_and_phase`、`crate::integrations::cron`（CronDef/Schedule/CardTemplate、expr::tz_offset/civil_from_days）、`crate::sha256_hex`、serde。调用方：（内置 cron 流程）、`src/ledger/task/record.rs`（archived 相关）。
 
 ### `src/ledger/cache.rs`
 - 职责：Hub 与 TUI 的派发热读缓存；其他 CLI 读者直接读盘。维护两套按数据目录隔离的缓存注册表：Hub 侧 `stores`（含任务快照、owner、plan、事件与折叠行，写路径同步入账）与 TUI 侧 `tui_stores`（只缓存 jobs/hist 折叠行，必须观察 hub/runner 的外部写入）。核心是 `log/jobs` 的增量解析：用 (len, mtime) stamp + 尾部指纹判断可否续读，否则全量重建。

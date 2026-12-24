@@ -1,10 +1,7 @@
-use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
-use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::Tool;
 use crate::executor::{
@@ -75,54 +72,14 @@ pub(super) fn call_session(args: &Value) -> Result<Value, String> {
     execute(&data, &perm::load(Some(&data), Lane::Session), args, false)
 }
 
-/// 点名会话里把执行器写动作的草稿准备交回 Hub；仅主人身份且执行器有登记动作时挂载。
-/// 动作授权与提交复核仍由 `executor_action/<id>/<name>` 与两阶段确认把守。
-pub(crate) type ActionPrepare = Arc<
-    dyn Fn(
-            String,
-            Map<String, Value>,
-        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
-        + Send
-        + Sync,
->;
-
-pub(super) fn rig(action_prepare: Option<ActionPrepare>) -> rig_core::tool::DynamicTool {
+pub(super) fn rig() -> rig_core::tool::DynamicTool {
     use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-    let mut parameters = Executor.parameters();
-    if action_prepare.is_some() {
-        parameters["properties"]["action"]["enum"]
-            .as_array_mut()
-            .expect("action enum")
-            .push(json!("prepare_action"));
-        parameters["properties"]["action_name"] =
-            json!({"type":"string","description":"prepare_action：用户明确要求现在执行的已登记写动作名；只准备草稿，需用户回复确认码才执行，确认前不执行"});
-        parameters["properties"]["arguments"] =
-            json!({"type":"object","description":"prepare_action：按动作说明填写的参数"});
-    }
     DynamicTool::new_with_context(
         rig_core::message::ToolName::new(NAME).expect("valid executor tool name"),
         DESCRIPTION,
-        parameters,
+        Executor.parameters(),
         move |_, args| {
-            let action_prepare = action_prepare.clone();
             Box::pin(async move {
-                if args["action"] == "prepare_action" {
-                    let Some(prepare) = action_prepare else {
-                        return Err(ToolExecutionError::other("当前会话不能准备执行器动作；未执行"));
-                    };
-                    let action_name = args["action_name"]
-                        .as_str()
-                        .filter(|name| !name.trim().is_empty())
-                        .ok_or_else(|| {
-                            ToolExecutionError::other("prepare_action 需要 action_name")
-                        })?
-                        .to_string();
-                    let arguments = args["arguments"].as_object().cloned().unwrap_or_default();
-                    return prepare(action_name, arguments)
-                        .await
-                        .map(ToolOutput::text)
-                        .map_err(ToolExecutionError::other);
-                }
                 call_session(&args)
                     .map(|value| ToolOutput::text(value.to_string()))
                     .map_err(ToolExecutionError::other)

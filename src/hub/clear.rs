@@ -43,7 +43,6 @@ impl Inner {
         let _ = to;
         self.room.clear();
         self.pending_room_mentions.clear();
-        self.pending_executor_actions.clear();
         for (_, receipt) in self.chat_receipts.values_mut() {
             if matches!(
                 receipt,

@@ -30,7 +30,7 @@ find ~/.rumi/log -maxdepth 2 -type f -exec du -h {} + | sort -hr | head -20
 | `log/queue.json` | `src/hub/scheduler.rs` 的 `save_queue`（tmp+rename） | 有界 | 需保留（队列快照） |
 | `log/index` | `src/agent/archive.rs` | 一行一轮；总量超限且可删类收尽后截尾保留 1 MiB（读侧只读尾巴定位上一轮文件） | 可删，但丢轮次→文件映射 |
 | `log/index.lock` | `src/agent/archive.rs`（0 字节） | 不增长 | 需保留（锁文件） |
-| `log/archive/<date>/` | `src/ledger/archive_clean.rs`（复制 + sha256 + 回读校验后才移除源） | 无 TTL；总量超上限时按最旧回收 | 可删（已校验副本） |
+| `log/archive/<date>/` | 历史归档副本（归档命令已移除） | 不再增长 | 可删 |
 | `log/service/error.log` | `src/lib.rs` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`；旧根层错误日志仍纳入轮转 | 可删 |
 | `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
 | `executors/` | `src/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |

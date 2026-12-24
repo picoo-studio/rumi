@@ -811,40 +811,6 @@ impl Inner {
                 })
             })
         };
-        // 点名对话且主人身份、执行器确有登记动作时，才挂载写动作草稿准备。
-        let executor_action_prepare: Option<crate::agent::tools::executor::ActionPrepare> =
-            if mention && self.is_workspace_owner(&asker) {
-                let has_actions = crate::executor::executor_actions(&self.data, &runner)
-                    .map(|actions| !actions.is_empty())
-                    .unwrap_or(false);
-                has_actions.then(|| -> crate::agent::tools::executor::ActionPrepare {
-                    let event_tx = event_tx.clone();
-                    let job_id = id.clone();
-                    std::sync::Arc::new(
-                        move |action: String, arguments: serde_json::Map<String, serde_json::Value>| {
-                            let event_tx = event_tx.clone();
-                            let job_id = job_id.clone();
-                            Box::pin(async move {
-                                let (reply, prepared) = tokio::sync::oneshot::channel();
-                                event_tx
-                                    .send(LocalJobEvent::ExecutorActionPrepare {
-                                        job_id,
-                                        action,
-                                        arguments,
-                                        reply,
-                                    })
-                                    .map_err(|_| "Hub 无法接收执行器动作准备请求")?;
-                                match prepared.await {
-                                    Ok(result) => result,
-                                    Err(_) => Err("Hub 未回复执行器动作准备请求".into()),
-                                }
-                            })
-                        },
-                    )
-                })
-            } else {
-                None
-            };
         let (mention_duty, mention_rules_scope, mention_usage) = if mention {
             let (duty, scope) = self.executor_prompt(&runner);
             (duty, scope, self.executor_usage(&runner))
@@ -893,7 +859,6 @@ impl Inner {
                 runner: runner.clone(),
                 task_id: None,
                 executor_task_lookup: Some(executor_task_lookup),
-                executor_action_prepare,
                 duty,
                 rules_scope,
                 session_options: None,
@@ -943,14 +908,6 @@ impl Inner {
                     );
                     let _ = reply.send(tasks);
                 }
-            }
-            LocalJobEvent::ExecutorActionPrepare {
-                job_id,
-                action,
-                arguments,
-                reply,
-            } => {
-                self.prepare_executor_action_from_session(job_id, action, arguments, reply);
             }
             LocalJobEvent::Prog {
                 job_id,

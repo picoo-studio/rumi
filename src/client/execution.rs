@@ -781,7 +781,6 @@ pub(super) fn packed(
         runner: String::new(),
         task_id: None,
         executor_task_lookup: None,
-        executor_action_prepare: None,
         duty: String::new(),
         rules_scope: String::new(),
         session_options: None,
