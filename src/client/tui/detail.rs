@@ -4355,6 +4355,24 @@ mod tests {
         assert!(badge.modifier.contains(Modifier::BOLD));
     }
 
+    #[test]
+    fn task_state_labels_blocked_and_unfinished_before_done() {
+        let ui = state::bare("tester");
+        let make = |status: &str, blocked: bool, step: &str| -> Task {
+            serde_json::from_value(serde_json::json!({
+                "id": "card-state", "job_id": "card-state", "scope": "room",
+                "from": "mac", "runner": "rumi", "title": "状态展示",
+                "status": status, "blocked": blocked,
+                "result": "", "steps": [{"n": 1, "title": "一步", "status": step}],
+                "created_ms": 1, "updated_ms": 2
+            }))
+            .expect("task")
+        };
+        assert_eq!(task_state(&ui, &make("doing", true, "pending")).0, "受阻");
+        assert_eq!(task_state(&ui, &make("doing", false, "failed")).0, "未结案");
+        assert_eq!(task_state(&ui, &make("done", true, "skipped")).0, "做完了");
+    }
+
     fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
