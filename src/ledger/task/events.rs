@@ -422,10 +422,20 @@ pub(crate) fn public_task_conclusion(card: &crate::ledger::task::TaskRecord) -> 
         return explicit;
     }
     if card.status != crate::ledger::task::TaskStatus::Done {
-        blocked_conclusion(card)
-    } else {
-        String::new()
+        let blocked = blocked_conclusion(card);
+        if !blocked.is_empty() {
+            return blocked;
+        }
+        if card.steps.iter().any(|step| {
+            matches!(
+                step.status,
+                crate::ledger::task::StepStatus::Failed | crate::ledger::task::StepStatus::Skipped
+            )
+        }) {
+            return "本轮尚未结案，仍有失败或跳过的步骤。".to_string();
+        }
     }
+    String::new()
 }
 
 /// 对话里一条卡的汇报：单独保存的结论 + 任务卡链接。

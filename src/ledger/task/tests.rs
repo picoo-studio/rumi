@@ -906,6 +906,7 @@ mod no_change_protocol_tests {
         assert!(!finalize_ready(&finished));
         let report = crate::ledger::task::task_chat_conclusion(&finished);
         assert!(report.contains("仍有失败或跳过的步骤"), "{report}");
+        assert!(crate::ledger::task::public_task_conclusion(&finished).contains("仍有失败或跳过的步骤"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
