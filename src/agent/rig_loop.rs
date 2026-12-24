@@ -289,15 +289,6 @@ impl OneShotGateway {
         })
     }
 
-    pub(super) async fn complete(
-        &self,
-        config: &ChatConfig,
-        system: &str,
-        message: rig_core::message::Message,
-    ) -> Result<String, String> {
-        self.complete_limited(config, system, message, 4096).await
-    }
-
     pub(super) async fn complete_limited(
         &self,
         config: &ChatConfig,
@@ -307,6 +298,27 @@ impl OneShotGateway {
     ) -> Result<String, String> {
         let settings = one_shot_settings(config).with_max_tokens(max_tokens);
         self.complete_with(system, message, &settings).await
+    }
+
+    /// Rig extractor call: the model submits a typed value through the
+    /// schema-derived `submit` tool; Rig owns validation and retry attempts.
+    pub(super) async fn extract_typed<T>(
+        &self,
+        config: &ChatConfig,
+        instructions: &str,
+        message: rig_core::message::Message,
+        retries: usize,
+    ) -> Result<T, rig_agent::completion::StructuredOutputError>
+    where
+        T: schemars::JsonSchema
+            + serde::de::DeserializeOwned
+            + rig_core::wasm_compat::WasmCompatSend
+            + rig_core::wasm_compat::WasmCompatSync
+            + 'static,
+    {
+        let settings = one_shot_settings(config).with_max_tokens(4096);
+        rumi_runtime::model::complete_typed(&self.endpoint, instructions, message, &settings, retries)
+            .await
     }
 
     /// No output-token cap: used by compaction summaries, which previously used

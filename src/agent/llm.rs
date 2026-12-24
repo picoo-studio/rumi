@@ -617,7 +617,7 @@ pub(crate) enum RoomMentionRoute {
     },
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RoomMentionDecision {
     Write {
@@ -646,14 +646,9 @@ pub(crate) async fn resolve_room_mention(
     table_max_bytes: usize,
 ) -> Result<RoomMentionRoute, String> {
     let system = crate::prompts::system::room_mention_prompt();
-    let retry_system = format!(
-        "{system}\n上次输出不符合协议。请重新判断原请求，只输出一个符合上述结构的 JSON 对象。"
-    );
-    let decision = request_room_mention_decision(|retry| {
-        let system = if retry { &retry_system } else { &system };
-        session.complete(system, prompt.clone(), images)
-    })
-    .await?;
+    let decision: RoomMentionDecision = session
+        .extract_typed(&system, prompt, images, 1)
+        .await?;
     match decision {
         RoomMentionDecision::Write { action, arguments } => {
             Ok(RoomMentionRoute::Write { action, arguments })
@@ -680,21 +675,6 @@ pub(crate) async fn resolve_room_mention(
         }
         RoomMentionDecision::Task { context, goal } => Ok(RoomMentionRoute::Task { context, goal }),
     }
-}
-
-async fn request_room_mention_decision<F>(
-    mut request: impl FnMut(bool) -> F,
-) -> Result<RoomMentionDecision, String>
-where
-    F: std::future::Future<Output = Result<String, String>>,
-{
-    let raw = request(false).await?;
-    if let Ok(decision) = crate::parse_model_report(&raw) {
-        return Ok(decision);
-    }
-    let raw = request(true).await?;
-    crate::parse_model_report(&raw)
-        .map_err(|error| format!("会话模型两次未返回可解析的决定（{error}）；未执行"))
 }
 
 pub(crate) struct SessionCompletion {
@@ -726,25 +706,48 @@ impl SessionCompletion {
         }))
     }
 
-    pub(crate) async fn complete(
+    fn message(prompt: String, images: &[Image]) -> rig_core::message::Message {
+        use rig_core::message::{ImageMediaType, Message, UserContent};
+        let mut content = Vec::with_capacity(images.len() + 1);
+        content.push(UserContent::text(prompt));
+        content.extend(images.iter().map(|image| {
+            UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
+        }));
+        Message::User { content }
+    }
+
+    /// Typed one-shot decision through Rig's extractor. A missing/invalid
+    /// submission consumes the single retry budget; raw model output is never
+    /// echoed in the error.
+    async fn extract_typed<T>(
         &self,
-        system: &str,
+        instructions: &str,
         prompt: String,
         images: &[Image],
-    ) -> Result<String, String> {
-        tokio::time::timeout(self.timeout, async {
-            use rig_core::message::{ImageMediaType, Message, UserContent};
-            let mut content = Vec::with_capacity(images.len() + 1);
-            content.push(UserContent::text(prompt));
-            content.extend(images.iter().map(|image| {
-                UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
-            }));
+        retries: usize,
+    ) -> Result<T, String>
+    where
+        T: schemars::JsonSchema
+            + serde::de::DeserializeOwned
+            + rig_core::wasm_compat::WasmCompatSend
+            + rig_core::wasm_compat::WasmCompatSync
+            + 'static,
+    {
+        use rig_agent::completion::StructuredOutputError;
+        let message = Self::message(prompt, images);
+        let result = tokio::time::timeout(
+            self.timeout,
             self.gateway
-                .complete(&self.config, system, Message::User { content })
-                .await
-        })
+                .extract_typed(&self.config, instructions, message, retries),
+        )
         .await
-        .map_err(|_| "会话模型请求超时")?
+        .map_err(|_| "会话模型请求超时".to_string())?;
+        result.map_err(|error| match error {
+            StructuredOutputError::Prompt(_) => "会话模型请求失败".to_string(),
+            StructuredOutputError::Deserialization { .. } | StructuredOutputError::EmptyResponse => {
+                "会话模型两次未返回可解析的决定（结构化提交不符合协议）；未执行".to_string()
+            }
+        })
     }
 }
 
@@ -3535,40 +3538,6 @@ while True:
         assert!(injected, "headless 引擎须注入追问并向 hub 确认 followup_injected");
         assert!(crate::agent::followup::drain(&job_id).is_empty(), "轮末收件箱不残留");
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn room_mention_retries_plain_text_then_uses_the_structured_decision() {
-        let mut calls = Vec::new();
-        let decision = request_room_mention_decision(|retry| {
-            calls.push(retry);
-            std::future::ready(Ok(if retry {
-                r#"{"kind":"reply","text":"当前没有发送入口。"}"#.into()
-            } else {
-                "当前没有发送入口。".into()
-            }))
-        })
-        .await
-        .unwrap();
-        assert!(
-            matches!(decision, RoomMentionDecision::Reply { text } if text == "当前没有发送入口。")
-        );
-        assert_eq!(calls, [false, true]);
-    }
-
-    #[tokio::test]
-    async fn room_mention_does_not_retry_more_than_once_or_echo_raw_output() {
-        let mut calls = Vec::new();
-        let error = request_room_mention_decision(|retry| {
-            calls.push(retry);
-            std::future::ready(Ok("不应原样展示的正文".into()))
-        })
-        .await
-        .err()
-        .unwrap();
-        assert!(error.contains("未执行"));
-        assert!(!error.contains("不应原样展示的正文"));
-        assert_eq!(calls, [false, true]);
     }
 
     #[test]

@@ -224,3 +224,127 @@ mod tests {
         );
     }
 }
+
+/// Ask Rig for one typed value using a native typed prompt.
+///
+/// The target type's JSON Schema becomes the run's structured-output schema;
+/// Rig owns schema generation, provider enforcement where supported, tolerant
+/// JSON parsing, and retry-on-empty/invalid attempts. No tool is advertised,
+/// so this cannot execute anything on the host. Intended for short routing and
+/// classification calls, not tool-using agent turns.
+pub async fn complete_typed<T>(
+    endpoint: &ModelEndpoint,
+    instructions: &str,
+    input: Message,
+    settings: &RequestSettings,
+    retries: usize,
+) -> Result<T, rig_agent::completion::StructuredOutputError>
+where
+    T: schemars::JsonSchema
+        + serde::de::DeserializeOwned
+        + rig_core::wasm_compat::WasmCompatSend
+        + 'static,
+{
+    use rig_agent::agent::AgentBuilder;
+
+    let client = OpenAIConfig::new(endpoint.api_key.clone())
+        .with_base_url(endpoint.base_url.clone())
+        .client();
+    let mut builder = AgentBuilder::new(client.chat(endpoint.model.clone()))
+        .preamble(instructions.to_string())
+        .temperature(0.0);
+    if let Some(max_tokens) = settings.max_tokens {
+        builder = builder.max_tokens(max_tokens);
+    }
+    if !settings.additional_params.is_null() {
+        builder = builder.additional_params(settings.additional_params.clone());
+    }
+    let response = builder
+        .build()
+        .prompt_typed::<T>(input)
+        .retries(retries)
+        .await?;
+    Ok(response.output)
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[derive(Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Decision {
+        Reply { text: String },
+        Task { goal: Option<String> },
+    }
+
+    #[tokio::test]
+    async fn typed_prompt_sends_schema_and_rig_retries_invalid_json() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorder = Arc::clone(&seen);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let recorder = Arc::clone(&recorder);
+                let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    let content = if attempt == 0 {
+                        "这不是结构化决定，也没有提交参数。"
+                    } else {
+                        r#"{"kind":"reply","text":"当前没有发送入口。"}"#
+                    };
+                    axum::Json(serde_json::json!({
+                        "id": "fixture", "object": "chat.completion", "created": 1, "model": "mock",
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": content}}]
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let endpoint = ModelEndpoint::new(url, "fixture-key", "mock-model");
+        let settings = RequestSettings::default()
+            .with_temperature(0.0)
+            .with_max_tokens(4096)
+            .with_additional_params(
+                serde_json::json!({"chat_template_kwargs":{"enable_thinking":false}}),
+            );
+        let decision: Decision = complete_typed(
+            &endpoint,
+            "只返回一个 JSON 对象。",
+            Message::user("当前没有发送入口。"),
+            &settings,
+            1,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(
+            decision,
+            Decision::Reply {
+                text: "当前没有发送入口。".into()
+            }
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert!(
+                request.get("tools").is_none(),
+                "typed prompt must not advertise host tools"
+            );
+            let format = &request["response_format"];
+            assert_eq!(format["type"], "json_schema", "{request}");
+            assert!(format["json_schema"]["schema"].is_object(), "{request}");
+        }
+        assert_eq!(requests[0]["model"], "mock-model");
+    }
+}

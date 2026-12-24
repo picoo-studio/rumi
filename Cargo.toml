@@ -34,6 +34,7 @@ flate2 = "1"
 memchr = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
+schemars = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # hyper-util 0.1.21 要 rustc 1.85，Cargo.lock 钉在 0.1.20。

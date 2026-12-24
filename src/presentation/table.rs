@@ -3,14 +3,14 @@ use std::fmt::{self, Write};
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 pub(crate) struct TableIntent {
     rows: String,
     title: String,
     columns: Vec<Column>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 struct Column {
     key: String,
     label: String,

@@ -2301,6 +2301,7 @@ dependencies = [
  "rumi-runtime",
  "rustix 0.38.44",
  "rustls",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",
@@ -2329,8 +2330,13 @@ dependencies = [
 name = "rumi-runtime"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "rig-agent",
  "rig-core",
+ "schemars",
+ "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
