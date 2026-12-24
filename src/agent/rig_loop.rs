@@ -1,4 +1,3 @@
-use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -304,6 +303,7 @@ pub(crate) async fn run(
     let shell_timeout = ShellTimeoutSettings::from_config(config);
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
+    let ckpt_dir = data.map(checkpoint_dir);
     let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
     // MCP discovery may wait on child-process handshakes or remote servers; overlap
     // it with loading/decoding this conversation's durable history.
@@ -326,6 +326,11 @@ pub(crate) async fn run(
         let prompt_config = config.clone();
         let policy_for_tools = policy.clone();
         let fallback_policy = policy.clone();
+        let ckpt_dir = ckpt_dir.clone();
+        let fallback_ckpt_dir = ckpt_dir.clone();
+        let checkpoint_key = history_key.clone();
+        let fallback_checkpoint_key = checkpoint_key.clone();
+        let load_ckpt = !opts.history_key.is_empty() || !opts.asker.is_empty();
         async move {
             tokio::task::spawn_blocking(move || {
                 let turns = match (data.as_deref(), thread_task.as_deref()) {
@@ -354,7 +359,11 @@ pub(crate) async fn run(
                     shell_timeout,
                     &policy_for_tools,
                 );
-                (turns, base_prompt, core_tools)
+                let checkpoint = ckpt_dir
+                    .as_deref()
+                    .filter(|_| load_ckpt)
+                    .and_then(|dir| load_checkpoint(dir, &checkpoint_key));
+                (turns, base_prompt, core_tools, checkpoint)
             })
             .await
             .unwrap_or_else(|error| {
@@ -363,11 +372,16 @@ pub(crate) async fn run(
                     Vec::new(),
                     system_prompt(config, opts),
                     crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &fallback_policy),
+                    fallback_ckpt_dir
+                        .as_deref()
+                        .filter(|_| load_ckpt)
+                        .and_then(|dir| load_checkpoint(dir, &fallback_checkpoint_key)),
                 )
             })
         }
     };
-    let (rmcp, (turns, base_prompt, core_tools)) = tokio::join!(rmcp_future, turns_future);
+    let (rmcp, (turns, base_prompt, core_tools, checkpoint)) =
+        tokio::join!(rmcp_future, turns_future);
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
@@ -385,8 +399,6 @@ pub(crate) async fn run(
     // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
     let inbox = Arc::new(RigInbox::for_job(opts.source_job_id.clone()));
     let _inbox = TurnInboxGuard(opts.source_job_id.as_deref());
-    let ckpt_dir = data.map(checkpoint_dir);
-    let checkpoint = OnceCell::new();
     let mut pending_feedback: Option<String> = None;
     // Shared with Rig's invalid-call hook: the hook delivers the first
     // correction inside the run, the outer loop only owns MCP activation.
@@ -451,16 +463,7 @@ pub(crate) async fn run(
             &opts.asker,
             &opts.runner,
             &history_key,
-            || {
-                checkpoint
-                    .get_or_init(|| {
-                        ckpt_dir
-                            .as_deref()
-                            .filter(|_| !opts.history_key.is_empty() || !opts.asker.is_empty())
-                            .and_then(|dir| load_checkpoint(dir, &history_key))
-                    })
-                    .as_ref()
-            },
+            || checkpoint.as_ref(),
             overflowed,
         );
         let mut compact_error: Option<String> = None;
