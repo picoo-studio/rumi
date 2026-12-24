@@ -1306,7 +1306,9 @@ fn request_from_args(args: &Value) -> NoteToolRequest {
 pub(crate) async fn execute_routed_async(args: &Value) -> Result<Value, String> {
     let request = request_from_args(args);
     if HUB_DISPATCH.lock().unwrap().is_some() {
-        return request_local(request);
+        return tokio::task::spawn_blocking(move || request_local(request))
+            .await
+            .map_err(|error| format!("rumi_note 执行任务失败：{error}"))?;
     }
     let connection = super::hub_link::current()
         .ok_or("当前进程没有 Rumi 连接，rumi_note 不可用")?;
