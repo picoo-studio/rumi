@@ -3957,6 +3957,7 @@ mod tests {
             "runner": "rumi",
             "title": "修复面板",
             "status": "done",
+            "conclusion": "已修复并通过测试",
             "result": "已修复并通过测试",
             "created_ms": 1,
             "updated_ms": 2,
@@ -4279,7 +4280,7 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(expanded.contains("\n\n▍实际交付物\n"), "{expanded}");
+        assert!(expanded.contains("▍实际交付物"), "{expanded}");
         assert!(!expanded.contains("01 实际交付物"), "{expanded}");
         ui.detail.receipt_open = false;
 

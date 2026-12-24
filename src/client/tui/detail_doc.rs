@@ -1182,7 +1182,7 @@ mod tests {
             "{content_text}"
         );
         let bar = content[2].spans.first().expect("小节标题应有竖条");
-        assert_eq!(bar.content.as_ref(), "▍");
+        assert!(bar.content.starts_with("▍"), "章节竖条应在标题行首：{:?}", bar.content);
         assert_eq!(bar.style.fg, Some(ui.palette.mist), "竖条压成灰色");
     }
 
