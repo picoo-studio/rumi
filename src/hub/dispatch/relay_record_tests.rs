@@ -2408,7 +2408,7 @@ fn no_change_declaration_closes_directly_without_judge() {
     // 结构化声明无事可做即直接结案：不依赖模型配置，不续派。
     let rec = task::load(&inner.data, &id).unwrap();
     assert_eq!(rec.status, TaskStatus::Done);
-    assert!(rec.result.contains("收尾：已完成。"));
+    assert!(!rec.result.contains("收尾：已完成"));
     assert!(inner.jobs.is_empty(), "终态 job 已收口，无补差续派");
     let log =
         std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();

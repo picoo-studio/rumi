@@ -3223,7 +3223,7 @@ impl Inner {
         if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing || !finalize_ready(&rec) {
             return false;
         }
-        settle_done(&mut rec, "收尾：已完成。");
+        settle_done(&mut rec, "");
         rec.updated_ms = now_ms();
         if let Err(error) = crate::ledger::task::save(&self.data, &rec) {
             crate::log_err(&self.data, &format!("收尾保存失败 {}: {error}", rec.id));

@@ -43,6 +43,9 @@ pub fn close_by_owner(rec: &mut TaskRecord) {
 }
 
 fn append_result(rec: &mut TaskRecord, note: &str) {
+    if note.trim().is_empty() {
+        return;
+    }
     if rec.result.trim().is_empty() {
         rec.result = note.to_string();
     } else {
