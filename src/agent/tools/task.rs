@@ -348,18 +348,6 @@ fn created_task_id(value: &Value) -> Option<&str> {
         .filter(|id| crate::ledger::task::safe(id))
 }
 
-/// 会话轮里成功建卡（create/promote）即自动让位：无论调用方有没有设 `handoff`、
-/// 有没有 `await_result`，对话轮都在下一个模型边界收口，把 lane 让出来。
-/// 结果不在轮内等——卡收尾会按来源会话投递并唤醒本会话（带卡号与结果）。
-pub(crate) fn handoff_request(args: &str) -> Option<bool> {
-    let args: TaskArgs = serde_json::from_str(args).ok()?;
-    matches!(
-        Action::parse(&args.action).ok()?,
-        Action::Create | Action::Promote
-    )
-    .then_some(true)
-}
-
 
 /// 带来源会话标识的任务工具调用：对话轮里开卡时把来源会话记到卡上。
 pub(super) async fn call_async_task_from(
@@ -1656,18 +1644,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_prepare_keeps_hub_ownership_and_rejects_retired_fields() {
-        for (args, want) in [
-            (r#"{"action":" CREATE ","handoff":true}"#, Some(true)),
-            (r#"{"action":"create"}"#, Some(true)),
-            (r#"{"action":"promote","handoff":true}"#, Some(true)),
-            (r#"{"action":"promote"}"#, Some(true)),
-            (r#"{"action":"show","handoff":true}"#, None),
-            (r#"{"action":"create","await_result":true}"#, Some(true)),
-            (r#"{"action":"promote","await_result":true}"#, Some(true)),
-        ] {
-            // 建卡即让位：handoff / await_result 不再决定是否退出对话轮。
-            assert_eq!(handoff_request(args), want, "{args}");
-        }
+        // 创建/推广是否让位由成功回执决定；参数中的 handoff/await_result 已不参与。
         let data = temp_data("create-prepare");
         for args in [
             json!({"action": "create", "await_result": true, "handoff": true}),

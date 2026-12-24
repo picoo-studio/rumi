@@ -242,10 +242,7 @@ impl AgentHook for ObservabilityHook {
                 };
                 let created_target = created_id.as_deref().map(|id| format!("create {id}"));
                 if let Some(handoff) = &self.handoff {
-                    let candidate = created_id.and_then(|id| {
-                        super::tools::task::handoff_request(args)
-                            .map(|requested| (id, requested))
-                    });
+                    let candidate = created_id.map(|id| (id, true));
                     let mut batch = handoff.lock().unwrap();
                     match candidate {
                         Some((id, requested)) => {
