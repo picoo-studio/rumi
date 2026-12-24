@@ -314,6 +314,7 @@ pub(crate) async fn run(
             crate::agent::rig_rmcp::Loaded::default()
         }
     };
+    let fallback_policy = policy.clone();
     let turns_future = {
         let data = data.map(Path::to_path_buf);
         let thread_task = thread_task.clone();
@@ -322,66 +323,85 @@ pub(crate) async fn run(
         let history_key = history_key.clone();
         let source_job_id = opts.source_job_id.clone();
         let history_peer = opts.history_peer.clone();
-        let prompt_opts = opts.clone();
-        let prompt_config = config.clone();
-        let policy_for_tools = policy.clone();
-        let fallback_policy = policy.clone();
-        let ckpt_dir = ckpt_dir.clone();
-        let fallback_ckpt_dir = ckpt_dir.clone();
-        let checkpoint_key = history_key.clone();
-        let fallback_checkpoint_key = checkpoint_key.clone();
-        let load_ckpt = !opts.history_key.is_empty() || !opts.asker.is_empty();
         async move {
-            tokio::task::spawn_blocking(move || {
-                let turns = match (data.as_deref(), thread_task.as_deref()) {
-                    (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
-                        dir,
-                        task_id,
-                        &asker,
-                        source_job_id.as_deref(),
-                    ),
-                    (Some(dir), None) if !asker.is_empty() || !history_key.is_empty() => {
-                        load_turns(
-                            &dir.join("hist.json"),
-                            &history_key,
-                            &asker,
-                            &history_peer,
-                            &runner,
-                        )
-                    }
-                    _ => Vec::new(),
-                };
-                // Rules/duty notes are read from disk each run; do that expensive
-                // synchronous scan beside MCP discovery instead of after it.
-                let base_prompt = system_prompt(&prompt_config, &prompt_opts);
-                let core_tools = crate::agent::tools::advertised_rig_for_session(
-                    &prompt_opts,
-                    shell_timeout,
-                    &policy_for_tools,
-                );
-                let checkpoint = ckpt_dir
-                    .as_deref()
-                    .filter(|_| load_ckpt)
-                    .and_then(|dir| load_checkpoint(dir, &checkpoint_key));
-                (turns, base_prompt, core_tools, checkpoint)
+            tokio::task::spawn_blocking(move || match (data.as_deref(), thread_task.as_deref()) {
+                (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
+                    dir,
+                    task_id,
+                    &asker,
+                    source_job_id.as_deref(),
+                ),
+                (Some(dir), None) if !asker.is_empty() || !history_key.is_empty() => load_turns(
+                    &dir.join("hist.json"),
+                    &history_key,
+                    &asker,
+                    &history_peer,
+                    &runner,
+                ),
+                _ => Vec::new(),
             })
             .await
             .unwrap_or_else(|error| {
-                crate::log_err_here(&format!("会话准备任务失败：{error}"));
-                (
-                    Vec::new(),
-                    system_prompt(config, opts),
-                    crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &fallback_policy),
-                    fallback_ckpt_dir
-                        .as_deref()
-                        .filter(|_| load_ckpt)
-                        .and_then(|dir| load_checkpoint(dir, &fallback_checkpoint_key)),
-                )
+                crate::log_err_here(&format!("会话历史读取任务失败：{error}"));
+                Vec::new()
             })
         }
     };
-    let (rmcp, (turns, base_prompt, core_tools, checkpoint)) =
-        tokio::join!(rmcp_future, turns_future);
+    let prompt_future = {
+        let prompt_opts = opts.clone();
+        let prompt_config = config.clone();
+        async move {
+            tokio::task::spawn_blocking(move || system_prompt(&prompt_config, &prompt_opts))
+                .await
+                .unwrap_or_else(|error| {
+                    crate::log_err_here(&format!("开场提示准备任务失败：{error}"));
+                    system_prompt(config, opts)
+                })
+        }
+    };
+    let tools_future = {
+        let tools_opts = opts.clone();
+        let policy = policy.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                crate::agent::tools::advertised_rig_for_session(
+                    &tools_opts,
+                    shell_timeout,
+                    &policy,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| {
+                crate::log_err_here(&format!("工具面准备任务失败：{error}"));
+                crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &fallback_policy)
+            })
+        }
+    };
+    let checkpoint_future = {
+        let ckpt_dir = ckpt_dir.clone();
+        let checkpoint_key = history_key.clone();
+        let load_ckpt = !opts.history_key.is_empty() || !opts.asker.is_empty();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                ckpt_dir
+                    .as_deref()
+                    .filter(|_| load_ckpt)
+                    .and_then(|dir| load_checkpoint(dir, &checkpoint_key))
+            })
+            .await
+            .unwrap_or_else(|error| {
+                crate::log_err_here(&format!("检查点预读任务失败：{error}"));
+                None
+            })
+        }
+    };
+    let (rmcp, turns, base_prompt, core_tools, checkpoint) = tokio::join!(
+        rmcp_future,
+        turns_future,
+        prompt_future,
+        tools_future,
+        checkpoint_future
+    );
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
