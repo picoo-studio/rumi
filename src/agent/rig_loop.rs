@@ -26,7 +26,6 @@ use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
 // rig API 强制要求传入 usize；任务线不设硬轮次上限，使用 usize::MAX。
-// 任务线另有基于结构化数据的重复失败保护（repeat_guard），不加硬轮次上限。
 const RIG_MAX_TURNS: usize = usize::MAX;
 /// Native invalid-tool retries are bounded per distinct feedback by
 /// `UnknownToolHook`; this ceiling is only a safety net against a runaway
@@ -346,9 +345,6 @@ pub(crate) async fn run(
     };
     let lane = Lane::for_turn(opts.kind);
     let session_budget = session_turn_budget(opts.kind);
-    let repeat_state = (lane == Lane::Task).then(|| {
-        Arc::new(Mutex::new(super::repeat_guard::RepeatFailureState::default()))
-    });
     // 会话从 Hub 的 mcp.json 装载；任务没有派发配置时用执行设备自己的 mcp.json。
     let mcp_data: Option<&Path> = opts
         .session_mcp_data
@@ -461,11 +457,6 @@ pub(crate) async fn run(
                 lane,
                 Arc::clone(&delivered_tool_feedback),
             ));
-        let builder = if let Some(state) = &repeat_state {
-            builder.add_hook(super::repeat_guard::RepeatFailureHook::new(Arc::clone(state)))
-        } else {
-            builder
-        };
         let agent = builder.build();
 
         let mut prepared = plan_context(
@@ -574,10 +565,6 @@ pub(crate) async fn run(
                     )
                     .await;
                 }
-                if let Some(text) = repeat_failure_receipt(&error, repeat_state.as_ref()) {
-                    let _ = tx.send(Ev::Replace(text.clone())).await;
-                    return Ok(text);
-                }
                 let handed_off = match local_session_stop(&error) {
                     Some(SessionStop::Handoff) => handoff_batch.as_ref().is_some_and(|batch| {
                         let batch = batch.lock().unwrap();
@@ -640,13 +627,6 @@ fn local_session_stop(error: &PromptError) -> Option<SessionStop> {
         return None;
     };
     (reason == super::rig_hook::HANDOFF_STOP).then_some(SessionStop::Handoff)
-}
-
-fn repeat_failure_receipt(
-    error: &PromptError,
-    state: Option<&Arc<Mutex<super::repeat_guard::RepeatFailureState>>>,
-) -> Option<String> {
-    state.and_then(|state| super::repeat_guard::receipt(error, state))
 }
 
 /// 估算用的工具编码：按这一轮真正下发的 schema 序列化，含 MCP 工具。
@@ -1567,75 +1547,6 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, Ev::Replace(text) if text == reply)));
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn task_kind_stops_repeated_identical_tool_failures_and_wraps_up() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-task-repeat-{}",
-            rumi_core::protocol::nid()
-        ));
-        std::fs::create_dir(&data).unwrap();
-        let key = data.join("llm.key");
-        std::fs::write(&key, "fixture-key").unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let index = Arc::new(AtomicUsize::new(0));
-        let served = Arc::clone(&index);
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move || {
-                let round = served.fetch_add(1, Ordering::Relaxed);
-                async move {
-                    let choice = if round < 5 {
-                        tool_call("read", json!({}))
-                    } else {
-                        answer("fixture should not reach this round")
-                    };
-                    axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from(sse_reply(&choice)))
-                        .unwrap()
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let config =
-            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
-        let mut opts = Opts::for_test();
-        opts.kind = "task".into();
-        opts.prompt = "retry the same failing tool call".into();
-        opts.allow_tools = true;
-        opts.source_role = "hub".into();
-        let (tx, mut events) = mpsc::channel(256);
-        let (_stop, mut stop) = watch::channel(false);
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
-                .await
-                .expect("task repeat replay timed out");
-        server.abort();
-
-        assert_eq!(index.load(Ordering::Relaxed), 3);
-        let answer = outcome.expect("wrap-up should be a normal reply");
-        for expected in [
-            "已有结论：",
-            "缺什么/阻塞项：",
-            "换哪条通道：",
-            "read",
-            "invalid_args",
-            "3 次",
-        ] {
-            assert!(answer.contains(expected), "missing {expected}: {answer}");
-        }
-        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text == &answer)));
         std::fs::remove_dir_all(data).unwrap();
     }
 
