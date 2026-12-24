@@ -487,9 +487,7 @@ pub(crate) async fn connection_once(
                         }
                         ServerMsg::Job { .. } => {
                             let job = JobReq::from_server(msg, &name).expect("job frame");
-                            if job.scope == Scope::Dm && !opts.accept_dm {
-                                finish(&net, &job, Err("未接受私信任务".into())).await;
-                            } else {
+                            {
                                 let dir = match initial_job_dir(&job, cwd, &opts.data) {
                                     Ok(dir) => dir,
                                     Err(error) => {

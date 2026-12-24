@@ -1521,48 +1521,6 @@ async fn session_update_requires_public_prose_and_suppresses_rapid_repeats() {
     );
 }
 
-#[test]
-fn session_update_is_private_and_preserves_the_final_reply() {
-    use super::super::{outbox::Outbox, types::LocalJobEvent};
-    let mut inner = scratch_inner("private-session-update");
-    let id = active_chat(&mut inner);
-    let job = inner.jobs.get_mut(&id).unwrap();
-    job.scope = Scope::Dm;
-    job.to = Some(RUMI.into());
-    let requester = Outbox::new();
-    let outsider = Outbox::new();
-    inner.clients.insert("smc".into(), requester.clone());
-    inner.clients.insert("other".into(), outsider.clone());
-    let update = || LocalJobEvent::SessionUpdate {
-        job_id: id.clone(),
-        text: "已定位到任务书，正在核对验收结果。".into(),
-    };
-    inner.on_local_job_event(update());
-    let to_requester: ServerMsg = {
-        let queue = requester.inner.lock().unwrap();
-        serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
-    };
-    assert!(
-        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "已定位到任务书，正在核对验收结果。")
-    );
-    assert!(outsider.inner.lock().unwrap().q.is_empty());
-    let log = &inner.dms[&pair("smc", RUMI)];
-    assert!(
-        matches!(log.back(), Some(Hist::Msg { tag, .. }) if tag == rumi_core::protocol::TAG_SESSION_PROGRESS)
-    );
-    assert!(hist_line(log.back().unwrap()).is_none());
-    assert!(inner.jobs[&id].life == Life::Inflight);
-
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已核对完毕。".into());
-    inner.on_local_job_event(update());
-    let log = &inner.dms[&pair("smc", RUMI)];
-    assert_eq!(log.len(), 2);
-    assert!(
-        matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text == "已核对完毕。")
-    );
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
 async fn direct_terminal(
     inner: &mut Inner,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
@@ -1596,47 +1554,6 @@ async fn direct_terminal_with_timeout(
     .expect("direct action returned without a model")
 }
 
-#[test]
-fn natural_progress_never_changes_the_explicit_task_lane() {
-    use crate::ledger::task::{self, TaskRecord, TaskSource};
-
-    let mut inner = scratch_inner("named-progress-visibility");
-    for (id, title, deleted) in [
-        ("private-progress", "本周发布", false),
-        ("deleted-progress", "旧发布", true),
-    ] {
-        task::save(
-            &inner.data,
-            &TaskRecord {
-                id: id.into(),
-                title: title.into(),
-                deleted,
-                scope: "dm".into(),
-                source: TaskSource {
-                    from: "smc".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    for text in ["本周发布进度如何？", "本周发布现在怎么样了"] {
-        let id = inner
-            .assign_checked(
-                RUMI,
-                Scope::Dm,
-                "smc",
-                Some(RUMI.into()),
-                text.into(),
-                AskFlags::task(None),
-            )
-            .unwrap();
-        assert!(!inner.jobs[&id].foreground, "{text}");
-    }
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
 #[tokio::test]
 async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
     let mut inner = scratch_inner("cardless-without-queue-write");
@@ -1665,88 +1582,6 @@ async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
 }
 
 #[test]
-fn executor_lookup_filters_by_assignee_instead_of_backend() {
-    use crate::ledger::task;
-    use rumi_core::protocol::{TaskDispatchSpec, TaskInputBaseline, TaskOutputLocation};
-
-    let mut inner = scratch_inner("executor-lookup-scope");
-    for (scope, asker, runner, life, retired) in [
-        (Scope::Dm, "smc", "worker", Life::Inflight, false),
-        (Scope::Dm, "other", "worker", Life::Inflight, false),
-        (Scope::Room, "smc", "worker", Life::Inflight, false),
-        (Scope::Dm, "smc", "custom", Life::Queued, false),
-        (Scope::Dm, "smc", "worker", Life::Inflight, true),
-        (Scope::Dm, "smc", "custom", Life::Inflight, false),
-        (Scope::Dm, "smc", "smc/laptop/custom", Life::Inflight, false),
-        (Scope::Dm, "smc", "observer", Life::Inflight, false),
-        (Scope::Dm, "smc", RUMI, Life::Inflight, false),
-    ] {
-        let id = rumi_core::protocol::nid();
-        let job_id = inner
-            .assign_checked(
-                RUMI,
-                scope,
-                asker,
-                None,
-                format!("fixture {id}"),
-                AskFlags::task(None),
-            )
-            .unwrap();
-        task::save(
-            &inner.data,
-            &task::TaskRecord {
-                id: job_id.clone(),
-                scope: if scope == Scope::Room { "room" } else { "dm" }.into(),
-                source: task::TaskSource {
-                    from: asker.into(),
-                    ..Default::default()
-                },
-                dispatch_spec: retired.then(|| TaskDispatchSpec {
-                    input: TaskInputBaseline {
-                        reference: "input".into(),
-                        version: "v1".into(),
-                    },
-                    output: TaskOutputLocation {
-                        reference: "output".into(),
-                        subject: "result".into(),
-                    },
-                    executor: Some("retired-v1".into()),
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let job = inner.jobs.get_mut(&job_id).unwrap();
-        job.runner = runner.into();
-        job.host = "test-runner".into();
-        job.life = life;
-        inner.on_task_event("test-runner", &job_id, "llm_session", &id, "已登记");
-        assert_eq!(
-            inner.jobs[&job_id].session_id,
-            if life == Life::Inflight {
-                id.as_str()
-            } else {
-                ""
-            }
-        );
-    }
-    let tasks = |scope, asker, channel| {
-        super::super::session_route::visible_executor_tasks(&inner, scope, asker, channel)
-    };
-    assert_eq!(tasks(Scope::Dm, "smc", None).len(), 6);
-    let rows = tasks(Scope::Dm, "smc", Some("worker"));
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row.executor == "worker"));
-    assert_eq!(tasks(Scope::Dm, "smc", Some("custom")).len(), 2);
-    assert_eq!(tasks(Scope::Dm, "smc", Some("observer")).len(), 1);
-    assert_eq!(tasks(Scope::Dm, "smc", Some("llm"))[0].runner, RUMI);
-    assert_eq!(tasks(Scope::Dm, "smc", Some("*/laptop/custom")).len(), 1);
-    assert!(tasks(Scope::Dm, "smc", Some("other/laptop/custom")).is_empty());
-    assert_eq!(tasks(Scope::Room, "smc", None).len(), 1);
-    assert!(tasks(Scope::Dm, "stranger", None).is_empty());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
 #[test]
 fn natural_approval_and_followup_stay_in_chat_with_the_preceding_choice() {
     let mut inner = scratch_inner("natural-followup-history");
@@ -4865,60 +4700,6 @@ async fn chat_completion_attaches_unverified_receipt_status_without_tools() {
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
-#[tokio::test]
-async fn private_turn_details_follow_the_terminal_frame_only_to_its_participants() {
-    let mut inner = scratch_inner("private-turn-details");
-    let requester = super::super::outbox::Outbox::new();
-    let outsider = super::super::outbox::Outbox::new();
-    inner.clients.insert("smc".into(), requester.clone());
-    inner.clients.insert("other".into(), outsider.clone());
-    crate::ledger::task::record_tool_event(
-        &inner.data,
-        "private-job",
-        "管理笔记",
-        "get private",
-        "完成（3ms）",
-        "rumi",
-    )
-    .unwrap();
-    inner.publish(
-        ServerMsg::Prog {
-            job_id: "private-job".into(),
-            scope: Scope::Dm,
-            asker: "smc".into(),
-            runner: "rumi".into(),
-            to: Some("rumi".into()),
-            phase: Phase::Done,
-            text: "已核对。".into(),
-            ts: 1,
-            details: None,
-            tag: String::new(),
-            task_id: String::new(),
-        },
-        None,
-        Some(false),
-        None,
-        None,
-    );
-    let sent: ServerMsg = {
-        let queue = requester.inner.lock().unwrap();
-        serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
-    };
-    let ServerMsg::Prog {
-        text,
-        details: Some(details),
-        ..
-    } = sent
-    else {
-        panic!("missing terminal details");
-    };
-    assert_eq!(text, "已核对。");
-    assert_eq!(details.tool_actions, ["管理笔记 get → 完成（3ms）"]);
-    assert!(outsider.inner.lock().unwrap().q.is_empty());
-    assert!(inner.room.is_empty());
-    let _ = std::fs::remove_dir_all(&inner.data);
-}
-
 /// 场景矩阵·断线回排：执行者接通时，失联的在途卡自动回排队、留 requeue_lost 痕，
 /// 新 job 还在排队时下一轮活性核对不再动这张卡。
 #[test]
@@ -5915,86 +5696,6 @@ fn session_handoff_reuses_card_for_same_origin_turn_without_waiting() {
 }
 
 #[test]
-fn task_result_returns_to_origin_session_with_card_association() {
-    use rumi_core::protocol::{Hist, Phase, Scope, RUMI, TAG_RESULT};
-    let mut inner = scratch_inner("origin-return");
-    let dm_key = crate::agent::rig_memory::history_key(Scope::Dm, "smc", Some("peer"), RUMI);
-    inner.push_dm(
-        "smc",
-        "peer",
-        Hist::Msg {
-            id: "d0".into(),
-            scope: Scope::Dm,
-            from: "smc".into(),
-            to: Some("peer".into()),
-            text: "@rumi 把导出改成 CSV".into(),
-            ts: 1,
-            tag: String::new(),
-            task_id: String::new(),
-        },
-    );
-    let created = create_from_session(
-        &mut inner,
-        "把导出改成 CSV",
-        crate::ledger::task::TaskOrigin {
-            session: dm_key.clone(),
-            anchor_job: "chat-dm-1".into(),
-        },
-    );
-    let id = created["task_id"].as_str().unwrap().to_string();
-    let job = inner.jobs.get_mut(&id).unwrap();
-    job.host = HUB_CHAT_HOST.into();
-    job.life = Life::Inflight;
-    inner.finish_inflight(
-        HUB_CHAT_HOST,
-        &id,
-        Phase::Done,
-        "已改完并验证。".into());
-
-    let dm_result = inner
-        .dms
-        .get(&crate::hub::util::pair("smc", "peer"))
-        .and_then(|log| {
-            log.iter().rev().find(|item| {
-                matches!(item, Hist::Prog { phase: Phase::Done, text, .. } if text == "已改完并验证。")
-            })
-        });
-    let Some(Hist::Prog {
-        tag,
-        task_id,
-        scope,
-        ..
-    }) = dm_result
-    else {
-        panic!("回程结果应回到来源私信：{:?}", inner.dms);
-    };
-    assert_eq!(*scope, Scope::Dm);
-    assert_eq!(tag, TAG_RESULT);
-    assert_eq!(task_id, &id);
-    assert!(
-        !inner
-            .room
-            .iter()
-            .any(|item| matches!(item, Hist::Prog { text, .. } if text == "已改完并验证。")),
-        "不应投回房间"
-    );
-
-    // 续问能直接接上：原会话历史里带结构化卡号与结果标记。
-    let turns = crate::agent::rig_memory::load_turns(
-        &inner.data.join("hist.json"),
-        &dm_key,
-        "smc",
-        "peer",
-        RUMI,
-    );
-    let result_turn = turns
-        .iter()
-        .find(|turn| turn.task_id == id)
-        .expect("续问历史应带原卡号");
-    assert_eq!(result_turn.tag, TAG_RESULT);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
 #[test]
 fn continue_appends_to_running_card_and_restarts_without_new_card() {
     let mut inner = scratch_inner("continue-action");

@@ -165,11 +165,7 @@ impl Inner {
         access: &crate::agent::tools::task_read::Access,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let scope = if access.room() {
-            rumi_core::protocol::Scope::Room
-        } else {
-            rumi_core::protocol::Scope::Dm
-        };
+        let scope = rumi_core::protocol::Scope::Room;
         super::task_queries::execute_rpc_with(&self.data, access, args, |channel| {
             Ok(crate::hub::session_route::visible_executor_tasks(
                 self,

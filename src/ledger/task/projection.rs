@@ -615,15 +615,13 @@ mod tests {
             .unwrap();
         };
         put("room", "room", "owner", false, &[]);
-        put("dm-owner", "dm", "owner", false, &[]);
-        put("dm-guest", "dm", "guest", false, &[]);
         put("gone", "room", "owner", true, &[]);
         put("absorbed", "room", "owner", false, &[]);
         put("merge", "room", "owner", false, &["absorbed"]);
         ledger::cache::enable(&data);
         let rows = ledger::query(&data, &ledger::JobQuery { id: None, limit: usize::MAX });
         for person in ["owner", "guest"] {
-            for id in ["room", "dm-owner", "dm-guest", "gone", "absorbed", "merge", "missing"] {
+            for id in ["room", "gone", "absorbed", "merge", "missing"] {
                 let fast = detail(&data, person, id);
                 let full = view_one(&data, &rows, person, id);
                 assert_eq!(fast.is_some(), full.is_some(), "person={person} id={id}");
@@ -934,12 +932,8 @@ fn view_in_repo_recs(
         {
             continue;
         }
-        let (scope, peer) = match row.scope.as_str() {
+        let (scope, peer): (Scope, Option<String>) = match row.scope.as_str() {
             "room" => (Scope::Room, None),
-            "dm" if person.is_none_or(|person| row.from == person) => {
-                (Scope::Dm, Some(row.runner.clone()))
-            }
-            "dm" if person == Some(row.runner.as_str()) => (Scope::Dm, Some(row.from.clone())),
             _ => continue,
         };
         let title = if row.task.starts_with("[WIP]") {

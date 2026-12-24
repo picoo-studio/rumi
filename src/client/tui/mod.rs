@@ -789,7 +789,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 } else if matches!(msg, ServerMsg::Job { .. }) {
                     let req = JobReq::from_server(msg, &ui.name).expect("job frame");
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);
-                    if voiced && (req.scope != Scope::Dm || ui.accept_dm) {
+                    if voiced {
                         if let Some(net) = net_tx.clone() {
                             voice_gen = voice_gen.wrapping_add(1);
                             let gen = voice_gen;
@@ -797,14 +797,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             let kept = req.clone();
                             let cancel = start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
                             voices.insert(name, (gen, kept, cancel));
-                        }
-                    } else if req.scope == Scope::Dm && !ui.accept_dm {
-                        if reissue_wait > 0 {
-                            reissue_wait = reissue_wait.saturating_sub(1);
-                            note_retry_fail(&mut ui, "未接受私信任务");
-                        }
-                        if let Some(net) = &net_tx {
-                            let _ = net.try_send(prog(&req, Phase::Error, "未接受私信任务".into()));
                         }
                     } else if !req.foreground {
                         if tracked(&inflight, &side, &backgrounds, &queue, &req.job_id) {

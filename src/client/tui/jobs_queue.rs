@@ -325,30 +325,16 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
         return Err("独立任务或对话不会自动重放；请在任务面板核对后继续".into());
     }
     if !job.images.is_empty() {
-        let (to, runner) = match job.scope {
-            Scope::Room => (
-                None,
-                if job.rumi {
-                    Some(RUMI.into())
-                } else if !job.voice.is_empty() {
-                    Some(job.voice.clone())
-                } else {
-                    None
-                },
-            ),
-            Scope::Dm => (
-                Some(
-                    job.to
-                        .clone()
-                        .filter(|to| !to.is_empty())
-                        .ok_or("私信对象丢了")?,
-                ),
-                None,
-            ),
+        let runner = if job.rumi {
+            Some(RUMI.into())
+        } else if !job.voice.is_empty() {
+            Some(job.voice.clone())
+        } else {
+            None
         };
         return Ok(ClientMsg::Ask {
             text: job.text.clone(),
-            to,
+            to: None,
             runner,
             images: job.images.clone(),
             id: String::new(),
@@ -367,6 +353,5 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
             runner: None,
             id: String::new(),
         }),
-        Scope::Dm => Err("私信已移除，请直接在房间发言".into()),
     }
 }

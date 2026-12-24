@@ -21,14 +21,8 @@ pub(super) fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
     }
 }
 
-pub(super) fn bubble_in_clear(bubble: &Bubble, scope: Scope, other: Option<&str>) -> bool {
-    match scope {
-        Scope::Room => bubble.scope == Scope::Room,
-        Scope::Dm => {
-            bubble.scope == Scope::Dm
-                && other.is_some_and(|peer| bubble.peer.as_deref() == Some(peer))
-        }
-    }
+pub(super) fn bubble_in_clear(bubble: &Bubble, scope: Scope, _other: Option<&str>) -> bool {
+    scope == Scope::Room && bubble.scope == Scope::Room
 }
 
 /// 旧记录没有 `tag` 时按文本前缀回退归类，读起来与新版一致。
@@ -332,16 +326,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             tag,
             task_id,
         } => {
-            let peer = match scope {
-                Scope::Room => None,
-                Scope::Dm => Some(if ui.name == runner {
-                    asker.clone()
-                } else {
-                    runner.clone()
-                }),
-            };
-            let _ = to;
-            super::activity::settle_submission(ui, &job_id, scope, peer.as_deref(), phase);
+            let _ = (to, asker);
+            super::activity::settle_submission(ui, &job_id, scope, None, phase);
             // 停止确认已回给用户：终态「已停止」不再画。进行中的气泡照旧按停止收掉：
             // 有半截正文的留下，空的撤掉。
             if tag == rumi_core::protocol::TAG_STOP_ACKED {
@@ -476,7 +462,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 let bubble = Bubble {
                     job_id: Some(job_id),
                     scope,
-                    peer,
+                    peer: None,
                     kind: Kind::Llm,
                     from: runner,
                     details,
@@ -728,18 +714,10 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
     }
 }
 
-pub(super) fn dm_peer(me: &str, scope: Scope, from: &str, to: Option<&str>) -> Option<String> {
-    if scope != Scope::Dm {
-        return None;
-    }
-    Some(if from == me {
-        to.unwrap_or("").to_string()
-    } else {
-        from.to_string()
-    })
+pub(super) fn dm_peer(_me: &str, _scope: Scope, _from: &str, _to: Option<&str>) -> Option<String> {
+    None
 }
 
 pub(super) fn visible(b: &Bubble) -> bool {
     b.scope == Scope::Room
-        || (b.scope == Scope::Dm && b.tag == rumi_core::protocol::TAG_EXECUTOR_SESSION)
 }

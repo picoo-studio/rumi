@@ -1076,11 +1076,8 @@ fn parse_hit(raw: &str) -> Option<Hit> {
     Some(Hit { ts, id })
 }
 
-fn scope_name(scope: Scope) -> &'static str {
-    match scope {
-        Scope::Room => "room",
-        Scope::Dm => "dm",
-    }
+fn scope_name(_scope: Scope) -> &'static str {
+    "room"
 }
 
 fn safe_id(id: &str) -> bool {

@@ -282,12 +282,8 @@ impl Inner {
             crate::task_ops::CONTINUE_SUBMISSION_PREFIX,
             id = nid()
         );
-        let scope = if record.scope == "dm" {
-            Scope::Dm
-        } else {
-            Scope::Room
-        };
-        let peer = (scope == Scope::Dm).then(|| record.runner.clone());
+        let scope = Scope::Room;
+        let peer: Option<String> = None;
         let job_id = self
             .assign(&record.runner, scope, who, peer, request.encode(), flags)
             .ok_or("继续请求未入队")?;
@@ -1402,11 +1398,7 @@ impl Inner {
         if source.result != "断线取消" {
             return Err("原链已有新的结果，不能重放僵尸任务".into());
         }
-        let scope = if source.scope == "room" {
-            Scope::Room
-        } else {
-            Scope::Dm
-        };
+        let scope = Scope::Room;
         let mut text = rumi_core::protocol::replayed_text(&origin.task)
             .unwrap_or(&origin.task)
             .to_string();
@@ -1440,7 +1432,7 @@ impl Inner {
             &runner,
             scope,
             who,
-            (scope == Scope::Dm).then(|| runner.clone()),
+            None,
             text,
             flags,
         )
@@ -1604,31 +1596,7 @@ impl Inner {
             return session.to_string();
         }
         let priority = priority.unwrap_or(crate::ledger::task::AUTO_PRIORITY);
-        let peer = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if let Some(peer) = peer {
-            if !self.live(&peer) {
-                self.send_to(
-                    session,
-                    &ServerMsg::Err {
-                        message: format!("{peer} 不在线"),
-                    },
-                );
-                return session.to_string();
-            }
-            // 派单短回执不再进对话流：执行位置与建卡沉入后台，结论才回报。
-            let mut flags = AskFlags::task(Some(session.to_string()));
-            flags.task = true;
-            flags.managed = true;
-            flags.rumi = rumi_core::protocol::is_rumi(&peer);
-            flags.edit = self.edit_granted(&from, &peer);
-            flags.priority = priority;
-            flags.resources = resources.clone();
-            flags.depends_on = depends_on.clone();
-            // 回执只发给派单连接（rumi send / HTTP 静默客户端等它确认），不进房间与 DM 历史。
-            self.ack_dispatch(session, &from, &text, "");
-            self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
-            return session.to_string();
-        }
+        let _ = to;
         let (runner, fallback_reason) = if runner
             .as_deref()
             .map(|runner| runner.trim().is_empty())

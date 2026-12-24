@@ -478,12 +478,8 @@ impl Inner {
                 flags.resources = rec.resources.clone();
                 flags.depends_on = rec.depends_on.clone();
                 flags.edit = self.edit_granted(&who, &runner);
-                let scope = if rec.scope == "dm" {
-                    Scope::Dm
-                } else {
-                    Scope::Room
-                };
-                let peer = (scope == Scope::Dm).then(|| runner.clone());
+                let scope = Scope::Room;
+                let peer: Option<String> = None;
                 let text = crate::ledger::control::resume_prompt(
                     &rec.id,
                     &rec.goal,
@@ -545,12 +541,8 @@ impl Inner {
             "执行端失联且当前不可达，未能自动重跑".to_string()
         };
         let notice = format!("后台任务异常：{title}（{reason}）。需要继续就让我重跑，不需要就说放弃。");
-        let scope = if rec.scope == "dm" {
-            Scope::Dm
-        } else {
-            Scope::Room
-        };
-        let to = (scope == Scope::Dm).then(|| rec.runner.clone());
+        let scope = Scope::Room;
+        let to: Option<String> = None;
         let job_id = rec.jobs.last().cloned().unwrap_or_else(|| rec.id.clone());
         self.publish(
             ServerMsg::Prog {
@@ -694,10 +686,6 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
         let Some(task) = views.get(&record.id) else {
             continue;
         };
-        // The unscoped projection puts the original runner in `peer`.
-        if task.scope == Scope::Dm && task.from != person && task.peer.as_deref() != Some(person) {
-            continue;
-        }
         let Some(row) = jobs.get(task.job_id.as_str()) else {
             continue;
         };
@@ -1003,11 +991,7 @@ impl Inner {
         let scope = job.scope;
         let asker = job.asker.clone();
         let runner = public_runner(job);
-        let (from, to) = if scope == Scope::Dm {
-            (job.to.clone().unwrap_or(runner), Some(asker.clone()))
-        } else {
-            (runner, None)
-        };
+        let (from, to) = (runner, None);
         let hist = Hist::Msg {
             id: nid(),
             scope,
@@ -1791,7 +1775,7 @@ impl Inner {
         flags.create_spec = dispatch;
         flags.origin = origin;
         flags.edit = !chat && self.edit_granted(who, runner);
-        let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
+        let scope = Scope::Room;
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
         let submission_id = nid();
         if record {
@@ -2241,11 +2225,7 @@ impl Inner {
             )
             .into_iter()
             .next()
-            .map(|row| {
-                let scope = if row.scope == "room" { Scope::Room } else { Scope::Dm };
-                let to = (scope == Scope::Dm).then(|| row.runner.clone());
-                (scope, row.from, to)
-            })
+            .map(|row| (Scope::Room, row.from, None))
         }) else {
             return;
         };
@@ -2826,16 +2806,8 @@ impl Inner {
         card_id: &str,
         tag: &str,
     ) {
-        let touched = match scope {
-            Scope::Room => retag_in(self.room.iter_mut(), id, card_id, tag),
-            Scope::Dm => match self
-                .dms
-                .get_mut(&super::util::pair(from, peer.unwrap_or_default()))
-            {
-                Some(log) => retag_in(log.iter_mut(), id, card_id, tag),
-                None => None,
-            },
-        };
+        let _ = (from, peer);
+        let touched = retag_in(self.room.iter_mut(), id, card_id, tag);
         let Some((text, from, to, ts, tag)) = touched else {
             return;
         };
@@ -2850,15 +2822,7 @@ impl Inner {
             tag,
             task_id: card_id.to_string(),
         };
-        match scope {
-            Scope::Room => self.fanout(&msg, None),
-            Scope::Dm => {
-                self.send_person(&from, &msg);
-                if let Some(to) = to.as_deref() {
-                    self.send_person(to, &msg);
-                }
-            }
-        }
+        self.fanout(&msg, None);
     }
 
     /// 带机器可识别标记的房间提示：`tag`／`task_id` 按来源写进历史与广播，
@@ -3579,15 +3543,7 @@ impl Inner {
             }
             return Some((Scope::Room, asker.to_string(), None));
         }
-        if !key.starts_with("dm-") {
-            return None;
-        }
-        let (a, b) = self.dms.keys().find_map(|pair| {
-            let (a, b) = pair.split_once('\0')?;
-            (crate::agent::rig_memory::history_key(Scope::Dm, a, Some(b), RUMI) == key)
-                .then(|| (a.to_string(), b.to_string()))
-        })?;
-        Some((Scope::Dm, a, Some(b)))
+        None
     }
 
     /// TODO 全了结、或回执结构化声明无事可做的 doing 卡：直接结案。

@@ -175,11 +175,8 @@ pub(super) fn job_in_clear(job: &JobReq, scope: Scope, a: &str, b: &str, me: &st
     if job.scope != scope {
         return false;
     }
-    match scope {
-        Scope::Room => true,
-        Scope::Dm => dm_other(me, a, b)
-            .is_some_and(|other| job.to.as_deref() == Some(other.as_str()) || job.asker == other),
-    }
+    let _ = (a, b, me);
+    true
 }
 
 pub(super) fn dm_other(me: &str, a: &str, b: &str) -> Option<String> {

@@ -38,66 +38,13 @@ fn archive_session_checkpoint(data: &Path, history_key: &str) -> Result<Option<P
 }
 
 impl Inner {
-    fn clear_dm_history(&mut self, who: &str, peer: &str) {
-        let key = pair(who, peer);
-        let session_key = crate::agent::rig_memory::history_key(Scope::Dm, who, Some(peer), RUMI);
-        self.dms.remove(&key);
-        self.clear_context(&key);
-        self.drop_cleared_jobs(Scope::Dm, who, peer);
-        if let Err(error) = archive_session_checkpoint(&self.data, &session_key) {
-            crate::log_err(&self.data, &error);
-        }
-        for (_, receipt) in self.chat_receipts.values_mut() {
-            if matches!(receipt, Some(Hist::Msg { scope: Scope::Dm, from, to: Some(to), .. })
-                if (from == who && to == peer) || (from == peer && to == who))
-            {
-                *receipt = None;
-            }
-        }
-    }
-
-    /// 清空房间及发起人的 Rumi 私聊，或清空指定私聊。不改 log/chat。
+    /// 清空房间。不改 log/chat。
     pub(super) fn clear(&mut self, name: &str, to: Option<String>) -> String {
         let who = self.person_of(name);
-        if let Some(peer) = to {
-            let peer = peer.trim().to_string();
-            if peer.is_empty() || peer == who || !valid_name(&peer) {
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "用法 /clear".into(),
-                    },
-                );
-                return name.to_string();
-            }
-            self.clear_dm_history(&who, &peer);
-            self.save();
-            self.fanout(
-                &ServerMsg::Cleared {
-                    scope: Scope::Dm,
-                    a: who,
-                    b: peer,
-                },
-                None,
-            );
-            return name.to_string();
-        }
+        let _ = to;
         self.room.clear();
         self.pending_room_mentions.clear();
         self.pending_executor_actions.clear();
-        self.clear_dm_history(&who, RUMI);
-        // 旧版派发通知以 Hist::Sys 写进私聊日志，显示端回放时升进房间列；
-        // 清房间连同这些系统行一起摘掉，否则下次重连又冒回来。私聊里的人话不动。
-        self.dms.retain(|key, log| {
-            let mut parts = key.split('\0');
-            let a = parts.next().unwrap_or("");
-            let b = parts.next().unwrap_or("");
-            if a != who && b != who {
-                return true;
-            }
-            log.retain(|item| !matches!(item, Hist::Sys { .. }));
-            !log.is_empty()
-        });
         for (_, receipt) in self.chat_receipts.values_mut() {
             if matches!(
                 receipt,
@@ -128,14 +75,6 @@ impl Inner {
             crate::log_err(&self.data, &error);
         }
         self.save();
-        self.send_person(
-            &who,
-            &ServerMsg::Cleared {
-                scope: Scope::Dm,
-                a: who.clone(),
-                b: RUMI.into(),
-            },
-        );
         self.fanout(
             &ServerMsg::Cleared {
                 scope: Scope::Room,

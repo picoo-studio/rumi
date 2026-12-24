@@ -270,11 +270,8 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
     }
 }
 
-fn same_column(watch: &Watch, scope: Scope, to: &Option<String>) -> bool {
-    match &watch.dm {
-        Some(peer) => scope == Scope::Dm && to.as_deref() == Some(peer.as_str()),
-        None => scope == Scope::Room,
-    }
+fn same_column(watch: &Watch, _scope: Scope, _to: &Option<String>) -> bool {
+    watch.dm.is_none()
 }
 
 async fn execute(opts: SendOpts) -> i32 {

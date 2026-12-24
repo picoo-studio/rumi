@@ -820,11 +820,8 @@ fn watch_step(watch: &mut Watch, msg: &ServerMsg) -> Step {
     }
 }
 
-fn same_column(watch: &Watch, scope: Scope, to: &Option<String>) -> bool {
-    match &watch.to {
-        Some(peer) => scope == Scope::Dm && to.as_deref() == Some(peer.as_str()),
-        None => scope == Scope::Room,
-    }
+fn same_column(watch: &Watch, _scope: Scope, _to: &Option<String>) -> bool {
+    watch.to.is_none()
 }
 
 #[derive(Debug)]

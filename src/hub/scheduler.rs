@@ -361,13 +361,9 @@ impl Inner {
             if self
                 .assign(
                     &runner,
-                    if record.scope == "room" {
-                        Scope::Room
-                    } else {
-                        Scope::Dm
-                    },
+                    Scope::Room,
                     &record.source.from,
-                    pending.to.clone(),
+                    None,
                     pending.text.clone(),
                     flags,
                 )
@@ -452,11 +448,8 @@ impl Inner {
             {
                 continue;
             }
-            let (scope, peer) = match record.scope.as_str() {
-                "dm" if origin.from == asker => (Scope::Dm, Some(origin.runner.clone())),
-                "dm" => (Scope::Dm, Some(origin.from.clone())),
-                _ => (Scope::Room, None),
-            };
+            let (scope, peer): (Scope, Option<String>) = (Scope::Room, None);
+            let _ = &origin;
             let mut flags = AskFlags::task(None);
             flags.parent = parent;
             flags.task = true;

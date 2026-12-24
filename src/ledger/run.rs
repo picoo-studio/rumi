@@ -338,14 +338,8 @@ pub(crate) fn task_list(
         if !matches!(row.kind.as_str(), "task" | "managed_task") {
             continue;
         }
-        let (scope, peer) = match origin.scope.as_str() {
+        let (scope, peer): (Scope, Option<String>) = match origin.scope.as_str() {
             "room" => (Scope::Room, None),
-            "dm" if person.is_none_or(|person| origin.from == person) => {
-                (Scope::Dm, Some(origin.runner.clone()))
-            }
-            "dm" if person == Some(origin.runner.as_str()) => {
-                (Scope::Dm, Some(origin.from.clone()))
-            }
             _ => continue,
         };
         if tasks.get(origin.id.as_str()).is_some_and(|task| {
@@ -782,7 +776,6 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         kind: String::new(),
         scope: match scope {
             rumi_core::protocol::Scope::Room => "room",
-            rumi_core::protocol::Scope::Dm => "dm",
         }
         .into(),
     });

@@ -92,11 +92,8 @@ impl<'a> TaskIndex<'a> {
     }
 }
 
-fn scope_tag(scope: Scope) -> u8 {
-    match scope {
-        Scope::Room => 0,
-        Scope::Dm => 1,
-    }
+fn scope_tag(_scope: Scope) -> u8 {
+    0
 }
 
 pub(super) fn quiet(ui: &UiState, index: &TaskIndex, bubble: &Bubble) -> bool {

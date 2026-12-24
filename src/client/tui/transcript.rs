@@ -2235,75 +2235,6 @@ mod tests {
     const TEXT: &str = "⏰ 定时任务「自助餐 全量待完成跟进（按 MVP 评审稿）」开始运行";
     const TS: u64 = 1_796_562_208_000;
 
-    #[test]
-    fn executor_private_replies_are_rendered_on_replay_without_showing_other_dms() {
-        use super::super::net_apply::apply_hist;
-        use rumi_core::protocol::{Hist, TAG_EXECUTOR_SESSION};
-
-        let mut ui = ui();
-        for (id, tag, body) in [
-            (
-                "executor-line",
-                TAG_EXECUTOR_SESSION,
-                "!rumi executor config example",
-            ),
-            ("ordinary-dm", "", "unexpected private message"),
-        ] {
-            apply_hist(
-                &mut ui,
-                Hist::Msg {
-                    id: id.into(),
-                    scope: Scope::Dm,
-                    from: "mac".into(),
-                    to: Some(RUMI.into()),
-                    text: body.into(),
-                    ts: TS,
-                    tag: tag.into(),
-                    task_id: String::new(),
-                },
-            );
-        }
-        for (job_id, phase, text) in [
-            ("configured", Phase::Done, "example configuration returned"),
-            ("probe", Phase::Error, "example probe unavailable"),
-        ] {
-            apply_hist(
-                &mut ui,
-                Hist::Prog {
-                    job_id: job_id.into(),
-                    scope: Scope::Dm,
-                    asker: "mac".into(),
-                    runner: RUMI.into(),
-                    to: Some(RUMI.into()),
-                    phase,
-                    text: text.into(),
-                    ts: TS + 1,
-                    turn: None,
-                    tool_actions: Vec::new(),
-                    card_status: None,
-                    tag: TAG_EXECUTOR_SESSION.into(),
-                    task_id: String::new(),
-                },
-            );
-        }
-        let transcript = layout(&ui, 100);
-        let rendered = transcript
-            .blocks
-            .iter()
-            .flat_map(|block| rows(&block.body))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for text in [
-            "私信",
-            "!rumi executor config example",
-            "example configuration returned",
-            "example probe unavailable",
-        ] {
-            assert!(rendered.contains(text), "{text}: {rendered}");
-        }
-        assert!(!rendered.contains("unexpected private message"));
-    }
-
     fn card() -> Task {
         serde_json::from_value(serde_json::json!({
             "id": CARD,
@@ -2380,7 +2311,7 @@ mod tests {
             .collect::<Vec<_>>();
         for expected in [
             "候选链：0 跳",
-            "尚无 Tailscale 快照",
+            "口令未验",
             "端口通不等于鉴权通过",
         ] {
             assert!(

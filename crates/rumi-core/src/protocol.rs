@@ -117,7 +117,6 @@ fn valid_png_chunks(bytes: &[u8]) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Room,
-    Dm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

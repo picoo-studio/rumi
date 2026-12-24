@@ -30,7 +30,6 @@ impl Access {
         }
         let scope = match opts.history_key.as_str() {
             "room" => rumi_core::protocol::Scope::Room,
-            key if key.starts_with("dm-") => rumi_core::protocol::Scope::Dm,
             _ => return None,
         };
         Self::for_session(scope, &opts.asker).map(|mut access| {
@@ -40,9 +39,10 @@ impl Access {
     }
 
     pub(crate) fn for_session(scope: rumi_core::protocol::Scope, asker: &str) -> Option<Self> {
+        let _ = scope;
         (!asker.is_empty()).then(|| Self {
             asker: asker.into(),
-            room: scope == rumi_core::protocol::Scope::Room,
+            room: true,
             task_lookup: None,
         })
     }
@@ -52,8 +52,8 @@ impl Access {
         if asker.is_empty() {
             return Err("任务读请求缺少 asker".into());
         }
-        let scope = if room { rumi_core::protocol::Scope::Room } else { rumi_core::protocol::Scope::Dm };
-        Self::for_session(scope, asker).ok_or_else(|| "任务读请求身份无效".into())
+        let _ = room;
+        Self::for_session(rumi_core::protocol::Scope::Room, asker).ok_or_else(|| "任务读请求身份无效".into())
     }
 
     pub(crate) fn asker(&self) -> &str { &self.asker }

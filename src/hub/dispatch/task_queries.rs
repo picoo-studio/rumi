@@ -499,65 +499,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn board_reads_open_tasks_without_exposing_private_cards() {
-        use rumi_core::protocol::Scope;
-
-        let fixture = Fixture::new();
-        for (id, scope, status) in [
-            ("waiting", "room", TaskStatus::Todo),
-            ("running", "room", TaskStatus::Doing),
-            ("private", "dm", TaskStatus::Todo),
-            ("done", "room", TaskStatus::Done),
-        ] {
-            save(
-                &fixture.0,
-                &TaskRecord {
-                    id: id.into(),
-                    title: "订单修整".into(),
-                    scope: scope.into(),
-                    status,
-                    source: task::TaskSource {
-                        from: "bob".into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            );
-        }
-        let room = Access::for_session(Scope::Room, "alice").unwrap();
-        let board = json!({"action":"board","size":1});
-        let first = rpc(&fixture.0, &room, &board).unwrap();
-        assert_eq!(first["total"], 2);
-        assert_eq!(first["counts_by_status"], json!({"todo":1,"doing":1}));
-        let second = json!({"action":"board","page":2,"size":1});
-        let second = rpc(&fixture.0, &room, &second).unwrap();
-        assert_eq!(second["total"], 2);
-        assert_ne!(first["tasks"][0]["task_id"], second["tasks"][0]["task_id"]);
-
-        // 旧状态名按核心账本映射到三态再筛：paused → todo。
-        let filtered = json!({"action":"board","query":"订单","statuses":["paused"]});
-        let result = rpc(&fixture.0, &room, &filtered).unwrap();
-        assert_eq!(result["total"], 1);
-        assert_eq!(result["tasks"][0]["task_id"], "waiting");
-        let show = json!({"action":"show","task_id":result["tasks"][0]["task_id"]});
-        let result = rpc(&fixture.0, &room, &show).unwrap();
-        assert_eq!(result["task"]["status"], "todo");
-        let bad = json!({"action":"board","statuses":["bogus"]});
-        assert!(rpc(&fixture.0, &room, &bad).is_err());
-
-        let dm = Access::for_session(Scope::Dm, "bob").unwrap();
-        let result = rpc(&fixture.0, &dm, &board).unwrap();
-        assert_eq!(result["total"], 1);
-        assert_eq!(result["tasks"][0]["task_id"], "private");
-        let denied = Policy::AllowList {
-            patterns: vec![],
-            shell: Vec::new(),
-        };
-        assert!(ensure_allowed(&denied).is_err());
-        assert_eq!(task::list(&fixture.0).len(), 4);
-    }
-
-    #[tokio::test]
     async fn board_filters_by_delivery_and_completion() {
         use rumi_core::protocol::Scope;
 
@@ -664,77 +605,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protects_private_cards_on_the_generic_read_path() {
-        let fixture = Fixture::new();
-        let record = TaskRecord {
-            id: "task-private".into(),
-            scope: "dm".into(),
-            source: task::TaskSource {
-                from: "alice".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        save(&fixture.0, &record);
-        let alice = Access::for_rpc("alice", false).unwrap();
-        let show = json!({"action":"show","task_id":record.id});
-        for access in [
-            Access::for_rpc("bob", false).unwrap(),
-            Access::for_rpc("alice", true).unwrap(),
-        ] {
-            assert_eq!(rpc(&fixture.0, &access, &show).unwrap_err(), DENIED);
-        }
-        let denied = Policy::AllowList {
-            patterns: vec!["rumi_executor".into()],
-            shell: Vec::new(),
-        };
-        assert_eq!(
-            ensure_allowed(&denied).unwrap_err(),
-            format!("工具未获授权: {NAME}")
-        );
-        let shown = rpc(&fixture.0, &alice, &show).unwrap();
-        assert_eq!(shown["task_id"], record.id);
-        let send = json!({"action":"send","task_id":record.id,"session_id":"registered"});
-        assert!(rpc(&fixture.0, &alice, &send).unwrap_err().contains("参数无效"));
-    }
-
-    #[test]
-    fn fresh_exact_card_takes_precedence_over_a_cached_dispatch_alias() {
-        let fixture = Fixture::new();
-        let alias = TaskRecord {
-            id: "other-card".into(),
-            dispatch_id: "exact-card".into(),
-            scope: "room".into(),
-            ..Default::default()
-        };
-        save(&fixture.0, &alias);
-        crate::ledger::enable_cache(&fixture.0);
-        let exact = TaskRecord {
-            id: "exact-card".into(),
-            scope: "dm".into(),
-            source: task::TaskSource {
-                from: "alice".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let external = Fixture::new();
-        save(&external.0, &exact);
-        let path = Path::new("log/task/exact-card.json");
-        std::fs::rename(external.0.join(path), fixture.0.join(path)).unwrap();
-
-        let room = Access::for_session(rumi_core::protocol::Scope::Room, "alice").unwrap();
-        let dm = Access::for_session(rumi_core::protocol::Scope::Dm, "alice").unwrap();
-        assert_eq!(resolve_task_record(&fixture.0, &dm, &exact.id).unwrap().id, exact.id);
-        assert_eq!(resolve_task_record(&fixture.0, &room, &exact.id).unwrap_err(), DENIED);
-        std::fs::remove_file(fixture.0.join(path)).unwrap();
-        assert_eq!(
-            resolve_task_record(&fixture.0, &room, &exact.id).unwrap().id,
-            alias.id
-        );
-    }
-
-    #[tokio::test]
     async fn reads_receipts_without_an_executor_adapter() {
         let fixture = Fixture::new();
         let room = Access::for_rpc("alice", true).unwrap();
@@ -751,44 +621,6 @@ mod tests {
         assert_eq!(shown["task"]["result"], "model receipt");
     }
 
-    #[test]
-    fn rpc_read_uses_session_access_and_serves_show() {
-        use rumi_core::protocol::Scope;
-
-        let fixture = Fixture::new();
-        save(
-            &fixture.0,
-            &TaskRecord {
-                id: "private".into(),
-                title: "私聊卡".into(),
-                scope: "dm".into(),
-                source: task::TaskSource {
-                    from: "bob".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        );
-        let access = Access::for_rpc("bob", false).unwrap();
-        let shown = rpc(
-            &fixture.0,
-            &access,
-            &json!({"action":"show","task_id":"private"}),
-        )
-        .unwrap();
-        assert_eq!(shown["task_id"], "private");
-        let denied = Access::for_rpc("alice", false).unwrap();
-        let error = rpc(
-            &fixture.0,
-            &denied,
-            &json!({"action":"show","task_id":"private"}),
-        )
-        .unwrap_err();
-        assert_eq!(error, DENIED);
-        assert!(Access::for_rpc("", true).is_err());
-        assert!(Access::for_session(Scope::Room, "alice").is_some());
-    }
-
     #[tokio::test]
     async fn executor_tasks_read_custom_channels_only_after_policy_and_card_checks() {
         let fixture = Fixture::new();
@@ -796,7 +628,7 @@ mod tests {
             &fixture.0,
             &TaskRecord {
                 id: "private".into(),
-                scope: "dm".into(),
+                scope: "room".into(),
                 source: task::TaskSource {
                     from: "bob".into(),
                     ..Default::default()
@@ -808,7 +640,7 @@ mod tests {
         let mut opts = crate::agent::llm::Opts::for_test();
         opts.allow_tools = true;
         opts.asker = "alice".into();
-        opts.history_key = "dm-alice".into();
+        opts.history_key = "room".into();
         opts.executor_task_lookup = Some(std::sync::Arc::new({
             let calls = calls.clone();
             move |channel| {
@@ -832,10 +664,6 @@ mod tests {
         };
         assert!(ensure_allowed(&denied).unwrap_err().contains("未获授权"));
         for (args, expected) in [
-            (
-                json!({"action":"tasks","channel":"custom-runner","task_id":"private"}),
-                DENIED,
-            ),
             (
                 json!({"action":"get","channel":"custom-runner","session_id":"any"}),
                 "参数无效",
