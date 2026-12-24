@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 
-use super::artifact_receipt::ArtifactReceipt;
 use super::mention::prompt_text;
 use super::run_log::*;
 use crate::agent::llm::{self, Ev, Opts};
@@ -273,7 +272,6 @@ async fn run_manual_continue(
         finish(net, job, Err(error)).await;
         return true;
     }
-    let mut artifact = start_artifact_receipt(&opts, job).await;
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
         while let Some(event) = rx.recv().await {
@@ -283,9 +281,6 @@ async fn run_manual_continue(
                     target,
                     result,
                 } => {
-                    if let Some(artifact) = &mut artifact {
-                        artifact.observe(&action, &target, &result);
-                    }
                     let _ = net
                         .send(ClientMsg::TaskEvent {
                             job_id: job.job_id.clone(),
@@ -310,7 +305,6 @@ async fn run_manual_continue(
                 _ => {}
             }
         }
-        artifact
     };
     let work = async {
         match request.kind.as_str() {
@@ -320,8 +314,7 @@ async fn run_manual_continue(
             _ => Err("未知执行器，未新建会话".into()),
         }
     };
-    let (result, artifact) = tokio::join!(work, forward);
-    send_artifact_receipt(net, job, artifact, &result).await;
+    let (result, _) = tokio::join!(work, forward);
     finish(net, job, result).await;
     true
 }
@@ -662,7 +655,6 @@ pub(super) async fn drive(
     if let Err(error) = prepare_execution_context(&mut opts, job, crate::data_dir()).await {
         return Err(error);
     }
-    let mut artifact = start_artifact_receipt(&opts, job).await;
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
@@ -679,9 +671,6 @@ pub(super) async fn drive(
                 result,
             } = &ev
             {
-                if let Some(artifact) = &mut artifact {
-                    artifact.observe(action, target, result);
-                }
                 let _ = net2
                     .send(ClientMsg::TaskEvent {
                         job_id: meta.job_id.clone(),
@@ -709,7 +698,6 @@ pub(super) async fn drive(
             };
             let _ = net2.send(prog(&meta, phase, text)).await;
         }
-        artifact
     };
     let voice = voice.to_string();
     let work = async move {
@@ -721,33 +709,8 @@ pub(super) async fn drive(
             llm::run(opts, ev_tx, cancel).await
         }
     };
-    let (res, artifact) = tokio::join!(work, forward);
-    send_artifact_receipt(net, job, artifact, &res).await;
+    let (res, _) = tokio::join!(work, forward);
     res
-}
-
-async fn start_artifact_receipt(opts: &Opts, job: &JobReq) -> Option<ArtifactReceipt> {
-    if !opts.allow_tools || job.chat || job.foreground || job.cron || job.job_id.is_empty() {
-        return None;
-    }
-    ArtifactReceipt::start(&opts.cwd, job.task_context()?).await
-}
-
-async fn send_artifact_receipt(
-    net: &mpsc::Sender<ClientMsg>,
-    job: &JobReq,
-    artifact: Option<ArtifactReceipt>,
-    result: &Result<String, String>,
-) {
-    let Some(artifact) = artifact.filter(|_| result.is_ok()) else {
-        return;
-    };
-    let Some(event) = artifact.finish(&job.job_id).await else {
-        return;
-    };
-    if let Err(error) = net.send(event).await {
-        crate::log_err_here(&format!("产物写入回执发送失败：{error}"));
-    }
 }
 
 async fn prepare_execution_context(

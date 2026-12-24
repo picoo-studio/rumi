@@ -301,39 +301,6 @@ pub(crate) fn tool_event_succeeded(result: &str) -> bool {
     tool_event_result_kind(result) == Some(ToolEventResultKind::Success)
 }
 
-/// 执行器工具步骤按原始工具名记录后，回执/验收判定仍按它原本对应的动作类别采信。
-fn raw_tool_kind(action: &str) -> Option<&'static str> {
-    let name = action.to_ascii_lowercase();
-    let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
-    Some(match name {
-        "view" | "read" | "read_file" | "cat" | "open" => "read",
-        "grep" | "glob" | "search" | "rg" | "find" | "list_dir" | "ls" => "search",
-        "bash" | "shell" | "powershell" | "run" | "exec" => "shell",
-        "edit" | "edit_file" | "str_replace" | "apply_patch" | "write" | "create" | "patch" => "write",
-        "web_search" | "web_fetch" | "fetch" | "search_web" => "web",
-        _ if name.contains("search") || name.contains("grep") || name.contains("glob") => "search",
-        _ if name.contains("read") || name.contains("view") => "read",
-        _ if name.contains("bash") || name.contains("shell") || name.contains("command") => "shell",
-        _ if name.contains("edit")
-            || name.contains("write")
-            || name.contains("patch")
-            || name.contains("create") =>
-        {
-            "write"
-        }
-        _ if name.contains("web") || name.contains("fetch") => "web",
-        _ => return None,
-    })
-}
-
-pub(crate) fn raw_tool_is_shell(action: &str) -> bool {
-    raw_tool_kind(action) == Some("shell")
-}
-
-pub(crate) fn raw_tool_is_write(action: &str) -> bool {
-    raw_tool_kind(action) == Some("write")
-}
-
 impl ToolEvent {
     pub(super) fn succeeded(&self) -> bool {
         tool_event_succeeded(&self.result)

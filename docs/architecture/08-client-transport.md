@@ -1,21 +1,11 @@
 # 08 · 客户端传输与执行端
 
-本册覆盖 `src/client/` 非 TUI 全部 13 个文件：runner 执行端、headless 执行、设备与 Hub 回落链、HTTP 通道、静默 send、artifact 回执、终端 URI 与主题。
 本组覆盖 `src/client/` 下除 TUI 外的 13 个文件：客户端模块入口与登录名（mod）、无头执行端 runner 及其共享执行引擎 execution、登录握手 handshake、Hub 地址候选链与口令选择（device/hub_config）、设备标签与设备侧配置（device）、两条静默派发通道（CLI `rumi send` 与本机 HTTP/Webhook）、执行产物回执 artifact_receipt，以及 @ 提及解析、运行日志、终端链接 URI、主题配色四个共享小模块。它们共同构成「Hub 之外的另一半」：runner 以 `agent=true` 入会领 `ServerMsg::Job`，用 execution 驱动 LLM/外部执行器，把进度（Prog）、工具事件（TaskEvent）、全文分片（turn_chunk）经 TCP 回传 Hub；send/http 则用 `rumi_core::client::Client` 的静默连接派发任务并盯回执。所有连接超时、退避、心跳常量都在本组实测列出。
 
 ### `src/client/mod.rs`
 - 职责：client 模块根，声明 12 个子模块（artifact_receipt、device、execution、handshake、http、mention、run_log、runner、send、term_uri、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
 - 关键类型/函数/常量：`saved_name`（读名字文件并经 `rumi_core::protocol::valid_name` 校验）；`name_file`（优先 `RUMI_CONFIG_DIR/name`，否则 `XDG_CONFIG_HOME`（缺省 `~/.config`）`/rumi/name`）；`save_name`（建目录后写入，失败静默）；`ClientOpts`：host/port/token/`host_explicit`（显式 `--host` 时不读写 prefer-hub.json）/name/allow_tools/accept_dm/edit/data。
 - 上下游：依赖 `rumi_core::protocol::valid_name`；被 `src/cli/mod.rs`（构造 ClientOpts、调 runner/send/term_uri 入口）、`runner.rs`、`tui/` 使用。
-
-### `src/client/artifact_receipt.rs`
-- 职责：执行产物「写入回执」补记：任务卡声明了输出产物但执行器只用 shell 写文件、没报「写入文件」事件时，靠前后指纹对比确认产物真的变了，替它补一条 `ClientMsg::TaskEvent`，让 Hub 的写入闸门放行。仅 execution.rs 内部使用。
-- 关键类型/函数/常量：
-  - `MAX_BYTES: u64 = 16 * 1024 * 1024`（unix；指纹只核对 ≤16 MiB 普通文件）；`Fingerprint = [u8; 32]`（SHA-256）。
-  - `ArtifactReceipt`＋`Baseline`：`Workspace(Option<Fingerprint>)`（工作区相对路径，先取基线指纹）或 `PrivateTempAbsent(String)`（私有临时目录里尚不存在的新文件）。
-  - `start`：要求 `state["delivery_state"]["dispatch_id"]` 非空且 `dispatch.output.reference` 存在；spawn_blocking 里建基线。`observe`：只认 `ledger::task::tool_event_succeeded` 的事件；「执行/执行命令」置 shell_succeeded，「写入文件/修改文件/修改」且目标匹配则置 write_recorded。`finish`：仅当 shell 成功、未记写入、且指纹变化（或临时文件新建且 dev/ino 一致）才产出 `TaskEvent{action:"写入文件", result:"完成"}`。
-  - 路径安检：`workspace_target`（≤96 字符、禁 `~`/`:`/`\`/控制字符/`.git`、只认 Normal/CurDir 分量）；`private_temp_target`（仅 temp 下「目录/文件」两级，目录 uid=euid 且 mode&0o077==0，事件目标记为 `TMPDIR/{relative}`）；`private_temp_file`（普通文件＋own uid＋nlink==1）；`verify_private_temp_file`；`open_workspace`/`fingerprint`：rustix `openat` 全程 `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` 防符号链接逃逸，超 16 MiB 报错（`MAX_BYTES`）。非 unix 桩函数全部拒绝。
-- 上下游：依赖 rustix、sha2、`rumi_core::protocol::ClientMsg`、`crate::ledger::task::tool_event_succeeded`；仅被 `execution.rs`（`start_artifact_receipt`、`send_artifact_receipt`、`run_manual_continue`）调用。
 
 ### `src/client/device.rs`
 - 职责：多设备在场的设备标签与座位语义（模块文档：name+device+session 决定一个座位，重连替换旧 socket；空 session 沿用旧规则；静默入会不进在场）；同时承载设备侧本地状态：运行版本快照、Rumi 进程扫描、linked-devices.json（设备/职责/MCP 服务器映射）与 mcp.json 配置管理，并 re-export hub_config 的全部接口。
