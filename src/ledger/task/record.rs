@@ -571,23 +571,13 @@ pub(crate) fn parse_conclusion(result: &str) -> Option<String> {
 }
 
 pub(crate) fn apply_conclusion_from_result(rec: &mut TaskRecord, result: &str) {
-    if let Some(text) = parse_conclusion(result) {
-        rec.conclusion = text;
-    }
+    // 短结论随本轮回执更新；本轮没写就不沿用上一轮的成功/受阻结论。
+    rec.conclusion = parse_conclusion(result).unwrap_or_default();
 }
 
 pub(crate) fn apply_self_check_from_result(rec: &mut TaskRecord, result: &str) {
     // 每轮回执覆盖：上一轮的「无事可做」声明不带到做了新改动的一轮。
     rec.self_check = parse_self_check(result);
-    // 新回执明确受阻且本轮没写短结论时，上一轮的成功短结论不能继续盖住受阻。
-    if rec
-        .self_check
-        .as_ref()
-        .is_some_and(|check| check.blocked.is_some())
-        && parse_conclusion(result).is_none()
-    {
-        rec.conclusion.clear();
-    }
 }
 
 /// 当前活动步骤序号：cursor 指向的步骤，或第一个运行中／待跑步骤，兜底最后一步。

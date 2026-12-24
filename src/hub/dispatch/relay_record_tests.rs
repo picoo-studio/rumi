@@ -4245,7 +4245,12 @@ fn failed_wake_job_returns_original_card_conclusion_and_link() {
     let mut card = crate::ledger::task::load(&inner.data, &id).unwrap();
     card.conclusion = "已改完并验证。".into();
     crate::ledger::task::save(&inner.data, &card).unwrap();
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into());
+    inner.finish_inflight(
+        HUB_CHAT_HOST,
+        &id,
+        Phase::Done,
+        "已改完并验证。\nRUMI_CONCLUSION {\"text\":\"已改完并验证。\"}".into(),
+    );
     let wake_id = inner
         .jobs
         .values()
@@ -4293,7 +4298,12 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
     card.conclusion = "已改完并验证。".into();
     crate::ledger::task::save(&inner.data, &card).unwrap();
     // 会话那一轮已经让位（anchor job 不在跑）→ 卡收尾应唤醒来源会话。
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into());
+    inner.finish_inflight(
+        HUB_CHAT_HOST,
+        &id,
+        Phase::Done,
+        "已改完并验证。\nRUMI_CONCLUSION {\"text\":\"已改完并验证。\"}".into(),
+    );
 
     let wake = inner
         .jobs
