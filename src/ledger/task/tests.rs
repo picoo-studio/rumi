@@ -875,6 +875,38 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// failed 必须作为明确失败状态写回，但不能触发自动结案。
+    #[test]
+    fn failed_receipt_step_is_visible_and_not_done() {
+        let dir = scratch("receipt-failed");
+        let id = "1a283a1d9d7-f1";
+        dispatched_card(&dir, id);
+        let todos = vec![Todo {
+            n: Some(1),
+            status: TodoStatus::Failed,
+            summary: "依赖服务返回 503，已尝试三次".into(),
+            ..Default::default()
+        }];
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &receipt_with_todos(&todos),
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(finished.steps.iter().any(|step|
+            step.n == 1 && step.status == StepStatus::Failed
+        ), "失败状态必须落到账本而不是停留 pending");
+        assert!(!todos_all_checked(&finished));
+        assert!(!finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {

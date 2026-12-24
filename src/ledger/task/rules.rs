@@ -234,8 +234,8 @@ fn step_status(s: TodoStatus) -> StepStatus {
 
 /// 收工回执的 TODO 写回（RUMI_SELFCHECK 的 todos 字段）：没有计划上报工具的
 /// 命令式执行器经回执写回账本。只按序号/标题更新已有步骤，不新建、不删除。
-/// completed/skipped 必须带摘要（理由），no_change 必须依据充分（可沿用已登记的），
-/// 依据不足的条目保持原状，不当作已完成，留待重跑。
+/// completed/skipped/failed 必须带摘要（理由），no_change 必须依据充分
+///（可沿用已登记的）；失败与跳过都明确保留为未完成。
 pub fn apply_receipt_todos(
     steps: &mut [TaskStep],
     items: &[Todo],
@@ -248,7 +248,7 @@ pub fn apply_receipt_todos(
         let status = step_status(item.status);
         if !matches!(
             status,
-            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped | StepStatus::NoChange
         ) {
             continue;
         }
@@ -277,8 +277,10 @@ pub fn apply_receipt_todos(
             .no_change
             .clone()
             .or_else(|| step.no_change.clone());
-        let substantiated = matches!(status, StepStatus::Done | StepStatus::Skipped)
-            && !summary_empty
+        let substantiated = matches!(
+            status,
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+        ) && !summary_empty
             || matches!(status, StepStatus::NoChange)
                 && no_change.as_ref().is_some_and(NoChangeNote::is_substantiated);
         if !substantiated {

@@ -133,7 +133,7 @@ fn written_status(phase: &str, _result: &str, rec: &TaskRecord) -> String {
     rec.status.as_str().to_string()
 }
 
-/// TODO 是否全部了结（done/skipped/无需改动）；零步骤视为平凡全勾。直接收尾的前置之一。
+/// TODO 是否全部了结（done/skipped/无需改动）；failed 与 pending/running 不算。
 pub fn todos_all_checked(rec: &TaskRecord) -> bool {
     !rec.steps.iter().any(|step| {
         !matches!(
