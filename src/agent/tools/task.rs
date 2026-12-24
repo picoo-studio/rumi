@@ -433,14 +433,6 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
     }
 }
 
-pub(crate) async fn execute_async(
-    data: &Path,
-    args: &Value,
-    task_ctx: Option<&str>,
-) -> Result<Value, String> {
-    execute_async_with_origin(data, args, task_ctx, None).await
-}
-
 /// 交互线单轮预算耗尽时把剩余工作自动转交后台任务线：按当前会话轮建卡。
 /// 成功返回卡号；失败返回原因，由调用方回落给用户的自然文案。
 pub(crate) async fn session_handoff_create(
@@ -1912,7 +1904,7 @@ mod tests {
         let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
         assert_eq!((&receipt["status"], &receipt["task_id"]), (&json!("unknown"), &json!(id)));
         assert_eq!(load(&data, id).unwrap(), card);
-        assert!(execute_async(&data, &json!({"action": "wait", "task_id": id}), Some(id))
+        assert!(execute_async_with_origin(&data, &json!({"action": "wait", "task_id": id}), Some(id), None)
             .await.unwrap_err().contains("不能等待自己"));
         on_job(&data, &JobEvent { id, phase: "done", kind: "managed_task", result: "已回报", ..Default::default() }).unwrap();
         // 执行 done 不直接结案：卡停 doing 等收尾判断，wait 继续等而不提前交回执。
@@ -1922,7 +1914,7 @@ mod tests {
         assert!(crate::ledger::task::finalize_ready(&card));
         crate::ledger::task::settle_done(&mut card, "收尾：已完成。");
         save(&data, &card).unwrap();
-        let receipt = execute_async(&data, &json!({"action": "wait", "task_id": id}), None).await.unwrap();
+        let receipt = execute_async_with_origin(&data, &json!({"action": "wait", "task_id": id}), None, None).await.unwrap();
         assert_eq!(receipt["status"], "done");
         assert!(receipt["result"].as_str().unwrap().contains("已回报"));
         assert_eq!(receipt["delivery_state"]["execution_delivered"], id);

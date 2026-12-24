@@ -203,11 +203,6 @@ impl Runtime {
     }
 }
 
-/// 读 `runtime` 节。节坏了只提示一次并整节回落 `llm.json`，别的节不受影响。
-pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
-    runtime_with_legacy(dir, None)
-}
-
 pub(crate) fn runtime_with_legacy(dir: &Path, legacy_bytes: Option<&[u8]>) -> Option<Runtime> {
     let value = section(dir, RUNTIME)?;
     let runtime = match serde_json::from_value::<Runtime>(value.clone()) {
@@ -380,7 +375,7 @@ mod tests {
         assert!(section(&dir, PREFER_HUB).is_some());
         assert!(section(&dir, NOTIFY).is_none());
         assert_eq!(
-            runtime(&dir).and_then(|runtime| runtime.card_goal_max_chars),
+            runtime_with_legacy(&dir, None).and_then(|runtime| runtime.card_goal_max_chars),
             Some(6000)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -399,7 +394,7 @@ mod tests {
     #[test]
     fn runtime_absent_returns_none() {
         let dir = temp_dir("runtime");
-        assert!(runtime(&dir).is_none());
+        assert!(runtime_with_legacy(&dir, None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -408,7 +403,7 @@ mod tests {
     fn runtime_unknown_field_is_rejected() {
         let dir = temp_dir("runtime-typo");
         std::fs::write(config_path(&dir), r#"{"runtime":{"turn_log_max":1}}"#).expect("写配置");
-        assert!(runtime(&dir).is_none());
+        assert!(runtime_with_legacy(&dir, None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

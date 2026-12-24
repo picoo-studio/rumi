@@ -382,6 +382,7 @@ pub(crate) fn load_linked_devices(data: &Path) -> LinkedDevices {
     linked
 }
 
+#[cfg(test)]
 pub(crate) fn save_linked_devices(data: &Path, devices: Vec<String>) -> Result<usize, String> {
     let list = normalize_devices(devices);
     let linked = load_linked_devices(data);
