@@ -599,13 +599,6 @@ mod tests {
         prepare_execution_context(&mut opts, &job, Some(&data))
             .await
             .unwrap();
-        assert_eq!(opts.bin, std::path::Path::new("test-worker"));
-        assert_eq!(
-            opts.command_args.as_deref(),
-            Some(["serve".into(), "--rpc-stdio".into()].as_slice())
-        );
-        assert!(opts.command_only);
-        assert!(opts.omit_rumi_mcp);
         assert_eq!(
             opts.cwd.canonicalize().unwrap(),
             repo.canonicalize().unwrap().join(".worktrees/card-1")
@@ -782,9 +775,6 @@ pub(super) fn packed(
 ) -> Opts {
     Opts {
         bin,
-        command_only: false,
-        command_args: None,
-        omit_rumi_mcp: false,
         cwd,
         prompt,
         prompt_log: None,
@@ -836,20 +826,10 @@ pub(super) async fn drive(
     let net2 = net.clone();
     let meta = job.clone();
     let forward = async move {
-        let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
             if let Ev::Execution(state) = &ev {
                 let text = serde_json::to_string(state).expect("execution state serializes");
                 let _ = net2.send(prog(&meta, Phase::Pulse, text)).await;
-                continue;
-            }
-            if let Ev::TurnStats(stats) = &ev {
-                let _ = net2
-                    .send(ClientMsg::TurnStats {
-                        job_id: meta.job_id.clone(),
-                        stats: *stats,
-                    })
-                    .await;
                 continue;
             }
             if let Ev::ToolEvent {
@@ -874,21 +854,9 @@ pub(super) async fn drive(
             if let Some(log) = &log {
                 let mut guard = log.lock().unwrap();
                 match &ev {
-                    Ev::Trace(s) => guard.push(s),
-                    Ev::Delta(s) => {
-                        draft.push_str(s);
-                        guard.set_draft(&draft);
-                    }
-                    Ev::Replace(s) => {
-                        draft = s.clone();
-                        guard.set_draft(&draft);
-                    }
+                    Ev::Replace(s) => guard.set_draft(s),
                     _ => {}
                 }
-            }
-            // Trace 只留在运行日志里，不进房间。
-            if matches!(ev, Ev::Trace(_)) {
-                continue;
             }
             if !stream {
                 continue;
@@ -956,9 +924,6 @@ async fn prepare_execution_context(
     };
     if let Some(command) = job.local_command(data)? {
         opts.bin = command.bin;
-        opts.command_only = true;
-        opts.command_args = command.args;
-        opts.omit_rumi_mcp = !command.inherit_mcp;
         opts.session_options = command.session_options;
     }
     // 执行器身份 = 显式 voice 或本机登记的执行器；空 voice 的收端 job 跑的是内置 rumi，
@@ -972,7 +937,7 @@ async fn prepare_execution_context(
         Err(error) => crate::log_err_here(&error),
     }
     prepare_task_context(opts, job);
-    if !opts.allow_tools || !opts.command_only || !job.is_command_task() {
+    if !opts.allow_tools || !job.is_command_task() || job.local_command(data)?.is_none() {
         return Ok(());
     }
     let task_id = job

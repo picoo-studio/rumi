@@ -145,11 +145,6 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
             phase: Phase::Note,
             text,
         }),
-        crate::agent::llm::Ev::Delta(text) => Some(LocalJobEvent::Prog {
-            job_id: job_id.into(),
-            phase: Phase::Streaming,
-            text,
-        }),
         crate::agent::llm::Ev::Replace(text) => Some(LocalJobEvent::Prog {
             job_id: job_id.into(),
             phase: Phase::Replace,
@@ -165,12 +160,6 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
                 })
         }
 
-        crate::agent::llm::Ev::TurnStats(stats) => {
-            Some(LocalJobEvent::Client(ClientMsg::TurnStats {
-                job_id: job_id.into(),
-                stats,
-            }))
-        }
         crate::agent::llm::Ev::ToolEvent {
             action,
             target,
@@ -897,9 +886,6 @@ impl Inner {
                 crate::executor::prompt_for(&data, RUMI)
             };
             let opts = crate::agent::llm::Opts {
-                command_only: false,
-                command_args: None,
-                omit_rumi_mcp: false,
                 bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),
                 prompt: text,

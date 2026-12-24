@@ -15,21 +15,15 @@ use rumi_core::protocol::{Image, Line, Scope, STOPPED};
 
 pub(crate) const STARTUP_FAILED: &str = "llm 未就绪，任务未发送：";
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ev {
     /// Live indicator. The room shows this on the spinner, not as a chat line.
     Status(String),
-    Delta(String),
     Replace(String),
     /// 已确认还会继续工作的公开说明；不是草稿、推理或工具日志。
     Milestone(String),
     /// User-facing prose from a tool-calling completion, separate from reasoning and the final reply.
     SessionProgress(String),
-    /// 固定词表的公开工具状态；不携带参数、输出或推理。
-    Activity(String),
-    /// 这一轮的执行侧统计：工具调用数与耗时。会话 lane 的判据用它，不用秒数。
-    TurnStats(rumi_core::protocol::TurnStats),
     /// Safe, structured summary of a completed tool call for task history.
     ToolEvent {
         action: String,
@@ -38,16 +32,11 @@ pub enum Ev {
     },
     /// Structured tool lifecycle, separate from model-authored status text.
     Execution(rumi_core::protocol::ExecutionState),
-    /// Hidden run log. Never a chat line, never sent to the room.
-    Trace(String),
 }
 
 #[derive(Default)]
 pub struct Opts {
     pub bin: PathBuf,
-    pub(crate) command_only: bool,
-    pub(crate) command_args: Option<Vec<String>>,
-    pub(crate) omit_rumi_mcp: bool,
     pub cwd: PathBuf,
     pub prompt: String,
     pub images: Vec<Image>,
@@ -136,9 +125,6 @@ impl Opts {
     pub(crate) fn for_test() -> Self {
         Self {
             bin: PathBuf::from("rumi"),
-            command_only: false,
-            command_args: None,
-            omit_rumi_mcp: false,
             cwd: PathBuf::from("."),
             prompt: String::new(),
             images: Vec::new(),
