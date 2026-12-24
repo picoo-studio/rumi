@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use crate::cli::{entry_command, EntryCommand};
+
 use serde_json::{json, Value};
 
 const TOOL_ROOTS_SECTION: &str = crate::config::TOOL_ROOTS.0;
@@ -611,6 +613,9 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
         return false;
     }
     let index = first_rumi_subcommand(tokens);
+    if index.is_some_and(|index| entry_command(&tokens[index]) == Some(EntryCommand::ReloadHub)) {
+        return true;
+    }
     if rumi_help_flag(tokens) {
         return false;
     }
@@ -623,7 +628,10 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
     let Some(index) = index else {
         return false;
     };
-    tokens[index] == "serve"
+    match entry_command(&tokens[index]) {
+        Some(EntryCommand::Update) => true,
+        _ => tokens[index] == "serve",
+    }
 }
 
 fn first_rumi_subcommand(tokens: &[String]) -> Option<usize> {
@@ -1450,6 +1458,7 @@ mod tests {
             ("rumi prefs", "不得拉起 TUI"),
             ("rumi channel cron", "仅供人工通道维护"),
             ("rumi config migrate", "仅供人工配置维护"),
+            ("rumi __reload-hub", "禁止本地 hub 重启"),
         ] {
             let denial = reply(&Policy::AllowAll, &shell_request(command))
                 .denial

@@ -240,6 +240,7 @@ pub(crate) fn collect(data: &Path, cwd: &Path) -> DeploymentState {
 }
 
 pub(crate) struct WorktreeStatus {
+    pub(crate) branch: String,
     pub(crate) head: Option<String>,
     pub(crate) dirty: bool,
 }
@@ -250,11 +251,16 @@ pub(crate) fn worktree_status(repo: &Path) -> Result<WorktreeStatus, String> {
         "git",
         &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
     )?;
+    let branch = status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.head "))
+        .ok_or("git status 缺少分支")?;
     let head = status
         .lines()
         .find_map(|line| line.strip_prefix("# branch.oid "))
         .filter(|head| !head.is_empty() && *head != "(initial)");
     Ok(WorktreeStatus {
+        branch: branch.into(),
         head: head.map(str::to_owned),
         dirty: status.lines().any(|line| !line.starts_with("# ")),
     })

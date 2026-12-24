@@ -13,6 +13,7 @@ pub(super) enum Command {
     Clear,
     Restart,
     Reload,
+    Update,
     Quit,
 }
 
@@ -45,6 +46,12 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         Command::Reload,
         &["reload"],
         "空闲后重载旧版本本机 Hub 和当前 TUI，不编译",
+        false,
+    ),
+    (
+        Command::Update,
+        &["update"],
+        "拉取主线并原子安装新版本（默认不重启）",
         false,
     ),
     (Command::Quit, &["quit", "q"], "退出客户端", false),
@@ -203,6 +210,7 @@ pub(super) fn handle_cmd(
         };
         match command {
             Command::Quit => return true,
+            Command::Update => ui.want_update = true,
             Command::Restart => {
                 ui.want_restart = true;
                 return true;

@@ -12,7 +12,6 @@ use tokio::time::timeout;
 use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
 use rumi_core::protocol::valid_name;
-#[cfg(test)]
 use rumi_core::protocol::now_ms;
 
 pub(crate) mod config;
@@ -59,6 +58,8 @@ fn auto_spawn_hub_enabled(data: &Path) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryCommand {
+    Update,
+    ReloadHub,
     Config,
     Send,
     Result,
@@ -68,6 +69,8 @@ pub(crate) enum EntryCommand {
 pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
     use EntryCommand::*;
     Some(match name {
+        "update" => Update,
+        "__reload-hub" => ReloadHub,
         "config" => Config,
         "send" => Send,
         "result" => Result,
@@ -92,6 +95,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = raw.first().and_then(|name| entry_command(name)) {
         let args = &raw[1..];
         return match command {
+            Update => update_entry(args).map_err(Into::into),
+            ReloadHub => crate::update::worker(args).await.map_err(Into::into),
             Config => std::process::exit(crate::cli::config::entry(args)),
             Send => std::process::exit(crate::client::send::entry(args).await),
             Result => room_result::entry(args).await,
@@ -182,8 +187,311 @@ fn version_text() -> String {
     )
 }
 
+#[derive(Default)]
+struct UpdateArgs {
+    restart: bool,
+    help: bool,
+}
+
+fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
+    let mut parsed = UpdateArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--restart" => parsed.restart = true,
+            "-h" | "--help" => parsed.help = true,
+            other if other.starts_with('-') => {
+                return Err(format!("update 不支持参数 {other}"));
+            }
+            other => return Err(format!("update 不支持位置参数 {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn print_update_help() {
+    println!(
+        "用法: rumi update [--restart]\n\
+         \n\
+         在本机 rumi 仓库执行：fetch origin main、快进合并、cargo build --release。\n\
+         原子安装新二进制，默认仅提示“重启后生效”，不自动重启后台服务。\n\
+         --restart 才会立即重启本机过期 runner 和本机 hub。\n\
+         永不重启 18787 hub，不代开/不强杀当前 TUI。"
+    );
+}
+
+#[cfg(test)]
+mod parse_update_args_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn update_restart_sets_restart_true() {
+        let parsed = parse_update_args(&args(&["--restart"])).unwrap();
+        assert!(parsed.restart);
+        assert!(!parsed.help);
+    }
+
+    #[test]
+    fn update_restart_runner_is_rejected() {
+        let err = match parse_update_args(&args(&["--restart-runner"])) {
+            Ok(_) => panic!("legacy alias should be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("update 不支持参数"));
+    }
+
+    #[test]
+    fn update_no_args_keeps_defaults() {
+        let parsed = parse_update_args(&args(&[])).unwrap();
+        assert!(!parsed.restart);
+        assert!(!parsed.help);
+    }
+
+    #[test]
+    fn update_help_flags_set_help_true() {
+        for flag in ["-h", "--help"] {
+            let parsed = parse_update_args(&args(&[flag])).unwrap();
+            assert!(parsed.help);
+            assert!(!parsed.restart);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunnerRestartPlan {
+    pid: u32,
+    started_at: String,
+    data: PathBuf,
+    args: Vec<String>,
+    reason: String,
+}
+
+pub(crate) fn split_command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quote != Some('\'') => escaped = true,
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            ch if Some(ch) == quote => quote = None,
+            ch if ch.is_whitespace() && quote.is_none() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+pub(crate) fn command_option(tokens: &[String], flag: &str) -> Option<String> {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == flag {
+            if let Some(value) = tokens.get(index + 1) {
+                return Some(value.clone());
+            }
+            return None;
+        }
+        if let Some(value) = token.strip_prefix(&(flag.to_string() + "=")) {
+            return Some(value.to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+fn runner_restart_data_dir(tokens: &[String]) -> PathBuf {
+    command_option(tokens, "--data")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir(None))
+}
+
+fn process_runner_restart_plan(
+    process: &crate::client::device::RuntimeProcessInfo,
+    release_binary: &Path,
+    deployment: &rumi_core::protocol::DeploymentState,
+) -> Option<RunnerRestartPlan> {
+    if process.role != "runner" {
+        return None;
+    }
+    let tokens = split_command_tokens(&process.command);
+    let data = runner_restart_data_dir(&tokens);
+    let port = command_option(&tokens, "--port").and_then(|port| port.parse().ok());
+    if crate::update::protected_hub(&data, port) {
+        return None;
+    }
+    if tokens.len() < 2 || !tokens.iter().skip(1).any(|token| token == "runner") {
+        return None;
+    }
+    let running = deployment.processes.iter().find(|row| {
+        row.pid == process.pid && row.role == "runner" && row.started_at == process.started_at
+    })?;
+    if deployment.needs_restart(running) != Some(true) {
+        return None;
+    }
+    Some(RunnerRestartPlan {
+        pid: process.pid,
+        started_at: process.started_at.clone(),
+        data,
+        args: tokens.into_iter().skip(1).collect(),
+        reason: format!(
+            "{} · release={}",
+            deployment.summary(),
+            release_binary.display()
+        ),
+    })
+}
+
+fn wait_runner_lock_free(data: &Path, limit: Duration) -> bool {
+    let lock_path = data.join("runner.lock");
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path);
+        if let Ok(lock) = opened {
+            if lock.try_lock().is_ok() {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_runner_lock_taken(data: &Path, limit: Duration) -> bool {
+    let lock_path = data.join("runner.lock");
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path);
+        if let Ok(lock) = opened {
+            if lock.try_lock().is_err() {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_runner(exe: &Path, args: &[String], data: &Path) -> Result<u32, String> {
+    std::fs::create_dir_all(data)
+        .map_err(|error| format!("创建 runner 数据目录失败（{}）：{error}", data.display()))?;
+    let stderr = crate::open_service_log(&crate::service_log_path(data, "runner.stderr.log"))
+        .map_err(|error| format!("打开 runner stderr 日志失败：{error}"))?;
+    let stdout = crate::open_service_log(&crate::service_log_path(data, "runner.stdout.log"))
+        .map_err(|error| format!("打开 runner stdout 日志失败：{error}"))?;
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                extern "C" {
+                    fn setsid() -> i32;
+                }
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("重启 runner 失败：{error}"))?;
+    Ok(child.id())
+}
+
+pub(crate) fn restart_outdated_runners(
+    processes: &[crate::client::device::RuntimeProcessInfo],
+    release_binary: &Path,
+    deployment: &rumi_core::protocol::DeploymentState,
+) -> Result<Vec<String>, String> {
+    let plans: Vec<RunnerRestartPlan> = processes
+        .iter()
+        .filter_map(|process| process_runner_restart_plan(process, release_binary, deployment))
+        .collect();
+    let mut events = Vec::new();
+    for plan in plans {
+        if crate::device_state::process_start(plan.pid)? != plan.started_at {
+            return Err(format!("runner PID 已替换，未发送重启信号：{}", plan.pid));
+        }
+        if !signal_pid(plan.pid, SIGTERM) {
+            return Err(format!("发送 SIGTERM 失败，pid={}", plan.pid));
+        }
+        if !wait_runner_lock_free(&plan.data, Duration::from_secs(6)) {
+            return Err(format!(
+                "runner 未在时限内释放 lock（pid={}，data={}）",
+                plan.pid,
+                plan.data.display()
+            ));
+        }
+        let child_pid = spawn_runner(release_binary, &plan.args, &plan.data)?;
+        if wait_runner_lock_taken(&plan.data, Duration::from_secs(2)) {
+            events.push(format!(
+                "pid={} -> pid={}（{}）",
+                plan.pid, child_pid, plan.reason
+            ));
+            continue;
+        }
+        return Err(format!(
+            "新 runner 未成功接管 lock（旧 pid={}，新 pid={}）",
+            plan.pid, child_pid
+        ));
+    }
+    Ok(events)
+}
+
+fn update_entry(args: &[String]) -> Result<(), String> {
+    let parsed = parse_update_args(args)?;
+    if parsed.help {
+        print_update_help();
+        return Ok(());
+    }
+    println!(
+        "{}",
+        crate::update::run_with_options(crate::update::UpdateOptions {
+            restart: parsed.restart,
+            progress: true,
+        })?
+    );
+    Ok(())
+}
+
 fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
-    let exe = crate::reload::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
+    let exe = crate::update::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
@@ -453,6 +761,8 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码与进程状态（可加 --device）
   rumi device role ...  设置设备通用职能标签
+  rumi update
+                        拉取 origin/main、编译并原子安装；默认不重启后台服务
   rumi --version        显示版本
 
 连接与数据
@@ -787,6 +1097,28 @@ pub(crate) fn take_hub_note() -> Option<String> {
 }
 
 /// 只把近期仍在推进的任务视为 running，避免崩溃残留永久阻塞 hub 重启。
+const ACTIVE_JOB_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
+
+fn job_is_running(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
+    matches!(
+        phase,
+        "inflight" | "thinking" | "streaming" | "pulse" | "note"
+    ) && now_ms.saturating_sub(updated_ms) < ACTIVE_JOB_WINDOW_MS
+}
+
+pub(crate) fn active_running_jobs(data: &Path) -> usize {
+    let now_ms = now_ms();
+    crate::ledger::query(
+        data,
+        &crate::ledger::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    )
+    .iter()
+    .filter(|record| job_is_running(&record.phase, record.updated_ms, now_ms))
+    .count()
+}
 
 fn note_stale_hub(data: &Path) {
     // 没有 hub.json 的老 hub，或 exe 不是这次的二进制，不动。
@@ -823,7 +1155,7 @@ async fn reload_hub_ex(
     data: &Path,
     force_exe: bool,
 ) -> Result<bool, String> {
-    if crate::reload::protected_hub(data, Some(port)) {
+    if crate::update::protected_hub(data, Some(port)) {
         return Err("18787 本地 hub 受保护，已跳过".into());
     }
     if !is_loopback(host) {

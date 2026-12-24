@@ -15,7 +15,7 @@
   - 进程扫描：`RuntimeProcessInfo`；`collect_runtime_processes`/`scan_runtime_processes`（`ps -axo pid=,lstart=,command=`、LC_ALL=C；用 device_state 注册表按 pid+started_at 防 PID 复用；无注册按子命令猜 hub/runner/tui；`runner_targets_official_hub` 判 `--host` 或 prefer-hub host 非回环）。
   - linked-devices：`LinkedDevices`（synced_ms/devices/roles/mcp_servers，untagged 兼容旧两段格式）；路径 `{data}/linked-devices.json`；`load_linked_devices`/`save_linked_devices`（tmp+rename 原子写）；`device_roles`/`set_device_roles`；`device_mcp_servers`/`device_has_mcp_server`/`devices_with_mcp_server`；`normalize_mcp_server`（小写、空白转 `-`、上限 96 字节）、`normalize_role`（同法上限 64）。
   - MCP 配置：`mcp_config_path`＝`{data}/mcp.json`；`prepare_mcp_config`（本地文件优先，否则 `RUMI_MCP_CONFIG` 环境变量导入）；`save_mcp_config`（0o600＋原子写）；`normalize_mcp_config`（≤1 MiB、须 mcpServers/servers 对象、enabled:false 归一为 disabled:true）；`managed_mcp_config_path`。
-- 上下游：依赖 `rumi_core::protocol`（ClientKind、ProcessState、now_ms）、serde、`crate::device_state`、`crate::repo_policy`、`crate::build_commit`；被 `src/cli/device.rs`、`src/device_rpc.rs`、`src/device_state.rs`、`src/hub/presence.rs`、`src/executor/duty.rs`、`src/security/perm.rs`、runner 与 TUI 广泛使用。
+- 上下游：依赖 `rumi_core::protocol`（ClientKind、ProcessState、now_ms）、serde、`crate::device_state`、`crate::repo_policy`、`crate::build_commit`；被 `src/cli/device.rs`、`src/device_rpc.rs`、`src/device_state.rs`、`src/update.rs`、`src/hub/presence.rs`、`src/executor/duty.rs`、`src/security/perm.rs`、runner 与 TUI 广泛使用。
 
 ### `src/client/device/hub_config.rs`
 - 职责：Hub 端点配置唯一口径：prefer-hub 配置读取/校验/写回、候选回落链、每跳口令选择，以及 RPC 单目标解析（写操作可能已落地，禁止换 hub 重试）。

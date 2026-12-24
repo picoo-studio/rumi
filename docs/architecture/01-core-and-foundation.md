@@ -105,7 +105,7 @@
 ### `src/process_util.rs`
 - 职责：进程/命令相关小工具：输出截断、shell 安全引用、可执行文件判定。
 - 关键类型/函数/常量：`clip_output(bytes, max_chars)`（lossy UTF-8 + trim，超长截断加 `...(truncated)`）；`shell_quote`（单引号包裹，内部 `'` → `'\''`）；`shell_word`（纯 `[A-Za-z0-9-_./=:,@%+]` 免引号，否则 quote）；`is_executable_file`（unix 查 mode & 0o111，非 unix 恒 true）。
-- 上下游：无 crate 内依赖；调用方：`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`。
+- 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`。
 
 ### `src/device_rpc.rs`
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
@@ -121,7 +121,20 @@
   - `Registration::new(data, role)`：写 `ProcessState{role,pid,version,sha,started_at,started_at_ms}` 到 `<data>/runtime/<pid>.json`（先 `.pending` 再 rename），`Drop` 删除；`is_registered_hub`校验 role=="hub" 且启动时间一致；`registrations`只认文件名为纯 pid 的 `.json`。
   - `worktree_status`：`git status --porcelain=v2 --branch --no-ahead-behind` 解析分支/HEAD/脏度；`collect_with_release`汇总为 `DeploymentState`，进程行以注册表 started_at 匹配 `scan_runtime_processes` 的扫描结果。
   - `report`：tokio 任务每 **30 秒**（`Duration::from_secs(30)`）采集并经 mpsc 发 `status_message`（附 `local_update_snapshot` 的 sha/update_state/update_error）；`Reporter` Drop 时 abort。
-- 上下游：依赖 `rumi_core::protocol`（BinaryState/DeploymentState/ProcessState/RepositoryState/ClientMsg）、`crate::client::device`（resolved_update_repo/scan_runtime_processes/local_update_snapshot）；被 旧的自动更新模块（已移除）与客户端设备上报调用。
+- 上下游：依赖 `rumi_core::protocol`（BinaryState/DeploymentState/ProcessState/RepositoryState/ClientMsg）、`crate::client::device`（resolved_update_repo/scan_runtime_processes/local_update_snapshot）；被 `update.rs`（source_head_sha/worktree_status/collect_with_release/release_version/release_commit）与客户端设备上报调用。
+
+### `src/update.rs`
+- 职责：CLI/TUI 共享的自更新与重载：从主仓 origin/main ff-only 更新源码、cargo release 编译、双重 sha 校验后原子替换 PATH/当前二进制，并按需重启过期 runner 与本机 hub；另提供延后重载 worker（等 hub 空闲）。
+- 关键类型/函数/常量：
+  - **`RUMI_BIN_NAME = "rumi"`**、**`PROTECTED_HUB_PORT: u16 = 18787`**：`protected_deployment`/`protected_hub`保护 18787 部署（端口、preferred hub、数据目录路径含 `18787` 组件均算），更新直接跳过。
+  - `UpdateOptions{restart, progress}`；`UpdateProgress` 3 阶段（不重启）或 4 阶段（重启），stderr 打印累计秒数。
+  - 主流程 `build_and_install`：① 主仓须在 main 且干净，否则拒绝；② **编译前 `repo_policy::prune_build_caches(repo)` 清过期产物**；③ `git fetch origin main` 线程与当前 HEAD 的 `build_release` **并行**（网络等待藏进编译、预热增量缓存）；④ `checkout_fetched_main`只 `merge --ff-only` 到已 fetch 的精确 sha（40/64 位十六进制校验），快进后再核 HEAD；⑤ HEAD 变了才重编，否则用预编译产物；⑥ `validate_install_commit`：源码 HEAD == 期望 sha 且 release sha 前缀匹配 HEAD，缺一不安装。
+  - `build_release`：`cargo build --release --message-format=json-render-diagnostics`，`built_release_path`从 compiler-artifact 消息里取 name=="rumi" 且 kind 含 "bin" 的 executable，多个产物报错。
+  - `resolve_install_target`：PATH 上第一个可执行 `rumi`（须原生二进制，`is_native_binary` 检查 ELF/Mach-O magic）优先，否则当前 exe；`install_binary`：同尺寸先 32 KiB 分块比较，字节相同跳过；否则同目录临时文件复制 + 保权限/保 mtime + fsync + rename 原子替换。
+  - 重启：`restart_outdated_hub`经 `hub_action`比较构建时间戳（`build+<ts>` 格式），更新则 `reload_hub_force`；`cli::restart_outdated_runners` 重启过期 runner。
+  - `worker`：4 参数（data/pid/expected_build/lstart），stdin 读 token，`reload.lock` try_lock 防重；`wait_until_idle`每秒轮询，PID 或 build 变化即放弃，`active_running_jobs==0` 才 force reload，**上限 86400 秒（24 小时）**。
+  - `reload`：`/reload` 只支持 loopback hub；`cleanup_legacy_update_state`清 `update-activate.json`/`activation.lock`/`rumi-update.json`、git 公共目录里的 `rumi-update.{json,lock}` 与 `runtime/*.update-ready`；`path_binary`PATH 找原生 rumi，非原生（脚本包装）回落当前 exe。
+- 上下游：依赖 `device_state`（HEAD/脏度/版本采集）、`repo_policy`（prune_build_caches/absolute_common_dir）、`crate::cli`（data_dir/reload_hub_force/HubMeta/restart_outdated_runners）、`crate::client::device`（update_repo_candidate/primary_repo_and_common_dir/collect_runtime_processes）；被 CLI update/reload 命令与 TUI 调用。
 
 ### `src/repo_policy.rs`
 - 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、卡 done 收尾时的 worktree 自动回收、以及只清「登记且终态干净已推」的运维 worktree prune；并提供仓库根 `AGENTS.md` 读取（供派单提示词注入）。
