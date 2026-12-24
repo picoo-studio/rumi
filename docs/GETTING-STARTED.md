@@ -365,7 +365,7 @@ chmod 600 ~/.rumi/rumi.key
 | 模型网关 | 数据目录存在 `llm.json` | 通过 HTTP 调用 OpenAI 兼容端点；网关可以在本机，也可以在远端 |
 | headless 命令 | 没有 `llm.json` | 启动 `RUMI_LLM_BIN`（其次 `runtime.llm_bin`）指定的程序，都未指定则找 `llm`；程序须兼容 headless JSON-RPC |
 
-`src/agent/llm.rs` 是回合入口，`src/agent/model_gateway.rs` 管网关配置和 HTTP 客户端。`llm.json`、`llm` 命令和外部执行器 ID 是三件事：网关和命令是回合后端，外部执行器走 Hub 任务协议（§4.4）。显式登记的 `command` 不回退到网关；原 headless 会话不能切到网关续接。
+`src/agent/llm.rs` 是回合入口，`src/agent/model_gateway.rs` 只管网关配置和私网代理提示；所有模型传输统一走 `crates/rumi-runtime` 的 Rig-native 模型层。`llm.json`、`llm` 命令和外部执行器 ID 是三件事：网关和命令是回合后端，外部执行器走 Hub 任务协议（§4.4）。显式登记的 `command` 不回退到网关；原 headless 会话不能切到网关续接。
 
 最小 `~/.rumi/llm.json`：
 

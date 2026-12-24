@@ -1,5 +1,5 @@
 //! Rumi agent 回合入口：选择模型网关或 headless JSON-RPC 命令，统一输出回合事件。
-//! Hub 任务派单不在此处；网关配置和 HTTP 请求由 `model_gateway` 管理。
+//! Hub 任务派单不在此处；网关配置由 `model_gateway` 管理，模型调用统一交给 `rumi-runtime`（Rig）。
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -16,11 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
-use crate::agent::model_gateway::{
-    self, chat_completion_with_http, clip_reason, extract_failure_reason, probe_public_ip,
-    ChatConfig, GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
-    GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
-};
+use crate::agent::model_gateway::{self, ChatConfig, ModelError};
 use crate::agent::tools::task_read;
 use crate::process_util::{is_executable_file, shell_quote};
 use crate::security::log_redaction::gateway_log;
@@ -1795,11 +1791,7 @@ fn headless_voice_key(voice: &str, opts: &Opts, identity: &Path) -> String {
 
 pub(crate) fn gateway_error(error: ModelError) -> String {
     match error {
-        ModelError::GatewayTimedOut { .. } => "LLM 网关超时".into(),
-        ModelError::HttpStatus(code) => format!("LLM 网关返回 HTTP {code}"),
         ModelError::InvalidConfiguration(reason) => format!("LLM 配置无效：{reason}"),
-        ModelError::InvalidResponse => "LLM 响应格式无效".into(),
-        ModelError::ResponseTooLarge => "LLM 响应过大".into(),
     }
 }
 
@@ -1824,84 +1816,6 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
         return Ok(None);
     };
     model_gateway::config_from(data)
-}
-
-fn gateway_http_section(
-    requested_at: &str,
-    http: &HttpRecord,
-    failure: Option<&model_gateway::HttpFailureBody>,
-    device: &str,
-    role: &str,
-    job_id: Option<&str>,
-) -> String {
-    let status = match http.status {
-        Some(code) => json!(code),
-        None => Value::Null,
-    };
-    let request_id = http.request_id.clone().unwrap_or_default();
-    let transport = match http.error_kind {
-        Some(HttpErrorKind::Timeout) => "timeout",
-        Some(HttpErrorKind::Network) => "network_error",
-        Some(HttpErrorKind::HttpStatus) | None => "response",
-    };
-    let mut payload = json!({
-        "time": requested_at,
-        "status": status,
-        "transport": transport,
-        "host": http.host,
-        "path": http.path,
-        "model": http.model,
-        "duration_ms": http.duration_ms,
-        "request_id": request_id,
-        "device": device,
-        "role": role,
-        "version": crate::build_title(),
-        "job_id": job_id.filter(|id| !id.is_empty()).unwrap_or("无"),
-        "source_ip": http.source_ip.clone().unwrap_or_default(),
-        "remote_addr": http.remote_addr.clone().unwrap_or_default(),
-        "dns_ips": http.dns_ips,
-        "no_proxy": http.no_proxy,
-    });
-    if let Some(ip) = &http.public_ip {
-        payload["public_ip"] = json!(ip);
-    }
-    if let Some(body) = failure {
-        payload["failure_body"] = json!({
-            "preview": body.preview,
-            "truncated": body.truncated,
-        });
-    }
-    payload.to_string()
-}
-
-fn format_gateway_user_error(device: &str, http: &HttpRecord, reason: &str) -> String {
-    let device = if device.trim().is_empty() {
-        "未知"
-    } else {
-        device.trim()
-    };
-    let reason = clip_reason(reason, GATEWAY_REASON_USER_CHARS);
-    match (http.status, http.error_kind.as_ref()) {
-        (Some(code), _) => {
-            if reason.is_empty() {
-                format!("LLM 网关返回 HTTP {code}（设备 {device}）")
-            } else {
-                format!("LLM 网关返回 HTTP {code}（设备 {device}）：{reason}")
-            }
-        }
-        (_, Some(HttpErrorKind::Timeout)) => format!("LLM 网关超时（设备 {device}）"),
-        (_, Some(HttpErrorKind::Network)) => {
-            if reason.is_empty() {
-                format!("LLM 网关网络错误（设备 {device}）")
-            } else {
-                format!("LLM 网关网络错误（设备 {device}）：{reason}")
-            }
-        }
-        _ => {
-            let base = gateway_error(ModelError::InvalidResponse);
-            format!("{base}（设备 {device}）")
-        }
-    }
 }
 
 async fn run_gateway_turn(
@@ -1949,72 +1863,25 @@ async fn run_gateway_turn(
         record_gateway_outcome(opts, &result, started, Some("rig"), Some(log_cap));
         return result;
     }
-    let request_time = rumi_core::protocol::stamp();
-    let system = crate::prompts::system::system_prompt(&config, opts);
-    let messages = json!([
-        {"role":"system","content":system},
-        {"role":"user","content":opts.prompt}
-    ]);
-    let (result, http) = match chat_completion_with_http(&config, messages).await {
-        Ok((content, http)) => {
-            let answer = normalize_reply(&content);
-            if answer.trim().is_empty() {
-                (Err("LLM 网关返回空回复".to_string()), Some(http))
-            } else {
-                (Ok(answer), Some(http))
-            }
-        }
-        Err(GatewayHttpError { error, mut http }) => {
-            let reason = gateway_log(
-                &http
-                    .failure_body
-                    .as_ref()
-                    .map(|body| extract_failure_reason(&body.preview))
-                    .unwrap_or_default(),
-            );
-            http.public_ip = Some(probe_public_ip(&config.failure_public_ip_probe_url).await);
-            let _ = error;
-            (
-                Err(format_gateway_user_error(
-                    &opts.source_device,
-                    &http,
-                    &reason,
-                )),
-                Some(http),
-            )
-        }
-    };
-    if let Some(http) = &http {
-        if result.is_err() {
-            let reason = http
-                .failure_body
-                .as_ref()
-                .map(|body| extract_failure_reason(&body.preview))
-                .unwrap_or_default();
-            store_gateway_diag(opts, http, &reason);
+    // Legacy direct mode stays tool-less, but no longer owns an HTTP transport:
+    // it is a single Rig completion through the same runtime crate as every other
+    // one-shot call. Normal agent turns use the Rig loop above.
+    let _ = tx.send(Ev::Status("正在请求模型".into())).await;
+    let result = async {
+        let gateway = super::rig_loop::OneShotGateway::load(crate::data_dir(), &config)?;
+        let system = crate::prompts::system::system_prompt(&config, opts);
+        let raw = gateway
+            .complete_summary(&config, &system, rig_core::message::Message::user(opts.prompt.clone()))
+            .await?;
+        let answer = normalize_reply(&raw);
+        if answer.trim().is_empty() {
+            Err("LLM 网关返回空回复".to_string())
+        } else {
+            Ok(answer)
         }
     }
-    if let Some(rec) = &opts.rec {
-        if let Some(http) = &http {
-            let failure = if result.is_err() {
-                http.failure_body.as_ref()
-            } else {
-                None
-            };
-            rec.section(
-                "http",
-                &gateway_log(&gateway_http_section(
-                    &request_time,
-                    http,
-                    failure,
-                    &opts.source_device,
-                    &opts.source_role,
-                    opts.source_job_id.as_deref(),
-                )),
-            );
-        }
-    }
-    record_gateway_outcome(opts, &result, started, None, Some(log_cap));
+    .await;
+    record_gateway_outcome(opts, &result, started, Some("rig-direct"), Some(log_cap));
     let answer = result?;
     let _ = tx.send(Ev::Replace(answer.clone())).await;
     Ok(answer)
@@ -2731,26 +2598,7 @@ impl Engine {
     }
 }
 
-fn store_gateway_diag(opts: &Opts, http: &HttpRecord, reason: &str) {
-    let Some(slot) = &opts.gateway_diag else {
-        return;
-    };
-    let Ok(mut slot) = slot.lock() else {
-        return;
-    };
-    *slot = Some(rumi_core::protocol::GatewayDiag {
-        device: opts.source_device.clone(),
-        role: opts.source_role.clone(),
-        status: http.status,
-        reason: clip_reason(reason, GATEWAY_REASON_HUB_CHARS),
-        public_ip: http
-            .public_ip
-            .clone()
-            .filter(|ip| !ip.is_empty())
-            .unwrap_or_else(|| UNKNOWN_PUBLIC_IP.into()),
-        request_id: http.request_id.clone().unwrap_or_default(),
-    });
-}
+
 
 fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
     rec.section(name, &gateway_log(body));
@@ -4212,7 +4060,7 @@ while IFS= read -r line; do :; done
     }
 
     #[tokio::test]
-    async fn gateway_model_routing_reuses_connection_and_reads_current_key() {
+    async fn gateway_model_routing_reads_current_key_through_rig() {
         use axum::extract::ConnectInfo;
         use reqwest::header::{HeaderMap, AUTHORIZATION};
         use std::net::SocketAddr;
@@ -4234,7 +4082,10 @@ while IFS= read -r line; do :; done
                         requests
                             .send((peer, headers[AUTHORIZATION].clone()))
                             .unwrap();
-                        axum::Json(json!({"choices": [{"message": {"content": body["model"]}}]}))
+                        axum::Json(json!({
+                            "id": "fixture", "object": "chat.completion", "created": 1, "model": "mock",
+                            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": body["model"]}}]
+                        }))
                     }
                 },
             ),
@@ -4282,14 +4133,11 @@ while IFS= read -r line; do :; done
             results.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
             ["fast", "fast", "strong", "strong", "default"]
         );
-        let mut connections = std::collections::HashSet::new();
         for index in 0..5 {
-            let (peer, auth) = observed.try_recv().unwrap();
+            let (_peer, auth) = observed.try_recv().unwrap();
             assert_eq!(auth.to_str().unwrap(), format!("Bearer mock-key-{index}"));
-            connections.insert(peer);
         }
         assert!(observed.try_recv().is_err());
-        assert_eq!(connections.len(), 1);
     }
 
     #[test]
