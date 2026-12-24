@@ -88,7 +88,6 @@ pub(super) struct Inner {
     /// 已让位的对话 job → 接管写入权的任务卡。同一轮只让位一次。
     data: PathBuf,
     /// 测试用的仓库定位提示；生产为 None，按 cwd/可执行文件解析。
-    worktree_repo: Option<PathBuf>,
     seq: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
     machine: Vec<String>,
@@ -190,7 +189,6 @@ pub async fn start_hub(
         local_job_cancels: HashMap::new(),
         followups: HashMap::new(),
         data,
-        worktree_repo: None,
         seq,
         machine: cron::machine_names(),
         cron_deferred: HashMap::new(),

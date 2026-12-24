@@ -226,26 +226,6 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    let cwd = if job.cron && job.edit && job.context_state.is_none() && seat_can_edit {
-        match crate::repo_policy::prepare_task_worktree(&cwd, &job.job_id) {
-            Ok(dir) => dir,
-            Err(error) => {
-                // 显式标记准备失败，hub 据上一轮是否仍在跑判 Skipped/Failed。
-                let error = if job.cron {
-                    format!(
-                        "{}：{error}",
-                        rumi_core::protocol::CRON_WORKTREE_PREP_FAILED
-                    )
-                } else {
-                    error
-                };
-                finish(&net, &job, Err(error)).await;
-                return;
-            }
-        }
-    } else {
-        cwd
-    };
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }

@@ -236,7 +236,7 @@ pub(super) async fn forward_local_chat(
     }
 }
 
-fn dispatch_input_excerpt(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<String> {
+fn dispatch_input_excerpt(_data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<String> {
     let reference = record.dispatch_spec.as_ref()?.input.reference.trim();
     if reference.is_empty()
         || reference.starts_with("ledger:")
@@ -247,10 +247,9 @@ fn dispatch_input_excerpt(data: &Path, record: &crate::ledger::task::TaskRecord)
     let cwd = crate::agent::llm::cwd();
     let path = Path::new(reference);
     let resolved = if let Some(relative) = reference.strip_prefix("worktree:") {
-        crate::repo_policy::registered_worktree_output(&cwd, data, &record.id, Path::new(relative))?
+        cwd.join(relative).canonicalize().ok()?
     } else if path.is_relative() {
-        crate::repo_policy::registered_worktree_output(&cwd, data, &record.id, path)
-            .or_else(|| cwd.join(path).canonicalize().ok())?
+        cwd.join(path).canonicalize().ok()?
     } else {
         path.canonicalize().ok()?
     };
@@ -3433,11 +3432,6 @@ impl Inner {
             return false;
         }
         crate::ledger::task::append_log(&self.data, &rec.id, "finalize:done", None, "", &rec.result);
-        crate::repo_policy::reclaim_done_worktree(
-            self.worktree_repo.as_deref(),
-            &self.data,
-            &rec.id,
-        );
         self.publish_tasks();
         // 卡收尾：结果行已在 emit_terminal_as 投递；这里再起一轮对话把来源会话唤醒。
         self.wake_origin_session(&rec)

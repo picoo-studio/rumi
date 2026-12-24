@@ -117,7 +117,6 @@ pub fn record(
         TaskAction::Delete => "control:delete",
     };
     let cursor = rec.as_ref().map(|r| r.cursor).filter(|c| *c > 0);
-    let was_done = rec.as_ref().is_some_and(|r| r.status == TaskStatus::Done);
     if let Some(rec) = rec.as_mut() {
         match action {
             TaskAction::Pause => {
@@ -163,9 +162,6 @@ pub fn record(
         }
     }
     task::append_log(data, id, event, cursor, job_id, who);
-    if !was_done && rec.as_ref().is_some_and(|r| r.status == TaskStatus::Done) {
-        crate::repo_policy::reclaim_done_worktree(None, data, id);
-    }
     Ok(())
 }
 
