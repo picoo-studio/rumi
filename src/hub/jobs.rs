@@ -1498,36 +1498,6 @@ impl Inner {
         }
     }
 
-    pub(super) fn relay_plan(&mut self, job_id: &str, items: Vec<rumi_core::protocol::Todo>) {
-        let Some(job) = self.jobs.get(job_id) else {
-            return;
-        };
-        let (scope, asker, to) = (job.scope, job.asker.clone(), job.to.clone());
-        let step = items
-            .iter()
-            .find(|item| item.status == rumi_core::protocol::TodoStatus::InProgress)
-            .map(|item| item.title.clone());
-        let event = ServerMsg::Plan {
-            job_id: job_id.into(),
-            scope,
-            asker: asker.clone(),
-            runner: public_runner(job),
-            to: to.clone(),
-            items,
-        };
-        if scope == Scope::Room {
-            self.fanout(&event, None);
-        } else {
-            self.send_person(&asker, &event);
-            if let Some(to) = to {
-                self.send_person(&to, &event);
-            }
-        }
-        if let Some(step) = step {
-            self.update_status(job_id, step);
-        }
-    }
-
     fn pinned_runner_for_resume(&self, task: &rumi_core::protocol::Task) -> String {
         if let Some(job) = self.jobs.get(&task.job_id) {
             return pinned_runner(job);

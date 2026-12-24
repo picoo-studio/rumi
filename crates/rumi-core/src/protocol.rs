@@ -470,16 +470,6 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    Plan {
-        job_id: String,
-        items: Vec<Todo>,
-        /// 任务内容（目标/范围/禁区/验收）。旧客户端不发。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        meta: Option<PlanMeta>,
-        /// 只更新内容、不碰步骤（简单任务）。
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        meta_only: bool,
-    },
     TaskEvent {
         job_id: String,
         action: String,
@@ -784,20 +774,6 @@ pub enum ServerMsg {
         id: String,
         result: Option<serde_json::Value>,
         error: Option<String>,
-    },
-    Plan {
-        job_id: String,
-        scope: Scope,
-        asker: String,
-        runner: String,
-        to: Option<String>,
-        items: Vec<Todo>,
-    },
-    /// 计划没写进任务卡：回执只回执行端，由它在下一次模型调用前插进上下文。
-    /// 将计划未保存的原因返回给上报计划的执行端。
-    PlanRejected {
-        job_id: String,
-        reason: String,
     },
     Tasks {
         tasks: Vec<Task>,

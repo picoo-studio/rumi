@@ -2422,44 +2422,6 @@ fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Valu
 }
 
 #[test]
-fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
-    let mut inner = scratch_inner("external-plan");
-    let created = create(&mut inner, "检查样本原文", None);
-    let id = created["task_id"].as_str().unwrap();
-    let host = "workerone";
-    let out = Outbox::new();
-    inner.clients.insert(host.into(), out.clone());
-    let job = inner.jobs.get_mut(id).unwrap();
-    job.host = host.into();
-    job.life = Life::Inflight;
-
-    let item = json!({"id":"step-1","title":"回读样本","status":"pending"});
-    let plan = |items| ClientMsg::Plan {
-        job_id: id.into(),
-        items: serde_json::from_value(items).unwrap(),
-        meta: None,
-        meta_only: false,
-    };
-    inner.on_client(host, plan(json!([item])));
-    let record = crate::ledger::task::load(&inner.data, id).unwrap();
-    assert_eq!(record.steps.len(), 1);
-    assert_eq!(record.steps[0].title, "回读样本");
-
-    inner.on_client(host, plan(json!([item, item])));
-    assert_eq!(
-        crate::ledger::task::load(&inner.data, id).unwrap().steps,
-        record.steps
-    );
-    assert!(out.inner.lock().unwrap().q.iter().any(|entry| matches!(
-        serde_json::from_slice::<ServerMsg>(&entry.frame[4..]),
-        Ok(ServerMsg::PlanRejected { job_id, reason }) if job_id == id && reason.contains("唯一")
-    )));
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-/// 断链端到端：执行器声明无新改动＋TODO 未全勾 → 直接结案（无模型也能收口），
-/// 不再有独立收尾裁判与补差续派回环，不静默停 doing。
-#[test]
 fn no_change_declaration_closes_directly_without_judge() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("no-change-chain");

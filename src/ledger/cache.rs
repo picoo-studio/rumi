@@ -333,14 +333,6 @@ pub(super) fn linked(data: &Path, job: &str, task: &str) {
     });
 }
 
-pub(super) fn planned(data: &Path, job: &str, items: &[rumi_core::protocol::Todo]) {
-    with(data, |state| {
-        state.plans.insert(job.into(), items.to_vec());
-        let path = data.join("log/plan").join(format!("{job}.json"));
-        state.files.insert(path.clone(), stamp(&path));
-    });
-}
-
 pub(super) fn persisted(
     data: &Path,
     event: Ev,

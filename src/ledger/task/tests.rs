@@ -633,59 +633,6 @@ mod job_phase_three_state_tests {
     }
 }
 
-#[cfg(test)]
-mod plan_lands_steps_tests {
-    use super::{on_plan_update, save, TaskKind, TaskRecord, TaskStatus};
-    use rumi_core::protocol::{Todo, TodoStatus};
-    use std::path::PathBuf;
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("rumi-plan-steps-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建临时目录");
-        dir
-    }
-
-    /// 任务的 `ClientMsg::Plan` 一进来，卡上就该有步骤：这条映射以前只有对话转卡那条线在走，
-    /// 任务 lane 自己发的计划没人接，卡就一直是 `simple` + `steps=[]`。
-    #[test]
-    fn plan_update_fills_card_steps() {
-        let dir = scratch("fills");
-        let rec = TaskRecord {
-            id: "1a25plan-1".into(),
-            title: "追问后的卡".into(),
-            goal: "把这件事做完".into(),
-            status: TaskStatus::Doing,
-            ..Default::default()
-        };
-        save(&dir, &rec).expect("写卡");
-        super::link(&dir, "1a25plan-1", &rec.id);
-        let items = vec![
-            Todo {
-                id: "s1".into(),
-                title: "第一步".into(),
-                status: TodoStatus::InProgress,
-                ..Default::default()
-            },
-            Todo {
-                id: "s2".into(),
-                title: "第二步".into(),
-                status: TodoStatus::Pending,
-                ..Default::default()
-            },
-        ];
-        let after =
-            on_plan_update(&dir, "1a25plan-1", "smc", Some(&items), None).expect("计划该写进卡");
-        assert_eq!(after.steps.len(), 2);
-        assert_eq!(after.steps[0].n, 1);
-        assert_eq!(after.steps[0].status, super::StepStatus::Running);
-        assert_eq!(after.cursor, 1);
-        assert_eq!(after.kind, TaskKind::Planned);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// TODO 勾选协议＋收尾触发＋交付前自验：复现 1a283804d77-e7 的断链并核对修复。
 #[cfg(test)]
 mod no_change_protocol_tests {
@@ -782,51 +729,6 @@ mod no_change_protocol_tests {
         assert!(!todos_all_checked(&finished));
         assert!(!delivery_declares_no_change(&finished));
         assert!(!finalize_ready(&finished));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// 「不需改动」是一等状态：有依据保留为 no_change 并算全了结；缺依据降级回 pending。
-    #[test]
-    fn no_change_todo_requires_evidence_else_demoted() {
-        let dir = scratch("writeback");
-        let id = "1a283a1d9d7-t3";
-        let rec = TaskRecord {
-            id: id.into(),
-            goal: "核对".into(),
-            status: TaskStatus::Doing,
-            ..Default::default()
-        };
-        save(&dir, &rec).unwrap();
-        link(&dir, id, id);
-        let substantiated = vec![Todo {
-            id: "s1".into(),
-            title: "核对死锁测试".into(),
-            status: TodoStatus::NoChange,
-            no_change: Some(NoChangeNote {
-                reason: "测试已存在".into(),
-                evidence: "relay_record_tests.rs:2440".into(),
-            }),
-            ..Default::default()
-        }];
-        let after = on_plan_update(&dir, id, "smc", Some(&substantiated), None).unwrap();
-        assert_eq!(after.steps[0].status, StepStatus::NoChange);
-        assert!(after.steps[0].no_change.as_ref().unwrap().is_substantiated());
-        assert!(todos_all_checked(&after), "no_change 算全了结");
-        assert!(finalize_ready(&after));
-
-        let weak = vec![Todo {
-            id: "s1".into(),
-            title: "核对死锁测试".into(),
-            status: TodoStatus::NoChange,
-            no_change: Some(NoChangeNote {
-                reason: "无需改动".into(),
-                evidence: String::new(),
-            }),
-            ..Default::default()
-        }];
-        let after2 = on_plan_update(&dir, id, "smc", Some(&weak), None).unwrap();
-        assert_eq!(after2.steps[0].status, StepStatus::Pending, "缺依据降级回 pending");
-        assert!(!todos_all_checked(&after2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

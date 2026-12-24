@@ -2,21 +2,6 @@
 
 use std::path::Path;
 
-pub(crate) fn save_plan(
-    data: &Path,
-    job_id: &str,
-    items: &[rumi_core::protocol::Todo],
-) -> std::io::Result<()> {
-    let dir = data.join("log/plan");
-    std::fs::create_dir_all(&dir)?;
-    let bytes = serde_json::to_vec(items).map_err(std::io::Error::other)?;
-    let tmp = dir.join(format!("{job_id}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, dir.join(format!("{job_id}.json")))?;
-    super::cache::planned(data, job_id, items);
-    Ok(())
-}
-
 pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<rumi_core::protocol::Todo> {
     if let Some(items) = super::cache::with(data, |state| {
         state.plans.get(job_id).cloned().unwrap_or_default()

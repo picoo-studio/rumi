@@ -4,8 +4,6 @@
 //! 逐项验收、完成门禁、待决确认与尺寸软警告已删除；这里只保留
 //! 需求追加、计划映射与派单坐标校验。
 
-use std::collections::HashSet;
-
 use super::*;
 use crate::ledger;
 
@@ -145,20 +143,6 @@ pub fn record_requirement(
     Ok(rec)
 }
 
-/// plan 压栈时的「塞种子」入口：在续派基础上拒掉已删除的卡。
-/// 直接续跑（resume）不走这里，否则停止的任务就无法续跑了。
-pub fn seed_requirement(
-    data: &Path,
-    task_id: &str,
-    update: RequirementUpdate,
-) -> Result<TaskRecord, String> {
-    let rec = load(data, task_id).ok_or("目标任务记录不存在")?;
-    if rec.deleted {
-        return Err("任务已删除，不能塞种子".into());
-    }
-    merge_requirement(data, task_id, update)
-}
-
 /// 轻量相似判断：ASCII 单词按整词、其余（中文等）按单字作为比较单元；
 /// 判不准时返回 false（宁可多开任务）。
 pub fn similar_request(left: &str, right: &str) -> bool {
@@ -240,34 +224,6 @@ pub fn similar_request(left: &str, right: &str) -> bool {
     shared >= 3 && shared * 3 >= shorter.len()
 }
 
-/// 双字覆盖率：plan 的步骤标题里有多少相邻字对在候选任务的步骤标题里出现过。
-/// 用量：只有覆盖率 ≥ [`STEP_OVERLAP_THRESHOLD`] 才算「同一批工作」。
-pub const STEP_OVERLAP_THRESHOLD: f64 = 0.5;
-
-fn double_chars(text: &str) -> Vec<(char, char)> {
-    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-    chars.windows(2).map(|pair| (pair[0], pair[1])).collect()
-}
-
-pub fn step_overlap(plan_titles: &[String], steps: &[TaskStep]) -> f64 {
-    let left: Vec<(char, char)> = plan_titles
-        .iter()
-        .flat_map(|title| double_chars(title))
-        .collect();
-    if left.is_empty() {
-        return 0.0;
-    }
-    let right: std::collections::HashSet<(char, char)> = steps
-        .iter()
-        .flat_map(|step| double_chars(&step.title))
-        .collect();
-    if right.is_empty() {
-        return 0.0;
-    }
-    let hit = left.iter().filter(|pair| right.contains(pair)).count();
-    hit as f64 / left.len() as f64
-}
-
 fn step_status(s: TodoStatus) -> StepStatus {
     match s {
         TodoStatus::Pending => StepStatus::Pending,
@@ -277,169 +233,6 @@ fn step_status(s: TodoStatus) -> StepStatus {
         TodoStatus::Skipped => StepStatus::Skipped,
         TodoStatus::NoChange => StepStatus::NoChange,
     }
-}
-
-fn settle_previous_running_steps(steps: &mut [TaskStep], now: u64) {
-    let Some(keep_n) = steps
-        .iter()
-        .filter(|step| step.status == StepStatus::Running)
-        .map(|step| step.n)
-        .max()
-    else {
-        return;
-    };
-    let keep_started = steps
-        .iter()
-        .find(|step| step.n == keep_n)
-        .map_or(0, |step| step.started_ms);
-    let close_ts = if keep_started > 0 { keep_started } else { now };
-    for step in steps {
-        if step.status != StepStatus::Running || step.n == keep_n {
-            continue;
-        }
-        step.status = StepStatus::Done;
-        if step.started_ms == 0 {
-            step.started_ms = close_ts;
-        }
-        if step.ended_ms == 0 {
-            step.ended_ms = close_ts.max(step.started_ms);
-        }
-    }
-}
-
-/// 执行端计划快照 → steps/cursor（单向）。按序号 n（缺省按位置）对齐旧步骤：
-/// 保留起止时间；已 done 的步骤若新 plan 标 pending 或缺失，保留 done（除非 redo）。
-/// 返回 (steps, cursor, 被保留的序号)。
-pub fn steps_from_plan(
-    old: &[TaskStep],
-    items: &[Todo],
-    job_id: &str,
-    agent: &str,
-    now: u64,
-) -> (Vec<TaskStep>, u32, Vec<u32>) {
-    let mut kept = Vec::new();
-    let mut steps: Vec<TaskStep> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let n = item.n.unwrap_or(i as u32 + 1);
-            let prev = old
-                .iter()
-                .find(|s| s.n == n)
-                .or_else(|| old.iter().find(|s| s.title == item.title));
-            let mut status = step_status(item.status);
-            if status == StepStatus::Done
-                && item.summary.trim().is_empty()
-                && prev.is_none_or(|step| step.summary.trim().is_empty())
-            {
-                status = StepStatus::Pending;
-            }
-            if !item.redo && status == StepStatus::Pending {
-                if let Some(p) = prev {
-                    if matches!(p.status, StepStatus::Done | StepStatus::NoChange) {
-                        status = p.status;
-                        kept.push(n);
-                    }
-                }
-            }
-            // 「不需改动」是一等了结态，但必须带具体理由＋依据；缺依据降级回 pending，
-            // 不当作已完成，留待重跑。依据可沿用上一轮已登记的。
-            let no_change = item
-                .no_change
-                .clone()
-                .or_else(|| prev.and_then(|p| p.no_change.clone()));
-            if status == StepStatus::NoChange
-                && !no_change.as_ref().is_some_and(NoChangeNote::is_substantiated)
-            {
-                status = StepStatus::Pending;
-            }
-            let no_change = if status == StepStatus::NoChange {
-                no_change
-            } else {
-                None
-            };
-            let started_ms = prev.map_or(0, |s| s.started_ms);
-            let started_ms = if started_ms == 0 && status != StepStatus::Pending {
-                now
-            } else {
-                started_ms
-            };
-            let ended_ms = match (status, prev.map_or(0, |s| s.ended_ms)) {
-                (
-                    StepStatus::Done
-                    | StepStatus::Failed
-                    | StepStatus::Skipped
-                    | StepStatus::NoChange,
-                    0,
-                ) => now,
-                (
-                    StepStatus::Done
-                    | StepStatus::Failed
-                    | StepStatus::Skipped
-                    | StepStatus::NoChange,
-                    t,
-                ) => t,
-                _ => 0,
-            };
-            let keep_prev =
-                matches!(status, StepStatus::Done | StepStatus::NoChange) && kept.last() == Some(&n);
-            TaskStep {
-                n,
-                title: item.title.clone(),
-                status,
-                agent: if !item.agent.is_empty() {
-                    item.agent.clone()
-                } else if keep_prev {
-                    prev.map_or(agent.to_string(), |p| p.agent.clone())
-                } else {
-                    agent.to_string()
-                },
-                started_ms,
-                ended_ms,
-                summary: {
-                    let mut summary = prev.map(|s| s.summary.clone()).unwrap_or_default();
-                    if !item.summary.is_empty() && !summary.lines().any(|line| line == item.summary)
-                    {
-                        if !summary.is_empty() {
-                            summary.push('\n');
-                        }
-                        summary.push_str(&item.summary);
-                    }
-                    summary
-                },
-                job_id: if keep_prev {
-                    prev.map_or(job_id.to_string(), |p| p.job_id.clone())
-                } else {
-                    job_id.to_string()
-                },
-                no_change,
-            }
-        })
-        .collect();
-    for prev in old {
-        if matches!(prev.status, StepStatus::Done | StepStatus::NoChange)
-            && !steps.iter().any(|s| s.n == prev.n)
-        {
-            steps.push(prev.clone());
-            kept.push(prev.n);
-        }
-    }
-    settle_previous_running_steps(&mut steps, now);
-    ledger::step_summary::normalize_steps(&mut steps);
-    steps.sort_by_key(|s| s.n);
-    let cursor = steps
-        .iter()
-        .find(|s| {
-            s.status != StepStatus::Done
-                && s.status != StepStatus::Skipped
-                && s.status != StepStatus::NoChange
-                && items
-                    .iter()
-                    .enumerate()
-                    .any(|(i, item)| item.n.unwrap_or(i as u32 + 1) == s.n)
-        })
-        .map_or(0, |s| s.n);
-    (steps, cursor, kept)
 }
 
 /// 收工回执的 TODO 写回（RUMI_SELFCHECK 的 todos 字段）：没有计划上报工具的
@@ -521,35 +314,3 @@ pub fn apply_receipt_todos(
     changed
 }
 
-/// TODO 项数不设上限（设计第二节）；只校验 ID/序号/标题/摘要的格式。
-pub(crate) fn validate_plan_items(items: &[Todo]) -> Result<(), String> {
-    let mut ids = HashSet::new();
-    let mut numbers = HashSet::new();
-    let mut running = None;
-    for (index, item) in items.iter().enumerate() {
-        let step = index + 1;
-        if item.id.trim().is_empty()
-            || item.id.len() > 80
-            || !ids.insert(&item.id)
-            || item.title.trim().is_empty()
-            || item.title.chars().count() > 240
-        {
-            return Err(format!(
-                "第 {step} 步的 ID 须唯一且不超过 80 字节，标题须为 1–240 字"
-            ));
-        }
-        if item.n.is_some_and(|n| n == 0 || !numbers.insert(n)) {
-            return Err(format!("第 {step} 步的序号须为正数且唯一"));
-        }
-        if item.summary.chars().count() > 400 {
-            return Err(format!("第 {step} 步的摘要不能超过 400 字"));
-        }
-        if item.status == TodoStatus::InProgress {
-            if let Some(previous) = running {
-                return Err(format!("第 {previous}、{step} 步不能同时进行"));
-            }
-            running = Some(step);
-        }
-    }
-    Ok(())
-}

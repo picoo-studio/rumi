@@ -21,7 +21,7 @@ pub mod task_fold;
 #[cfg(test)]
 pub(crate) use cache::enable as enable_cache;
 pub(crate) use cache::{enable_with_history, HistoryReplay, TuiJobsCache};
-pub(crate) use plan::{load_plan, save_plan};
+pub(crate) use plan::load_plan;
 pub(crate) use run::{
     find, format_ts, is_unfinished_task_phase, job_results, job_root_sender,
     pending_tasks, phase_name, root, task_list, Found,
