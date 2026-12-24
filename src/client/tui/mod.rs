@@ -180,15 +180,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         transcript_cache: transcript::Cache::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
-    let (link_tx, mut link_rx) = mpsc::channel(8);
-    let link_bridge = match crate::client::term_uri::Bridge::start(link_tx) {
-        Ok(bridge) => Some(bridge),
-        Err(error) => {
-            crate::log_err(&opts.data, &format!("外部终端链接入口不可用: {error}"));
-            ui.toast = "外部链接入口不可用；可用应用内单击与键盘".into();
-            None
-        }
-    };
     let mut recon_fails: u32 = 0;
     let mut up_at: Option<Instant> = None;
     // 连接建立时的本机 hub 身份与断线现场：Down 据此区分重启与真断链，重连成功配一条恢复提示。
@@ -315,9 +306,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
                 continue;
             }
-            request = link_rx.recv(), if link_bridge.is_some() && !link_rx.is_closed() => {
-                request.map(Note::TermOpen)
-            }
             _ = tokio::time::sleep(Duration::from_millis(80)), if thinking => {
                 dirty = true;
                 continue;
@@ -335,14 +323,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let Some(note) = note else { break };
         dirty = true;
         match note {
-            Note::TermOpen(request) => {
-                // 待决词条链路已删除：外部终端链接只回一句退役说明，不再作答。
-                if !request.reply.is_closed() {
-                    let _ = request
-                        .reply
-                        .send(Err(format!("待决链接已退役（任务 {}）", request.link.task)));
-                }
-            }
             Note::Keyboard(flags) => {
                 if let Some(flags) = flags {
                     if let Err(error) = term.enable_keyboard_enhancement(flags) {

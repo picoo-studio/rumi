@@ -73,7 +73,6 @@ fn removed_command(command: &str) -> Option<&'static str> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryCommand {
     Config,
-    Open,
     Send,
     Result,
     Channel,
@@ -86,7 +85,6 @@ pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
     use EntryCommand::*;
     Some(match name {
         "config" => Config,
-        "open" => Open,
         "send" => Send,
         "result" => Result,
         "channel" => Channel,
@@ -113,9 +111,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let args = &raw[1..];
         return match command {
             Config => std::process::exit(crate::cli::config::entry(args)),
-            Open => crate::client::term_uri::entry(args)
-                .await
-                .map_err(Into::into),
             Send => std::process::exit(crate::client::send::entry(args).await),
             Result => room_result::entry(args).await,
             Channel => Err("rumi channel 已移除；请使用 TUI 定时页或 rumi_cron 工具".into()),
@@ -481,7 +476,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi --version        显示版本
-  rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
 连接与数据
   --host HOST           hub 地址；显式指定时跳过 prefer-hub.json

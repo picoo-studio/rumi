@@ -10,7 +10,6 @@ pub(crate) mod mention;
 mod run_log;
 pub(crate) mod runner;
 pub(crate) mod send;
-pub(crate) mod term_uri;
 pub(crate) mod theme;
 pub(crate) mod tui;
 

@@ -83,14 +83,6 @@
   - `execute`：`cli::ensure_hub`（可拉起本机 hub）→ `Client::connect_silent` → `hello`（10s 内等 Ok 取 agents）→ --device 时目标合成 `device_agent_target("*", device, runner||RUMI)` → `assign_task_with` → 等待循环；--no-wait 在 acked 后即退出 0。
 - 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol`（matches_runner_target/received_prefix/valid_source/DEFAULT_SOURCE 等）、`crate::cli`；入口 `src/cli/mod.rs`（`std::process::exit(entry(args))`）。
 
-### `src/client/term_uri.rs`
-- 职责：外部终端链接（`rumi://term/v1/…`）的解析与回投：链接永远回到生成它的来源 TUI（经本机 Unix socket），绝不直连 hub；`rumi open` 是转发入口。
-- 关键类型/函数/常量：
-  - `MAX_URI: usize = 16 * 1024`；`LinkKind{Option,Explain,Exception,Reference,Locate,Defer}`；`TermUri{source,kind,task,question,version,option,explanation,reference}`。
-  - `parse`：仅 ASCII、无控制字符；前缀 `rumi://term/v1/<kind>?`；参数白名单且禁重复；source 须 32 位 hex；source/task/question/version 必填；kind 与 option/explanation/reference 组合矩阵校验。`decode`：手写百分号解码，只认 unreserved 字符，解码后非空、≤1024 字节、无控制字符。
-  - unix 实现：`WAIT = 3s`；socket 目录 `/tmp/rumi-term-{source}`（0o700，路径短于 Unix 上限）；`Bridge::start`（/dev/urandom 16 字节→32 hex source，监听 open.sock；先读 u32 长度、超 `MAX_URI+2` 拒绝再分配；source 必须匹配本终端；经 mpsc `Request{link,reply:oneshot}` 交 TUI 确认）；Drop 清理 socket 与目录；`forward`（连来源终端 socket，超时/失败不自动重试——「结果未知，请在来源终端核对」）。非 unix 返回 Unsupported。`entry`（`rumi open 'rumi://term/v1/…'`）。
-- 上下游：依赖 tokio UnixListener/UnixStream、`rumi_core::wire`；被 `src/client/tui/term_links.rs`（Bridge/Request）与 `src/cli/mod.rs`（Open 子命令）使用。
-
 ### `src/client/theme.rs`
 - 职责：TUI 主题与色深解析：主题（彩色/灰阶）与色深（无/16/256/真彩）分开；环境变量优先级 RUMI_COLOR > NO_COLOR/FORCE_COLOR > 终端探测；弱终端降级不发 `38;2`，灰阶只走 Indexed 232..255。
 - 关键类型/函数/常量：
