@@ -456,26 +456,47 @@ pub(crate) async fn load(
         }
     };
     let cache = CACHE.get_or_init(CatalogCache::default);
-    // MCP servers are independent processes/endpoints. Start cold discovery and
-    // handshakes together so one slow server does not serialize the whole tool
-    // face; admission stays in config order so generated tool names are stable.
-    let mut pending = tokio::task::JoinSet::new();
-    for (server, cfg) in &parsed.servers {
-        let allowed = match lane {
-            Lane::Session => policy.explicitly_allows_mcp_server(server),
-            Lane::Task => policy.may_allow_mcp_server(server),
-        };
-        if cfg.is_disabled() || !allowed {
-            continue;
+    // Warm catalogs are a cheap clone; only spawn handshake/discovery tasks for
+    // servers that are cold or whose cached connection closed.
+    let mut discovered = HashMap::new();
+    let mut cold = Vec::new();
+    {
+        let guard = cache.lock().await;
+        for (server, cfg) in &parsed.servers {
+            let allowed = match lane {
+                Lane::Session => policy.explicitly_allows_mcp_server(server),
+                Lane::Task => policy.may_allow_mcp_server(server),
+            };
+            if cfg.is_disabled() || !allowed {
+                continue;
+            }
+            let cached = guard
+                .get(server)
+                .and_then(|entries| entries.get(cfg))
+                .and_then(|slot| slot.get())
+                .filter(|result| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|catalog| !catalog.connection.is_closed())
+                })
+                .cloned();
+            if let Some(result) = cached {
+                discovered.insert(server.clone(), (cfg.clone(), result));
+            } else {
+                cold.push((server.clone(), cfg.clone()));
+            }
         }
-        let server = server.clone();
-        let cfg = cfg.clone();
+    }
+    // Cold servers are independent processes/endpoints. Start their discovery
+    // and handshakes together; admission stays in config order so generated tool
+    // names are stable.
+    let mut pending = tokio::task::JoinSet::new();
+    for (server, cfg) in cold {
         pending.spawn(async move {
             let result = catalog(cache, &server, &cfg, fetch_catalog).await;
             (server, cfg, result)
         });
     }
-    let mut discovered = HashMap::new();
     while let Some(joined) = pending.join_next().await {
         match joined {
             Ok((server, cfg, result)) => {
