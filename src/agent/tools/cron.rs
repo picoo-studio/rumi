@@ -179,7 +179,12 @@ pub(crate) fn read_local(data: &Path, action: &str, args: &Value) -> Result<Valu
 
 async fn read_cron(data: &Path, action: &str, args: &Value) -> Result<Value, String> {
     if hub_dispatch().is_some() || super::hub_link::current().is_none() {
-        return read_local(data, action, args);
+        let data = data.to_path_buf();
+        let action = action.to_string();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || read_local(&data, &action, &args))
+            .await
+            .map_err(|error| format!("rumi_cron 读取任务失败：{error}"))?;
     }
     let id = rumi_core::protocol::nid();
     let connection = super::hub_link::current().ok_or("rumi_cron 不可用")?;
