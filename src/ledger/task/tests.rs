@@ -255,49 +255,6 @@ mod requirement_merge_tests {
     }
 }
 
-#[cfg(test)]
-mod completion_claim_guard_tests {
-    use super::{
-        attach_receipt_status, record_tool_event, turn_receipt_status, unsupported_completion,
-    };
-    use std::path::PathBuf;
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("rumi-claim-guard-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建临时目录");
-        dir
-    }
-
-    #[test]
-    fn unsupported_completion_no_longer_scans_prose() {
-        let dir = scratch("no-scan");
-        assert_eq!(unsupported_completion(&dir, "job", "已写入并完成"), None);
-        assert_eq!(unsupported_completion(&dir, "job", "已建卡"), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn turn_receipt_status_uses_structured_events_only() {
-        let dir = scratch("receipt-status");
-        let job = "job-receipt";
-        assert_eq!(
-            turn_receipt_status(&dir, job),
-            "未核实：本轮无成功工具回执"
-        );
-        record_tool_event(&dir, job, "管理笔记", "write sample", "完成", "rumi").unwrap();
-        assert_eq!(
-            turn_receipt_status(&dir, job),
-            "本轮回执：管理笔记 write"
-        );
-        let text = attach_receipt_status(&dir, job, "笔记好了。");
-        assert_eq!(text, "笔记好了。");
-        assert!(!text.contains("〔核实〕"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// start 是重做：重新入队（todo），清零连续收尾失败计数。
 #[test]
 fn start_requeues_card_and_resets_finalize_failures() {

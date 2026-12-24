@@ -2283,9 +2283,6 @@ dependencies = [
  "bytes",
  "crossterm",
  "flate2",
- "hyper",
- "hyper-util",
- "ignore",
  "memchr",
  "pulldown-cmark",
  "ratatui",
@@ -2299,17 +2296,14 @@ dependencies = [
  "rmcp",
  "rumi-core",
  "rumi-runtime",
- "rustix 0.38.44",
  "rustls",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
- "tower",
  "unicode-width 0.2.0",
  "url",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

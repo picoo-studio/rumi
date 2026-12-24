@@ -366,37 +366,6 @@ pub(crate) fn cron_note_write_receipt(data: &Path, job_id: &str, note: &str) -> 
     })
 }
 
-/// 本轮核实状态：只认工具事件里的结构化成功回执，不扫模型正文。
-// 目前只有单元测试引用；非测试构建下无调用方，保留实现并压掉 dead_code。
-#[allow(dead_code)]
-pub(crate) fn turn_receipt_status(data: &Path, job_id: &str) -> String {
-    let events = read_tool_events(data, job_id);
-    let mut parts = Vec::new();
-    for event in &events {
-        if !event.succeeded() {
-            continue;
-        }
-        let operation = event.operation();
-        let label = if matches!(
-            event.action.as_str(),
-            "管理任务" | "管理笔记" | "管理定时"
-        ) && !operation.is_empty()
-        {
-            format!("{} {operation}", event.action)
-        } else {
-            event.action.clone()
-        };
-        if !parts.iter().any(|part| part == &label) {
-            parts.push(label);
-        }
-    }
-    if parts.is_empty() {
-        "未核实：本轮无成功工具回执".into()
-    } else {
-        format!("本轮回执：{}", parts.join("；"))
-    }
-}
-
 /// 面向用户的终态正文不再附核实行。
 ///
 /// 核实仍可经 turn_receipt_status 供内部使用；不要把核对过程写进对话展示。
@@ -464,13 +433,6 @@ pub(crate) fn result_near_duplicate(result: &str, delivery: &str) -> bool {
         && rest.lines().all(|line| line.chars().count() <= 40)
 }
 
-/// 会话转后台的统一口径：不露卡号与建卡仪式，结论回到对话里。
-// 目前只有单元测试引用；非测试构建下无调用方，保留实现并压掉 dead_code。
-#[allow(dead_code)]
-pub(crate) fn session_handoff_reply() -> String {
-    "已接手，完成后把结果交到这里。".into()
-}
-
 pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
     // 先按账本里的结构化来源关联找本轮建出的卡（source.anchor_job = 本轮回合）。
     let mut created = std::collections::BTreeMap::new();
@@ -516,18 +478,6 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         return None;
     }
 
-    None
-}
-
-/// 已废弃：完成态不得靠扫正文词表。保留空实现以免旧调用方编译失败；请改用 turn_receipt_status；面向用户的正文不要再附核实行。
-// 目前只有单元测试引用；非测试构建下无调用方，保留实现并压掉 dead_code。
-#[allow(dead_code)]
-pub(crate) fn unsupported_completion(
-    _data: &Path,
-    _job_id: &str,
-    _text: &str,
-) -> Option<&'static str> {
-    // 不再扫正文词表判完成态；核实改走 turn_receipt_status。
     None
 }
 

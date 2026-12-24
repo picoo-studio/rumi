@@ -28,7 +28,6 @@ ratatui = "0.29"
 crossterm = "0.28"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 regex = "1"
-ignore = "0.4"
 sha2 = "0.11"
 flate2 = "1"
 memchr = "2"
@@ -37,12 +36,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 schemars = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-# hyper-util 0.1.21 要 rustc 1.85，Cargo.lock 钉在 0.1.20。
-axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
-# 同端口复用 HTTP 派发：在已接受的 TcpStream 上直接跑 axum 路由。
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-tower = { version = "0.5", features = ["util"] }
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 url = "2"
@@ -53,11 +46,8 @@ rig-tools = { version = "0.47.1", default-features = false }
 rig-rmcp = { version = "0.47.1", default-features = false }
 rmcp = { version = "3.11", default-features = false, features = ["transport-child-process", "transport-streamable-http-client-reqwest"] }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "0.38", features = ["fs", "process"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+[dev-dependencies]
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
 
 [profile.release]
 # Keep crate-local ThinLTO without reoptimizing dependencies at each link.

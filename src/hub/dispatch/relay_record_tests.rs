@@ -3524,15 +3524,13 @@ fn chat_task_claim_publishes_only_current_receipts() {
 
 #[test]
 fn chat_handoff_reports_only_cards_from_the_current_receipts() {
-    use crate::ledger::task::session_handoff_reply;
-
     let mut inner = scratch_inner("chat-handoff-receipt");
     let first = create(&mut inner, "核对订单总数", None);
     let last = create(&mut inner, "生成库存报表", None);
     let first = first["task_id"].as_str().unwrap();
     let last = last["task_id"].as_str().unwrap();
     let cards = [first, last];
-    let handoff = session_handoff_reply();
+    let handoff = "已接手，完成后把结果交到这里。".to_string();
     let extra_prose = format!("笔记已改完，另外把 {last} 转后台继续跑。");
     for (answer, expected) in [
         (handoff.clone(), handoff),
