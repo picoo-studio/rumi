@@ -389,10 +389,6 @@ pub struct LoopIntent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
-    #[serde(rename = "session_write_confirm")]
-    ExecutorActionConfirm {
-        confirmation_id: String,
-    },
     RunnerDrain {
         id: String,
     },
@@ -1678,7 +1674,6 @@ pub enum Hist {
 /// 历史条目上的机器可识别标记。空串＝人类发言或旧记录。
 pub const TAG_EXECUTOR: &str = "executor";
 pub const TAG_EXECUTOR_SESSION: &str = "executor_session";
-pub const TAG_EXECUTOR_ACTION_CONFIRM: &str = "session_write_confirm:";
 pub const TAG_SESSION_UPDATE: &str = "session_update";
 pub const TAG_SESSION_PROGRESS: &str = "session_progress";
 pub const TAG_TASK_STATUS: &str = "task_status";
@@ -1999,23 +1994,6 @@ mod libc_tm {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn executor_action_confirmation_keeps_the_legacy_wire_tag() {
-        let value = serde_json::to_value(super::ClientMsg::ExecutorActionConfirm {
-            confirmation_id: "confirmation".into(),
-        })
-        .unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({"t":"session_write_confirm","confirmation_id":"confirmation"})
-        );
-        assert!(matches!(
-            serde_json::from_value::<super::ClientMsg>(value),
-            Ok(super::ClientMsg::ExecutorActionConfirm { confirmation_id })
-                if confirmation_id == "confirmation"
-        ));
-    }
-
     #[test]
     fn deployment_does_not_treat_a_blank_release_commit_as_synced() {
         let mut state = super::DeploymentState {

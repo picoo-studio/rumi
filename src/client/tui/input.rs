@@ -794,19 +794,6 @@ fn follow_link(
             };
         }
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
-        LinkKind::ExecutorActionConfirm => {
-            let sent = net.is_some_and(|net| {
-                net.try_send(ClientMsg::ExecutorActionConfirm {
-                    confirmation_id: link.target.clone(),
-                })
-                .is_ok()
-            });
-            ui.toast = if sent {
-                "已提交确认，等待执行回执".into()
-            } else {
-                "确认未提交（未连接或队列已满）".into()
-            };
-        }
         LinkKind::Note => {
             super::detail::open_note(ui, link.target.trim());
         }

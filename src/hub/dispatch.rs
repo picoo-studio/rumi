@@ -813,14 +813,6 @@ impl Inner {
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
-            ClientMsg::ExecutorActionConfirm { .. } => {
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "执行器动作确认流程已移除；未执行".into(),
-                    },
-                );
-            }
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
             }

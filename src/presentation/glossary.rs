@@ -28,7 +28,6 @@ fn link_kind_name(kind: &LinkKind) -> &str {
         LinkKind::Cron => "cron",
         LinkKind::External => "external",
         LinkKind::Cmd => "cmd",
-        LinkKind::ExecutorActionConfirm => "executor_action_confirm",
         LinkKind::Other(name) => name.as_str(),
     }
 }
