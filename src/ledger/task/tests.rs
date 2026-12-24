@@ -724,7 +724,7 @@ mod no_change_protocol_tests {
         .unwrap();
         assert!(next.self_check.is_none());
         assert!(!delivery_declares_no_change(&next));
-        // 依据不足的声明仍保留，让收尾判断能发起并判 gap。
+        // 依据不足的声明保留在回执中，但不能触发自动结案。
         let weak = on_job(
             &dir,
             &JobEvent {
@@ -737,8 +737,9 @@ mod no_change_protocol_tests {
             },
         )
         .unwrap();
-        assert!(delivery_declares_no_change(&weak));
-        assert!(finalize_ready(&weak));
+        assert!(weak.self_check.as_ref().and_then(|check| check.no_change.as_ref()).is_some());
+        assert!(!delivery_declares_no_change(&weak));
+        assert!(!finalize_ready(&weak));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

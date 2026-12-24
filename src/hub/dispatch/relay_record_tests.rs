@@ -2445,6 +2445,30 @@ fn all_todos_checked_closes_without_judge_round() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+#[test]
+fn all_todos_checked_without_conclusion_does_not_complete() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("direct-close-no-conclusion");
+    let created = create(&mut inner, "补完缺口", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.steps = vec![rumi_core::protocol::TaskStep {
+        n: 1,
+        title: "补死锁测试".into(),
+        status: rumi_core::protocol::StepStatus::Done,
+        ..Default::default()
+    }];
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner.finish_inflight("rumi", &id, Phase::Done, String::new());
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_ne!(rec.status, TaskStatus::Done, "没有结论时不能自动写成完成");
+    assert!(rec.owner_decision.is_none());
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 /// 差距拆卡：独立差距走既有建卡路径另建新卡，主卡按已达成部分直接收尾，
 /// 不把差距回炉重派。拆出去的卡自己保留 Todo 状态，互不阻塞。
 #[test]

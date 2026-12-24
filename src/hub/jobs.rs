@@ -3220,7 +3220,12 @@ impl Inner {
         let Some(mut rec) = crate::ledger::task::load(&self.data, &record.id) else {
             return false;
         };
-        if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing || !finalize_ready(&rec) {
+        if rec.deleted
+            || rec.pause_req
+            || rec.status != TaskStatus::Doing
+            || !finalize_ready(&rec)
+            || (rec.result.trim().is_empty() && rec.delivery_result.trim().is_empty())
+        {
             return false;
         }
         settle_done(&mut rec, "");
