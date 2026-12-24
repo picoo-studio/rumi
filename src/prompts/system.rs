@@ -23,7 +23,7 @@ pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证建卡交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。";
+pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证建卡交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
 /// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
 /// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
 /// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。

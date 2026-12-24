@@ -34,6 +34,10 @@ const RIG_INVALID_TOOL_RETRY_BUDGET: usize = 256;
 /// Rig 在连续第 5 个回合仍收到非 JSON 对象的工具参数时终止本次 run；
 /// 期间每轮由 Rig 自动回传参数纠正，正常工具步骤会清零连续计数。
 const RIG_MAX_CONSECUTIVE_MALFORMED_TURNS: usize = 4;
+/// Rig runs tools in one model reply concurrently up to this bound. With
+/// footprint ordering, annotated read-only tools (read/search/list) run side
+/// by side; writes, shell and undeclared tools still wait for earlier calls.
+const RIG_TOOL_CONCURRENCY: usize = 4;
 
 /// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
 ///
@@ -469,6 +473,8 @@ pub(crate) async fn run(
         let mut run = agent
             .prompt(opts.prompt.as_str())
             .max_turns(session_budget.map_or(RIG_MAX_TURNS, |(turns, _)| turns))
+            .tool_concurrency(RIG_TOOL_CONCURRENCY)
+            .ordered_by_footprint(true)
             .max_invalid_tool_call_retries(RIG_INVALID_TOOL_RETRY_BUDGET)
             .max_consecutive_malformed_tool_calls(Some(RIG_MAX_CONSECUTIVE_MALFORMED_TURNS));
         if !prepared.history.is_empty() {
