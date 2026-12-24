@@ -1,9 +1,9 @@
 # Rumi 架构文档
 
-本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 183 个：`src/` 178 + `crates/` 5，合计 111075 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
+本文是 rumi 仓库的架构主文档，与 `docs/architecture/` 下的正式分册配套：主文档讲整体形状、依赖方向、落盘布局、主链路与横切约束；分册对 `src/` 与 `crates/` 下**每一个 `.rs` 源文件**（实测 185 个：`src/` 180 + `crates/` 5，合计 112486 行）逐文件给出职责、关键类型/函数/常量（数值实测、标行号）、上下游依赖与读取深度标注。
 
-- 基线：以当前 `main` 提交为基线实测；`find src crates -name '*.rs' | wc -l` → 183（`find src -name '*.rs' | wc -l` → 178，`find crates -name '*.rs' | wc -l` → 5）；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 111075 total。
-- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 183 个文件的条目位置与读取深度见文末覆盖率核对表。
+- 基线：以当前 `main` 提交为基线实测；`find src crates -name '*.rs' | wc -l` → 185（`find src -name '*.rs' | wc -l` → 180，`find crates -name '*.rs' | wc -l` → 5）；`find src crates -name '*.rs' -print0 | xargs -0 wc -l | tail -1` → 112486 total。
+- 每个分册条目的「读取深度」分三档：**全文读取**（读到 EOF）／**部分读取**（写明实际读到的行段）／**未核实**。全部 185 个文件的条目位置与读取深度见文末覆盖率核对表。
 
 ## 1. 整体形状：一个 Hub，四种姿态
 
@@ -157,6 +157,7 @@ src/（rumi 应用）
 | `src/agent/tools/mod.rs` | 1423 | 03-agent-tools-and-prompts.md §`src/agent/tools/mod.rs` | 部分读取（注册表、广告面与描述预算段；其余未逐行） |
 | `src/agent/tools/note.rs` | 1616 | 03-agent-tools-and-prompts.md §`src/agent/tools/note.rs` | 全文读取（当前 1–1616 行） |
 | `src/agent/tools/reach.rs` | 211 | 03-agent-tools-and-prompts.md §`src/agent/tools/reach.rs` | 全文读取（当前 1–211 行） |
+| `src/agent/tools/dsbot.rs` | 189 | 03-agent-tools-and-prompts.md §`src/agent/tools/dsbot.rs` | 全文读取（当前 1–189 行） |
 | `src/agent/tools/read_url.rs` | 297 | 03-agent-tools-and-prompts.md §`src/agent/tools/read_url.rs` | 部分读取（模块头、URL 判定与 `read` 主流程；其余含测试未逐行） |
 | `src/agent/tools/search.rs` | 393 | 03-agent-tools-and-prompts.md §`src/agent/tools/search.rs` | 全文读取（当前 1–393 行） |
 | `src/agent/tools/search/guard.rs` | 214 | 03-agent-tools-and-prompts.md §`src/agent/tools/search/guard.rs` | 全文读取（当前 1–214 行） |
@@ -219,6 +220,7 @@ src/（rumi 应用）
 | `src/config.rs` | 451 | 01-core-and-foundation.md §`src/config.rs` | 全文读取（当前 1–451 行） |
 | `src/device_rpc.rs` | 122 | 01-core-and-foundation.md §`src/device_rpc.rs` | 全文读取（当前 1–122 行） |
 | `src/device_state.rs` | 546 | 01-core-and-foundation.md §`src/device_state.rs` | 全文读取（当前 1–546 行） |
+| `src/dsbot.rs` | 422 | 01-core-and-foundation.md §`src/dsbot.rs` | 全文读取（当前 1–422 行） |
 | `src/executor.rs` | 1100 | 01-core-and-foundation.md §`src/executor.rs` | 全文读取（当前 1–1100 行） |
 | `src/executor/configuration.rs` | 198 | 01-core-and-foundation.md §`src/executor/configuration.rs` | 全文读取（当前 1–198 行） |
 | `src/executor/duty.rs` | 149 | 01-core-and-foundation.md §`src/executor/duty.rs` | 全文读取（当前 1–149 行） |

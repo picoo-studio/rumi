@@ -367,7 +367,7 @@ mod tests {
         println!("=== task lane 开场 {} / {} 字节 ===\n{task}\n=== end ===", task.len(), OPENING_MAX_BYTES);
         assert!(task.contains(&guide), "task lane 开场缺工具指引");
         for part in [
-            "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_reach", "MCP 会话直达",
+            "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_dsbot", "rumi_reach", "MCP 会话直达",
             "够不到才用 shell",
         ] {
             assert!(default_guide.contains(part), "内建缺省工具指引缺 {part}");

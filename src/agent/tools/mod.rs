@@ -13,6 +13,7 @@ pub(crate) mod skill;
 pub(crate) mod task_read;
 pub(crate) mod note;
 pub(crate) mod cron;
+pub(crate) mod dsbot;
 pub(crate) mod reach;
 mod read_url;
 mod search;
@@ -159,6 +160,7 @@ fn core_builtin() -> Registry {
     reg.register(note::Note);
     reg.register(cron::Cron);
     reg.register(skill::Skill);
+    reg.register(dsbot::Dsbot);
     reg.register(reach::Reach);
     reg
 }
@@ -416,6 +418,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         "rumi_note",
         "rumi_cron",
         "rumi_skill",
+        "rumi_dsbot",
         "rumi_reach",
     ];
     assert_eq!(workerone.len(), common.len());
@@ -1391,17 +1394,18 @@ mod tool_description_budget_tests {
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
-    const BUDGET: [(&str, usize, usize); 6] = [
+    const BUDGET: [(&str, usize, usize); 7] = [
         ("rumi_task", 255, 283), ("rumi_note", 500, 516), ("rumi_executor", 256, 272),
-        ("rumi_cron", 202, 208), ("rumi_skill", 179, 192), ("rumi_reach", 163, 176),
+        ("rumi_cron", 202, 208), ("rumi_skill", 179, 192), ("rumi_dsbot", 233, 248), ("rumi_reach", 163, 176),
     ];
-    const TOTAL_BUDGET: usize = 1449;
+    const TOTAL_BUDGET: usize = 1682;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()), ("rumi_note", note::Note.description().len()),
             ("rumi_executor", executor::Executor.description().len()), ("rumi_cron", cron::Cron.description().len()),
-            ("rumi_skill", skill::Skill.description().len()), ("rumi_reach", reach::Reach.description().len()),
+            ("rumi_skill", skill::Skill.description().len()), ("rumi_dsbot", dsbot::Dsbot.description().len()),
+            ("rumi_reach", reach::Reach.description().len()),
         ]
     }
 
