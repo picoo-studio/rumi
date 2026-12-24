@@ -904,6 +904,8 @@ mod no_change_protocol_tests {
         ), "失败状态必须落到账本而不是停留 pending");
         assert!(!todos_all_checked(&finished));
         assert!(!finalize_ready(&finished));
+        let report = crate::ledger::task::task_chat_conclusion(&finished);
+        assert!(report.contains("仍有失败或跳过的步骤"), "{report}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
