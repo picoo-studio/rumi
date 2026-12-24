@@ -38,9 +38,9 @@
 - 上下游：依赖 `rumi_core::client::Client`（connect_silent）与 `rumi_core::protocol::{ClientMsg, ServerMsg}`；被 `cli/mod.rs` 的 `Result` 分流调用；host/port/token 由 `client_args_with_preferred_hub` 预先注入偏好。
 
 ### `src/cli/channel/mod.rs`
-- 职责：`rumi channel <cron|reach>` 人工通道维护入口：从 stdin 读一个 JSON 对象（TTY 直接拒绝），cron 转 `cron::call`，reach 转 `crate::reach` 查可达性。模型与任务执行进程被 `security/perm.rs` 硬拒调用此入口（模型侧走 `rumi_reach` 工具）。
-- 关键类型/函数/常量：`HELP`（列出 cron 的 list/show/create/update/run/dry/pause/resume/delete/builtin 与归档 clean_* 动作）、`entry`（仅接受 `[channel]` 或 `[channel,--data,dir]`）、`reach`（`deny_unknown_fields` 的 Args{target}；无 target 转 `crate::reach::list`，有 target 转 `crate::reach::probe`；hub→ssh 回落策略已收进 `src/reach.rs`，本文件不再自持路由）。
-- 上下游：依赖 `crate::reach`、`super::data_dir`、`crate::set_data`；被 `cli/mod.rs` 的 `Channel` 分流调用；`perm.rs::command_denial` 对 `rumi channel` 一律拒绝（人工专用）。
+- 职责：`rumi channel cron` 人工通道维护入口：从 stdin 读一个 JSON 对象（TTY 直接拒绝），cron 转 `cron::call`。模型与任务执行进程被 `security/perm.rs` 硬拒调用此入口。
+- 关键类型/函数/常量：`HELP`（列出 cron 的 list/show/create/update/run/dry/pause/resume/delete/builtin 与归档 clean_* 动作）、`entry`（仅接受 `[channel]` 或 `[channel,--data,dir]`）。
+- 上下游：依赖 `super::data_dir`、`crate::set_data`；被 `cli/mod.rs` 的 `Channel` 分流调用；`perm.rs::command_denial` 对 `rumi channel` 一律拒绝（人工专用）。
 
 ### `src/cli/channel/cron.rs`
 - 职责：channel cron 的实现：定时定义的 CRUD/控制走 hub RPC（`CronSave`/`CronControl`），本地只读 `log/` 下的定义做 list/show/patch 预演；另承担归档维护四步 clean_plan/clean_archive/clean_verify/clean_remove（先校验、hub 逐卡删除成功后才移除源文件）。

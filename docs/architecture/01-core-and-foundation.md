@@ -115,12 +115,7 @@
 ### `src/device_rpc.rs`
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
 - 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`、`reach_connection_status(target)`（DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid` 作 request id）。`DeviceAction::Assign` 不经此文件：建卡只走 `rumi_task create`。
-- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）、`src/reach.rs`（list/probe 的传输层）。
-
-### `src/reach.rs`
-- 职责：reach 的唯一入口——名册、探活、远端命令。传输细节（Hub 设备 RPC、tailscale ssh）收在本文件之下，调用方只见 reach，不接触 device/tailscale 概念。派单不在此列：卡只由 `rumi_task create` 建（目标必填、dispatch 可选；旧 acceptance 参数只并入目标正文，不再作门禁），reach 只负责把目标找出来。
-- 关键类型/函数/常量：`list`＝可达目标名册（含可派单的 agents target）；`probe(target)`先走 Hub，只有「未配置 Hub 地址」直接报错，其余失败回落 ssh 探一次，回执带 `route: hub|ssh_fallback`（回落时附 `hub_error`）；`ssh(target,command,timeout)`带硬超时的远端命令。
-- 上下游：依赖 `crate::device_rpc`（list/probe）与 `crate::integrations::tailscale`（reach_probe/ssh_exec）；被 `agent/tools/reach.rs`（模型工具面）与 `cli/channel/mod.rs`（人工通道）共用，路由策略只此一份。
+- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）。
 
 ### `src/device_state.rs`
 - 职责：采集本机部署状态（仓库 HEAD/脏度/落后 origin/main 计数、release 二进制版本与 sha、runtime 进程注册表），生成 `DeploymentState` 并作为 `ClientMsg::DeviceStatus` 周期上报 Hub；同时提供进程注册（写 `runtime/<pid>.json`，Drop 时删除）。

@@ -186,7 +186,6 @@ fn default_for_lane(lane: Lane) -> Policy {
                 "rumi_task",
                 "rumi_executor",
                 "rumi_cron",
-                "rumi_reach",
             ]
             .map(str::to_owned)
             .into(),

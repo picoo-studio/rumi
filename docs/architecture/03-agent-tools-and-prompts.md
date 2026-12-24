@@ -71,16 +71,6 @@
   - 路由 `execute_routed`：prefer_remote 时 HUB_DISPATCH→CONNECTION 远端（edit 失败不回落本地，其余仅「远端不可用」类错误回落）→本地 `execute_action_in`。`execute_request_in`是 Hub 侧入口。UI 辅助 `list_notes_for_ui`/`read_note_for_ui` 翻页聚合远端列表。
 - 上下游：use `rumi_core::client/protocol`（Note/NoteResult）、`agent::rule_notes`（frontmatter）、`crate::note_name`（stem/is_rule/is_archived）、`prompts::tools::note`；被 mod.rs 注册、Hub note 派发、TUI 笔记页、prompts/system.rs（notes_dir）使用。
 
-### `src/agent/tools/reach.rs`
-- 职责：`rumi_reach` 工具：名册（list）、探活（probe）、派单（assign）、远端命令（ssh）。本文件只管参数面与校验，怎么走由 `crate::reach` 决定；人工通道 `rumi channel reach` 共用同一入口。**assign 不自己建卡**：装配成 `rumi_task create` 入参转交 `task::call_async_task`，dispatch（可选）与 `permissions.task.allow` 由建卡侧校验，旧 acceptance 只并入目标正文，派单只有一条路径。
-- 关键类型/函数/常量：
-  - `NAME = "rumi_reach"`；`SSH_DEFAULT_SECS = 60`、`SSH_MAX_SECS = 600`（与 shell 硬门禁同档）；描述取 `prompts::tools::reach::DESCRIPTION`。
-  - `Action{List,Probe,Assign,Ssh}`（serde lowercase）；`Args`（`deny_unknown_fields`）：必填 `action`，可选 `target`/`text`/`command`/`timeout_secs`/`acceptance`/`dispatch`；schema `additionalProperties=false`、`required=["action"]`。
-  - `Request`：校验后的调用，`Assign(Value)` 存已装配的 create 入参；`prepare`在进线程前定死参数——probe/assign/ssh 缺 target、assign 缺 text、ssh 缺 command 都直接拒，不碰 Hub 也不起进程；ssh 超时 `clamp(1,600)`，缺省 60s；assign 把 target→assignee、text 原样转交，acceptance／dispatch 有就带上（acceptance 由建卡侧并入目标正文，不再作门禁）。
-  - `call`：`run_async_in_new_thread` 里按 Request 转 `crate::reach::{list,probe,ssh}`；Assign 转 `super::task::call_async_task`。
-  - 测试：缺参先拒、ssh 超时缺省与上下限、assign 装配成 create（assignee/text/acceptance/dispatch 对齐）、未知动作/未知字段拒、schema 只广告四个动作。
-- 上下游：use `crate::reach`、`prompts::tools::reach`、`super::{run_async_in_new_thread, task::call_async_task}`；被 mod.rs `core_builtin` 注册（两条桥都广告，会话 lane 默认放行）。
-
 ### `src/agent/tools/task_read.rs`
 - 职责：会话（chat/foreground）里 `rumi_task` 的读侧实现：board/show/tasks 三个只读 action，按发言人可见性过滤账本（房间只见 room 卡；私信只见自己提出的 dm 卡），非读 action 回落完整任务工具。连上 Hub 后 board/show 经 `ClientMsg::TaskRead` 交 Hub 过滤后回执，避免读本机空账本；也提供 headless `definition`。
 - 关键类型/函数/常量：

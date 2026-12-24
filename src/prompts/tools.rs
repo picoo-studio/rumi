@@ -20,18 +20,6 @@ pub(crate) mod cron {
     pub(crate) const PATCH: &str = "update 的改动；card 字段可写顶层或 card 下";
 }
 
-pub(crate) mod reach {
-    pub(crate) const DESCRIPTION: &str = "reach：list 列可达目标，probe 探活，assign 派任务，ssh 在目标上跑命令。target 取 list 回执里 agents 的 target；ssh 默认 60s 超时。";
-    pub(crate) const ACTION: &str = "list 名册；probe 探活；assign 派单；ssh 远端命令";
-    pub(crate) const TARGET: &str = "除 list 外必填：list 回执里 agents 项的 target";
-    pub(crate) const TEXT: &str = "assign 必填：要这个目标做什么";
-    pub(crate) const COMMAND: &str = "ssh 必填：在目标上执行的命令";
-    pub(crate) const TIMEOUT_SECS: &str = "ssh 超时秒数，默认 60，上限 600";
-    pub(crate) const ACCEPTANCE: &str = "可选：核对参考，并入目标正文供交付对照（不再是建卡门禁）";
-    pub(crate) const DISPATCH: &str =
-        "assign 可选：input{reference,version} 与 output{reference,subject}，同 rumi_task create";
-}
-
 pub(crate) mod workspace {
     use std::path::PathBuf;
 

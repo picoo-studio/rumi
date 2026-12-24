@@ -72,7 +72,6 @@ EXPECTED_DEFAULT_SESSION_TOOLS = [
     "rumi_task",
     "rumi_executor",
     "rumi_cron",
-    "rumi_reach",
 ]
 
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")

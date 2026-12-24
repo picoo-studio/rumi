@@ -1,11 +1,9 @@
 mod cron;
 
-use serde::Deserialize;
-use serde_json::Value;
 use std::io::IsTerminal;
 
 const HELP: &str = "\
-rumi channel <cron|reach> [--data DIR]  # 人工通道维护，从标准输入读一个 JSON 对象
+rumi channel <cron> [--data DIR]  # 人工通道维护，从标准输入读一个 JSON 对象
   cron: {\"action\":\"list\"}；也支持 show/create/update/run/dry/pause/resume/delete/builtin
         归档维护：clean_plan/clean_archive/clean_verify/clean_remove
   reach: {}（列可达目标）或 {\"target\":\"目标名\"}
@@ -25,7 +23,7 @@ pub(super) async fn entry(args: &[String]) -> Result<(), String> {
         [channel, flag, dir] if flag == "--data" => (channel, Some(dir.as_str())),
         _ => return Err(HELP.into()),
     };
-    if !matches!(channel.as_str(), "cron" | "reach") {
+    if channel.as_str() != "cron" {
         return Err(format!("未知通道 {channel}\n{HELP}"));
     }
     let input = std::io::stdin();
@@ -36,31 +34,8 @@ pub(super) async fn entry(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("通道参数不是合法 JSON：{error}"))?;
     let data = super::data_dir(data);
     crate::set_data(data.clone());
-    let result = match channel.as_str() {
-        "cron" => cron::call(args).await?,
-        "reach" => reach(args).await?,
-        _ => unreachable!(),
-    };
+    let result = cron::call(args).await?;
     println!("{result}");
     Ok(())
 }
 
-async fn reach(args: Value) -> Result<Value, String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        target: Option<String>,
-    }
-
-    let args: Args =
-        serde_json::from_value(args).map_err(|error| format!("到机参数无效：{error}"))?;
-    let Some(target) = args
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return crate::reach::list().await;
-    };
-    crate::reach::probe(target).await
-}

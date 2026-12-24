@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 /// 接卡侧内置工具速查（开场 task 轮的一段）。
 pub(crate) const DEFAULT_TASK_TOOL_GUIDE: &str =
-    "## 工具选择\n先用内置工具与 MCP 会话直达：rumi_task（任务卡）、rumi_note（笔记）、rumi_cron（定时）、rumi_reach（远端）；够不到才用 shell。优先 read/shell，少用 grep/sed 切片；摸底一轮并发 2–3 个独立取数（可同轮发出）。";
+    "## 工具选择\n先用内置工具与 MCP 会话直达：rumi_task（任务卡）、rumi_note（笔记）、rumi_cron（定时）；够不到才用 shell。优先 read/shell，少用 grep/sed 切片；摸底一轮并发 2–3 个独立取数（可同轮发出）。";
 /// 交互类改动（输入框、粘贴、TUI）的验收固定句。
 pub(crate) const DEFAULT_INTERACTIVE_ACCEPTANCE: &str =
     "交互类改动（输入框、粘贴、TUI）的验收要求实机操作一次的可见现象；编译与单测通过不算完成。";
