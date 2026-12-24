@@ -3126,7 +3126,7 @@ impl Inner {
         let mut lane = Some(hidden_report(job));
         let (mut tag, task_id) = self.result_marker(job);
         // 回程给人看的是短结论，完整交付留在卡上；错误仍用原文。
-        let report = if phase == Phase::Done
+        let mut report = if phase == Phase::Done
             && tag == rumi_core::protocol::TAG_RESULT
             && !task_id.is_empty()
         {
@@ -3137,6 +3137,13 @@ impl Inner {
         } else {
             self.terminal_report(job, phase, &text)
         };
+        // 唤醒轮本身失败时，仍把原卡结论和链接带回来源，不让来源只看到
+        // 一句模型错误而丢掉已经交付的结果。
+        if phase == Phase::Error {
+            if let Some(cards) = self.wake_cards_for_job(job) {
+                report.push_str(&format!("\n\n{}", cards));
+            }
+        }
         // 卡收尾已由来源会话的唤醒轮接手汇报：系统直出的结论行不再进对话，
         // 一张卡只留唤醒后 rumi 的那一条。唤醒没接手（来源轮仍在跑、没有来源会话、
         // 唤醒没起来）时照旧直出，免得两头都看不到结论。失败/异常不在此列。
@@ -3732,6 +3739,24 @@ impl Inner {
                         .submission_id
                         .starts_with(crate::ledger::task::CRON_SUBMISSION)
         )
+    }
+
+    /// 唤醒轮失败时，按 submission id 找回它原本要汇报的卡，附上每张卡的
+    /// 短结论与任务卡链接；普通对话/任务 job 返回 None。
+    fn wake_cards_for_job(&self, job: &Job) -> Option<String> {
+        let ids = if let Some(id) = job.submission_id.strip_prefix("task-wake:") {
+            vec![id]
+        } else if let Some(ids) = job.submission_id.strip_prefix("task-wake-batch:") {
+            ids.split('+').filter(|id| !id.is_empty()).collect()
+        } else {
+            return None;
+        };
+        let cards: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| crate::ledger::task::load(&self.data, id))
+            .map(|card| crate::ledger::task::task_chat_conclusion(&card))
+            .collect();
+        (!cards.is_empty()).then(|| cards.join("\n\n"))
     }
 
     /// 终态回报自己带出处：`phase=error` 只剩「已停止」「断线取消」或空串时，补上卡号与
