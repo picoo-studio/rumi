@@ -1,7 +1,5 @@
 //! commands responsibility extracted from the event loop.
 
-mod executor;
-
 use super::outbound;
 use super::*;
 
@@ -9,7 +7,6 @@ use super::*;
 pub(super) enum Command {
     Name,
     Hub,
-    Executor,
     Reconnect,
     Stop,
     Tools,
@@ -24,12 +21,6 @@ type CommandEntry = (Command, &'static [&'static str], &'static str, bool);
 pub(super) const COMMANDS: &[CommandEntry] = &[
     (Command::Name, &["name", "名称"], "起名或改名", true),
     (Command::Hub, &["hub"], "列候选或切 hub", true),
-    (
-        Command::Executor,
-        &["executor"],
-        "new <id> [职责]：生成执行器实例",
-        true,
-    ),
     (
         Command::Stop,
         &["stop"],
@@ -211,11 +202,6 @@ pub(super) fn handle_cmd(
             return false;
         };
         match command {
-            Command::Executor => {
-                ui.toast = match executor::create(&crate::data_dir_or_default(), arg) {
-                    Ok(message) | Err(message) => message,
-                };
-            }
             Command::Quit => return true,
             Command::Restart => {
                 ui.want_restart = true;

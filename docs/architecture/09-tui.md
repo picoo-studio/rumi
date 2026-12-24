@@ -127,14 +127,9 @@
 - 上下游：依赖 `super::*`（UiState、Bubble、Kind、transcript、commands 的 restore_pending_send/save_name 等）、`rumi_core::protocol`（ServerMsg、Hist、Phase、Scope、unpack_tasks、legacy_tag、TurnDetails、STOPPED、TAG_EXECUTOR）、`super::activity`、`crate::ledger::step_summary`、`crate::agent::tools::task::set_owner`；`mod.rs` 以 `use net_apply::*` 并入主循环（网络读线程与重连回放调 apply_server/apply_hist）。
 
 ### `src/client/tui/commands.rs`
-- 职责：从事件循环抽出的斜杠命令分发与聊天发送入口：解析 `/name /hub /executor /stop /clear /reconnect /restart /reload /update /quit`，管理待确认发送帧（pending_send）的登记、退回与重连重放，以及 Esc/Ctrl-C/命令三种来源的停止请求。
+- 职责：从事件循环抽出的斜杠命令分发与聊天发送入口：解析 `/name /hub /stop /clear /reconnect /restart /reload /quit`，管理待确认发送帧（pending_send）的登记、退回与重连重放，以及 Esc/Ctrl-C/命令三种来源的停止请求。
 - 关键类型/函数/常量：`enum Command`（10 个命令）与注册表 `COMMANDS: &[CommandEntry]`（含中文别名 `名称`、`q`）；`Command::parse`；`StopSource{Esc,CtrlC,Command}`、`StopTarget{Job,Task}`、`StopResult`；`request_stop`（优先停活动提交→选中可停任务→本地 inflight）、`send_pending_stop`；核心入口 `handle_cmd`（未知命令且未起名时当作 `/name`；退役命令走 `hub::retired_command`；自由文本经 `mentions::agent_route` 语义路由）；`restore_draft`、`restore_pending_send`、`restore_pending_sends`；`replay_pending_sends`（重放条件：同 chat_epoch 前缀 `chat-v1-<epoch>-`、同 owner、30 秒内且过 `outbound::replay_check`）；`send_chat`→`queue_chat`（先 `payload.check`）→`track_chat`；`set_name`（禁用 `rumi` 系统名）；`hand_error`（点击错误标记丢给 rumi）、`send_ask`、`chat_message`（`ClientMsg::Say{ask:true}`）。测试覆盖同 Hub 重放、拒收退回、防篡改回执。
-- 上下游：依赖 `outbound`（拼装校验）、`mentions`（路由）、`activity`（提交跟踪）、`tasks`/`task_view`（可停目标）、`hub`（/hub 命令与退役命令）、`notes`（笔记引用）、`commands::executor` 子模块、`crate::executor`、rumi-core 协议；被 TUI 事件循环（mod.rs 键盘/鼠标处理）与 `net_apply`（拒收/重连）调用。
-
-### `src/client/tui/commands/executor.rs`
-- 职责：`/executor new <id> [职责]` 的实现：在数据目录 `executors/<id>/` 下脚手架生成执行器实例（executor.json、adapter.py、duty.md），只生成不启动、不覆盖已有实例。
-- 关键类型/函数/常量：`USAGE`（用法文案）；`ADAPTER`（Python 适配器模板，`EXECUTOR_API = 1`，默认 `raise ExecutionError` 未实现）；`create(data, arg)`：ID 校验（1–24 个小写字母/数字/连字符、字母数字开头、`rumi_core::protocol::valid_name` 排除保留名）、查重（`executor::is_registered_active`/`is_archived_name`）、Unix 下目录权限 0o700、`File::create_new` 防覆盖写三个文件。测试验证多实例生成、不覆盖、非法 ID 拒绝。
-- 上下游：依赖 `crate::executor`（登记查询）、`rumi_core::protocol`；仅被父模块 `commands.rs` 的 `Command::Executor` 分支调用。
+- 上下游：依赖 `outbound`（拼装校验）、`mentions`（路由）、`activity`（提交跟踪）、`tasks`/`task_view`（可停目标）、`hub`（/hub 命令与退役命令）、`notes`（笔记引用）rumi-core 协议；被 TUI 事件循环（mod.rs 键盘/鼠标处理）与 `net_apply`（拒收/重连）调用。
 
 ### `src/client/tui/dictionary.rs`
 - 职责：TUI 侧词条库与笔记篇名索引：从 `notes/R-<词条>.md`（frontmatter `entry: true`）与旧表格 `R-dictionary.md` 双来源建典（篇优先），另建全量 `.md` 篇名索引供 `#` 补全与笔记整名链接；按目录签名缓存、秒级节流。

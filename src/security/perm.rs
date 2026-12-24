@@ -439,9 +439,6 @@ fn command_denial(tokens: &[String]) -> Option<String> {
                 Some(EntryCommand::Config) if !rumi_help_flag(tokens) => {
                     return Some("已拒绝 shell：rumi config 仅供人工配置维护".into());
                 }
-                Some(EntryCommand::Executor) if !rumi_help_flag(tokens) => {
-                    return Some("已拒绝 shell：rumi executor 仅供人工会话维护".into());
-                }
                 _ => {}
             }
         }

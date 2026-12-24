@@ -78,7 +78,6 @@ pub(crate) enum EntryCommand {
     Send,
     Result,
     Channel,
-    Executor,
     Device,
     Service,
     Removed(&'static str),
@@ -92,7 +91,6 @@ pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
         "send" => Send,
         "result" => Result,
         "channel" => Channel,
-        "executor" => Executor,
         "device" => Device,
         "service" => Service,
         _ => Removed(removed_command(name)?),
@@ -122,7 +120,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Send => std::process::exit(crate::client::send::entry(args).await),
             Result => room_result::entry(args).await,
             Channel => channel::entry(args).await.map_err(Into::into),
-            Executor => executor_entry(args).await.map_err(Into::into),
             Device => std::process::exit(crate::cli::device::entry(args).await),
             Service => std::process::exit(crate::cli::service::entry(args)),
             Removed(message) => Err(message.into()),
@@ -202,30 +199,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if restart {
         restart_self()?;
     }
-    Ok(())
-}
-
-async fn executor_entry(args: &[String]) -> Result<(), String> {
-    use crate::agent::tools::executor::{
-        owner_session, session_args, HEADLESS_HELP, SESSION_USAGE,
-    };
-    let (data, args) = if let [flag, path, rest @ ..] = args {
-        if flag == "--data" {
-            (Some(path.as_str()), rest)
-        } else {
-            (None, args)
-        }
-    } else {
-        (None, args)
-    };
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("rumi {SESSION_USAGE}\n可用 rumi executor --data DIR <操作> 指定数据目录\n\n{HEADLESS_HELP}");
-        return Ok(());
-    }
-    let data = data_dir(data);
-    crate::set_data(data.clone());
-    let result = owner_session(&data, session_args(&args.join(" "))?).await?;
-    println!("{result}");
     Ok(())
 }
 
@@ -506,7 +479,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi config llm       按引导配置模型后端（OpenAI 兼容网关或本机 headless CLI）
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
   rumi channel --help   定时和可达性的人工维护入口
-  rumi executor --help 用会话权限管理本机执行器
   rumi result <id>      读取房间长回复全文
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
