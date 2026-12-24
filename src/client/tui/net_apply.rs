@@ -51,12 +51,11 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
         Hist::TaskMerged {
             scope,
             asker,
-            to,
             text,
             ts,
         } => {
             let peer: Option<String> = None;
-            let _ = (asker, to);
+            let _ = asker;
             ui.bubbles.iter().any(|b| {
                 b.kind == Kind::Sys
                     && b.scope == *scope
@@ -221,15 +220,13 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             id,
             scope,
             from,
-            to,
             text,
             ts,
             tag,
             task_id,
         } => {
             let peer: Option<String> = None;
-            let _ = to;
-            if from == ui.name {
+                        if from == ui.name {
                 if let Some(i) = ui
                     .pending_send
                     .iter()
@@ -284,7 +281,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             scope,
             asker,
             runner,
-            to,
             phase,
             text,
             ts,
@@ -292,7 +288,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             tag,
             task_id,
         } => {
-            let _ = (to, asker);
+            let _ = asker;
             super::activity::settle_submission(ui, &job_id, scope, None, phase);
             // 停止确认已回给用户：终态「已停止」不再画。进行中的气泡照旧按停止收掉：
             // 有半截正文的留下，空的撤掉。
@@ -591,12 +587,11 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
         Hist::TaskMerged {
             scope,
             asker,
-            to,
             text,
             ts,
         } => {
             let peer: Option<String> = None;
-            let _ = (&asker, to);
+            let _ = &asker;
             park_above_live(
                 ui,
                 Bubble {
@@ -633,7 +628,6 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             id,
             scope,
             from,
-            to,
             text,
             ts,
             tag,
@@ -644,7 +638,6 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
                 id,
                 scope,
                 from,
-                to,
                 text,
                 ts,
                 tag,
@@ -656,7 +649,6 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             scope,
             asker,
             runner,
-            to,
             phase,
             text,
             ts,
@@ -678,7 +670,6 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
                     scope,
                     asker,
                     runner,
-                    to,
                     phase,
                     text,
                     ts,

@@ -74,7 +74,7 @@ fn retag_in<'a, I>(
     id: &str,
     card_id: &str,
     mark: &str,
-) -> Option<(String, String, Option<String>, u64, String)>
+) -> Option<(String, String, u64, String)>
 where
     I: Iterator<Item = &'a mut Hist>,
 {
@@ -85,7 +85,6 @@ where
             task_id,
             text,
             from,
-            to,
             ts,
             ..
         } = item
@@ -103,7 +102,7 @@ where
                     *tag = mark.to_string();
                 }
                 *task_id = card_id.to_string();
-                return Some((text.clone(), from.clone(), to.clone(), *ts, tag.clone()));
+                return Some((text.clone(), from.clone(), *ts, tag.clone()));
             }
         }
     }
@@ -527,7 +526,6 @@ impl Inner {
         };
         let notice = format!("后台任务异常：{title}（{reason}）。需要继续就让我重跑，不需要就说放弃。");
         let scope = Scope::Room;
-        let to: Option<String> = None;
         let job_id = rec.jobs.last().cloned().unwrap_or_else(|| rec.id.clone());
         self.publish(
             ServerMsg::Prog {
@@ -535,7 +533,6 @@ impl Inner {
                 scope,
                 asker: rec.source.from.clone(),
                 runner: RUMI.to_string(),
-                to,
                 phase: Phase::Error,
                 text: notice,
                 ts: now_ms(),
@@ -720,7 +717,6 @@ impl Inner {
             scope: job.scope,
             asker: job.asker.clone(),
             runner: public_runner(job),
-            to: None,
             phase: Phase::Thinking,
             text: job.status.clone(),
             ts: now_ms(),
@@ -762,7 +758,6 @@ impl Inner {
         let asker = job.asker.clone();
         let runner = job.runner.clone();
         let scope = job.scope;
-        let to = None;
         let id = job.id.clone();
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
@@ -802,7 +797,7 @@ impl Inner {
             (String::new(), String::new(), None)
         };
         let session_key =
-            crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner);
+            crate::agent::rig_memory::history_key(scope, &asker, None, &runner);
         let data = self.data.clone();
         tokio::spawn(async move {
             let (ev_tx, ev_rx) = mpsc::channel(32);
@@ -837,7 +832,7 @@ impl Inner {
                 source_role: "hub".into(),
                 source_job_id: Some(id.clone()),
                 history_key: session_key,
-                history_peer: to.clone().unwrap_or_default(),
+                history_peer: String::new(),
                 asker: asker.clone(),
                 runner: runner.clone(),
                 task_id: None,
@@ -929,12 +924,11 @@ impl Inner {
         };
         let scope = job.scope;
         let runner = public_runner(job);
-        let (from, to) = (runner, None);
+        let from = runner;
         let hist = Hist::Msg {
             id: nid(),
             scope,
             from: from.clone(),
-            to,
             text,
             ts: now_ms(),
             tag: rumi_core::protocol::TAG_SESSION_PROGRESS.into(),
@@ -1014,7 +1008,6 @@ impl Inner {
                     scope: job.scope,
                     asker: job.asker.clone(),
                     runner: public_runner(job),
-                    to: None,
                     phase,
                     text: display_text,
                     ts,
@@ -1071,7 +1064,6 @@ impl Inner {
                         scope,
                         asker: asker.into(),
                         runner: runner.into(),
-                        to: None,
                         phase: Phase::Done,
                         text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                         ts: now_ms(),
@@ -1126,7 +1118,6 @@ impl Inner {
                     scope,
                     asker: asker.into(),
                     runner: runner.into(),
-                    to: None,
                     phase: Phase::Done,
                     text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                     ts: now_ms(),
@@ -1147,7 +1138,6 @@ impl Inner {
             scope,
             asker,
             runner,
-            to,
             ..
         } = msg
         else {
@@ -1161,13 +1151,8 @@ impl Inner {
         if asker != runner {
             self.send_person(asker, msg);
         }
-        if let Some(to) = to {
-            if to != runner && to != asker {
-                self.send_person(to, msg);
-            }
-        }
         if let Some(w) = watch {
-            if w != runner && w != asker && to.as_deref() != Some(w) {
+            if w != runner && w != asker {
                 self.send_to(w, msg);
             }
         }
@@ -1228,7 +1213,6 @@ impl Inner {
                     id: id.into(),
                     scope: job.scope,
                     from: job.asker.clone(),
-                    to: None,
                     text: image_caption(&job.text, &job.images),
                     ts: now_ms(),
                     tag: String::new(),
@@ -1587,7 +1571,6 @@ impl Inner {
                 id: submission_id.clone(),
                 scope,
                 from: who.into(),
-                to: None,
                 text: format!("@{runner} {text}"),
                 ts: now_ms(),
                 tag,
@@ -1597,7 +1580,6 @@ impl Inner {
                 id,
                 scope,
                 from,
-                to,
                 text,
                 ts,
                 tag,
@@ -1608,7 +1590,6 @@ impl Inner {
                     id: id.clone(),
                     scope: *scope,
                     from: from.clone(),
-                    to: to.clone(),
                     text: text.clone(),
                     ts: *ts,
                     tag: tag.clone(),
@@ -2582,7 +2563,7 @@ impl Inner {
     ) {
         let _ = (from, peer);
         let touched = retag_in(self.room.iter_mut(), id, card_id, tag);
-        let Some((text, from, to, ts, tag)) = touched else {
+        let Some((text, from, ts, tag)) = touched else {
             return;
         };
         self.save();
@@ -2590,7 +2571,6 @@ impl Inner {
             id: id.to_string(),
             scope,
             from: from.clone(),
-            to: to.clone(),
             text,
             ts,
             tag,
@@ -2981,7 +2961,6 @@ impl Inner {
         };
         let scope = job.scope;
         let asker = job.asker.clone();
-        let to = None;
         let mut text = job.text.clone();
         if let Some(context) = &job.room_context {
             text.push_str("\n\n【房间上下文，仅供参考】\n");
@@ -3073,7 +3052,6 @@ impl Inner {
                 job_id: id.to_string(),
                 scope,
                 asker,
-                to,
                 text,
                 images,
                 transcript,
@@ -3179,7 +3157,7 @@ impl Inner {
         }
         // 回程按卡上的来源会话送回那段对话：结构化关联（result 标记 + 卡号）随行，
         // 续问在原会话里能直接接上原卡。
-        let (scope, asker, to) = self
+        let (scope, asker, _) = self
             .origin_route(record.as_ref())
             .unwrap_or_else(|| (job.scope, job.asker.clone(), None));
         self.publish(
@@ -3188,7 +3166,6 @@ impl Inner {
                 scope,
                 asker,
                 runner: public_runner(job),
-                to,
                 phase,
                 text: report,
                 ts: now_ms(),
@@ -3345,7 +3322,6 @@ impl Inner {
                 scope: job.scope,
                 asker: job.asker.clone(),
                 runner: public_runner(job),
-                to: None,
                 phase: Phase::Error,
                 text: report,
                 ts,
@@ -3403,7 +3379,6 @@ impl Inner {
                     scope: job.scope,
                     asker: job.asker.clone(),
                     runner: public_runner(&job),
-                    to: None,
                     phase,
                     text,
                     ts,
@@ -3662,7 +3637,6 @@ impl Inner {
                 scope: job.scope,
                 asker: job.asker.clone(),
                 runner: public_runner(job),
-                to: None,
                 phase,
                 text: text.to_string(),
                 ts: now_ms(),
@@ -3687,7 +3661,6 @@ impl Inner {
             scope,
             asker,
             runner,
-            to,
             phase,
             text,
             ts,
@@ -3722,7 +3695,6 @@ impl Inner {
                 scope: *scope,
                 asker: asker.clone(),
                 runner: runner.clone(),
-                to: to.clone(),
                 phase: *phase,
                 text: text.clone(),
                 ts: *ts,

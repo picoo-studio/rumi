@@ -42,7 +42,6 @@ impl JobReq {
             job_id,
             scope,
             asker,
-            to: _,
             text,
             images,
             mut transcript,
@@ -768,7 +767,6 @@ pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {
         job_id: job.job_id.clone(),
         scope: job.scope,
         asker: job.asker.clone(),
-        to: None,
         phase,
         text,
     }

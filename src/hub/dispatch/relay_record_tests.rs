@@ -3032,7 +3032,6 @@ async fn silent_join_receipt_omits_room_history() {
             id: "m1".into(),
             scope: rumi_core::protocol::Scope::Room,
             from: "smc".into(),
-            to: None,
             text: "房间历史".into(),
             ts: 1,
             tag: String::new(),

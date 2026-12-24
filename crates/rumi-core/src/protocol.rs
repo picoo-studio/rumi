@@ -517,7 +517,6 @@ pub enum ClientMsg {
         job_id: String,
         scope: Scope,
         asker: String,
-        to: Option<String>,
         phase: Phase,
         text: String,
     },
@@ -832,7 +831,6 @@ pub enum ServerMsg {
         id: String,
         scope: Scope,
         from: String,
-        to: Option<String>,
         text: String,
         ts: u64,
         /// 同 `Sys`：标记与卡号缺省为空串，老客户端照旧读。
@@ -845,7 +843,6 @@ pub enum ServerMsg {
         job_id: String,
         scope: Scope,
         asker: String,
-        to: Option<String>,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
@@ -878,7 +875,6 @@ pub enum ServerMsg {
         scope: Scope,
         asker: String,
         runner: String,
-        to: Option<String>,
         phase: Phase,
         text: String,
         ts: u64,
@@ -1425,7 +1421,6 @@ pub enum Hist {
     TaskMerged {
         scope: Scope,
         asker: String,
-        to: Option<String>,
         text: String,
         ts: u64,
     },
@@ -1433,7 +1428,6 @@ pub enum Hist {
         id: String,
         scope: Scope,
         from: String,
-        to: Option<String>,
         text: String,
         ts: u64,
         /// 同 `Sys`：标记与卡号缺省为空串，老客户端照旧读。
@@ -1447,7 +1441,6 @@ pub enum Hist {
         scope: Scope,
         asker: String,
         runner: String,
-        to: Option<String>,
         phase: Phase,
         text: String,
         ts: u64,

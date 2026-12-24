@@ -801,7 +801,6 @@ impl Inner {
                             id,
                             scope: Scope::Room,
                             from: who.clone(),
-                            to: None,
                             text,
                             ts: now_ms(),
                             tag: String::new(),
@@ -820,7 +819,6 @@ impl Inner {
                     id: id.clone(),
                     scope: Scope::Room,
                     from: who.clone(),
-                    to: None,
                     text: shown.clone(),
                     ts,
                     tag: tag.clone(),
@@ -836,7 +834,6 @@ impl Inner {
                         id: id.clone(),
                         scope: Scope::Room,
                         from: who.clone(),
-                        to: None,
                         text: shown,
                         ts,
                         tag,
@@ -906,13 +903,11 @@ impl Inner {
                 job_id,
                 scope,
                 asker,
-                to,
                 phase,
                 text,
             } => {
                 let _ = scope;
                 let _ = asker;
-                let _ = to;
                 self.on_job_prog(name, job_id, phase, text);
             }
             other => {

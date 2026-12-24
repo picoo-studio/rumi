@@ -1167,7 +1167,6 @@ mod tests {
             id: "previous".into(),
             scope: Scope::Room,
             from: "smc".into(),
-            to: None,
             text: "这个，你跟进结束了么？".into(),
             ts: 1,
             tag: String::new(),

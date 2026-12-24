@@ -507,7 +507,6 @@ mod tests {
             id: id.into(),
             scope: rumi_core::protocol::Scope::Room,
             from: from.into(),
-            to: None,
             text: text.into(),
             ts,
             tag: String::new(),
