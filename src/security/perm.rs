@@ -184,7 +184,6 @@ fn default_for_lane(lane: Lane) -> Policy {
         Lane::Session => Policy::AllowList {
             patterns: [
                 "rumi_task",
-                "rumi_executor",
                 "rumi_cron",
             ]
             .map(str::to_owned)

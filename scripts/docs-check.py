@@ -69,7 +69,6 @@ KEY_SYMBOLS = [
 
 EXPECTED_DEFAULT_SESSION_TOOLS = [
     "rumi_task",
-    "rumi_executor",
     "rumi_cron",
 ]
 

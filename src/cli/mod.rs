@@ -65,7 +65,7 @@ fn removed_command(command: &str) -> Option<&'static str> {
         "jobs" | "log" => "rumi jobs/log 已移除；请改用 rumi_task 工具",
         "cron" => "rumi cron 已移除；请在对话中管理定时，或使用 rumi channel cron",
         "prefs" => "rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则",
-        "agent" => "rumi agent 已移除：请用 /executor new 创建实例，使用 rumi_executor 管理职责",
+        "agent" => "rumi agent 已移除",
         _ => return None,
     })
 }

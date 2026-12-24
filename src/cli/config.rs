@@ -128,13 +128,12 @@ pub(crate) fn entry(args: &[String]) -> i32 {
 
 /// 初始化默认会话白名单（`permissions.session.allow`）：会话可自查资料、跑命令、
 /// 记笔记、定时与建卡；改文件与改代码仍建议建卡交执行器，故不含 `write`／`edit`。
-const DEFAULT_SESSION_ALLOW: [&str; 6] = [
+const DEFAULT_SESSION_ALLOW: [&str; 5] = [
     "shell",
     "read",
     "rumi_task",
     "rumi_note",
     "rumi_cron",
-    "rumi_executor",
 ];
 
 /// 初始化默认任务白名单（`permissions.task.allow`）：不限工具名，硬拒规则照旧生效。

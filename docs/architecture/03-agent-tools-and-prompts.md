@@ -33,17 +33,6 @@
   - `mutate`：本地 dispatch 优先；有当前 Hub 连接时 Patch 发 `CronPatch` 由 Hub 合并，Control 缺 from 直接报错；仅无连接回落时才本地 `edit::update_def` + `CronSave`。`request`按当前连接（缺失才 `rpc_target`）发 `ClientMsg::CronSave/CronControl`，等 `ServerMsg::Sys` 回执。
 - 上下游：use `integrations::cron::edit`（与人工通道 `rumi channel cron` 同一套合并/校验）、`client::device::rpc_target`、`rumi_core::client::Client`、`prompts::tools::cron`；被 mod.rs 注册、Hub 注入 dispatch。
 
-### `src/agent/tools/executor.rs`
-- 职责：`rumi_executor` 工具：登记/查看/维护执行身份（list/get/create/update/archive），以及主人专属的运行配置面（help/files/config/configure/restore/test）。只负责工具接口与权限；实际运行位置由 Hub 决定，业务查询走执行器自己的 MCP 工具。点名对话（`Opts.executor_action_prepare` 回调存在，仅主人身份且执行器有登记动作）另广告 `prepare_action`：把写动作草稿准备经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub（`prepare_executor_action_from_session`），复用执行器动作两阶段主人确认；动作授权仍按 `executor_action/<id>/<name>`。
-- 关键类型/函数/常量：
-  - `NAME = "rumi_executor"`、`MANAGE = "rumi_executor/manage"`、`CONFIGURE = "rumi_executor/configure"`；DESCRIPTION：「登记、查看或维护任务执行身份。执行器的业务查询使用其 MCP 工具；明确交办使用 rumi_task 的 assignee。」
-  - schema action enum：`["list","get","create","update","archive"]`——configure/files/config/restore/help/test 不在模型 schema，只走主人会话通道。
-  - 权限判定 `execute`：先 `require(policy, NAME)`；`process` 只接受主人的 create/configure；`runtime` 只接受主人的 configure；`path` 只用于 files、`version` 只用于 update。管理动作 `manage`：主人且 `policy.allow(CONFIGURE)` 放行，否则要求 `MANAGE`。files/config/restore/configure/help 分支均 `owner` 守卫 + `require(CONFIGURE)`。create 只登记身份与运行方式，带 duty/display_name 等字段报错改用 update；create 带 process 另需 CONFIGURE。
-  - `call`（Tool impl）用 `Lane::Task`；`call_session`用 `Lane::Session`；`owner_session`主人通道，`test` 需 NAME+CONFIGURE 双授权后 `executor::test_runtime`。
-  - `session_args`：解析 `executor configure ID <runtime JSON>`、list/files/get/config/test/restore 等人工命令；`SESSION_USAGE`、`HEADLESS_HELP`（headless command 按 argv 原样传递不经 shell、默认不注入 MCP；version 是探活命令 argv，`[]` 清除）。
-  - 测试覆盖：只读授权不授予管理（get 可、update 拒）；配置往返保留未管理字段且 manifest 权限 0o600；files 不跟随符号链接、拒绝 `..` 逃逸；python adapter 拒绝目录外脚本。
-- 上下游：use `crate::executor`（identities/identity_with_duty/create_identity/change_identity/test_runtime）、`executor::configuration`（files/read/set/restore）、`security::perm`；被 mod.rs 会话桥（`rig`）与 CLI `rumi executor` 通道调用。
-
 ### `src/agent/tools/hub_link.rs`
 - 职责：本机工具共用的「当前活动 Hub 端点」：客户端可能走回落候选或运行期切换 Hub，账本类工具（`rumi_task`/`rumi_note`/`rumi_cron`）必须连实际已连上的 Hub，而不是启动参数里那个。
 - 关键类型/函数/常量：`static CURRENT: Mutex<Option<HubCandidate>>`；`normalize_host`（去空白与 `[]`，未指定地址归一为 `127.0.0.1`）；`configure(host, port, token)`（写入当前端点）；`current`（锁内克隆，poison 时返回 None）。

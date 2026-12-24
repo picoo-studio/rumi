@@ -499,7 +499,6 @@ pub(crate) fn completion_status_text(turn: usize) -> String {
 
 pub(crate) fn tool_action_name(name: &str) -> String {
     match normalized_tool_name(name).as_str() {
-        "rumi_executor" => "执行器".into(),
         "rumi_cron" => "管理定时".into(),
         "rumi_devices" => "查询设备".into(),
         "rumi_note" => "管理笔记".into(),
@@ -521,7 +520,6 @@ pub(crate) fn tool_action_name(name: &str) -> String {
 
 pub(crate) fn tool_display_name(name: &str) -> String {
     let action: String = match normalized_tool_name(name).as_str() {
-        "rumi_executor" => "执行器".into(),
         "rumi_cron" => "管理定时".into(),
         "rumi_devices" => "查询设备".into(),
         "rumi_note" => "管理笔记".into(),
@@ -605,7 +603,7 @@ pub(crate) fn tool_event_target(name: &str, args: &Value) -> String {
             field(&["action"]),
             field(&["name", "new_name", "target", "path"]),
         ),
-        "rumi_cron" | "rumi_executor" | "rumi_devices" => {
+        "rumi_cron" | "rumi_devices" => {
             join_action_target(field(&["action"]), field(&["id", "name", "device"]))
         }
         _ => field(&[

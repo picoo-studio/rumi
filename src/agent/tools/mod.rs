@@ -3,7 +3,6 @@
 //! 工具注册、Rig `DynamicTool` 转换与权限过滤在这里；每次调用先问
 //! `PermissionPolicy`（`rumi.config.json` 的 `permissions` 节），名单外的工具不下发、不执行。
 
-pub(crate) mod executor;
 pub(crate) mod hub_link;
 pub(crate) mod task_read;
 pub(crate) mod note;
@@ -96,7 +95,7 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
 const CODING_TOOL_NAMES: [&str; 4] = ["read", "write", "edit", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
-    if CODING_TOOL_NAMES.contains(&name) || name == executor::NAME {
+    if CODING_TOOL_NAMES.contains(&name) {
         return true;
     }
     let reg = core_builtin();
@@ -119,48 +118,12 @@ pub(crate) fn advertised_rig_for_session(
         origin.as_ref(),
     );
     if let Some(access) = task_read::Access::for_turn(opts) {
-        if policy.allow(executor::NAME) {
-            tools.push(executor::rig());
-        }
         if policy.allow(task_read::NAME) {
             tools.retain(|tool| tool.name().as_str() != task_read::NAME);
             tools.push(task_read::rig(access, opts.task_id.clone()));
         }
     }
     tools
-}
-
-#[cfg(test)]
-#[test]
-fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
-    use crate::security::perm::Policy;
-    let mut opts = crate::agent::llm::Opts::for_test();
-    opts.asker = "alice".into();
-    opts.history_key = "room".into();
-    opts.allow_tools = true;
-    let advertised = |opts: &crate::agent::llm::Opts, policy: &Policy| {
-        advertised_rig_for_session(opts, ShellTimeoutSettings::default(), policy)
-            .iter()
-            .any(|tool| tool.name().as_str() == executor::NAME)
-    };
-    let deny = Policy::AllowList {
-        patterns: vec!["rumi_task".into()],
-        shell: Vec::new(),
-    };
-    let allow = Policy::AllowList {
-        patterns: vec!["rumi_task".into(), "rumi_executor".into()],
-        shell: Vec::new(),
-    };
-    for kind in ["chat", "foreground"] {
-        opts.kind = kind;
-        assert!(advertised(&opts, &Policy::AllowAll));
-        assert!(advertised(&opts, &allow));
-        assert!(!advertised(&opts, &deny));
-    }
-    for kind in ["workspace", "continue"] {
-        opts.kind = kind;
-        assert!(!advertised(&opts, &Policy::AllowAll));
-    }
 }
 
 fn advertised_rig_for_at(
@@ -1110,16 +1073,16 @@ mod tool_description_budget_tests {
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
-    const BUDGET: [(&str, usize, usize); 4] = [
-        ("rumi_task", 255, 283), ("rumi_note", 500, 516), ("rumi_executor", 256, 272),
+    const BUDGET: [(&str, usize, usize); 3] = [
+        ("rumi_task", 255, 283), ("rumi_note", 500, 516),
         ("rumi_cron", 202, 208),
     ];
-    const TOTAL_BUDGET: usize = 1107;
+    const TOTAL_BUDGET: usize = 971;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()), ("rumi_note", note::Note.description().len()),
-            ("rumi_executor", executor::Executor.description().len()), ("rumi_cron", cron::Cron.description().len()),
+            ("rumi_cron", cron::Cron.description().len()),
         ]
     }
 
