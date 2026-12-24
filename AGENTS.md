@@ -4,7 +4,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 ## 架构索引
 
-架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束，附 183 个 `.rs` 文件的覆盖率核对表。逐文件职责与关键类型/常量见十个分册：
+架构事实的权威是 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：整体形状、依赖方向、落盘布局、主链路与横切约束。逐模块职责、关键类型/函数与不变量见十个分册；分册不记录行号、文件行数或读取进度：
 
 | 分册 | 覆盖范围 |
 |---|---|
@@ -51,4 +51,4 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 **在任务 worktree 内合入。** 代码任务一任务一 worktree，改动只落在 worktree 内；提交后在任务 worktree 内用 `rumi worktree land` rebase 到 origin/main 并推远端。不在主 checkout 做 merge／rebase／cherry-pick，不裸跑 rumi 交互界面。
 
-**docs/ 准入规则。** `docs/` 只放三类文档：事实（`ARCHITECTURE.md` + `architecture/01..10`、`MAINTENANCE.md`）、引导（`GETTING-STARTED.md`）、贡献（本节）。过程文档（改进计划、裁定记录、身份语义定案、存档对照、复盘、迁移记录）一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记（`P-Rumi-` 前缀，正文三行头：管什么／现在到哪／下一步，保留原文主体），不进仓库，也不在仓库内留 `archive/docs-process/` 之类的副本。其他文档复述架构分层、模块职责、依赖方向时，改成指向 `ARCHITECTURE.md` 对应分册的相对链接；需要指过程文档的地方改指对应 P- 笔记名；配置项、路径、命令、兼容边界等事实内容保留。
+**docs/ 准入规则。** `docs/` 只放三类文档：事实（`ARCHITECTURE.md` + `architecture/01..10`、`MAINTENANCE.md`）、引导（`GETTING-STARTED.md`）、贡献（本节）。文档只写稳定事实：不记行号、文件行数、测试数量、读取深度或本机盘点体积；找位置用符号名，当前数量用命令现算。提交前运行 `python3 scripts/docs-check.py`（CI 同样执行）：检查本地链接、源码路径、关键符号与已下线口径。过程文档（改进计划、裁定记录、身份语义定案、存档对照、复盘、迁移记录）一律用 rumi_note 写成 `~/.rumi/notes/` 下的 P- 笔记（`P-Rumi-` 前缀，正文三行头：管什么／现在到哪／下一步，保留原文主体），不进仓库，也不在仓库内留 `archive/docs-process/` 之类的副本。其他文档复述架构分层、模块职责、依赖方向时，改成指向 `ARCHITECTURE.md` 对应分册的相对链接；需要指过程文档的地方改指对应 P- 笔记名；配置项、路径、命令、兼容边界等事实内容保留。

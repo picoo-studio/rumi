@@ -7,6 +7,15 @@ on:
     branches: [main]
 
 jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Documentation checks
+        run: python3 scripts/docs-check.py
+
   build-and-test:
     runs-on: ubuntu-latest
     steps:

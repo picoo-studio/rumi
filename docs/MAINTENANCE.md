@@ -1,30 +1,41 @@
 # rumi 数据目录维护
 
-只读盘点取值 2026-12-06 19:14（本机实测）；`log/jobs`、`log/chat` 是追加写的，数字会变。
+本文讲数据目录各路径的语义与清理安全性，不记录某次本机盘点的体积数字——占用随时会变。要查当前占用，直接看目录：
+
+```sh
+# 数据目录总量（`~/.rumi` 为默认路径）
+du -sh ~/.rumi
+du -sh ~/.rumi/* | sort -hr | head -20
+
+# 最大的日志分支
+find ~/.rumi/log -maxdepth 2 -type f -exec du -h {} + | sort -hr | head -20
+```
+
+`log/jobs`、`log/chat` 是追加写的，路径语义与清理安全性见下表。
 
 ## 一、目录语义与清理安全性
 
 | 路径 | 写入方（源文件） | 增长方式 | 清理安全性 |
 |---|---|---|---|
-| `log/t/` | `src/agent/archive.rs:180-247`（一轮一个文件） | 每轮追加；**有自动轮转**：活动目录超 `turn_log_active_max_bytes`（默认 50 MiB）就把最旧文件 gz 进 `t-archive`（`:512-517`）；总量超上限时一天前的整轮文件按最旧回收 | 可删（丢历史全文） |
-| `log/t-archive/` | `archive.rs:500-524` | **有自动轮转**：超 `turn_log_archive_max_bytes`（默认 200 MiB）删最旧（`:519-524`）；总量超上限时按最旧回收 | 可删 |
+| `log/t/` | `src/agent/archive.rs` 的 `open_turn`/`Rec`（一轮一个文件） | 每轮追加；**有自动轮转**：活动目录超 `turn_log_active_max_bytes`（默认 50 MiB）就把最旧文件 gz 进 `t-archive`；总量超上限时一天前的整轮文件按最旧回收 | 可删（丢历史全文） |
+| `log/t-archive/` | `src/agent/archive.rs` | **有自动轮转**：超 `turn_log_archive_max_bytes`（默认 200 MiB）删最旧；总量超上限时按最旧回收 | 可删 |
 | `log/t/event/` | `src/ledger/task/events.rs` 的 `record_turn_tool_event`（经 `hub/dispatch.rs` 的 `on_task_event` 路由） | 无归属卡的执行轮（对话/前台/定时等）一 job 一个 `.jsonl`；由 `prune.rs` 的 `cleanup_tool_events` 按引用回收 | 可删（丢轮次工具证据；读侧 `read_tool_events` 会合并此目录与任务事件目录） |
-| `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | 一个超长输出一个 `.txt`；总量超上限时按最旧回收（总量回收的第一优先类） | 可删（日志里仍留头尾摘要） |
+| `log/out/` | `src/agent/archive.rs`（`SPILL_BYTES = 256 KiB`） | 一个超长输出一个 `.txt`；总量超上限时按最旧回收（总量回收的第一优先类） | 可删（日志里仍留头尾摘要） |
 | `log/chat` | `src/agent/archive.rs` 的 `append_chat`、`read_room_chat_tail`（一行一条） | 追加；**有自动轮转**：超 10 MiB 截断只留尾部（`src/hub/prune.rs` 的 `truncate_chat`） | 需保留（房间回放数据源） |
 | `log/room-results/` | 房间长回复全文，聊天预览引用 ID | 独立于 `log/chat`，不随该日志轮转；按 ID 分页读取 | 备份聊天时一并保留 |
-| `log/jobs` | `archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收（`prune.rs` 的 `prune_jobs`、`ledger::task::retention_ids`）；同一 job 连续 inflight 进度行只留最后一行，执行中进度行轻量且 5s 节流（`persist_progress`） | 需保留（派发留档与执行历史） |
+| `log/jobs` | `src/agent/archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收（`prune.rs` 的 `prune_jobs`、`ledger::task::retention_ids`）；同一 job 连续 inflight 进度行只留最后一行，执行中进度行轻量且 5s 节流（`persist_progress`） | 需保留（派发留档与执行历史） |
 | `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；`event/tool/<job>.jsonl` 只放**归属任务卡**的 job 工具事件（无卡轮次的事件在 `log/t/event/`）；每日清**已归档搬走**卡的 `.log`／`.event` 等，快照仍在原处（含软删除、自动收口）的卡产物保留，`<id>.json` 快照保留（`prune.rs` 的 `cleanup_task_artifacts`） | 需保留（任务卡本体） |
 | `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
 | `log/plan/` | `src/ledger/plan.rs` | 一 job 一文件；总量超上限时按最旧回收 | 可删，但丢步骤进度 |
-| `log/queue.json` | `src/hub/scheduler.rs:471-489`（tmp+rename） | 有界 | 需保留（队列快照） |
-| `log/index` | `archive.rs:622` | 一行一轮；总量超限且可删类收尽后截尾保留 1 MiB（读侧只读尾巴定位上一轮文件） | 可删，但丢轮次→文件映射 |
-| `log/index.lock` | `archive.rs:198-204`（0 字节） | 不增长 | 需保留（锁文件） |
-| `log/archive/<date>/` | `src/ledger/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | 无 TTL；总量超上限时按最旧回收 | 可删（已校验副本） |
+| `log/queue.json` | `src/hub/scheduler.rs` 的 `save_queue`（tmp+rename） | 有界 | 需保留（队列快照） |
+| `log/index` | `src/agent/archive.rs` | 一行一轮；总量超限且可删类收尽后截尾保留 1 MiB（读侧只读尾巴定位上一轮文件） | 可删，但丢轮次→文件映射 |
+| `log/index.lock` | `src/agent/archive.rs`（0 字节） | 不增长 | 需保留（锁文件） |
+| `log/archive/<date>/` | `src/ledger/archive_clean.rs`（复制 + sha256 + 回读校验后才移除源） | 无 TTL；总量超上限时按最旧回收 | 可删（已校验副本） |
 | `log/service/error.log` | `src/lib.rs` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`；旧根层错误日志仍纳入轮转 | 可删 |
 | `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
 | `executors/` | `src/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |
-| `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
-| `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
+| `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；语义**未核实** |
+| `notes/` | `src/agent/tools/note.rs` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
 | `skills/` | **源码不写**：由用户或外部工具链投放（`src/agent/skills.rs` 只发现与读取） | 按安装的技能数增长，无轮转 | 可删（丢技能手册，rumi 不生成）；另一根 `~/.agents/skills` 不在数据目录内，清理由安装方负责 |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
 | `runtime/*.json` | 心跳 | 按进程存活清理 | 交给清理器 |
@@ -118,49 +129,3 @@ Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `run
 
 - `config-migrate/`：从命令回执定位批次。停用相关进程后，将原文件按名复制回数据目录并保留私有权限；只移开本次新建、迁移前不存在的合并文件，否则新配置仍优先生效。不要用旧批次覆盖之后的有效修改。
 - `history-corrupt/`：从错误日志定位批次。副本可能不是合法 JSON，只用于取证或离线修复；不要直接覆盖可用的 `hist.json`。备份失败时 Hub 拒绝启动并保留原文件。
-
-## 二、本机实测体积
-
-`~/.rumi` 合计 **1,783,222,272 B（约 1.7 GiB）**，直属文件 62 个（547,203 B）。
-
-| 目录 | 字节 | 文件数 |
-|---|---|---|
-| `rooms/` | 1,383,710,720 | 815 |
-| `log/` | 382,423,040 | 4,557 |
-| `bin/` | 9,736,192 | 3 |
-| `backup/` | 5,935,104 | 7 |
-| `notes/` | 1,024,000 | 173 |
-| `notes.bak.20261203-124450-orig/` | 335,872 | 56 |
-| `app-trace/` | 86,016 | 20 |
-| `notes-migration/` | 32,768 | 3 |
-| `archive/`、`runtime/` | 各 8,192 | 1、2 |
-| `hub-tunnel/`、`secrets/` | 各 4,096 | 各 1 |
-| `executors/`、`spool/` | 0 | 0（仓库默认职责在 `src/prompts/duties/`） |
-
-`log/` 合计 **382,423,040 B（约 365 MiB）**：
-
-| 子目录 / 文件 | 字节 | 文件数 |
-|---|---|---|
-| `jobs`（文件） | 132,998,434 | 1 |
-| `archive/` | 116,215,808 | 679 |
-| `t/` | 54,386,688 | 900 |
-| `task/` | 40,251,392 | 2,676 |
-| `out/` | 15,302,656 | 33 |
-| `dev/` | 1,843,200 | 149 |
-| `chat`（文件） | 2,609,752 | 1 |
-| `cron/` | 520,192 | 11 |
-| `index`（文件） | 341,775 | 1 |
-| `notes-backup/` | 282,624 | 3 |
-| `rule-summary-backup-20261205-003039/` | 159,744 | 30 |
-| `plan/` | 151,552 | 37 |
-| `r-drift-2026-12-03/` | 98,304 | 15 |
-| `cfg-sync-20261204/` | 73,728 | 1 |
-| `notes-bak-20261203-2215/` | 69,632 | 1 |
-| `fact-check/` | 20,480 | 5 |
-| `queue.json`（文件） | 9,399 | 1 |
-| `mcp-backup-20261203-233000/` | 12,288 | 2 |
-| `rule-usage/` | 4,096 | 1 |
-| `index.lock`（文件） | 0 | 1 |
-| 5 个 `*.tgz` + 4 个 `hub-*.log`／`maxqa-*.log` | 约 663,000 | 9 |
-
-单个最大文件 top 3：`log/jobs`（127 MiB）、`rooms/smc20502/log/t/relay/1a1ce614a27-66.jsonl`（20 MiB）、`rooms/smc20502/log/t/relay/1a1c4e7bd3c-29.jsonl`（19 MiB）。

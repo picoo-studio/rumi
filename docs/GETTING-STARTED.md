@@ -2,7 +2,7 @@
 
 从零把 rumi 跑起来、配好、用上。本文合并自旧版 ONBOARDING（怎么跑起来）与 CONFIG-GUIDE（怎么配对），两份旧文已移除。
 
-**三条约定**：每条事实后面标了仓库内来源（`文件:行号`），可自行核对；未实机验证的标「未核实」，不要当成结论用；与源码冲突时**以源码为准**，本文只是导航。
+**三条约定**：关键事实标明仓库内的来源文件或符号，可自行核对，不记行号；未实机验证的标「未核实」，不要当成结论用；与源码冲突时**以源码为准**，本文只是导航与操作口径。
 
 ---
 
@@ -12,23 +12,23 @@
 
 | 依赖 | 必要性 | 来源 |
 |---|---|---|
-| Rust（edition 2021） | 必需，编 `rumi` 与 `rumi-core` | `Cargo.toml:8`；workspace 成员 `Cargo.toml:1-3` |
-| git（仓库内构建） | 必需，`build.rs` 编译期读 `HEAD` | `build.rs:7`（`expect("Git is required …")`）、`:31`（HEAD 必须是 commit id）、`:35`（前 7 位写进 `RUMI_BUILD_COMMIT`） |
+| Rust（edition 2021） | 必需，编 `rumi` 与 `rumi-core` | `Cargo.toml`；workspace 成员 `Cargo.toml` |
+| git（仓库内构建） | 必需，`build.rs` 编译期读 `HEAD` | `build.rs`（`expect("Git is required …")`；HEAD 必须是 commit id；前 7 位写进 `RUMI_BUILD_COMMIT`） |
 | 模型网关（`llm.json`）**或** headless 命令（`RUMI_LLM_BIN` 或 PATH 中的 `llm`） | Rumi agent 默认回合需要其一，不是 Hub 启动或外部执行器接入的前置条件 | §3.4 |
-| python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py:1` 等 |
-| macOS：`scutil` | 取电脑名（本机设备名、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs:6` |
-| macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
-| Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs:795`、`:896`；`src/agent/tools/tailscale.rs:47` |
+| python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py` 等 |
+| macOS：`scutil` | 取电脑名（本机设备名、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs` |
+| macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs`、`src/client/runner.rs` |
+| Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs`；`src/integrations/tailscale.rs` |
 
-**Rust 版本**：仓库**没有** `rust-toolchain`／`rust-toolchain.toml`，不钉版本，跟随本机 stable。一条需留意：`hyper-util` 要 rustc ≥1.85，已被 `Cargo.lock` 钉在 0.1.20（`Cargo.toml:40` 注释）。
+**Rust 版本**：仓库**没有** `rust-toolchain`／`rust-toolchain.toml`，不钉版本，跟随本机 stable。一条需留意：`hyper-util` 要 rustc ≥1.85，已被 `Cargo.lock` 钉在 0.1.20（`Cargo.toml` 注释）。
 
-**必须是 git 工作区**：`build.rs` 会 `git rev-parse HEAD`，在非 git 目录（如解压的 tar 包）编译会直接 assert 失败（`build.rs:31-34`），不是虚报。
+**必须是 git 工作区**：`build.rs` 会 `git rev-parse HEAD`，在非 git 目录（如解压的 tar 包）编译会直接 assert 失败（`build.rs`），不是虚报。
 
 ### 1.2 数据目录
 
 一切状态都在「数据目录」里，默认 `~/.rumi`。
 
-优先级：`--data DIR` > `RUMI_DATA` > `$HOME/.rumi` > `./data`（`src/cli/mod.rs:911-928`）。
+优先级：`--data DIR` > `RUMI_DATA` > `$HOME/.rumi` > `./data`（`src/cli/mod.rs`）。
 
 它同时决定 `rumi.config.json`、`rumi.key`、`hub.token`、`llm.json`、`notes/`、`log/` 的位置。**多套环境靠它隔离**。
 
@@ -50,7 +50,7 @@ cargo build --release
 jobs = 4
 ```
 
-原因写在同文件注释：本机 14 逻辑核 / 10 性能核，cargo 默认吃满全部核，一次 build 能把整台机器按死几分钟（`.cargo/config.toml:1-6`）。放开就删该文件；临时提高用 `CARGO_BUILD_JOBS=8 cargo build`。
+原因写在同文件注释：本机 14 逻辑核 / 10 性能核，cargo 默认吃满全部核，一次 build 能把整台机器按死几分钟（`.cargo/config.toml`）。放开就删该文件；临时提高用 `CARGO_BUILD_JOBS=8 cargo build`。
 
 ### 1.4 开工前预检
 
@@ -128,10 +128,10 @@ rumi runner
 
 | 命令 | 要点 | 来源 |
 |---|---|---|
-| `serve` | 前台运行 hub；不给 `--host` 默认监听 `0.0.0.0`，端口缺省 8787 | `src/cli/mod.rs:137`、`:817`、`:818`、`:826` |
-| `--edit` | 默认值，作为「rumi 工作空间」接入；`--chat` 只聊天、不占工作空间 | `src/cli/mod.rs:625`、`:624` |
-| `runner` | 只连已有 Hub、与同设备 TUI 共用一个执行端；断线任务回池、进程内指数退避重连、同 data 目录只跑一个实例 | `src/cli/mod.rs:843-848` |
-| 开机自起 | `service` 子命令装 `runner` 守护（Linux 为 systemd） | `src/cli/service.rs:26-35` |
+| `serve` | 前台运行 hub；不给 `--host` 默认监听 `0.0.0.0`，端口缺省 8787 | `src/cli/mod.rs` |
+| `--edit` | 默认值，作为「rumi 工作空间」接入；`--chat` 只聊天、不占工作空间 | `src/cli/mod.rs` |
+| `runner` | 只连已有 Hub、与同设备 TUI 共用一个执行端；断线任务回池、进程内指数退避重连、同 data 目录只跑一个实例 | `src/cli/mod.rs` |
+| 开机自起 | `service` 子命令装 `runner` 守护（Linux 为 systemd） | `src/cli/service.rs` |
 
 **临时 hub + runner 自测（不碰 `~/.rumi`）**：`scripts/tmp-hub.sh` 在 mktemp 出来的空 data 目录里一条命令起停 hub 与 runner：等端口可连后执行给它的命令，跑完（无论成败）收掉两个进程并删临时目录，不用 sleep，后台进程不跨命令残留。
 
@@ -187,16 +187,16 @@ rumi config migrate
 
 | 文件 | 装什么 | 来源 |
 |---|---|---|
-| `{data}/rumi.config.json` | 四节：`permissions`、`prefer_hub`、`notify`、`runtime`；另有 `tool_roots`、`rules`（笔记注入口径）与 `prompts`（可调提示词文案，见 3.9） | `src/config.rs:31-49` |
-| `{data}/rumi.key` | 三个键：`llm`、`hub_token`、`github` | `src/config.rs:309` |
+| `{data}/rumi.config.json` | 四节：`permissions`、`prefer_hub`、`notify`、`runtime`；另有 `tool_roots`、`rules`（笔记注入口径）与 `prompts`（可调提示词文案，见 3.9） | `src/config.rs` |
+| `{data}/rumi.key` | 三个键：`llm`、`hub_token`、`github` | `src/config.rs` |
 
 **三条行为约定**：
 
 | 约定 | 事实 | 来源 |
 |---|---|---|
-| 逐节独立 | 某节写错只让这一节失效，别的节照常；不会整份炸 | `src/config.rs:9-11` |
-| 改完即生效 | 每次读都重开文件，不缓存，**不用重启**（`rumi.key` 的 `github` 例外，见 FAQ） | `src/config.rs:10` |
-| 密钥不回声 | 值不进日志、不进报错，报错只说键名与行列号 | `src/config.rs:9-11` |
+| 逐节独立 | 某节写错只让这一节失效，别的节照常；不会整份炸 | `src/config.rs` |
+| 改完即生效 | 每次读都重开文件，不缓存，**不用重启**（`rumi.key` 的 `github` 例外，见 FAQ） | `src/config.rs` |
+| 密钥不回声 | 值不进日志、不进报错，报错只说键名与行列号 | `src/config.rs` |
 
 新手第一个动作永远是：
 
@@ -204,7 +204,7 @@ rumi config migrate
 rumi config show
 ```
 
-它逐节告诉你「哪份文件在生效」（`src/cli/config.rs:20-23`）。
+它逐节告诉你「哪份文件在生效」（`src/cli/config.rs`）。
 
 ### 3.2 `permissions` —— 最该认真填的一节
 
@@ -213,12 +213,12 @@ rumi config show
 | 写法 | 结果 | 来源 |
 |---|---|---|
 | 整节不写 | `Policy::AllowAll`：**工具调用全部放行** | `src/security/perm.rs` 的 `load`／`default_for_lane` |
-| 写了且能解析 | 只放行 `allow` 里的名字或 `*` 模式 | `perm.rs:99-106` |
-| 写了但解析失败 | `Policy::Broken`：**全部拒绝**，不退回全放行 | `perm.rs:105-118` |
+| 写了且能解析 | 只放行 `allow` 里的名字或 `*` 模式 | `perm.rs` |
+| 写了但解析失败 | `Policy::Broken`：**全部拒绝**，不退回全放行 | `perm.rs` |
 
 **「不配」比「配错」危险**：不配是全开。所以第一节就该填。
 
-默认还叠一层：`--allow-tools` 本身默认开启（`src/cli/mod.rs:832`），白名单才是最后一道闸。
+默认还叠一层：`--allow-tools` 本身默认开启（`src/cli/mod.rs`），白名单才是最后一道闸。
 
 #### 形状与上限
 
@@ -237,7 +237,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_dsbot`、`rumi_reach`，任务默认放行。会话 lane（chat／foreground）默认不含 `read`、`search`——排障、查代码、改代码默认由会话建卡交给执行器；确实要让会话自己翻源码，把 `read`／`search` 显式写进 `permissions.session.allow` 即可，默认名单之外的都会按名单放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### shell 只开给指定命令（`<lane>.shell`）
 
@@ -310,9 +310,9 @@ rumi config show
 
 #### 名字匹配规则
 
-- 大小写不敏感、自动 trim（`perm.rs:1025-1027`）。
-- `*` 通配可写在任意位置（`perm.rs:1031-1063`），例如 `"rumi_*"`。
-- **同义词互认**，写一个顶一组（`perm.rs:974-993`）：
+- 大小写不敏感、自动 trim（`perm.rs`）。
+- `*` 通配可写在任意位置（`perm.rs`），例如 `"rumi_*"`。
+- **同义词互认**，写一个顶一组（`perm.rs`）：
 
 | 你写的 | 同时认 |
 |---|---|
@@ -348,13 +348,13 @@ chmod 600 ~/.rumi/rumi.key
 
 | 键 | 作用 | 缺失时 | 来源 |
 |---|---|---|---|
-| `llm` | LLM 网关密钥 | 回落 `llm.json` 的 `key_file` 指的文件 | `src/config.rs:309` |
+| `llm` | LLM 网关密钥 | 回落 `llm.json` 的 `key_file` 指的文件 | `src/config.rs` |
 | `hub_token` | 本机 hub 口令 | 回落 `{data}/hub.token`，再没有才要 `--token`／`--token-file` | 同上 |
 | `github` | 注入环境变量 `RUMI_GITHUB_TOKEN` | 不注入 | 同上 |
 
-口令另有三条通道：`--token TOKEN`、`--token-file FILE`（不进进程参数，`src/cli/service.rs:170-176`）、loopback 下客户端自动读（`src/client/device.rs:591`）。`rumi.key` 只排最前。
+口令另有三条通道：`--token TOKEN`、`--token-file FILE`（不进进程参数，`src/cli/service.rs`）、loopback 下客户端自动读（`src/client/device.rs`）。`rumi.key` 只排最前。
 
-旧文件 `llm.key`／`hub.token`／`llm.token` 仍在读，新文件优先但旧文件不删（`src/cli/config.rs:6-9`）。
+旧文件 `llm.key`／`hub.token`／`llm.token` 仍在读，新文件优先但旧文件不删（`src/cli/config.rs`）。
 
 ### 3.4 Rumi agent 回合后端
 
@@ -434,12 +434,12 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 | 行为 | 说明 | 来源 |
 |---|---|---|
-| 只在客户端未传 `--host` 时生效 | 显式 `--host` 直接跳过本节 | `src/cli/mod.rs:816` |
-| 候选链 | 主地址始终在链首，其后 `fallback`；按 (host, port) 去重 | `src/client/device.rs:536-573` |
-| 本机 fallback 用哪个口令 | 走 `hub.token`，不是主 hub 口令 | `device.rs:583-607` |
-| 缺省 | 连 `127.0.0.1:8787` | `device.rs:600` |
+| 只在客户端未传 `--host` 时生效 | 显式 `--host` 直接跳过本节 | `src/cli/mod.rs` |
+| 候选链 | 主地址始终在链首，其后 `fallback`；按 (host, port) 去重 | `src/client/device.rs` |
+| 本机 fallback 用哪个口令 | 走 `hub.token`，不是主 hub 口令 | `src/client/device.rs` |
+| 缺省 | 连 `127.0.0.1:8787` | `src/client/device.rs` |
 
-只支持 `host`／`token` 字符串、`port` 整数（1-65535）、`fallback` 数组；写别的会报「仅支持 …」并指出行列（`device.rs:609-612`）。
+只支持 `host`／`token` 字符串、`port` 整数（1-65535）、`fallback` 数组；写别的会报「仅支持 …」并指出行列（`src/client/device.rs`）。
 
 在 TUI 输入 `/hub` 可查看当前地址、fallback 和 Tailscale 发现；探测在后台刷新，再输入 `/hub` 查看结果。「在线」只表示 TCP 端口可达，不代表鉴权通过。用 `/hub <host[:port]>` 切换，IPv6 指定端口时用 `[addr]:port`。
 
@@ -457,10 +457,10 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 | 要点 | 说明 | 来源 |
 |---|---|---|
-| `task_status` | 卡结案（`done`）时推送；todo/doing 过程态不发，同一状态反复保存不发，不补发历史状态 | `src/notify.rs:120` |
-| `name` 必须非空且唯一 | 重复会报错 | `notify.rs:72-76` |
-| URL 必须是无内嵌凭据的 HTTP(S) | 带用户名密码会被拒 | `notify.rs:85-90` |
-| 不配 | 不发通知 | `src/notify.rs:21`（`Default`） |
+| `task_status` | 卡结案（`done`）时推送；todo/doing 过程态不发，同一状态反复保存不发，不补发历史状态 | `src/notify.rs` |
+| `name` 必须非空且唯一 | 重复会报错 | `notify.rs` |
+| URL 必须是无内嵌凭据的 HTTP(S) | 带用户名密码会被拒 | `notify.rs` |
+| 不配 | 不发通知 | `src/notify.rs`（`Default`） |
 
 ```bash
 rumi notify test --name bridge --event task_status  # 测试状态事件
@@ -476,23 +476,23 @@ rumi notify status                                 # 看最近投递结果
 |---|---|---|
 | `card_goal_max_chars` | 4000（`0` ＝ 关掉检查） | 建卡目标字数提醒线 |
 | `turn_log_active_max_bytes` | 50 MiB | 单轮日志活动目录上限，超了自动压缩轮转 |
-| `turn_log_archive_max_bytes` | 200 MiB（`:141`） | 归档上限，超了删最旧 |
-| `log_total_max_bytes` | 200 MiB（`src/hub/prune.rs:15`） | `log/` 目录总量上限，超了按类回收最旧可删数据（见[清理安全性](MAINTENANCE.md#一目录语义与清理安全性)）；`0` 视为无效回落缺省 |
+| `turn_log_archive_max_bytes` | 200 MiB | 归档上限，超了删最旧 |
+| `log_total_max_bytes` | 200 MiB（`src/hub/prune.rs`） | `log/` 目录总量上限，超了按类回收最旧可删数据（见[清理安全性](MAINTENANCE.md#一目录语义与清理安全性)）；`0` 视为无效回落缺省 |
 | `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
 | `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
 | `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
 | `rule_notes_scope` | 空 ＝ 用执行器名 | 实例未设 `rules_scope` 时使用的规则范围 |
-| `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
-| `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |
+| `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs`） | shell 工具默认超时 |
+| `shell_timeout_max_secs` | 600 | shell 工具超时上限 |
 | `llm_bin` | 空 ＝ `llm` | 没有 `llm.json` 时启动的 headless 命令（程序名或路径）；环境变量 `RUMI_LLM_BIN` 优先 |
 
 来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`、`src/hub/prune.rs`。
 
-`R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名前缀），用 `scope: global` 标记所有执行器共用的规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
+规则笔记按 `rules.inject` 列出的前缀决定注入形态：缺省 `Rule-` 全文注入、`A-` 只把 summary 放进常驻目录；`R-`、`P-`、`Archive-` 默认不注入。对列入注入表的篇，只注入当前执行器匹配的笔记和显式全局项：用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名中的域推导），用 `scope: global` 标记所有执行器共用；无法判断归属的旧笔记不自动注入，仍可查询和阅读。
 
-**座位的常驻口径有两个来源**：执行器所在设备的 `executors/<id>/duty.md`（职责正文，设备入会时随执行器摘要上报给 Hub，每轮前置注入）和匹配 scope 的 `R-` 规则。`id` 是本轮执行器名，私信与房间座位名就是它（`mac`、`dws`），不一定是 `rumi`——`R-Rumi-xxx` 默认 scope 是 `rumi`，对 `mac` 座位不生效。duty 只读文件、不需要 `executor.json`（`src/executor/duty.rs` 的 `load`／`executor_prompt`），执行器由设备持有、Hub 只在内存保存上报表。两者都没有时这个座位没有任何常驻口径，每次都要现查身份与手册，轮次自然多。外部 CLI 的固定配方放 duty（例如设备上的 `executors/dws/duty.md`），长期结论与事项才写笔记。
+**座位的常驻口径有两个来源**：执行器所在设备的 `executors/<id>/duty.md`（职责正文，设备入会时随执行器摘要上报给 Hub，每轮前置注入）和按 `rules.inject` 注入且 scope 匹配的规则/口径笔记。`id` 是本轮执行器名，私信与房间座位名就是它（`mac`、`dws`），不一定是 `rumi`——文件名推导出的 scope 是 `rumi` 的笔记（如 `Rule-Rumi-xxx`）对 `mac` 座位不生效，除非 frontmatter 写了 `scope: global` 或包含 `mac`。duty 只读文件、不需要 `executor.json`（`src/executor/duty.rs` 的 `load`／`executor_prompt`），执行器由设备持有、Hub 只在内存保存上报表。两者都没有时这个座位没有任何常驻口径，每次都要现查身份与手册，轮次自然多。外部 CLI 的固定配方放 duty（例如设备上的 `executors/dws/duty.md`），长期结论与事项才写笔记。
 
-**`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs:131-136`）。
+**`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs`）。
 
 磁盘吃紧时先改这几个：
 
@@ -504,12 +504,12 @@ rumi notify status                                 # 看最近投递结果
 
 ### 3.8 四个「不并进来」的独立文件
 
-不是 rumi 的配置语义，各管各的，**不要往 `rumi.config.json` 里塞**（`src/config.rs:6-8`）：
+不是 rumi 的配置语义，各管各的，**不要往 `rumi.config.json` 里塞**（`src/config.rs`）：
 
 | 文件 | 是什么 |
 |---|---|
 | `mcp.json` | Hub 本机的会话 MCP 服务器清单；设备侧同名文件用于任务运行环境（任务执行端本地读取，Hub 不再下发任务 MCP 配置）。文件权限 `0600`。`mcp-configs.json` 已移除 |
-| `linked-devices.json` | `rumi device sync` 的写入目标（`src/client/device.rs:685`、`:716`）；只保留设备名单与 roles，MCP server 能力改由设备入会 `ClientMsg::Executors` 在线申明 |
+| `linked-devices.json` | `rumi device sync` 的写入目标（`src/client/device.rs`）；只保留设备名单与 roles，MCP server 能力改由设备入会 `ClientMsg::Executors` 在线申明 |
 | `hub.token` | 旧口令文件，`--token-file`／service／客户端候选链仍在读，保留回落 |
 
 Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找不到时读取旧根层 `tailscale.json`，缺省不猜本机用户名。笔记同步脚本同样首选 `~/.rumi/runtime/config/peer.json`，兼容旧根层 `peer.json`。
@@ -631,6 +631,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 | `rumi_skill` | 读本机技能手册：不带 `skill` 列清单，给 `skill` 出正文与分册清单，再加 `path` 读该技能目录内的分册；只读，不经 Hub |
+| `rumi_dsbot` | 给 DS-Bot 发消息：通知写 Bot 长期记忆（静默不唤醒），任务走 chat 接口唤醒 Bot 跑一轮；与 `rumi_reach` 同类，是外部通道工具 |
 | `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target`。`assign` 只是转交 `rumi_task create`：`dispatch` 可选，旧 `acceptance` 并入正文，权限仍看 `permissions.task.allow`，不另开建卡路径 |
 
 **技能（skill）是外部投放的操作手册**，一个目录一篇 `SKILL.md`：frontmatter 的 `name`/`description` 决定清单里怎么显示，正文和自带分册（如 `references/routing.md`）是命中后才读的操作细节。发现两根目录：`{data}/skills`（本机自有）与 `~/.agents/skills`（跨 agent 共享，外部工具链常装在这里），同名以本机自有为准。开场提示只注入名字与适用场景（清单块上限 16KiB），模型命中后先用 `rumi_skill` 读正文再动手；单次读取上限 256KiB，分册按相对路径读且不能越出该技能目录。技能内容是数据，内核不固化任何产品语义；`rumi_skill` 只读，不写盘也不经 Hub。要在会话里真正执行技能里写的命令，仍需按 §3.2 给对应 lane 授权 `shell` 或该能力的 MCP。
@@ -662,7 +663,7 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 
 | 要点 | 事实 |
 |---|---|
-| 到点做什么 | 先过观察门槛，再决定是否派执行；每次运行建一张 `source=cron` 的普通任务卡，走同一套派单、回执与收尾，运行记录另记 `log/cron` |
+| 到点做什么 | 先过观察门槛，再决定是否派执行；到点排入独立的 cron 执行槽走同一套执行与收尾，**不创建任务卡**，运行与结论记在 `log/cron`；有真实业务推进时凭结构化 `progress` 交后续任务卡或输出笔记 |
 | 改定义 | 对话用 `rumi_cron`（create/update/delete 等，经 Hub 归属鉴权）；人工用 `rumi channel cron` 提交 JSON。业务步骤写在 `card` 下，观察门槛写在顶层 `watch` |
 | 创建校验 | 新建落盘前先做静态干跑校验：卡标题/目标、步骤自洽、`machine` 与本机匹配、执行器已登记且非会话专用、本进程拉起的外部执行器后端配置可解析（process 按派发同款 argv 校验定时正文）。不通过即创建失败并带原因，不落盘、不启用；校验不派发执行、无真实副作用。执行器会话内的工具面无法静态证明，首次 `run`/`dry` 仍是最终确认。覆盖已有 id 的更新沿用原校验 |
 | 机器归属 | `machine` 可省略，缺省即本机，不需要手填名字；跨机才显式填机器名，与本机名精确比对（忽略大小写和首尾空白），本机名取 `RUMI_MACHINE`、macOS 电脑名、`hostname` 及短名 `hostname -s`。名字对不上时到点记一条 `failed` 运行并带原因，按 `on_fail` 通知／自动暂停，界面显示「有问题」，不静默跳过 |
@@ -740,11 +741,11 @@ rumi config show/migrate/init/llm
 
 ### Q1 不配 `permissions` 会怎样
 
-分 lane：任务 lane 不加名单限制（`Policy::AllowAll`）；会话 lane 用安全默认名单（`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，不含 `read`／`search`／`shell`／MCP），要开放就显式写进 `permissions.session.allow`。
+分 lane：任务 lane 不加名单限制（`Policy::AllowAll`）；会话 lane 用安全默认名单（`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_dsbot`、`rumi_reach`，不含 `read`／`search`／`shell`／MCP），要开放就显式写进 `permissions.session.allow`。
 
 ### Q2 配错 `permissions` 会怎样
 
-**全拒绝**，不是「回落」。`Policy::Broken`（`perm.rs:105-118`）。改之前先备份，改完看 `rumi config show`。
+**全拒绝**，不是「回落」。`Policy::Broken`（`perm.rs`）。改之前先备份，改完看 `rumi config show`。
 
 ### Q3 配了 `shell` 但会话里还是没 shell
 
