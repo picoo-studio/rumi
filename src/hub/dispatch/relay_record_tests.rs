@@ -5677,7 +5677,6 @@ fn session_handoff_reuses_card_for_same_origin_turn_without_waiting() {
 }
 
 #[test]
-#[test]
 fn continue_appends_to_running_card_and_restarts_without_new_card() {
     let mut inner = scratch_inner("continue-action");
     let created = create(&mut inner, "把导出改成 CSV", None);

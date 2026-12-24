@@ -989,7 +989,6 @@ impl Inner {
             return;
         };
         let scope = job.scope;
-        let asker = job.asker.clone();
         let runner = public_runner(job);
         let (from, to) = (runner, None);
         let hist = Hist::Msg {
