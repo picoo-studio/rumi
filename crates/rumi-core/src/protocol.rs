@@ -317,9 +317,6 @@ pub struct ExecutorCard {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
-    RunnerDrain {
-        id: String,
-    },
     /// Device-scoped operations. The target is an opaque directory entry, not a user broadcast.
     Devices {
         id: String,
@@ -381,7 +378,6 @@ pub enum ClientMsg {
     },
     /// 最近删除：只在用户翻「最近删除」这一档时按需取，不随常规任务快照推送。
     /// 软删卡有百来条，放进每次快照会把推送撑大一个量级。
-    DeletedTasks,
     Task {
         text: String,
         runner: String,
@@ -408,17 +404,6 @@ pub enum ClientMsg {
         /// 开出这张卡的那一轮对话 job id；回程按它把结果关联回原会话。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         anchor_job: String,
-    },
-    TaskMerge {
-        goal: String,
-        sources: Vec<String>,
-        runner: String,
-        to: Option<String>,
-    },
-    Talk {
-        text: String,
-        runner: String,
-        to: Option<String>,
     },
     JobCancel {
         id: String,
@@ -757,16 +742,6 @@ pub enum ServerMsg {
     DeviceUpdate {
         sha: String,
     },
-    RunnerDrainAck {
-        id: String,
-    },
-    TaskMerged {
-        scope: Scope,
-        asker: String,
-        to: Option<String>,
-        text: String,
-        ts: u64,
-    },
     DevicePing {
         id: String,
     },
@@ -812,9 +787,6 @@ pub enum ServerMsg {
         error: Option<String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
-    DeletedTasks {
-        tasks: Vec<Task>,
-    },
     Cancel {
         job_id: String,
     },
@@ -1458,13 +1430,6 @@ pub fn unpack_tasks(payload: &str) -> Result<ServerMsg, String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Hist {
-    TaskMerged {
-        scope: Scope,
-        asker: String,
-        to: Option<String>,
-        text: String,
-        ts: u64,
-    },
     Sys {
         text: String,
         ts: u64,
@@ -1474,6 +1439,13 @@ pub enum Hist {
         /// 有任务卡时填卡号。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         task_id: String,
+    },
+    TaskMerged {
+        scope: Scope,
+        asker: String,
+        to: Option<String>,
+        text: String,
+        ts: u64,
     },
     Msg {
         id: String,

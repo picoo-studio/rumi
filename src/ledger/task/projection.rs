@@ -634,18 +634,6 @@ mod tests {
     }
 }
 
-/// 「最近删除」：被软删的任务，按最后改动时间新的在前。
-///
-/// 与 [`view`] 分开取数：已删任务的 job 行可能一起没了，按记录直接投影，
-/// 只带列表与详情读得懂的字段。`person` 为空表示不限提出人。
-pub fn view_deleted(data: &Path, person: &str, limit: usize) -> Vec<rumi_core::protocol::Task> {
-    let mut records: Vec<TaskRecord> = matching(data, |record| {
-        record.deleted && (person.is_empty() || record.source.from == person)
-    });
-    records.truncate(limit);
-    records.into_iter().map(task_from_record).collect()
-}
-
 fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
     use rumi_core::protocol::{Scope, Task};
     let title = if record.requirement_updates.is_empty() || record.title.trim().is_empty() {

@@ -733,7 +733,6 @@ impl Inner {
 
     pub(super) fn runner_host_for_job(&self, job: &Job) -> Option<String> {
         self.execution_job_host(job)
-            .filter(|host| !self.draining_runners.contains(host))
     }
 
     #[cfg(test)]

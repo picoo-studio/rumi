@@ -569,30 +569,6 @@ impl Inner {
                 self.set_executors(name, mcp_servers);
                 return name.into();
             }
-            ClientMsg::RunnerDrain { id } => {
-                if id.is_empty() || id.len() > 128 {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "排空请求 id 无效".into(),
-                        },
-                    );
-                } else if self.seats.get(name).is_some_and(|seat| {
-                    seat.agent && seat.session == crate::client::runner::SESSION
-                }) {
-                    self.draining_runners.insert(name.to_string());
-                    self.send_to(name, &ServerMsg::RunnerDrainAck { id });
-                    self.schedule();
-                } else {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "只有 Runner 可以排空自身".into(),
-                        },
-                    );
-                }
-                return name.into();
-            }
             ClientMsg::Devices {
                 id,
                 action,
@@ -699,7 +675,6 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
-            ClientMsg::RunnerDrain { .. }
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
@@ -713,16 +688,9 @@ impl Inner {
                 self.packed_task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
             }
-            ClientMsg::DeletedTasks => self.send_deleted_tasks(name),
             ClientMsg::TaskDetail { id } => self.send_task_detail(name, &id),
             // 并卡已下线：「把新要求塞进存量任务」走 merge_requirement / seed_requirement，
             // 不改任务身份。协议变体保留，旧客户端不会因未知消息被断连。
-            ClientMsg::TaskMerge { .. } => self.send_to(
-                name,
-                &ServerMsg::Err {
-                    message: "并卡已下线：请用续派新增要求，或另开独立任务".into(),
-                },
-            ),
             ClientMsg::Crons => {
                 self.cron_subscribers.insert(name.to_string());
                 self.send_crons(name);
@@ -792,23 +760,6 @@ impl Inner {
                     message: "任务工具建卡须使用静默连接".into(),
                 },
             ),
-            ClientMsg::Talk { text, runner, to } => {
-                let _ = self.start_independent(
-                    name,
-                    &who,
-                    text,
-                    runner,
-                    to,
-                    false,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    true,
-                    None,
-                    Default::default(),
-                );
-            }
             ClientMsg::TaskEvent {
                 job_id,
                 action,

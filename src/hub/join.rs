@@ -342,7 +342,6 @@ impl Inner {
     }
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
-        self.draining_runners.remove(name);
         let runner_pair = self.has_runner_pair(name);
         if runner_pair {
             self.requeue_runner_host(name);
@@ -567,9 +566,6 @@ impl Inner {
             }
             if self.cron_subscribers.remove(&key) {
                 self.cron_subscribers.insert(target.clone());
-            }
-            if self.draining_runners.remove(&key) {
-                self.draining_runners.insert(target.clone());
             }
             self.clients.insert(target.clone(), tx);
             self.seats.insert(target.clone(), seat);

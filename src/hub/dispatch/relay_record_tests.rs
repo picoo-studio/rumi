@@ -21,7 +21,6 @@ fn scratch_inner(tag: &str) -> Inner {
         device_probes: HashMap::new(),
         local_device: None,
         freshness_sent: HashSet::new(),
-        draining_runners: HashSet::new(),
         toolless_seats: HashMap::new(),
         agents: HashSet::new(),
         editor: Some("smc".into()),

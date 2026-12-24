@@ -92,38 +92,9 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        ServerMsg::TaskMerged {
-            scope,
-            asker,
-            to,
-            text,
-            ts,
-        } => {
-            let peer: Option<String> = None;
-            let _ = (&asker, to);
-            park_above_live(
-                ui,
-                Bubble {
-                    job_id: None,
-                    scope,
-                    peer,
-                    kind: Kind::Sys,
-                    from: RUMI.into(),
-                    text,
-                    details: None,
-                    status: String::new(),
-                    phase: Phase::Done,
-                    ts,
-                    tag: String::new(),
-                    task_id: String::new(),
-                },
-            );
-        }
-
         ServerMsg::DeviceUpdate { .. }
         | ServerMsg::DevicePing { .. }
-        | ServerMsg::DeviceReply { .. }
-        | ServerMsg::RunnerDrainAck { .. } => {}
+        | ServerMsg::DeviceReply { .. } => {}
         ServerMsg::Tasks {
             tasks: records,
             pool,
@@ -136,7 +107,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             Ok(message) => apply_server(ui, message),
             Err(error) => ui.toast = format!("任务快照解压失败：{error}"),
         },
-        ServerMsg::DeletedTasks { .. } => {}
         ServerMsg::TaskDetail { task } => ui.detail.apply_task_detail(&task),
         ServerMsg::Crons { crons } => ui.cron_items = crons,
         ServerMsg::Cancel { .. } => {}
@@ -624,16 +594,27 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             to,
             text,
             ts,
-        } => apply_server(
-            ui,
-            ServerMsg::TaskMerged {
-                scope,
-                asker,
-                to,
-                text,
-                ts,
-            },
-        ),
+        } => {
+            let peer: Option<String> = None;
+            let _ = (&asker, to);
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: None,
+                    scope,
+                    peer,
+                    kind: Kind::Sys,
+                    from: RUMI.into(),
+                    text,
+                    details: None,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts,
+                    tag: String::new(),
+                    task_id: String::new(),
+                },
+            );
+        }
         Hist::Sys {
             text,
             ts,

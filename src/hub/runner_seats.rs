@@ -32,7 +32,6 @@ impl Inner {
                     && (if job.rumi { other.editor } else { other.agent })
                     && self.clients.contains_key(*key)
                     && !self.silent.contains(*key)
-                    && !self.draining_runners.contains(*key)
                     && !rejected(key)
             })
             .min_by_key(|(_, other)| (other.session != SESSION, other.gen))

@@ -22,8 +22,6 @@ const CONCLUDED_LOST_NOTE: &str =
 /// 反复失联或执行者未接通时的停留说明。
 const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
 /// 长任务进展播报：轮次阈值。到这一轮才往来源会话播一行，快速卡（少手轮）不额外播报。
-/// 「最近删除」一屏只放这么多条：够翻回误删的那几张，又不至于把一帧拖慢。
-const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
 
 /// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
@@ -1410,13 +1408,6 @@ impl Inner {
         if let Some(task) = crate::ledger::task::view_one(&self.data, &rows, &person, id) {
             self.send_to(name, &ServerMsg::TaskDetail { task });
         }
-    }
-
-    /// 最近删除只回给点开这一档的客户端：软删卡上百条，进常规快照会把推送撑大一个量级。
-    pub(super) fn send_deleted_tasks(&mut self, name: &str) {
-        let person = self.person_of(name);
-        let tasks = crate::ledger::task::view_deleted(&self.data, &person, DELETED_TASKS_LIMIT);
-        self.send_to(name, &ServerMsg::DeletedTasks { tasks });
     }
 
     pub(super) fn send_tasks(&self, name: &str) {
