@@ -32,6 +32,9 @@ const RIG_MAX_TURNS: usize = usize::MAX;
 /// `UnknownToolHook`; this ceiling is only a safety net against a runaway
 /// provider that keeps inventing new wrong names.
 const RIG_INVALID_TOOL_RETRY_BUDGET: usize = 256;
+/// Rig 在连续第 5 个回合仍收到非 JSON 对象的工具参数时终止本次 run；
+/// 期间每轮由 Rig 自动回传参数纠正，正常工具步骤会清零连续计数。
+const RIG_MAX_CONSECUTIVE_MALFORMED_TURNS: usize = 4;
 
 /// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
 ///
@@ -554,7 +557,8 @@ pub(crate) async fn run(
         let mut run = agent
             .prompt(opts.prompt.as_str())
             .max_turns(session_budget.map_or(RIG_MAX_TURNS, |(turns, _)| turns))
-            .max_invalid_tool_call_retries(RIG_INVALID_TOOL_RETRY_BUDGET);
+            .max_invalid_tool_call_retries(RIG_INVALID_TOOL_RETRY_BUDGET)
+            .max_consecutive_malformed_tool_calls(Some(RIG_MAX_CONSECUTIVE_MALFORMED_TURNS));
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
@@ -997,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn correct_unknown_activates_the_whole_mcp_server_group_on_first_call() {
+    fn activate_unknown_activates_the_whole_mcp_server_group_on_first_call() {
         let fixture = |name: &str| {
             DynamicTool::new(
                 ToolName::new(name.to_string()).unwrap(),
@@ -1685,6 +1689,62 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, Ev::Replace(text) if text == &answer)));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_stop_after_rig_native_consecutive_limit() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-malformed-limit-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |_body: axum::body::Bytes| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    // Valid JSON, but not a JSON object: Rig answers it with a
+                    // synthetic correction and counts it as a malformed turn.
+                    let choice = tool_call("search", json!([1, 2]));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_reply(&choice)))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "task".into();
+        opts.prompt = "keep sending malformed tool arguments".into();
+        opts.allow_tools = true;
+        opts.source_role = "hub".into();
+        let (tx, _events) = mpsc::channel(128);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), run(&opts, &tx, &mut stop, &config))
+                .await
+                .expect("Rig must stop the malformed loop by itself");
+        server.abort();
+        let error = outcome.expect_err("fifth consecutive malformed turn must fail");
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            RIG_MAX_CONSECUTIVE_MALFORMED_TURNS + 1
+        );
+        assert!(error.contains("not a JSON object"), "{error}");
+        assert!(error.contains("5 consecutive turns"), "{error}");
         std::fs::remove_dir_all(data).unwrap();
     }
 

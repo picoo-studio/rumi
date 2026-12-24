@@ -7,7 +7,7 @@
 //!
 //! 覆盖四类调用口：
 //! - MCP 服务器加载（`rig_rmcp::load`）：不可用通道的服务器整个跳过，不建连接；
-//! - 未知工具回执（`rig_loop::ToolFace::correct_unknown`）：点名该通道工具时直返提示；
+//! - 未知工具回执（`unknown_tool::classify_unknown_tool`／Rig invalid-call hook）：点名该通道工具时直返提示；
 //! - 执行器派单（`tools::task`）：`assignee` 命中不可用通道时直接报错，不建卡/不改派；
 //! - 系统提示词（`rig_loop` preamble）：把不可用通道与替代通道先说给模型。
 
