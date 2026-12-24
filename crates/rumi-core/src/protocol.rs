@@ -574,16 +574,6 @@ pub enum ClientMsg {
     Rename {
         name: String,
     },
-    /// Workspace owner grants or revokes who may trigger @rumi edits.
-    Grant {
-        name: String,
-        on: bool,
-    },
-    /// Editor speaking as rumi. `to` is the asker being answered or notified.
-    Rumi {
-        to: String,
-        text: String,
-    },
     /// Clear the room history (DM columns removed).
     Clear {},
     /// 订阅 Cron 列表（回 `ServerMsg::Crons`，之后有变化就推）。旧 hub 当坏帧丢掉。

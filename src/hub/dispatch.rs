@@ -741,20 +741,6 @@ impl Inner {
             return self.on_dispatch(name, msg);
         }
 
-        if self.is_extra(name) {
-            match &msg {
-                ClientMsg::Grant { .. } | ClientMsg::Rumi { .. } => {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "这台不能改房间，用占着名字的那台".into(),
-                        },
-                    );
-                    return name.to_string();
-                }
-                _ => {}
-            }
-        }
         let who = self.person_of(name);
         match &msg {
             ClientMsg::Ask { text, id, .. }
@@ -1049,8 +1035,6 @@ impl Inner {
                 );
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
-            ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
-            ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
             ClientMsg::Clear {} => return self.clear(name),
             ClientMsg::Retry { job_id, images } => {
                 if let Err(message) = self.retry_job(name, &who, &job_id, images) {
@@ -1372,24 +1356,6 @@ impl Inner {
         )
         .ok_or_else(|| String::from("重连执行者不在线，任务未启动"))?;
         Ok(())
-    }
-
-    pub(super) fn rumi_say(&mut self, who: &str, to: &str, text: &str) -> String {
-        if self.editor.as_deref() != Some(who) {
-            self.send_to(
-                who,
-                &ServerMsg::Err {
-                    message: "只有工作空间能代表 rumi".into(),
-                },
-            );
-            return who.to_string();
-        }
-        let text = text.trim();
-        if to.is_empty() || text.is_empty() {
-            return who.to_string();
-        }
-        self.note(text);
-        who.to_string()
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {

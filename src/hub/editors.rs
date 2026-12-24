@@ -7,6 +7,7 @@ impl Inner {
         rumi_core::protocol::is_rumi(runner) && self.editors.contains(requester)
     }
 
+    #[cfg(test)]
     pub(super) fn grant(&mut self, who: &str, name: &str, on: bool) -> String {
         if self.editor.as_deref() != Some(who) {
             self.send_to(

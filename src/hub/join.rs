@@ -412,10 +412,6 @@ impl Inner {
         self.schedule();
     }
 
-    pub(super) fn is_extra(&self, key: &str) -> bool {
-        self.seats.get(key).is_some_and(|s| s.person != key)
-    }
-
     pub(super) fn rename(&mut self, old: &str, new: &str) -> String {
         let person = self.person_of(old);
         let new = new.trim().to_string();
