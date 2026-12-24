@@ -5,13 +5,12 @@
 ### `src/agent/tools/mod.rs`
 - 职责：本地工具注册与两条执行桥（headless CLI 协议 v3 与 rig 会话）的公共入口；负责权限门、lane 选择、工作区根目录约束、shell 参数归一与超时、让位后写锁拒绝，以及工具描述字节预算测试。
 - 关键类型/函数/常量：
-  - `trait Tool`：`name/description/parameters/call`，另有 `call_task(args, task_ctx)` 默认转发；工具名须过 CLI 校验 `^[a-zA-Z0-9_-]+$`（`cli_name_ok`）。
+  - 自定义工具名须过 CLI 校验 `^[a-zA-Z0-9_-]+$`（`cli_name_ok`）；核心三件工具直接构造为 Rig `DynamicTool`，不再经过本地 Tool trait/Registry 桥。
   - `SESSION_TASK`：会话 sid→任务 id 进程内绑定（`register_session_task` / `unregister_session_task` / `session_task`），查不到 fail open。
-  - `Registry`：先注册的同名工具保留；`definitions(policy)` 只导出 `cli_name_ok && policy.allow` 的工具。
-  - `core_builtin`：注册 `task::Task`、`note::Note`、`cron::Cron`、`skill::Skill`、`reach::Reach` 五件；`advertised_for(policy)`生成 headless `session.create` 的 tools 数组。
-  - `CODING_TOOL_NAMES: [&str; 5] = ["read","write","edit","search","shell"]`；`tool_exists_in_system` 另认 `executor::NAME`。
+  - `core_tools_for`：直接为 `rumi_task`、`rumi_note`、`rumi_cron` 构造 Rig `DynamicTool`（先过 `cli_name_ok && policy.allow`），闭包内统一走 `invoke_builtin_async`。
+  - `CODING_TOOL_NAMES: [&str; 4] = ["read","write","edit","shell"]`；`tool_exists_in_system` 另认 `rumi_task`、`rumi_note`、`rumi_cron`。
   - `advertised_rig_for_session`：会话桥工具面；`task_read::Access::for_turn` 成立时按 policy 追加 `executor::rig` 并用 `task_read::rig` 替换同名 `rumi_task`（读侧优先）。`advertised_rig_for_session_with_policy`：`allow_tools=false` 返回空；否则按 `Lane::for_turn(kind)` 定权限线走 `advertised_rig_for_at`（旧 RECEIPT_REVIEW 只读工具面已随验收链路移除）。
-  - 权限门三处：广告过滤（`rig_tools_for`、`push_coding_tool`、`push_multi_root_coding_tool` 均 `policy.allow`）；执行入口 `invoke`（先 `policy.allow` 再查注册表，未知/拒绝均不 `call`）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。`invoke_builtin_async`对 `rumi_task` 走 `task::call_async_task`。
+  - 权限门三处：广告过滤（`core_tools_for`、`push_coding_tool`、`push_multi_root_coding_tool` 均 `policy.allow`）；执行入口 `invoke_builtin_async`（按 `current_policy(lane)` 复查后直接 async 分派 `cron::call_async`、`note::execute_routed_async` 或 `task::call_async_task_from`，未知/拒绝均失败）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。
   - 让位写锁：`push_coding_tool` 内对 `shell|write|edit` 查 `followup::write_lock(job_id)`，命中即 refused（两个 job 不能改同一 checkout）。
   - 会话 lane 默认权限不含 `read`/`search`（`default_for_lane`），需要时由 `permissions.session.allow` 显式放行；会话侧默认由建卡交执行器处理排障与改码（测试 `session_lane_needs_explicit_permission_to_browse_source`）。
   - 工作区根：`coding_roots_from`＝cwd（confine=true）+ 配置 `tool_roots` 额外只读根；read/search 多根适配器按 path 选根（`select_root_for_path_arg`），目录外错误追加提示（`with_outside_root_guidance`：notes 路径→改用 rumi_note，其余→改用 shell）。
@@ -69,7 +68,7 @@
   - `parameters`：在 `task::Task.parameters` 基础上把 board/tasks 加进 action enum，追加读侧筛选字段；statuses enum 为 `TaskStatus::all` 三态（todo/doing/done），旧状态名由 `from_name` 兼容映射（planned/queued/paused/blocked/failed/not_executed/cancelled→todo，running/inflight→doing，accepted→done）；size 上限 100。schema 不再广告 `acceptance_state`（专项回归断言无该键）。
   - `read_board`：query 1–120 字、按 id/title/goal 小写字面匹配；page≥1、size 1–100、statuses 非空数组且须是账本认得的状态名（三态规范名与旧状态名都映射到三态再筛），delivery ∈ delivered/awaiting/none；未指定 statuses 时只收「有 query 或未结案」的卡；行内给 status/delivery/complete（完成定论＝卡已结案）；返回 tasks/total/counts_by_status/page/size。
   - `call_if_read`：action 大小写不敏感命中 board/show/tasks 才接管；有当前 Hub 连接时先校验本地权限再发 `ClientMsg::TaskRead`，把 asker/room 交给 Hub `execute_rpc`；本地路径 `resolve_task_record`：`task::projected_if` + `task_ops::resolve_task_alias`，精确新卡优先于缓存的 dispatch 别名（有测试）。
-  - `rig(access, task_id)`：读 action 走本文件，其余回落 `invoke_builtin_async(NAME,…,Lane::Session)`。
+  - `rig(access, task_id)`：读 action 走本文件，其余回落 `invoke_builtin_async(rumi_task,…,Lane::Session)`。
 - 上下游：use `ledger::task`（投影/状态）、`prompts::task::task_read`、`security::perm`；子模块 `tasks`；被 mod.rs `advertised_rig_for_session` 与 `handle_event` 调用。
 
 ### `src/agent/tools/task_read/tasks.rs`

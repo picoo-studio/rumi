@@ -5,7 +5,6 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::Tool;
 use crate::ledger::task::{self, TaskRecord, TaskStatus};
 use crate::prompts::task::task_read as prompt;
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
@@ -83,7 +82,7 @@ fn first_page() -> u32 { 1 }
 fn default_list_size() -> u32 { 20 }
 
 fn parameters() -> Value {
-    let mut parameters = super::task::Task.parameters();
+    let mut parameters = super::task::Task::parameters();
     let properties = parameters["properties"].as_object_mut().expect("task properties");
     let enum_values = properties.get_mut("action").and_then(|action| action["enum"].as_array_mut())
         .expect("task actions");

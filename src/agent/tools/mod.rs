@@ -11,6 +11,7 @@ pub(crate) mod task;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
 use std::{future::Future, thread};
 
 use rig_core::message::ToolName;
@@ -21,21 +22,6 @@ use serde_json::{json, Value};
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::prompts::tools::workspace as workspace_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
-
-/// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
-/// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn description(&self) -> String;
-    /// JSON Schema。CLI 把它交给模型。
-    fn parameters(&self) -> Value;
-    fn call(&self, args: &Value) -> Result<Value, String>;
-    /// 带任务上下文的调用。`task_ctx` 是当前会话绑定的任务 id（无则 None）；
-    /// 默认忽略上下文直接转发 `call`。
-    fn call_task(&self, args: &Value, _task_ctx: Option<&str>) -> Result<Value, String> {
-        self.call(args)
-    }
-}
 
 /// 当前这一轮所属的来源会话与定位（`history_key` + 这一轮 job id）。
 /// 任务线（`task-`）与后台 job 级会话（`bg-`）不开任务面，返回 None。
@@ -53,41 +39,6 @@ pub(crate) fn session_task_origin(
     })
 }
 
-/// 进程内注册表。先注册的同名工具保留，后注册的同名工具被丢掉。
-pub struct Registry {
-    tools: Vec<Box<dyn Tool>>,
-}
-
-impl Registry {
-    pub fn new() -> Self {
-        Self { tools: Vec::new() }
-    }
-
-    pub fn register(&mut self, tool: impl Tool + 'static) -> bool {
-        if self.get(tool.name()).is_some() {
-            return false;
-        }
-        self.tools.push(Box::new(tool));
-        true
-    }
-
-    pub fn get(&self, name: &str) -> Option<&dyn Tool> {
-        self.tools
-            .iter()
-            .find(|tool| tool.name() == name)
-            .map(Box::as_ref)
-    }
-
-}
-
-fn core_builtin() -> Registry {
-    let mut reg = Registry::new();
-    reg.register(task::Task);
-    reg.register(note::Note);
-    reg.register(cron::Cron);
-    reg
-}
-
 fn current_policy(lane: Lane) -> crate::security::perm::Policy {
     crate::security::perm::load(crate::data_dir(), lane)
 }
@@ -95,11 +46,8 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
 const CODING_TOOL_NAMES: [&str; 4] = ["read", "write", "edit", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
-    if CODING_TOOL_NAMES.contains(&name) {
-        return true;
-    }
-    let reg = core_builtin();
-    reg.get(name).is_some()
+    CODING_TOOL_NAMES.contains(&name)
+        || matches!(name, "rumi_task" | "rumi_note" | "rumi_cron")
 }
 
 pub(crate) fn advertised_rig_for_session(
@@ -134,7 +82,7 @@ fn advertised_rig_for_at(
     origin: Option<&crate::ledger::task::TaskOrigin>,
     lane: Lane,
 ) -> Vec<DynamicTool> {
-    let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id, lane, origin);
+    let mut tools = core_tools_for(policy, task_id, lane, origin);
     tools.extend(coding_tools_for(policy, cwd, shell_timeout, lane));
     tools
 }
@@ -297,7 +245,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
             "{name}"
         );
     }
-    let registry = core_builtin();
     for name in [
         "list",
         "rumi_plan",
@@ -307,9 +254,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     ] {
         assert!(!rig.iter().any(|tool| tool.name().as_str() == name));
         assert!(!tool_exists_in_system(name));
-        let reply = invoke(&registry, &policy, name, &json!({}), None);
-        assert_eq!(reply.result_type, "failure");
-        assert_eq!(reply.text, format!("未知工具: {name}"));
     }
 }
 
@@ -358,21 +302,22 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     assert_eq!(results.2, ["shell"]);
 }
 
-fn rig_tools_for(
-    tools: &[Box<dyn Tool>],
+fn core_tools_for(
     policy: &dyn PermissionPolicy,
     task_id: Option<&str>,
     lane: Lane,
     origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> Vec<DynamicTool> {
-    tools
-        .iter()
-        .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
-        .filter_map(|tool| {
-            let name = ToolName::new(tool.name()).ok()?;
-            let description = tool.description();
-            let parameters = tool.parameters();
-            let tool_name = tool.name().to_string();
+    let core = [
+        ("rumi_task", task::Task::description(), task::Task::parameters()),
+        ("rumi_note", note::Note::description(), note::Note::parameters()),
+        ("rumi_cron", cron::Cron::description(), cron::Cron::parameters()),
+    ];
+    core.into_iter()
+        .filter(|(name, _, _)| cli_name_ok(name) && policy.allow(name))
+        .filter_map(|(tool_name, description, parameters)| {
+            let name = ToolName::new(tool_name).ok()?;
+            let tool_name = tool_name.to_string();
             let task_id = task_id.map(str::to_string);
             let origin = origin.cloned();
             Some(DynamicTool::new_with_context(
@@ -918,26 +863,6 @@ fn cli_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// 按策略执行一个已注册工具。未知工具和拒绝都不调用 `call`。`task_ctx` 是当前会话绑定的任务 id。
-pub fn invoke(
-    reg: &Registry,
-    policy: &dyn PermissionPolicy,
-    name: &str,
-    args: &Value,
-    task_ctx: Option<&str>,
-) -> ToolReply {
-    if !policy.allow(name) {
-        return ToolReply::failure(format!("工具未获授权: {name}"));
-    }
-    let Some(tool) = reg.get(name) else {
-        return ToolReply::failure(format!("未知工具: {name}"));
-    };
-    match tool.call_task(args, task_ctx) {
-        Ok(value) => ToolReply::success(text_of(value)),
-        Err(err) => ToolReply::failure(err),
-    }
-}
-
 async fn invoke_builtin_async(
     name: &str,
     args: &Value,
@@ -946,33 +871,24 @@ async fn invoke_builtin_async(
     origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> ToolReply {
     let policy = current_policy(lane);
-    if name == "rumi_cron" || name == "rumi_note" {
-        if !policy.allow(name) {
-            return ToolReply::failure(format!("工具未获授权: {name}"));
-        }
-        let result = if name == "rumi_cron" {
-            cron::call_async(args.clone()).await
-        } else {
-            note::execute_routed_async(args).await
-        };
-        return match result {
-            Ok(value) => ToolReply::success(text_of(value)),
-            Err(error) => ToolReply::failure(error),
-        };
-    }
-    if !task::is_task_tool(name) {
-        return invoke(&core_builtin(), &policy, name, args, task_ctx);
-    }
     if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
-    let result = task::call_async_task_from(args, task_ctx, origin).await;
+    let result = match name {
+        "rumi_cron" => cron::call_async(args.clone()).await,
+        "rumi_note" => note::execute_routed_async(args).await,
+        name if task::is_task_tool(name) => {
+            task::call_async_task_from(args, task_ctx, origin).await
+        }
+        _ => return ToolReply::failure(format!("未知工具: {name}")),
+    };
     match result {
         Ok(value) => ToolReply::success(text_of(value)),
         Err(error) => ToolReply::failure(error),
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_async_in_new_thread<F, Fut, T>(
     runtime_create_failure: &'static str,
     thread_join_failure: &'static str,
@@ -1095,8 +1011,8 @@ mod tool_description_budget_tests {
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
-            ("rumi_task", task::Task.description().len()), ("rumi_note", note::Note.description().len()),
-            ("rumi_cron", cron::Cron.description().len()),
+            ("rumi_task", task::Task::description().len()), ("rumi_note", note::Note::description().len()),
+            ("rumi_cron", cron::Cron::description().len()),
         ]
     }
 

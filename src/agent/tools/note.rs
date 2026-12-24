@@ -1241,19 +1241,6 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn request_remote(request: NoteToolRequest) -> Result<Value, String> {
-    let connection = super::hub_link::current()
-        .ok_or("当前进程没有 Rumi 连接，rumi_note 不可用")?;
-    let host = connection.host;
-    let port = connection.port;
-    let token = connection.token;
-    super::run_async_in_new_thread(
-        "rumi_note 运行时创建失败",
-        "rumi_note 线程异常退出",
-        move || request_remote_inner(host, port, token, request),
-    )
-}
-
 async fn request_remote_inner(
     host: String,
     port: u16,
@@ -1314,14 +1301,6 @@ fn request_from_args(args: &Value) -> NoteToolRequest {
     }
 }
 
-fn execute_routed(args: &Value) -> Result<Value, String> {
-    let request = request_from_args(args);
-    if HUB_DISPATCH.lock().unwrap().is_some() {
-        return request_local(request);
-    }
-    request_remote(request)
-}
-
 /// Await the Hub link directly when Rumi runs inside an async agent turn;
 /// spawning a fresh OS thread and Tokio runtime per note call is needless.
 pub(crate) async fn execute_routed_async(args: &Value) -> Result<Value, String> {
@@ -1355,16 +1334,12 @@ pub(crate) fn execute_request_in(
     execute_action_in(&data.join("notes"), &request.args)
 }
 
-impl super::Tool for Note {
-    fn name(&self) -> &'static str {
-        "rumi_note"
-    }
-
-    fn description(&self) -> String {
+impl Note {
+    pub(crate) fn description() -> String {
         prompt::DESCRIPTION.into()
     }
 
-    fn parameters(&self) -> Value {
+    pub(crate) fn parameters() -> Value {
         let text = |description: &str| json!({"type": "string", "description": description});
         json!({
             "type": "object",
@@ -1384,9 +1359,6 @@ impl super::Tool for Note {
         })
     }
 
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        execute_routed(args)
-    }
 }
 
 #[cfg(test)]

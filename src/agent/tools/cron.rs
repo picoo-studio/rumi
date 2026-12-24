@@ -15,7 +15,6 @@ use rumi_core::protocol::{ClientMsg, CronAction, ServerMsg};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::Tool;
 use crate::client::device::rpc_target;
 use crate::integrations::cron::edit;
 use crate::prompts::tools::cron as prompt;
@@ -104,16 +103,12 @@ struct Args {
     patch: Option<Value>,
 }
 
-impl Tool for Cron {
-    fn name(&self) -> &'static str {
-        "rumi_cron"
-    }
-
-    fn description(&self) -> String {
+impl Cron {
+    pub(crate) fn description() -> String {
         prompt::DESCRIPTION.into()
     }
 
-    fn parameters(&self) -> Value {
+    pub(crate) fn parameters() -> Value {
         json!({
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
@@ -124,15 +119,6 @@ impl Tool for Cron {
                 "patch":{"type":"object","description":prompt::PATCH}
             }
         })
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        let args = args.clone();
-        super::run_async_in_new_thread(
-            "rumi_cron 运行时创建失败",
-            "rumi_cron 线程异常退出",
-            move || async move { call_async(args).await },
-        )
     }
 }
 

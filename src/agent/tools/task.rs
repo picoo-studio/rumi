@@ -9,7 +9,6 @@ use rumi_core::protocol::{ClientMsg, ServerMsg, TaskAction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::Tool;
 use crate::client::device::{rpc_target, HubCandidate};
 use crate::prompts::task as prompt;
 
@@ -325,27 +324,14 @@ impl Task {
     }
 }
 
-impl Tool for Task {
-    fn name(&self) -> &'static str {
-        "rumi_task"
-    }
-
-    fn description(&self) -> String {
+impl Task {
+    pub(crate) fn description() -> String {
         let surface = action_surface(crate::data_dir());
         prompt::tool_description(&surface.labels(), surface.advertises(Action::Wait))
     }
 
-    fn parameters(&self) -> Value {
+    pub(crate) fn parameters() -> Value {
         Self::parameters_for(crate::data_dir())
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        self.call_task(args, None)
-    }
-
-    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-        // 展示面随外层配置；未显式配置时运行时保持全量兼容，旧会话仍发全部动作。
-        execute(&crate::data_dir_or_default(), args, task_ctx)
     }
 }
 
@@ -415,6 +401,7 @@ pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
 }
 
+#[cfg(test)]
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     match prepare_with_origin(data, args, task_ctx, None)? {
         PreparedTask::Wait(id) => wait_task_sync(data, &id),
@@ -978,6 +965,7 @@ fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<S
     Ok(task_id)
 }
 
+#[cfg(test)]
 fn wait_task_sync(data: &Path, id: &str) -> Result<Value, String> {
     let data = data.to_path_buf();
     let id = id.to_owned();
@@ -1141,6 +1129,7 @@ fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     match resolve_mutating_route(data) {
         TaskRoute::InProcess => {
@@ -1239,6 +1228,7 @@ fn request_from_hub_dispatch(req: TaskToolRequest) -> Result<Value, String> {
     dispatch(req)
 }
 
+#[cfg(test)]
 fn request_from_data(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     request(rpc_target(data, "rumi_task 不可用")?, req)
 }
@@ -1256,6 +1246,7 @@ fn remote_hub_only() -> bool {
     configured_hub().is_some() && !hub_dispatch_available()
 }
 
+#[cfg(test)]
 fn request(hub: HubCandidate, req: TaskToolRequest) -> Result<Value, String> {
     super::run_async_in_new_thread(
         "rumi_task 运行时创建失败",
