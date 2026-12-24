@@ -1,0 +1,10 @@
+[package]
+name = "rumi-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Rig-native execution runtime for Rumi: model access, structured outputs, and (later) agent runs."
+
+[dependencies]
+rig-core = { version = "0.47.1", default-features = false, features = ["reqwest", "rustls"] }
+serde_json = "1"

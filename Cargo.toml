@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "crates/rumi-core"]
+members = [".", "crates/rumi-core", "crates/rumi-runtime"]
 
 [package]
 name = "rumi"
@@ -20,6 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 rumi-core = { path = "crates/rumi-core" }
+rumi-runtime = { path = "crates/rumi-runtime" }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 bytes = "1"
 base64 = "0.22"

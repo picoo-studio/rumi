@@ -354,7 +354,7 @@ async fn room_mention_rejects_unusable_model_before_mcp_discovery() {
     for (url, rig, expected) in [
         (None, false, "Hub 未配置会话模型网关"),
         (Some("http://127.0.0.1:1/v1"), true, "llm.url 必须指向"),
-        (Some("invalid-url"), false, "llm.url 不是有效的网址"),
+        (Some("invalid-url"), false, "llm.url 无效"),
         (Some(usable_url), true, "Hub 未配置可读的模型密钥"),
         (Some(usable_url), false, "Hub 未配置可读的模型密钥"),
     ] {

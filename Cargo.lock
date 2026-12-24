@@ -2298,6 +2298,7 @@ dependencies = [
  "rig-tools",
  "rmcp",
  "rumi-core",
+ "rumi-runtime",
  "rustix 0.38.44",
  "rustls",
  "serde",
@@ -2322,6 +2323,14 @@ dependencies = [
  "serde_json",
  "socket2",
  "tokio",
+]
+
+[[package]]
+name = "rumi-runtime"
+version = "0.1.0"
+dependencies = [
+ "rig-core",
+ "serde_json",
 ]
 
 [[package]]

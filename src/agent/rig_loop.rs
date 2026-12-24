@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use rig_agent::completion::PromptError;
 use rig_agent::AgentBuilder;
-use rig_core::message::AssistantContent;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::tool::DynamicTool;
 use serde_json::json;
@@ -80,11 +79,8 @@ fn user_problem_ack(_opts: &Opts) -> String {
 }
 
 /// 收口短推理的输入：用户的问题、本轮真有的进展、剩下的交给谁。
-fn session_budget_short_messages(
-    prompt: &str,
-    progress: Option<&str>,
-    handed_off: bool,
-) -> serde_json::Value {
+/// 系统提示由 Rig 的 preamble 单独传，这里只构造 user 正文。
+fn session_budget_short_messages(prompt: &str, progress: Option<&str>, handed_off: bool) -> String {
     let question = crate::clip_head(prompt.trim(), 400);
     let done = progress
         .map(str::trim)
@@ -95,15 +91,7 @@ fn session_budget_short_messages(
     } else {
         "剩下的还没做完，用户说一声就能接着做。"
     };
-    json!([
-        {"role": "system", "content": SESSION_BUDGET_SHORT_SYSTEM},
-        {
-            "role": "user",
-            "content": format!(
-                "用户的问题：{question}\n这一轮已经做到的：{done}\n后续：{ending}"
-            ),
-        },
-    ])
+    format!("用户的问题：{question}\n这一轮已经做到的：{done}\n后续：{ending}")
 }
 
 /// 收口前的短推理：一次短模型调用，把本轮真有的进展说成一句给用户的话。
@@ -114,10 +102,16 @@ async fn session_budget_short_reply(
     progress: Option<&str>,
     handed_off: bool,
 ) -> Option<String> {
-    let messages = session_budget_short_messages(&opts.prompt, progress, handed_off);
+    let content = session_budget_short_messages(&opts.prompt, progress, handed_off);
+    let gateway = OneShotGateway::load(crate::data_dir(), config).ok()?;
     let reply = tokio::time::timeout(
         Duration::from_secs(SESSION_BUDGET_SHORT_REPLY_SECS),
-        super::model_gateway::chat_completion(config, messages),
+        gateway.complete_limited(
+            config,
+            SESSION_BUDGET_SHORT_SYSTEM,
+            rig_core::message::Message::user(content),
+            4096,
+        ),
     )
     .await
     .ok()?
@@ -255,17 +249,40 @@ fn is_gateway_5xx(message: &str) -> bool {
     })
 }
 
+/// Rig-native one-shot endpoint used by Rumi's short reasoning paths. The actual
+/// provider transport lives in `rumi-runtime`; this adapter only carries Rumi config
+/// and maps runtime errors to its user-facing wording.
 pub(super) struct OneShotGateway {
-    base_url: String,
-    key: String,
+    endpoint: rumi_runtime::model::ModelEndpoint,
+}
+
+fn one_shot_error(error: rumi_runtime::model::ModelCallError) -> String {
+    use rumi_runtime::model::ModelCallError;
+    if let Some(status) = error.http_status() {
+        if status >= 400 {
+            return format!("模型请求失败（HTTP {status}）");
+        }
+    }
+    match error {
+        ModelCallError::NotCompleted => "模型未完成回复".into(),
+        other => format!("模型请求失败（Rig：{}）", other.kind_code()),
+    }
+}
+
+fn one_shot_settings(config: &ChatConfig) -> rumi_runtime::model::RequestSettings {
+    rumi_runtime::model::RequestSettings::default()
+        .with_temperature(0.0)
+        .with_additional_params(chat_additional_params(config))
 }
 
 impl OneShotGateway {
-    pub(super) fn load(data: &std::path::Path, config: &ChatConfig) -> Result<Self, String> {
+    pub(super) fn load(data: Option<&std::path::Path>, config: &ChatConfig) -> Result<Self, String> {
         let base_url = base_url_from_chat_url(&config.url)?;
-        let key = crate::config::llm_key(Some(data), &config.key_file)
+        let key = crate::config::llm_key(data, &config.key_file)
             .map_err(|_| "Hub 未配置可读的模型密钥")?;
-        Ok(Self { base_url, key })
+        Ok(Self {
+            endpoint: rumi_runtime::model::ModelEndpoint::new(base_url, key, config.model.clone()),
+        })
     }
 
     pub(super) async fn complete(
@@ -284,46 +301,37 @@ impl OneShotGateway {
         message: rig_core::message::Message,
         max_tokens: u64,
     ) -> Result<String, String> {
-        use rig_core::completion::CompletionRequest;
+        let settings = one_shot_settings(config).with_max_tokens(max_tokens);
+        self.complete_with(system, message, &settings).await
+    }
 
-        let client = OpenAIConfig::new(self.key.clone())
-            .with_base_url(self.base_url.clone())
-            .client();
-        let model = client.chat(config.model.clone());
-        let request = CompletionRequest::new(message)
-            .preamble(system)
-            .temperature(0.0)
-            .max_tokens(max_tokens)
-            .additional_params(chat_additional_params(config));
-        let response = model.call(request).await.map_err(|error| {
-            let report = error.report();
-            match report.http_status {
-                Some(status) if status >= 400 => format!("模型请求失败（HTTP {status}）"),
-                _ => format!("模型请求失败（Rig：{}）", report.kind.code()),
-            }
-        })?;
-        if response.error.is_some() || response.aborted.is_some() {
-            return Err("模型未完成回复".into());
-        }
-        one_shot_text(response.choice)
+    /// No output-token cap: used by compaction summaries, which previously used
+    /// the raw gateway without `max_tokens`.
+    pub(super) async fn complete_summary(
+        &self,
+        config: &ChatConfig,
+        system: &str,
+        message: rig_core::message::Message,
+    ) -> Result<String, String> {
+        self.complete_with(system, message, &one_shot_settings(config))
+            .await
     }
-}
 
-fn one_shot_text(choice: Vec<AssistantContent>) -> Result<String, String> {
-    let mut text = String::new();
-    for block in choice {
-        match block {
-            AssistantContent::ToolCall(_) => return Err("模型返回了工具调用，而不是正文".into()),
-            AssistantContent::Text(block) if text.is_empty() => text = block.text,
-            AssistantContent::Text(block) => text.push_str(&block.text),
-            _ => {}
+    async fn complete_with(
+        &self,
+        system: &str,
+        message: rig_core::message::Message,
+        settings: &rumi_runtime::model::RequestSettings,
+    ) -> Result<String, String> {
+        let reply = rumi_runtime::model::complete_text(&self.endpoint, system, message, settings)
+            .await
+            .map_err(one_shot_error)?;
+        let text = final_text(reply.text);
+        if text.trim().is_empty() {
+            return Err("模型未返回正文".into());
         }
+        Ok(text)
     }
-    let text = final_text(text);
-    if text.is_empty() {
-        return Err("模型未返回正文".into());
-    }
-    Ok(text)
 }
 
 pub(crate) async fn run(
@@ -879,37 +887,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    #[test]
-    fn one_shot_text_reuses_the_model_buffer() {
-        let text = "\u{3000}会话列表\n".to_owned();
-        let original = text.as_ptr();
-        let answer = one_shot_text(vec![
-            AssistantContent::reasoning("不展示"),
-            AssistantContent::text(text),
-        ])
-        .unwrap();
-        assert_eq!(answer, "会话列表");
-        assert_eq!(answer.as_ptr(), original);
-    }
-
-    #[test]
-    fn one_shot_text_joins_answer_blocks_but_rejects_embedded_tool_calls() {
-        let mut blocks = vec![
-            AssistantContent::text("第一段<think>"),
-            AssistantContent::text("不展示</think>第二段"),
-        ];
-        assert_eq!(one_shot_text(blocks.clone()).unwrap(), "第一段第二段");
-        blocks.push(AssistantContent::tool_call(
-            "fixture",
-            ToolName::new("read").unwrap(),
-            json!({}),
-        ));
-        assert_eq!(
-            one_shot_text(blocks).unwrap_err(),
-            "模型返回了工具调用，而不是正文"
-        );
-    }
 
     #[test]
     fn tool_budget_encoding_preserves_the_model_schema_projection() {
@@ -1516,7 +1493,8 @@ mod tests {
                     let body = String::from_utf8_lossy(&body).into_owned();
                     if !body.contains("\"stream\":true") {
                         seen.lock().unwrap().push(body);
-                        let reply = json!({"choices":[{"index":0,"message":{"role":"assistant",
+                        let reply = json!({"id":"fixture","object":"chat.completion","created":1,"model":"mock",
+                            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
                             "content":"已经查清轮次上限的位置，剩下的我接着做完。"}}]});
                         return axum::response::Response::builder()
                             .header("content-type", "application/json")

@@ -21,9 +21,9 @@ use tokio::sync::watch;
 
 use crate::agent::archive::Rec;
 use crate::agent::model_gateway::{
-    chat_completion, ChatConfig, ModelError, DEFAULT_COMPACT_AT_TOKENS,
-    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_HISTORY_TRIM_AT_TOKENS, DEFAULT_KEEP_HEAD_TOKENS,
-    DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS, DEFAULT_TOOL_RESULT_HEAD_CHARS,
+    ChatConfig, DEFAULT_COMPACT_AT_TOKENS, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_HISTORY_TRIM_AT_TOKENS, DEFAULT_KEEP_HEAD_TOKENS, DEFAULT_KEEP_RECENT_TOKENS,
+    DEFAULT_RESERVE_TOKENS, DEFAULT_TOOL_RESULT_HEAD_CHARS,
 };
 use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI, STOPPED};
 
@@ -839,23 +839,15 @@ async fn summarize_or_cancel(
     system: &str,
     user: &str,
 ) -> Result<String, String> {
-    let messages = serde_json::json!([
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]);
+    let gateway = super::rig_loop::OneShotGateway::load(crate::data_dir(), config)?;
+    let message = rig_core::message::Message::user(user.to_string());
     let result = tokio::select! {
         _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
             return Err(STOPPED.into());
         }
-        result = chat_completion(config, messages) => result,
+        result = gateway.complete_summary(config, system, message) => result,
     };
-    let text = result.map_err(|error| match error {
-        ModelError::InvalidConfiguration(text) => text,
-        ModelError::GatewayTimedOut { phase, .. } => format!("网关超时：{phase}"),
-        ModelError::HttpStatus(status) => format!("网关 HTTP {status}"),
-        ModelError::InvalidResponse => "网关响应无效".into(),
-        ModelError::ResponseTooLarge => "网关响应过大".into(),
-    })?;
+    let text = result.map_err(|error| format!("摘要模型请求失败：{error}"))?;
     if text.trim().is_empty() {
         return Err("摘要为空".into());
     }

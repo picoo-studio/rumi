@@ -701,89 +701,10 @@ where
         .map_err(|error| format!("会话模型两次未返回可解析的决定（{error}）；未执行"))
 }
 
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum DirectSessionContent<'a> {
-    Text(&'a str),
-    Parts(Vec<DirectSessionPart<'a>>),
-}
-
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum DirectSessionPart<'a> {
-    Text {
-        text: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    },
-    Image {
-        image_url: DirectSessionImage<'a>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    },
-}
-
-#[derive(serde::Serialize)]
-struct DirectSessionImage<'a> {
-    #[serde(serialize_with = "serialize_image_data_url")]
-    url: &'a Image,
-}
-
-fn serialize_image_data_url<S: serde::Serializer>(
-    image: &&Image,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&format_args!(
-        "data:{};base64,{}",
-        image.mime_type, image.data
-    ))
-}
-
-fn direct_session_messages<'a>(
-    system: &'a str,
-    prompt: &'a str,
-    images: &'a [Image],
-) -> [model_gateway::CompletionMessage<DirectSessionContent<'a>>; 2] {
-    use model_gateway::CompletionMessage;
-
-    let content = if images.is_empty() {
-        DirectSessionContent::Text(prompt)
-    } else {
-        let mut parts = Vec::with_capacity(images.len() + 1);
-        parts.push(DirectSessionPart::Text {
-            text: prompt,
-            kind: "text",
-        });
-        parts.extend(images.iter().map(|image| DirectSessionPart::Image {
-            image_url: DirectSessionImage { url: image },
-            kind: "image_url",
-        }));
-        DirectSessionContent::Parts(parts)
-    };
-    [
-        CompletionMessage {
-            content: DirectSessionContent::Text(system),
-            role: "system",
-        },
-        CompletionMessage {
-            content,
-            role: "user",
-        },
-    ]
-}
-
 pub(crate) struct SessionCompletion {
     config: model_gateway::ChatConfig,
     timeout: Duration,
-    transport: SessionTransport,
-}
-
-enum SessionTransport {
-    Rig(super::rig_loop::OneShotGateway),
-    Direct {
-        endpoint: model_gateway::DirectEndpoint,
-        key: String,
-    },
+    gateway: super::rig_loop::OneShotGateway,
 }
 
 impl SessionCompletion {
@@ -798,23 +719,14 @@ impl SessionCompletion {
         if let Some(model) = config.model_routing.session.take() {
             config.model = model;
         }
-        let (timeout, transport) = if config.enable_rig_loop {
-            let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
-            let gateway = super::rig_loop::OneShotGateway::load(data, &config)?;
-            (timeout, SessionTransport::Rig(gateway))
-        } else {
-            let endpoint = model_gateway::DirectEndpoint::load(&config).map_err(gateway_error)?;
-            let key = crate::config::llm_key(Some(data), &config.key_file)
-                .map_err(|_| "Hub 未配置可读的模型密钥")?;
-            (
-                endpoint.timeout(),
-                SessionTransport::Direct { endpoint, key },
-            )
-        };
+        // One-shot session calls always go through the Rig-native runtime now;
+        // `enable_rig_loop` only governs the legacy agent-turn fallback.
+        let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
+        let gateway = super::rig_loop::OneShotGateway::load(Some(data), &config)?;
         Ok(Some(Self {
             config,
             timeout,
-            transport,
+            gateway,
         }))
     }
 
@@ -825,27 +737,15 @@ impl SessionCompletion {
         images: &[Image],
     ) -> Result<String, String> {
         tokio::time::timeout(self.timeout, async {
-            match &self.transport {
-                SessionTransport::Rig(rig) => {
-                    use rig_core::message::{ImageMediaType, Message, UserContent};
-                    let mut content = Vec::with_capacity(images.len() + 1);
-                    content.push(UserContent::text(prompt));
-                    content.extend(images.iter().map(|image| {
-                        UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
-                    }));
-                    rig.complete(&self.config, system, Message::User { content })
-                        .await
-                }
-                SessionTransport::Direct { endpoint, key } => endpoint
-                    .clone()
-                    .complete(
-                        &self.config,
-                        key,
-                        direct_session_messages(system, &prompt, images),
-                    )
-                    .await
-                    .map_err(gateway_error),
-            }
+            use rig_core::message::{ImageMediaType, Message, UserContent};
+            let mut content = Vec::with_capacity(images.len() + 1);
+            content.push(UserContent::text(prompt));
+            content.extend(images.iter().map(|image| {
+                UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
+            }));
+            self.gateway
+                .complete(&self.config, system, Message::User { content })
+                .await
         })
         .await
         .map_err(|_| "会话模型请求超时")?
@@ -3821,34 +3721,6 @@ while True:
         assert!(error.contains("未执行"));
         assert!(!error.contains("不应原样展示的正文"));
         assert_eq!(calls, [false, true]);
-    }
-
-    #[test]
-    fn direct_session_messages_keep_image_order_and_legacy_wire_bytes() {
-        let system = "只读查询";
-        let prompt = "截图里的 \"状态\"？\n请核对。";
-        let images = [
-            Image {
-                mime_type: "image/png".into(),
-                data: "AA==".into(),
-            },
-            Image {
-                mime_type: "image/jpeg".into(),
-                data: "AQI=".into(),
-            },
-        ];
-        let legacy = json!([
-            {"role": "system", "content": system},
-            {"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
-                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AQI="}}
-            ]}
-        ]);
-        assert_eq!(
-            serde_json::to_vec(&direct_session_messages(system, prompt, &images)).unwrap(),
-            serde_json::to_vec(&legacy).unwrap()
-        );
     }
 
     #[test]
