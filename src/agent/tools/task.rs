@@ -388,6 +388,68 @@ pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
 }
 
+/// 会话线单轮预算耗尽或首轮判成长任务时，把剩余工作交给后台任务线：按当前会话轮建卡。
+/// 成功返回卡号；失败返回原因，由调用方回落给用户的自然文案。
+pub(crate) async fn session_handoff_create(
+    text: &str,
+    from: &str,
+    origin: &crate::ledger::task::TaskOrigin,
+) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("自动转后台缺少任务内容".into());
+    }
+    let config_dir = crate::data_dir();
+    if !action_surface(config_dir).allows(Action::Create) {
+        return Err("permissions.task.allow 未开放 rumi_task/create".into());
+    }
+    let req = TaskToolRequest::Create {
+        text: text.to_string(),
+        runner: String::new(),
+        priority: crate::ledger::task::AUTO_PRIORITY,
+        resources: Vec::new(),
+        depends_on: Vec::new(),
+        from: from.trim().to_string(),
+        dispatch: None,
+        origin: origin.clone(),
+    };
+    let data = config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::data_dir_or_default);
+    let value = request_mutating_async(&data, req).await?;
+    created_task_id(&value)
+        .map(str::to_owned)
+        .ok_or_else(|| "自动转后台未返回卡号".into())
+}
+
+/// 会话轮里发现要改的事已有在办卡：把这句话续到那张卡上，不新建第二张。
+/// 成功返回卡号；失败返回原因，由调用方回落新建或原路。
+pub(crate) async fn session_handoff_continue(
+    task_id: &str,
+    text: &str,
+    from: &str,
+) -> Result<String, String> {
+    let task_id = task_id.trim();
+    let text = text.trim();
+    if task_id.is_empty() || text.is_empty() {
+        return Err("续办在办卡缺少卡号或要求".into());
+    }
+    let config_dir = crate::data_dir();
+    if !action_surface(config_dir).allows(Action::Continue) {
+        return Err("permissions.task.allow 未开放 rumi_task/continue".into());
+    }
+    let req = TaskToolRequest::Continue {
+        task_id: task_id.to_string(),
+        text: text.to_string(),
+        from: from.trim().to_string(),
+    };
+    let data = config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::data_dir_or_default);
+    request_mutating_async(&data, req).await?;
+    Ok(task_id.to_string())
+}
+
 async fn execute_async_with_origin(
     data: &Path,
     args: &Value,

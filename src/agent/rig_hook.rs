@@ -60,6 +60,7 @@ const TURN_PROGRESS_MAX_CHARS: usize = 60;
 pub(super) struct TurnProgress {
     prose: Mutex<Option<String>>,
     tool: Mutex<Option<String>>,
+    mutated: Mutex<bool>,
 }
 
 impl TurnProgress {
@@ -76,9 +77,17 @@ impl TurnProgress {
         if target.is_empty() {
             return;
         }
+        if tool_is_mutating(action, target) {
+            *self.mutated.lock().unwrap() = true;
+        }
         if let Some(line) = progress_line(&format!("已{action} {target}")) {
             *self.tool.lock().unwrap() = Some(line);
         }
+    }
+
+    /// 本轮是否有已成功的写入/修改类工具动作；只读问答不触发超限自动交接。
+    pub(super) fn mutated(&self) -> bool {
+        *self.mutated.lock().unwrap()
     }
 
     /// 取本轮进展：正文优先，没有正文时退回最近一次工具结论。
@@ -88,6 +97,22 @@ impl TurnProgress {
             .unwrap()
             .clone()
             .or_else(|| self.tool.lock().unwrap().clone())
+    }
+}
+
+fn tool_is_mutating(action: &str, target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    match action {
+        "写入文件" | "修改文件" => true,
+        "管理笔记" => {
+            let action_word = lower.split_whitespace().next().unwrap_or("");
+            matches!(action_word, "write" | "edit" | "delete" | "create" | "rename" | "move" | "append")
+        }
+        "管理定时" => {
+            let action_word = lower.split_whitespace().next().unwrap_or("");
+            matches!(action_word, "create" | "update" | "delete" | "pause" | "resume" | "run" | "dry")
+        }
+        _ => false,
     }
 }
 

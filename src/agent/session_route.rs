@@ -1,0 +1,416 @@
+//! 会话线首轮路由：把「建不建卡」从超限兜底提成首轮唯一的决策点。
+//!
+//! 会话线（chat／foreground）第一轮先做一次短分类，三选一：
+//! `reply` 问句、咨询、确认，照常回话；`inline` 只读查证、清点、核对，当轮就地办完；
+//! `handoff` 要改代码、一轮做不完或会话线权限不够，当轮建卡交出去。
+//! 分类过程不外露：判成 reply/inline 照旧进对话循环（只在开场末尾补一句去向），
+//! 判成 handoff 不进循环，直接按当前会话轮建卡（已有在办卡就续办到那张）并回一句回执。
+//! 分类超时、失败或解析不出来都按 inline 走原路，路由本身不挡回话。
+//!
+//! 中途出口另有两处：会话轮里模型自己建卡／续办成功即当轮停止（`rig_hook::HANDOFF_STOP`，
+//! 由 `rig_loop` 收尾）；会话轮里点了会话线没授权的工具（权限不够）时，`rig_loop` 就地
+//! 按这里给出的 handoff 交接，不等轮次／时间上限。
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::agent::rig_memory::HistoryTurn;
+use crate::agent::model_gateway::ChatConfig;
+use crate::ledger::task::{self, TaskOrigin};
+
+/// 短分类自己的时限：判不出来就退回原路，不让用户干等。
+pub(crate) const ROUTE_SECS: u64 = 15;
+/// 喂给分类的当前这句话上限（字符）。
+pub(crate) const PROMPT_MAX_CHARS: usize = 800;
+/// 喂给分类的最近对话条数与单条上限（字符）。
+pub(crate) const RECENT_TURNS: usize = 6;
+pub(crate) const RECENT_TURN_MAX_CHARS: usize = 240;
+/// 喂给分类的在办卡张数上限（够认出续办即可）。
+pub(crate) const OPEN_CARDS: usize = 20;
+pub(crate) const OPEN_CARD_TITLE_MAX_CHARS: usize = 60;
+
+/// 判成建卡交出去（新建）后回给用户的一句：不出现内部说法（任务、卡号、预算）。
+pub(crate) const HANDOFF_CREATED_REPLY: &str = "这件事我接过去做了，做完把结果送到这里。";
+/// 判成续办到在办卡后回给用户的一句。
+pub(crate) const HANDOFF_CONTINUED_REPLY: &str = "这件事接着原来的做，做完把结果送到这里。";
+
+const ROUTE_SYSTEM: &str = "给一轮对话判首轮去向，只回一个 JSON，不写别的：{\"route\":\"reply|inline|handoff\"}。\n\
+reply：问句、咨询、确认，不用动手就能答。\n\
+inline：只读查证、清点、核对，这一轮里就办得完。\n\
+handoff：要改代码、要写文件、一轮做不完，或会话线权限办不了，得建卡交给后台做。\n\
+用户这句话是在续办在办卡里的同一件事（接着做、补要求、催进展）时，route 仍选 handoff，并多给 \"continue\": \"在办卡号\"；没有在办卡就别给这个字段。拿不准选 inline。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Reply,
+    Inline,
+    Handoff,
+}
+
+/// 首轮路由的结果：去向 + 续办时指名的在办卡。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Decision {
+    pub route: Route,
+    pub continue_task: Option<String>,
+}
+
+impl Decision {
+    pub(crate) fn handoff(continue_task: Option<String>) -> Self {
+        Self { route: Route::Handoff, continue_task }
+    }
+}
+
+/// 在办卡的一张快照：分类只认卡号与标题，续办只认在办卡。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenCard {
+    pub id: String,
+    pub status: String,
+    pub title: String,
+}
+
+/// 交出去的结果：新建了哪张卡，或续到了哪张在办卡。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    Created(String),
+    Continued(String),
+}
+
+impl Handoff {
+    pub(crate) fn reply(&self) -> &'static str {
+        match self {
+            Self::Created(_) => HANDOFF_CREATED_REPLY,
+            Self::Continued(_) => HANDOFF_CONTINUED_REPLY,
+        }
+    }
+}
+
+/// 在办卡快照：没有数据目录（单测等）时给空表。
+pub(crate) fn open_cards(data: Option<&Path>) -> Vec<OpenCard> {
+    let Some(dir) = data else {
+        return Vec::new();
+    };
+    task::list_open(dir)
+        .into_iter()
+        .take(OPEN_CARDS)
+        .map(|record| {
+            let title = if record.title.trim().is_empty() {
+                record.goal.lines().next().unwrap_or("").trim().to_string()
+            } else {
+                record.title.trim().to_string()
+            };
+            OpenCard {
+                id: record.id,
+                status: record.status.as_str().to_string(),
+                title: clip_chars(&title, OPEN_CARD_TITLE_MAX_CHARS),
+            }
+        })
+        .collect()
+}
+
+/// 首轮分类的请求体：系统提示 + 在办卡、最近对话、当前这句话。
+pub(crate) fn route_messages(prompt: &str, recent: &[HistoryTurn], open: &[OpenCard]) -> Value {
+    let mut text = String::new();
+    if open.is_empty() {
+        text.push_str("在办卡：无\n");
+    } else {
+        text.push_str("在办卡（要续办就照抄卡号）：\n");
+        for card in open {
+            text.push_str(&format!("- {}（{}）：{}\n", card.id, card.status, card.title));
+        }
+    }
+    let lines: Vec<String> = recent
+        .iter()
+        .rev()
+        .filter(|turn| !turn.text.trim().is_empty())
+        .take(RECENT_TURNS)
+        .map(|turn| {
+            let who = if turn.from.trim().is_empty() { "对方" } else { turn.from.trim() };
+            format!("{who}：{}", clip_chars(turn.text.trim(), RECENT_TURN_MAX_CHARS))
+        })
+        .collect();
+    if !lines.is_empty() {
+        text.push_str("\n最近对话：\n");
+        for line in lines.iter().rev() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text.push_str("\n用户这句话：\n");
+    text.push_str(&clip_chars(prompt.trim(), PROMPT_MAX_CHARS));
+    json!([
+        {"role": "system", "content": ROUTE_SYSTEM},
+        {"role": "user", "content": text},
+    ])
+}
+
+/// 解析短分类的回话：取第一个 JSON 对象，认 route 三选一与可选的在办卡号。
+pub(crate) fn parse_route(reply: &str) -> Option<Decision> {
+    let start = reply.find('{')?;
+    let end = reply.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let value: Value = serde_json::from_str(reply.get(start..=end)?).ok()?;
+    let route = match value.get("route")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "reply" => Route::Reply,
+        "inline" => Route::Inline,
+        "handoff" => Route::Handoff,
+        _ => return None,
+    };
+    let continue_task = ["continue", "continue_task", "task_id"]
+        .iter()
+        .filter_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(str::to_owned);
+    Some(Decision { route, continue_task })
+}
+
+/// 跑一次首轮分类：超时、失败、回话解析不出来都返回 None，调用方按原路走。
+pub(crate) async fn classify(
+    config: &ChatConfig,
+    prompt: &str,
+    recent: &[HistoryTurn],
+    open: &[OpenCard],
+) -> Option<Decision> {
+    let messages = route_messages(prompt, recent, open);
+    let content = messages
+        .as_array()?
+        .get(1)?
+        .get("content")?
+        .as_str()?
+        .to_string();
+    let gateway = super::rig_loop::OneShotGateway::load(crate::data_dir(), config).ok()?;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(ROUTE_SECS),
+        gateway.complete_limited(
+            config,
+            ROUTE_SYSTEM,
+            rig_core::message::Message::user(content),
+            1024,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    parse_route(&reply)
+}
+
+/// 判成 handoff 后把这件事交出去：在办卡里认得出就续办那张，否则按当前会话轮建卡。
+pub(crate) async fn handoff(
+    prompt: &str,
+    asker: &str,
+    origin: &TaskOrigin,
+    decision: &Decision,
+    open: &[OpenCard],
+) -> Result<Handoff, String> {
+    if let Some(task_id) = decision.continue_task.as_deref() {
+        // 没有在办卡表可用（拿不到数据目录）时按分类给的卡号走，交出去失败再回落新建。
+        if open.is_empty() || open.iter().any(|card| card.id == task_id) {
+            match crate::agent::tools::task::session_handoff_continue(task_id, prompt, asker).await {
+                Ok(id) => return Ok(Handoff::Continued(id)),
+                Err(error) => crate::log_err_here(&format!(
+                    "会话首轮路由续办在办卡失败，改走新建：{error}"
+                )),
+            }
+        }
+    }
+    let id = crate::agent::tools::task::session_handoff_create(prompt, asker, origin).await?;
+    Ok(Handoff::Created(id))
+}
+
+/// 判成 reply/inline 时补在开场末尾的一句：说清这一轮的去向与中途出口，不外露给用户。
+pub(crate) fn route_note(route: Route) -> String {
+    match route {
+        Route::Reply => "\n\n【首轮去向】这一轮判为直接回话：直接答，不建卡；中途发现要改代码或一轮做不完，当轮建卡交出去。".to_string(),
+        Route::Inline => "\n\n【首轮去向】这一轮判为就地办完：只读查证后直接答，不建卡；中途发现要改代码或一轮做不完，当轮建卡交出去。".to_string(),
+        Route::Handoff => String::new(),
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(from: &str, text: &str) -> HistoryTurn {
+        HistoryTurn {
+            id: "t".into(),
+            ts: 0,
+            from: from.into(),
+            text: text.into(),
+            task_id: String::new(),
+            tag: String::new(),
+        }
+    }
+
+    fn open_card(id: &str) -> OpenCard {
+        OpenCard { id: id.into(), status: "doing".into(), title: "把导出改成 CSV".into() }
+    }
+
+    #[test]
+    fn parse_route_reads_the_three_routes_and_the_continue_card() {
+        assert_eq!(
+            parse_route("{\"route\":\"reply\"}"),
+            Some(Decision { route: Route::Reply, continue_task: None })
+        );
+        assert_eq!(
+            parse_route("```json\n{\"route\": \"Inline\"}\n```"),
+            Some(Decision { route: Route::Inline, continue_task: None })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"handoff\",\"continue\":\"card-1\"}"),
+            Some(Decision { route: Route::Handoff, continue_task: Some("card-1".into()) })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"handoff\",\"continue_task\":\" card-2 \"}"),
+            Some(Decision { route: Route::Handoff, continue_task: Some("card-2".into()) })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"handoff\"}"),
+            Some(Decision { route: Route::Handoff, continue_task: None })
+        );
+    }
+
+    #[test]
+    fn parse_route_rejects_anything_that_is_not_a_route() {
+        for reply in [
+            "",
+            "好，我看一下",
+            "{\"route\":\"task\"}",
+            "{\"route\":1}",
+            "{\"route\":\"reply\"",
+            "{\"continue\":\"card-1\"}",
+        ] {
+            assert_eq!(parse_route(reply), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn route_messages_carry_the_sentence_open_cards_and_recent_turns() {
+        let messages = route_messages(
+            "帮我改一下导出",
+            &[turn("u1", "先看看导出在哪"), turn("rumi", "在 src/export.rs")],
+            &[open_card("card-1")],
+        );
+        assert!(messages[0]["content"].as_str().unwrap().contains("handoff"));
+        let body = messages[1]["content"].as_str().unwrap();
+        assert!(body.contains("card-1（doing）：把导出改成 CSV"), "{body}");
+        assert!(body.contains("u1：先看看导出在哪"), "{body}");
+        assert!(body.contains("rumi：在 src/export.rs"), "{body}");
+        assert!(body.ends_with("帮我改一下导出"), "{body}");
+    }
+
+    #[test]
+    fn route_messages_only_keep_the_recent_turns_and_clip_long_text() {
+        let mut turns: Vec<HistoryTurn> = (0..RECENT_TURNS + 4)
+            .map(|index| turn("u1", &format!("第{index}条")))
+            .collect();
+        turns.push(turn("u1", &"很长的历史".repeat(200)));
+        let messages = route_messages(&"要改的话".repeat(500), &turns, &[]);
+        let body = messages[1]["content"].as_str().unwrap();
+        assert!(body.contains("在办卡：无"), "{body}");
+        assert!(!body.contains("第0条") && body.contains("第9条"), "{body}");
+        assert!(body.contains('…'), "{body}");
+        assert!(body.chars().count() < PROMPT_MAX_CHARS + RECENT_TURNS * RECENT_TURN_MAX_CHARS + 400);
+    }
+
+    #[test]
+    fn route_note_only_speaks_for_the_two_keep_talking_routes() {
+        assert!(route_note(Route::Reply).contains("直接回话"));
+        assert!(route_note(Route::Inline).contains("只读查证"));
+        assert!(route_note(Route::Handoff).is_empty());
+    }
+
+    #[test]
+    fn handoff_replies_carry_no_internal_terms() {
+        for text in [HANDOFF_CREATED_REPLY, HANDOFF_CONTINUED_REPLY] {
+            for banned in ["rumi_task", "预算", "任务", "卡", "路由", "分类"] {
+                assert!(!text.contains(banned), "{banned} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_continues_the_open_card_instead_of_creating_a_second_one() {
+        let _guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = std::sync::Arc::clone(&seen);
+        crate::agent::tools::task::install_hub_dispatch(std::sync::Arc::new(move |request| {
+            let name = match &request {
+                crate::agent::tools::task::TaskToolRequest::Create { .. } => "create",
+                crate::agent::tools::task::TaskToolRequest::Continue { .. } => "continue",
+                _ => "other",
+            };
+            recorder.lock().unwrap().push(name.to_string());
+            Ok(json!({"phase": "continued", "task_id": "card-1", "runner": "rumi"}))
+        }));
+        let origin = TaskOrigin { session: "room".into(), anchor_job: "job-1".into() };
+        let decision = Decision::handoff(Some("card-1".into()));
+        let done = handoff("接着把那张改完", "u1", &origin, &decision, &[open_card("card-1")])
+            .await
+            .expect("续办应成功");
+        crate::agent::tools::task::clear_hub_dispatch();
+        assert_eq!(done, Handoff::Continued("card-1".into()));
+        assert_eq!(*seen.lock().unwrap(), vec!["continue".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn handoff_creates_when_the_named_card_is_not_open_any_more() {
+        let _guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = std::sync::Arc::clone(&seen);
+        crate::agent::tools::task::install_hub_dispatch(std::sync::Arc::new(move |request| {
+            let name = match &request {
+                crate::agent::tools::task::TaskToolRequest::Create { .. } => "create",
+                crate::agent::tools::task::TaskToolRequest::Continue { .. } => "continue",
+                _ => "other",
+            };
+            recorder.lock().unwrap().push(name.to_string());
+            Ok(json!({"phase": "created", "task_id": "card-new", "runner": "rumi"}))
+        }));
+        let origin = TaskOrigin { session: "room".into(), anchor_job: "job-1".into() };
+        let decision = Decision::handoff(Some("card-closed".into()));
+        let done = handoff("再帮我改一下导出", "u1", &origin, &decision, &[open_card("card-1")])
+            .await
+            .expect("建卡应成功");
+        crate::agent::tools::task::clear_hub_dispatch();
+        assert_eq!(done, Handoff::Created("card-new".into()));
+        assert_eq!(*seen.lock().unwrap(), vec!["create".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn handoff_creates_when_there_is_no_continue_target() {
+        let _guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = std::sync::Arc::clone(&seen);
+        crate::agent::tools::task::install_hub_dispatch(std::sync::Arc::new(move |request| {
+            let name = match &request {
+                crate::agent::tools::task::TaskToolRequest::Create { .. } => "create",
+                crate::agent::tools::task::TaskToolRequest::Continue { .. } => "continue",
+                _ => "other",
+            };
+            recorder.lock().unwrap().push(name.to_string());
+            Ok(json!({"phase": "created", "task_id": "card-new", "runner": "rumi"}))
+        }));
+        let origin = TaskOrigin { session: "room".into(), anchor_job: "job-1".into() };
+        let decision = Decision::handoff(None);
+        let done = handoff("帮我改一下导出", "u1", &origin, &decision, &[])
+            .await
+            .expect("建卡应成功");
+        crate::agent::tools::task::clear_hub_dispatch();
+        assert_eq!(done, Handoff::Created("card-new".into()));
+        assert_eq!(done.reply(), HANDOFF_CREATED_REPLY);
+        assert_eq!(*seen.lock().unwrap(), vec!["create".to_string()]);
+    }
+}

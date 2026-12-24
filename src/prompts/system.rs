@@ -24,6 +24,9 @@ pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
 pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
+/// 会话线的中途出口：会话进行中才发现要动手，当轮就交出去，不等轮次／时间上限。
+/// 首轮的去向由 `agent::session_route` 先定；这一句管进对话循环之后半路才发现的事。
+pub(crate) const SESSION_EXIT: &str = "## 会话中途出口\n会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。";
 /// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
 /// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
 /// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。
@@ -183,6 +186,7 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         tail.push(DECISION_DEFAULT_RULE.to_string());
         if opts.allow_tools {
             tail.push(TOOL_ROUTING.to_string());
+            tail.push(SESSION_EXIT.to_string());
         }
         tail.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
         tail.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
@@ -235,7 +239,7 @@ mod tests {
         opts.allow_tools = true;
         let prompt = system_prompt(&config, &opts);
         let positions: Vec<usize> = [
-            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, SELF_CHECK_RULE, DECISION_DEFAULT_RULE, TOOL_ROUTING, "## 进程证据", "## 回复口径",
+            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, SELF_CHECK_RULE, DECISION_DEFAULT_RULE, TOOL_ROUTING, SESSION_EXIT, "## 进程证据", "## 回复口径",
         ]
         .iter()
         .filter(|part| !part.is_empty())
@@ -249,11 +253,16 @@ mod tests {
         assert!(!REPLY_STYLE.contains("没有新进展就只调用工具"));
         opts.allow_tools = false;
         assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
+        assert!(!system_prompt(&config, &opts).contains(SESSION_EXIT));
         opts.allow_tools = true;
         for kind in ["task"] {
             opts.kind = kind;
             assert!(!system_prompt(&config, &opts).contains(REPLY_STYLE) && !system_prompt(&config, &opts).contains(TOOL_ROUTING));
+            assert!(!system_prompt(&config, &opts).contains(SESSION_EXIT));
         }
+        // 会话中途出口只在 chat/foreground 且带工具时出现。
+        opts.kind = "foreground";
+        assert!(system_prompt(&config, &opts).contains(SESSION_EXIT));
     }
 
     #[test]
