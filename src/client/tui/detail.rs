@@ -2840,10 +2840,17 @@ fn cron_human_schedule(item: &CronItem) -> String {
 }
 
 fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
+    let blocked = task.conclusion.trim_start().starts_with("受阻：");
     match TaskStatus::from_name(&task.status) {
         Some(status) => (
-            public_state_label(status, task.await_owner).to_string(),
+            if !task.await_owner && blocked {
+                "受阻".to_string()
+            } else {
+                public_state_label(status, task.await_owner).to_string()
+            },
             if task.await_owner {
+                ui.palette.gold
+            } else if blocked {
                 ui.palette.gold
             } else if status == TaskStatus::Done {
                 ui.palette.online
