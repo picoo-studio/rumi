@@ -389,12 +389,23 @@ pub(crate) fn task_card_link(card: &crate::ledger::task::TaskRecord) -> String {
 
 /// 受阻回执给卡片首屏的短说明；没有可展示的受阻原因时为空。
 pub(crate) fn blocked_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
-    card.self_check
+    let Some(note) = card
+        .self_check
         .as_ref()
         .and_then(|check| check.blocked.as_ref())
-        .filter(|note| note.is_substantiated())
-        .map(|note| format!("受阻：{}", crate::clip_head(note.reason.trim(), 160)))
-        .unwrap_or_default()
+    else {
+        return String::new();
+    };
+    let reason = note.reason.trim();
+    if reason.is_empty() {
+        return "受阻（未说明原因）".to_string();
+    }
+    let reason = crate::clip_head(reason, 160);
+    if note.is_substantiated() {
+        format!("受阻：{reason}")
+    } else {
+        format!("受阻：{reason}（依据待补）")
+    }
 }
 
 /// 对话里一条卡的汇报：单独保存的结论 + 任务卡链接。

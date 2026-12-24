@@ -1020,6 +1020,8 @@ mod no_change_protocol_tests {
         .unwrap();
         assert!(delivery_declares_blocked(&finished));
         assert!(!finalize_ready(&finished));
+        let report = crate::ledger::task::blocked_conclusion(&finished);
+        assert!(report.contains("受阻：卡住了") && report.contains("依据待补"), "{report}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
