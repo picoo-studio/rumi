@@ -315,10 +315,6 @@ fn task_result_line(data: &Path, job_id: &str, task_id: &str, text: &str) -> Opt
     ))
 }
 
-fn same_pair(a: &str, b: &str, c: &str, d: &str) -> bool {
-    (a == c && b == d) || (a == d && b == c)
-}
-
 fn turns_from_hist(
     items: &[Hist],
     runner: &str,

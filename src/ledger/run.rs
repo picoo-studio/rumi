@@ -692,14 +692,6 @@ fn snippet_of(task: &str, result: &str) -> String {
 struct HistDisk {
     #[serde(default)]
     room: Vec<Hist>,
-    #[serde(default)]
-    dms: Vec<HistDm>,
-}
-
-#[derive(Deserialize)]
-struct HistDm {
-    #[serde(default)]
-    log: Vec<Hist>,
 }
 
 pub(super) fn hist_events(dir: &Path) -> Vec<Ev> {
@@ -717,16 +709,11 @@ fn hist_events_for(dir: &Path, ids: Option<&HashSet<&str>>) -> Vec<Ev> {
     let Ok(disk) = serde_json::from_str::<HistDisk>(&text) else {
         return Vec::new();
     };
-    history_events(
-        disk.room
-            .iter()
-            .chain(disk.dms.iter().flat_map(|dm| &dm.log))
-            .filter(|item| {
-                ids.is_none_or(
-                    |ids| matches!(item, Hist::Prog { job_id, .. } if ids.contains(job_id.as_str())),
-                )
-            }),
-    )
+    history_events(disk.room.iter().filter(|item| {
+        ids.is_none_or(
+            |ids| matches!(item, Hist::Prog { job_id, .. } if ids.contains(job_id.as_str())),
+        )
+    }))
 }
 
 pub(super) fn history_events<'a>(items: impl IntoIterator<Item = &'a Hist>) -> Vec<Ev> {
