@@ -112,15 +112,6 @@
   - **完成声明门禁**：`walk_completion_clauses`按句/子句扫描，跳过代码围栏、引用行、引号内文本（`without_quoted_text`）、表格「示例/举例/关键词示例」列（`without_example_cells`，用 pulldown_cmark 解析表格）、明确来自快照的历史转述（`historical_statement`）；`unsupported_completion`把「已建卡/已写笔记/已设定时/已写入/已回读」声明映射到所需成功工具事件，缺证据返回声明类别（旧「已通过验收的卡豁免」已随验收链路移除）。`chat_task_report`按本轮 create/show/wait 事件生成「任务回执：本轮建卡 …（账本状态）」，附执行器回执预览（`clip_head` 1000 字）；`session_handoff_reply`。
 - 上下游：依赖 `pulldown_cmark`（表格解析）、`rumi_core::protocol::now_ms`、`super::*`（store 的 save/load/owner/append_log、record、lifecycle 的 append_step_note/settle_running_events）、`crate::ledger::control`、`crate::{clip_head, log_err}`。被 `hub/jobs.rs`、`hub/dispatch`、`agent/tools/*`、`task_ops.rs`、本模块 rules/lifecycle/record 调用。
 
-### `src/ledger/task/perf_bench.rs`
-
-- 职责：最短路径性能基准（`#[cfg(test)]`，环境变量 `RUMI_PERF_SHORTEST_PATH=1` 门控，正常测试不运行）。临时数据目录（`std::env::temp_dir`），不写 `~/.rumi`；归档基准只读复制真实日志。口径与《P-Rumi-架构改进评审》单卡投影基线一致：rows=4000、rounds=20。运行：`RUMI_PERF_SHORTEST_PATH=1 cargo test --locked --lib ledger::task::perf_bench -- --nocapture --test-threads=1`。
-- 关键类型/函数/常量：`ROWS: usize = 4000`、`ROUNDS: usize = 20`、`TARGET = "card-00001"`；`enabled`读环境变量门控。
-  - `fixture`/`seed`：4000 张卡 + 每卡一条 job 行 + 目标卡一条 follow-up error 行；每 10 张卡一张待派（todo）且依赖前卡，覆盖依赖投影路径，其余是用户暂停回 todo 的卡。`seed` 供 hub 往返基准复用。
-  - `timed`：rounds 轮计时取总耗时。
-  - 基准测试：`matching_paths_at_scale`（匹配路径）、`single_card_chains_at_scale`（单卡链）、`archive_replay_at_real_scale`（归档回放）、`last_job_phase_ab_at_real_scale`（末 job phase A/B）；`fixture_rows`/`perf_enabled`供外部基准复用门控与行数。
-- 上下游：依赖 `super::*`、`crate::ledger`。仅测试编译；旧跨卡账本验收模块已随验收链路整体删除，本文件为 task/ 目录新增的性能基准模块。
-
 ### `src/ledger/task/finalize.rs`
 
 - 职责：卡的收尾落账纯逻辑：把结案判定落回卡上。**独立收尾裁判轮次已砍掉**——TODO 全部了结（或回执结构化声明无事可做）时，Hub 直接调用本模块结案，不再另起推理复判 done/gaps；异步执行与回执由 Hub 负责。
