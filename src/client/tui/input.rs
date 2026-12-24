@@ -267,7 +267,6 @@ pub(super) fn submit_images(
     let id = super::activity::message_id(ui);
     let msg = ClientMsg::Ask {
         text: text.clone(),
-        to: None,
         runner,
         images: images.clone(),
         id: id.clone(),

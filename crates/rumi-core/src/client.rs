@@ -133,25 +133,12 @@ impl Client {
         self.say_to(text, ask, None).await
     }
 
-    /// Dispatch a job. No chat line. `from` is the asker label. `to` set means a DM.
-    pub async fn assign(
-        &self,
-        text: impl Into<String>,
-        from: impl Into<String>,
-        runner: Option<String>,
-        to: Option<String>,
-    ) -> io::Result<()> {
-        self.assign_task_with(text, from, runner, to, None, Vec::new(), Vec::new())
-            .await
-    }
-
     /// Assign a task with scheduling controls for managed tasks.
     pub async fn assign_task_with(
         &self,
         text: impl Into<String>,
         from: impl Into<String>,
         runner: Option<String>,
-        to: Option<String>,
         priority: Option<i32>,
         resources: Vec<String>,
         depends_on: Vec<String>,
@@ -165,7 +152,6 @@ impl Client {
             priority,
             resources,
             depends_on,
-            to: to.filter(|t| !t.is_empty()),
         })
         .await
     }

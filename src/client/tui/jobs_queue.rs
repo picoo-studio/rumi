@@ -334,7 +334,6 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
         };
         return Ok(ClientMsg::Ask {
             text: job.text.clone(),
-            to: None,
             runner,
             images: job.images.clone(),
             id: String::new(),

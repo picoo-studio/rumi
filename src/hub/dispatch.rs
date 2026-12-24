@@ -635,15 +635,12 @@ impl Inner {
         let (msg, images) = match msg {
             ClientMsg::Ask {
                 text,
-                to,
                 runner,
                 images,
                 id,
             } => {
                 let error = if images.is_empty() {
                     Some("没有图片".to_string())
-                } else if to.is_some() {
-                    Some("私信已移除，请直接在房间发言".to_string())
                 } else {
                     validate_images(&images).err()
                 };
@@ -681,65 +678,6 @@ impl Inner {
                 self.cron_subscribers.insert(name.to_string());
                 self.send_crons(name);
             }
-            ClientMsg::Task {
-                text,
-                runner,
-                to,
-                priority,
-                resources,
-                depends_on,
-            } => {
-                let text = text.trim().to_string();
-                if text.is_empty() {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "任务或对话不能为空".into(),
-                        },
-                    );
-                    return name.to_string();
-                }
-                let resources = match super::scheduler::normalize_resources(resources) {
-                    Ok(resources) => resources,
-                    Err(message) => {
-                        self.send_to(name, &ServerMsg::Err { message });
-                        return name.to_string();
-                    }
-                };
-                let raw = runner.trim().to_string();
-                let resolved = if raw.is_empty() {
-                    self.resolve_unqualified_room_runner(name, &text, &resources, true)
-                } else {
-                    self.resolve_runner_for_resources(Some(&raw), &resources)
-                        .map(|runner| (runner, None))
-                };
-                let (runner, fallback_reason) = match resolved {
-                    Ok(resolved) => resolved,
-                    Err(message) => {
-                        self.send_to(name, &ServerMsg::Err { message });
-                        return name.to_string();
-                    }
-                };
-                if let Some(message) = self.identity_runner_rejection(&runner, &text) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                    return name.to_string();
-                }
-                let _ = self.start_independent(
-                    name,
-                    &who,
-                    text,
-                    runner,
-                    to,
-                    false,
-                    priority,
-                    resources,
-                    depends_on,
-                    fallback_reason,
-                    true,
-                    None,
-                    Default::default(),
-                );
-            }
             ClientMsg::TaskCreate { .. } => self.send_to(
                 name,
                 &ServerMsg::Err {
@@ -769,10 +707,9 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
-                to,
             } => {
                 return self.dispatch(
-                    name, text, runner, from, priority, resources, depends_on, to,
+                    name, text, runner, from, priority, resources, depends_on,
                 );
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
@@ -1014,9 +951,8 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
-                to,
             } => self.dispatch(
-                name, text, runner, from, priority, resources, depends_on, to,
+                name, text, runner, from, priority, resources, depends_on,
             ),
             // 在任务里执行的 rumi 经 rumi_task.create 新建任务：静默连接没有登录身份，
             // 提出人记为工作区主人（第一个 --edit 连接），没有主人时拒绝。
@@ -1048,15 +984,6 @@ impl Inner {
                 if let Err(message) = reply {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
-                name.to_string()
-            }
-            ClientMsg::Task { .. } => {
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "旧版建卡协议已停用；请更新执行端后重试".into(),
-                    },
-                );
                 name.to_string()
             }
             other => {
@@ -1096,7 +1023,6 @@ impl Inner {
         priority: Option<i32>,
         resources: Vec<String>,
         depends_on: Vec<String>,
-        to: Option<String>,
     ) -> String {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -1137,7 +1063,6 @@ impl Inner {
             return session.to_string();
         }
         let priority = priority.unwrap_or(crate::ledger::task::AUTO_PRIORITY);
-        let _ = to;
         let (runner, fallback_reason) = if runner
             .as_deref()
             .map(|runner| runner.trim().is_empty())

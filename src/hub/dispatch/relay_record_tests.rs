@@ -361,7 +361,6 @@ async fn verify_room_mention_transport(rig: bool) {
             } else {
                 ClientMsg::Ask {
                     text: format!("@reviewer {text}"),
-                    to: None,
                     runner: Some(RUMI.into()),
                     images: vec![image.clone()],
                     id: id.clone(),
@@ -1271,7 +1270,6 @@ fn session_stack_falls_back_once_and_does_not_cross_dialogues() {
         "smc",
         ClientMsg::Ask {
             text: "看图".into(),
-            to: None,
             runner: Some(RUMI.into()),
             images: vec![picture.clone()],
             id: "stack-image".into(),

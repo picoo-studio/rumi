@@ -305,7 +305,6 @@ async fn execute(opts: SendOpts) -> i32 {
             &text,
             &opts.from,
             Some(runner.clone()),
-            None,
             opts.priority,
             opts.resources.clone(),
             Vec::new(),

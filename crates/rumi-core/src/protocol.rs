@@ -376,19 +376,6 @@ pub enum ClientMsg {
         #[serde(default)]
         args: serde_json::Value,
     },
-    /// 最近删除：只在用户翻「最近删除」这一档时按需取，不随常规任务快照推送。
-    /// 软删卡有百来条，放进每次快照会把推送撑大一个量级。
-    Task {
-        text: String,
-        runner: String,
-        to: Option<String>,
-        #[serde(default)]
-        priority: i32,
-        #[serde(default)]
-        resources: Vec<String>,
-        #[serde(default)]
-        depends_on: Vec<String>,
-    },
     TaskCreate {
         text: String,
         runner: String,
@@ -506,9 +493,6 @@ pub enum ClientMsg {
         /// Exact task ids that must finish before this dispatch can start.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         depends_on: Vec<String>,
-        /// DM peer. Empty means the room.
-        #[serde(default)]
-        to: Option<String>,
     },
     Say {
         text: String,
@@ -524,7 +508,6 @@ pub enum ClientMsg {
     /// Image-bearing model request. Image data is sent only to the runner.
     Ask {
         text: String,
-        to: Option<String>,
         runner: Option<String>,
         images: Vec<Image>,
         /// See [`ClientMsg::Say`]'s `id`. Carried onto the room or DM line.
