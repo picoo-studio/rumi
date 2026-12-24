@@ -613,11 +613,11 @@ fn session_progress<'a>(choice: impl IntoIterator<Item = &'a AssistantContent>) 
 }
 
 /// 从单轮模型返回中提取脱敏后的推理/思路摘要，写入进行中任务的步骤明细。
-fn tool_arg_action(args: &Value) -> String {
+fn tool_arg_action(args: &Value) -> &str {
     args.get("action")
         .and_then(Value::as_str)
-        .map(|action| clip_chars(action.trim(), 40))
         .unwrap_or_default()
+        .trim()
 }
 
 /// 从工具入参 JSON 中提取脱敏后的短目标，写入任务事件标题以便追溯。
