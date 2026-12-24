@@ -165,17 +165,6 @@
   - `load_link_resolver`：汇总所有清单的 link_rules，按 executor.json mtime+id 排序决定优先级，无效规则记日志跳过；`identities`注入内置 RUMI；`list_active_names`/`is_registered_active`/`is_archived_name`/`has_local_turn_manifest`供派发与展示查询。
 - 上下游：依赖 `rumi_core::protocol`（is_rumi/valid_name/RUMI）、`crate::presentation::links`（LinkResolver/LinkRule）、`crate::security::perm`、`crate::prompts::duty`、`crate::process_util`；子模块 configuration/duty/process；被 hub 派发（execution_command/python_adapter/local_process）、agent 工具层（executor 工具接口）、TUI 展示调用。
 
-### `src/executor/configuration.rs`
-- 职责：执行器运行方式（Runtime）的查看与切换：把清单映射为五类 Runtime 展示，`set` 互斥地改写 command/process/adapter/local 字段；另提供 executors 目录浏览与归档恢复。
-- 关键类型/函数/常量：
-  - **`Runtime` 枚举（serde tag="kind" snake_case）**：`Turn`（本机回合）、`Headless{command, inherit_mcp}`、`Python{adapter, env_files}`、`Process{process}`、`External`。
-  - `files`：只允许 executors 内相对路径（逐级 symlink_metadata 校验普通目录，`confined_directory`），**目录超 200 项报错**。
-  - `checked_manifest`：safe_id + RUMI 归一化 + executors/实例目录/executor.json 均须普通目录/文件，再走 `managed_manifest`。
-  - `read`：按 process → command → extra.adapter → local → external 的优先顺序投影 Runtime，返回 `{identity, runtime, version}`。
-  - `set`：RUMI 只许 Turn/Headless；切换前清空 local/command/inherit_mcp/process/adapter/env_files；Headless 保留原 inherit_mcp、Python 保留原 env_files（未显式给时）并当场 `resolve_python_adapter` 验证、Process 走 `validate`。
-  - `restore`：archived=false 后 save。
-- 上下游：use 父模块 `super::{directory, managed_manifest, save, HeadlessCommand, Identity, Manifest, Process}` 与 `resolve_python_adapter`；被 CLI/Hub 的 executor config/set/files/restore 操作调用。
-
 ### `src/executor/duty.rs`
 - 职责：执行器职责文件（duty.md）的读写与提示词组装：职责路径可由清单 `extra.duty` 指定但必须在实例目录内；内置 Rumi 职责优先软链到源码仓文件，否则写内嵌文本。
 - 关键类型/函数/常量：

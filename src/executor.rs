@@ -1,6 +1,5 @@
 //! Executor identity and configuration. The Hub owns dispatch and runtime placement.
 
-pub(crate) mod configuration;
 mod duty;
 mod process;
 
@@ -374,65 +373,6 @@ pub(crate) fn local_process(data: &Path, id: &str) -> Result<Option<(PathBuf, Pr
         return Err(format!("执行器 {id} 目录不是普通目录"));
     }
     Ok(Some((dir, process)))
-}
-
-#[cfg(test)]
-pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String> {
-    let entry = configuration::checked_manifest(data, id)?;
-    let id = entry.id.as_str();
-    if entry.archived {
-        return Err(format!(
-            "执行器 {id} 已归档；可用 executor restore {id} 恢复后再测试"
-        ));
-    }
-    if let Some(argv) = &entry.version {
-        validate_version(id, argv)?;
-        let (bin, args) = argv.split_first().expect("version argv 已校验非空");
-        let program = resolve_program(Path::new(bin)).ok_or_else(|| {
-            format!("执行器 {id} 的 version 命令不可用：`{bin}` 不存在或不可执行")
-        })?;
-        let result = process::run_command(&program, &directory(data, id), args).await?;
-        return Ok(serde_json::json!({
-            "id":id,"check":"version","executed":true,"result":result,
-            "note":"仅执行已登记的 version 探活，未执行派单操作"
-        }));
-    }
-    if let Some((dir, process)) = local_process(data, id)? {
-        let result = process.probe(&dir).await?;
-        return Ok(serde_json::json!({
-            "id":id,"check":"probe","executed":true,"result":result,
-            "note":"仅验证已登记的探测，未执行派单操作"
-        }));
-    }
-    if entry.local {
-        if let Some(command) = &entry.command {
-            let (bin, args) = command.parts(id)?;
-            if resolve_program(bin).is_none() {
-                return Err(format!(
-                    "执行器 {id} 的 headless 命令不可用：`{}` 不存在或不可执行；请检查 Hub 运行账户的 PATH 或配置绝对路径",
-                    bin.display()
-                ));
-            }
-            let mut transport_argv = vec![bin.to_string_lossy().into_owned()];
-            match args {
-                Some(args) => transport_argv.extend_from_slice(args),
-                None => transport_argv.extend(HEADLESS_TRANSPORT_ARGS.map(str::to_owned)),
-            }
-            return Ok(serde_json::json!({
-                "id":id,"check":"configuration","executed":false,"transport_argv":transport_argv,
-                "note":"仅检查命令文件；未启动程序，未验证登录、协议或进程状态"
-            }));
-        }
-    } else if entry.extra.contains_key("adapter") {
-        resolve_python_adapter(data, &entry)?;
-    } else {
-        return Err(format!(
-            "执行器 {id} 未配置本机运行方式；用 `rumi executor config {id}` 查看配置。外部席位需另查在线状态"
-        ));
-    }
-    Ok(serde_json::json!({
-        "id":id,"check":"configuration","executed":false,"note":"只验证本机配置，未验证实际可用性"
-    }))
 }
 
 fn short(value: String, max: usize, field: &str) -> Result<String, String> {
@@ -939,86 +879,6 @@ mod tests {
         assert!(!is_registered_active(&data, id));
         assert!(list_active_names(&data).is_empty());
         assert_eq!(execution_command(&data, id).unwrap(), None);
-        fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn version_probe_runs_for_any_backend_and_update_clears_it() {
-        let data =
-            std::env::temp_dir().join(format!("rumi-version-probe-{}", rumi_core::protocol::nid()));
-        for (id, mut manifest) in [
-            (
-                "headless-worker",
-                json!({"id":"headless-worker","local":true,"command":"missing-worker-binary"}),
-            ),
-            ("turn-worker", json!({"id":"turn-worker","local":true})),
-            (
-                "external-worker",
-                json!({"id":"external-worker","adapter":"adapter.py"}),
-            ),
-        ] {
-            manifest["version"] = json!(["/bin/echo", "worker 1.2.3"]);
-            let dir = directory(&data, id);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("executor.json"), manifest.to_string()).unwrap();
-            let probe = test_runtime(&data, id).await.unwrap();
-            assert_eq!(probe["check"], "version", "{id}");
-            assert_eq!(probe["executed"], true, "{id}");
-            assert_eq!(probe["result"], "worker 1.2.3", "{id}");
-        }
-        let id = "turn-worker";
-        change_identity(
-            &data,
-            id,
-            Change::Update(Revision {
-                duty: None,
-                rules_scope: None,
-                display_name: None,
-                description: None,
-                version: Some(vec!["/bin/echo".into(), "2.0".into()]),
-            }),
-        )
-        .unwrap();
-        assert_eq!(test_runtime(&data, id).await.unwrap()["result"], "2.0");
-        for invalid in [
-            vec!["/bin/echo".into(), "bad\0arg".to_owned()],
-            vec!["bad name".into()],
-            vec!["relative/path".into()],
-        ] {
-            assert!(change_identity(
-                &data,
-                id,
-                Change::Update(Revision {
-                    duty: None,
-                    rules_scope: None,
-                    display_name: None,
-                    description: None,
-                    version: Some(invalid),
-                }),
-            )
-            .is_err());
-        }
-        change_identity(
-            &data,
-            id,
-            Change::Update(Revision {
-                duty: None,
-                rules_scope: None,
-                display_name: None,
-                description: None,
-                version: Some(vec![]),
-            }),
-        )
-        .unwrap();
-        let stored: Value = serde_json::from_str(
-            &fs::read_to_string(directory(&data, id).join("executor.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(stored.get("version").is_none());
-        let probe = test_runtime(&data, id).await.unwrap();
-        assert_eq!(probe["check"], "configuration");
-        assert_eq!(probe["executed"], false);
         fs::remove_dir_all(&data).unwrap();
     }
 
