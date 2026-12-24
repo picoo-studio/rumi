@@ -3773,7 +3773,8 @@ mod tests {
         let data = std::env::temp_dir().join(format!("rumi-paused-recovery-{}", nid()));
         let cases = [
             ("room", "room", "alice", "running", "paused"),
-            ("private", "dm", "bob", "running", "paused"),
+            // DM 形态已移除；遗留 dm 账本不再属于可见会话，启动时不恢复成 paused 行。
+            ("legacy-dm", "dm", "bob", "running", "running"),
             ("hidden", "dm", " outsider ", "running", "running"),
             ("continued", "room", "alice", "continue", "paused"),
             ("handed-off", "room", "alice", "handoff", "paused"),
