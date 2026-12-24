@@ -254,7 +254,6 @@ pub struct PendingContinuation {
     pub edit: bool,
     pub rumi: bool,
     pub submission_id: String,
-    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

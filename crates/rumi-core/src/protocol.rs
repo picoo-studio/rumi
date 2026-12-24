@@ -1103,7 +1103,6 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
     pub scope: Scope,
-    pub peer: Option<String>,
     pub from: String,
     pub runner: String,
     /// Device of the execution connection selected by the hub; empty if unknown.

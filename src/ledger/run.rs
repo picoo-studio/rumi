@@ -338,8 +338,8 @@ pub(crate) fn task_list(
         if !matches!(row.kind.as_str(), "task" | "managed_task") {
             continue;
         }
-        let (scope, peer): (Scope, Option<String>) = match origin.scope.as_str() {
-            "room" => (Scope::Room, None),
+        let scope = match origin.scope.as_str() {
+            "room" => Scope::Room,
             _ => continue,
         };
         if tasks.get(origin.id.as_str()).is_some_and(|task| {
@@ -369,7 +369,6 @@ pub(crate) fn task_list(
                 job_id: row.id.clone(),
                 jobs: Vec::new(),
                 scope,
-                peer,
                 from: origin.from.clone(),
                 runner: row.runner.clone(),
                 execution_device: String::new(),

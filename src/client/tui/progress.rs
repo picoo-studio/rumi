@@ -4,7 +4,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use rumi_core::protocol::{Phase, Scope, Task};
+use rumi_core::protocol::{Phase, Task};
 
 use super::{Bubble, Kind, UiState};
 
@@ -15,11 +15,9 @@ pub(super) struct State {
 }
 
 /// 每帧建一次的任务查表。
-/// 键是（作用域、对端、job 标识），与 `bubble_task` 原先的匹配规则一致：
-/// 任务的 id、job_id、成员 job id 都能命中，先出现的记录优先。
-/// 替代逐气泡线性扫 `tasks.records()` 的二次项。
+/// 键是 job 标识（卡号、job_id 或成员 job id），先出现的记录优先。
 pub(super) struct TaskIndex<'a> {
-    by_job: std::collections::HashMap<(u8, Option<&'a str>, &'a str), &'a Task>,
+    by_job: std::collections::HashMap<&'a str, &'a Task>,
     /// 卡号 → 任务：通知行只带卡号，不带 job 标识。
     by_id: std::collections::HashMap<&'a str, &'a Task>,
     jobs: std::collections::HashSet<&'a str>,
@@ -44,17 +42,13 @@ impl<'a> TaskIndex<'a> {
                 continue;
             }
             by_id.entry(task.id.as_str()).or_insert(task);
-            let scope = scope_tag(task.scope);
-            let peer = task.peer.as_deref();
-            by_job
-                .entry((scope, peer, task.id.as_str()))
-                .or_insert(task);
+            by_job.entry(task.id.as_str()).or_insert(task);
             if !job.is_empty() {
-                by_job.entry((scope, peer, job)).or_insert(task);
+                by_job.entry(job).or_insert(task);
             }
             for id in &task.jobs {
                 if !id.is_empty() {
-                    by_job.entry((scope, peer, id.as_str())).or_insert(task);
+                    by_job.entry(id.as_str()).or_insert(task);
                 }
             }
         }
@@ -66,12 +60,10 @@ impl<'a> TaskIndex<'a> {
         }
     }
 
-    /// 气泡归属的任务。没有 job 标识、或作用域与对端不符时不算。
+    /// 气泡归属的任务。没有 job 标识时不算。
     pub(super) fn task_of(&self, bubble: &Bubble) -> Option<&'a Task> {
         let job = bubble.job_id.as_deref().filter(|job| !job.is_empty())?;
-        self.by_job
-            .get(&(scope_tag(bubble.scope), bubble.peer.as_deref(), job))
-            .copied()
+        self.by_job.get(job).copied()
     }
 
     /// 按卡号取任务：通知行只认卡号，不走 job 匹配。
@@ -92,9 +84,6 @@ impl<'a> TaskIndex<'a> {
     }
 }
 
-fn scope_tag(_scope: Scope) -> u8 {
-    0
-}
 
 pub(super) fn quiet(ui: &UiState, index: &TaskIndex, bubble: &Bubble) -> bool {
     let job = bubble.job_id.as_deref().unwrap_or("");
@@ -111,7 +100,7 @@ pub(super) fn quiet(ui: &UiState, index: &TaskIndex, bubble: &Bubble) -> bool {
 }
 
 pub(super) fn enabled(ui: &UiState) -> bool {
-    ui.task_records.iter().any(|task| task.scope == Scope::Room)
+    !ui.task_records.is_empty()
 }
 
 pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {

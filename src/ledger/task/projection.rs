@@ -661,7 +661,6 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
             .unwrap_or_else(|| record.id.clone()),
         jobs: record.jobs.clone(),
         scope: Scope::Room,
-        peer: None,
         from: record.source.from.clone(),
         runner: record.runner.clone(),
         execution_device: record.execution_device.clone(),
@@ -920,8 +919,8 @@ fn view_in_repo_recs(
         {
             continue;
         }
-        let (scope, peer): (Scope, Option<String>) = match row.scope.as_str() {
-            "room" => (Scope::Room, None),
+        let scope = match row.scope.as_str() {
+            "room" => Scope::Room,
             _ => continue,
         };
         let title = if row.task.starts_with("[WIP]") {
@@ -934,7 +933,6 @@ fn view_in_repo_recs(
             job_id: row.id.clone(),
             jobs: vec![row.id.clone()],
             scope,
-            peer,
             from: row.from.clone(),
             runner: row.runner.clone(),
             execution_device: String::new(),
