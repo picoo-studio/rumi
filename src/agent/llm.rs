@@ -34,7 +34,7 @@ pub enum Ev {
     Execution(rumi_core::protocol::ExecutionState),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Opts {
     pub cwd: PathBuf,
     pub prompt: String,

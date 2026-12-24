@@ -321,33 +321,41 @@ pub(crate) async fn run(
         let history_key = history_key.clone();
         let source_job_id = opts.source_job_id.clone();
         let history_peer = opts.history_peer.clone();
+        let prompt_opts = opts.clone();
+        let prompt_config = config.clone();
         async move {
-            tokio::task::spawn_blocking(move || match (data.as_deref(), thread_task.as_deref()) {
-                (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
-                    dir,
-                    task_id,
-                    &asker,
-                    source_job_id.as_deref(),
-                ),
-                (Some(dir), None) if !asker.is_empty() || !history_key.is_empty() => {
-                    load_turns(
-                        &dir.join("hist.json"),
-                        &history_key,
+            tokio::task::spawn_blocking(move || {
+                let turns = match (data.as_deref(), thread_task.as_deref()) {
+                    (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
+                        dir,
+                        task_id,
                         &asker,
-                        &history_peer,
-                        &runner,
-                    )
-                }
-                _ => Vec::new(),
+                        source_job_id.as_deref(),
+                    ),
+                    (Some(dir), None) if !asker.is_empty() || !history_key.is_empty() => {
+                        load_turns(
+                            &dir.join("hist.json"),
+                            &history_key,
+                            &asker,
+                            &history_peer,
+                            &runner,
+                        )
+                    }
+                    _ => Vec::new(),
+                };
+                // Rules/duty notes are read from disk each run; do that expensive
+                // synchronous scan beside MCP discovery instead of after it.
+                let base_prompt = system_prompt(&prompt_config, &prompt_opts);
+                (turns, base_prompt)
             })
             .await
             .unwrap_or_else(|error| {
-                crate::log_err_here(&format!("会话历史读取任务失败：{error}"));
-                Vec::new()
+                crate::log_err_here(&format!("会话准备任务失败：{error}"));
+                (Vec::new(), system_prompt(config, opts))
             })
         }
     };
-    let (rmcp, turns) = tokio::join!(rmcp_future, turns_future);
+    let (rmcp, (turns, base_prompt)) = tokio::join!(rmcp_future, turns_future);
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
@@ -388,7 +396,7 @@ pub(crate) async fn run(
         let (tools, prepared_tools) = tool_face
             .prepare()
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
-        let mut preamble = system_prompt(config, opts);
+        let mut preamble = base_prompt.clone();
         if session_progress {
             preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
         }
