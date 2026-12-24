@@ -367,16 +367,6 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
             runner: None,
             id: String::new(),
         }),
-        Scope::Dm => {
-            let Some(to) = job.to.clone().filter(|to| !to.is_empty()) else {
-                return Err("私信对象丢了".into());
-            };
-            Ok(ClientMsg::Dm {
-                to,
-                text: job.text.clone(),
-                ask: true,
-                id: String::new(),
-            })
-        }
+        Scope::Dm => Err("私信已移除，请直接在房间发言".into()),
     }
 }

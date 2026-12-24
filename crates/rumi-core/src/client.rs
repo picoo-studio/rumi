@@ -187,21 +187,6 @@ impl Client {
         .await
     }
 
-    pub async fn dm(
-        &self,
-        to: impl Into<String>,
-        text: impl Into<String>,
-        ask: bool,
-    ) -> io::Result<()> {
-        self.send(ClientMsg::Dm {
-            to: to.into(),
-            text: text.into(),
-            ask,
-            id: String::new(),
-        })
-        .await
-    }
-
     pub async fn rename(&self, name: impl Into<String>) -> io::Result<()> {
         self.send(ClientMsg::Rename { name: name.into() }).await
     }

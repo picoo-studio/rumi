@@ -249,15 +249,6 @@ fn retired_session_commands_are_rejected_before_chat_or_job_creation() {
             room_ask("chat-v1-old-task", "!rumi task card-123"),
         ),
         (
-            "chat-v1-old-executor",
-            ClientMsg::Dm {
-                id: "chat-v1-old-executor".into(),
-                to: RUMI.into(),
-                text: "!rumi executor list".into(),
-                ask: true,
-            },
-        ),
-        (
             "chat-v1-old-replace",
             room_ask(
                 "chat-v1-old-replace",
@@ -1980,15 +1971,6 @@ fn session_stack_falls_back_once_and_does_not_cross_dialogues() {
     inner
         .clients
         .insert(RUMI.into(), super::super::outbox::Outbox::new());
-    inner.on_client(
-        "smc",
-        ClientMsg::Dm {
-            to: RUMI.into(),
-            text: "这句只发私信".into(),
-            ask: true,
-            id: "another-dm".into(),
-        },
-    );
     let picture = Image {
         data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==".into(),
         mime_type: "image/png".into(),
@@ -2015,14 +1997,13 @@ fn session_stack_falls_back_once_and_does_not_cross_dialogues() {
         format!("等待同一会话 {id} 收口")
     );
     for job in inner.jobs.values() {
-        if job.asker == "another" || job.scope == Scope::Dm {
+        if job.asker == "another" {
             assert!(inner.waiting_reason(job).is_none());
         }
     }
-    assert!(inner.jobs.values().any(|job| job.scope == Scope::Dm));
     crate::agent::followup::drain(&id);
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "首轮结束".into());
-    assert_eq!(inner.jobs.len(), 4);
+    assert_eq!(inner.jobs.len(), 3);
     let followup_jobs: Vec<_> = inner
         .jobs
         .values()

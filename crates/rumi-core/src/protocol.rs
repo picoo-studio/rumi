@@ -639,14 +639,6 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         id: String,
     },
-    Dm {
-        to: String,
-        text: String,
-        ask: bool,
-        /// See [`ClientMsg::Say`]'s `id`.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        id: String,
-    },
     /// Image-bearing model request. Image data is sent only to the runner.
     Ask {
         text: String,

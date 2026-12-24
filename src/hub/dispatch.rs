@@ -772,7 +772,6 @@ impl Inner {
         match &msg {
             ClientMsg::Ask { text, id, .. }
             | ClientMsg::Say { text, id, .. }
-            | ClientMsg::Dm { text, id, .. }
                 if super::session_route::retired_command(text) =>
             {
                 self.reject_chat(
@@ -794,8 +793,8 @@ impl Inner {
             } => {
                 let error = if images.is_empty() {
                     Some("没有图片".to_string())
-                } else if to.is_some() && runner.is_some() {
-                    Some("私信图片不能指定其他执行者".to_string())
+                } else if to.is_some() {
+                    Some("私信已移除，请直接在房间发言".to_string())
                 } else {
                     validate_images(&images).err()
                 };
@@ -808,22 +807,7 @@ impl Inner {
                 } else {
                     text
                 };
-                let msg = if let Some(to) = to {
-                    ClientMsg::Dm {
-                        to,
-                        text,
-                        ask: true,
-                        id,
-                    }
-                } else {
-                    ClientMsg::Say {
-                        text,
-                        ask: true,
-                        runner,
-                        id,
-                    }
-                };
-                (msg, images)
+                (ClientMsg::Say { text, ask: true, runner, id }, images)
             }
             msg => (msg, Vec::new()),
         };
@@ -1335,84 +1319,6 @@ impl Inner {
                         if let Some(reason) = fallback_reason.as_deref() {
                             self.note_fallback_reason(&job_id, reason);
                         }
-                    }
-                }
-            }
-            ClientMsg::Dm { to, text, ask, id } => {
-                let to = to.trim().to_string();
-                let legacy_replay = rumi_core::protocol::replayed_text(&text);
-                let text = legacy_replay.unwrap_or(&text).to_string();
-                let id = accept_line_id(&id);
-                if to.is_empty() || text.trim().is_empty() {
-                    self.reject_chat(name, &id, "用法 /dm 名字 内容".into());
-                    return name.to_string();
-                }
-                if self.replay_line(name, &who, &id, Scope::Dm, Some(&to)) {
-                    return name.to_string();
-                }
-                if to == who {
-                    self.reject_chat(name, &id, "不能私信自己".into());
-                    return name.to_string();
-                }
-                if !self.live(&to) {
-                    self.reject_chat(name, &id, format!("{to} 不在线"));
-                    return name.to_string();
-                }
-                let ts = now_ms();
-                let shown = image_caption(&text, &images);
-                let tag = self.source_tag(&who).to_string();
-                let hist = Hist::Msg {
-                    id: id.clone(),
-                    scope: Scope::Dm,
-                    from: who.clone(),
-                    to: Some(to.clone()),
-                    text: shown.clone(),
-                    ts,
-                    tag: tag.clone(),
-                    task_id: String::new(),
-                };
-                if let Err(error) = self.accept_chat(hist) {
-                    crate::log_err(&self.data, &format!("聊天消息保存失败：{error}"));
-                    self.reject_chat(name, &id, "Hub 未保存消息，请稍后重试".into());
-                    return name.to_string();
-                }
-                let msg = ServerMsg::Msg {
-                    id: id.clone(),
-                    scope: Scope::Dm,
-                    from: who.clone(),
-                    to: Some(to.clone()),
-                    text: shown,
-                    ts,
-                    tag,
-                    task_id: String::new(),
-                };
-                self.send_person(&who, &msg);
-                self.send_person(&to, &msg);
-                if ask
-                    && self
-                        .duplicate_submission(
-                            &to,
-                            Scope::Dm,
-                            &who,
-                            Some(&to),
-                            &text,
-                            &images,
-                            &id,
-                            None,
-                        )
-                        .is_some()
-                {
-                    return name.to_string();
-                }
-                if ask {
-                    let mut flags = AskFlags::task(None);
-                    flags.images = images;
-                    flags.submission_id = id.clone();
-                    flags.chat = true;
-                    if let Some(job_id) =
-                        self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags)
-                    {
-                        self.tag_assign_for_job(&job_id);
                     }
                 }
             }
