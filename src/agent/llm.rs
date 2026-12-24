@@ -437,7 +437,7 @@ async fn run_gateway_turn(
     }
     if cancelled {
         let result = Err(STOPPED.into());
-        record_gateway_outcome(opts, &result, started, None, None);
+        record_gateway_outcome(opts, &result, started, None);
         return result;
     }
     let (lane, model) = if crate::agent::tools::is_session_lane(opts.kind) {
@@ -454,14 +454,10 @@ async fn run_gateway_turn(
             &json!({"lane": lane, "model": config.model}).to_string(),
         );
     }
-    let log_cap = crate::agent::archive::TurnLogCap {
-        active_max_bytes: config.turn_log_active_max_bytes,
-        archive_max_bytes: config.turn_log_archive_max_bytes,
-    };
     if config.enable_rig_loop {
         let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
         let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
-        record_gateway_outcome(opts, &result, started, Some("rig"), Some(log_cap));
+        record_gateway_outcome(opts, &result, started, Some("rig"));
         return result;
     }
     // Legacy direct mode stays tool-less, but no longer owns an HTTP transport:
@@ -482,7 +478,7 @@ async fn run_gateway_turn(
         }
     }
     .await;
-    record_gateway_outcome(opts, &result, started, Some("rig-direct"), Some(log_cap));
+    record_gateway_outcome(opts, &result, started, Some("rig-direct"));
     let answer = result?;
     let _ = tx.send(Ev::Replace(answer.clone())).await;
     Ok(answer)
@@ -493,7 +489,6 @@ fn record_gateway_outcome(
     result: &Result<String, String>,
     started: Instant,
     loop_runtime: Option<&str>,
-    log_cap: Option<crate::agent::archive::TurnLogCap>,
 ) {
     let Some(rec) = &opts.rec else {
         return;
@@ -514,13 +509,6 @@ fn record_gateway_outcome(
         timing["loop_runtime"] = json!(runtime);
     }
     rec.section("timing", &timing.to_string());
-    if let Some(cap) = log_cap {
-        let _ = crate::agent::archive::enforce_turn_log_cap(
-            &turn_log_data_dir(rec),
-            Some(rec.turn_path()),
-            cap,
-        );
-    }
 }
 
 fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
@@ -532,13 +520,6 @@ pub fn which_bin() -> PathBuf {
     PathBuf::from(std::env::var_os("RUMI_LLM_BIN").unwrap_or_else(|| "llm".into()))
 }
 
-/// turn log 限额作用在写入端的同一个目录：以本轮落盘位置为准，
-/// 取不到才退回进程数据目录；不再用 `opts.cwd`（那是进程当前目录，与落盘位置无关）。
-fn turn_log_data_dir(rec: &crate::agent::archive::Rec) -> PathBuf {
-    crate::agent::archive::turn_log_dir(rec.turn_path())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(crate::data_dir_or_default)
-}
 
 pub fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))

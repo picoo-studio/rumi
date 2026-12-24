@@ -24,14 +24,7 @@ pub(crate) const CHAT_LOG_PATH: &str = "log/chat";
 pub struct Rec {
     file: Mutex<BufWriter<File>>,
     headed: AtomicBool,
-    turn_path: PathBuf,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) struct TurnLogCap {
-    pub active_max_bytes: u64,
-    pub archive_max_bytes: u64,
 }
 
 impl Drop for Rec {
@@ -43,10 +36,6 @@ impl Drop for Rec {
 }
 
 impl Rec {
-    pub fn turn_path(&self) -> &Path {
-        &self.turn_path
-    }
-
     fn relay(&self, text: String) {
         if let Some(relay) = &self.relay {
             let _ = relay.send(text);
@@ -138,7 +127,6 @@ pub fn open_turn_with_relay(
     Some(Arc::new(Rec {
         file: Mutex::new(w),
         headed: AtomicBool::new(false),
-        turn_path: path,
         relay,
     }))
 }
@@ -651,125 +639,6 @@ fn decode_log_field(field: &str) -> String {
 /// 一轮 turn log 实际所在的 data 目录：`open_turn` 落在 `{data}/log/t/<file>`，
 /// 限额端要作用在同一个目录上，所以从本轮落盘位置往上取，而不是进程当前目录。
 /// 形态对不上就返回 `None`，让调用方退回进程数据目录，不在这里猜路径。
-pub(crate) fn turn_log_dir(turn_path: &Path) -> Option<&Path> {
-    let t = turn_path.parent()?;
-    if t.file_name()? != "t" {
-        return None;
-    }
-    let log = t.parent()?;
-    if log.file_name()? != "log" {
-        return None;
-    }
-    log.parent()
-}
-
-pub(crate) fn enforce_turn_log_cap(
-    dir: &Path,
-    keep_active: Option<&Path>,
-    cap: TurnLogCap,
-) -> std::io::Result<()> {
-    let active_dir = dir.join("log/t");
-    if !active_dir.exists() {
-        return Ok(());
-    }
-    let archive_dir = dir.join("log/t-archive");
-    std::fs::create_dir_all(&archive_dir)?;
-
-    while total_size(&active_dir)? > cap.active_max_bytes {
-        let Some(oldest) = oldest_file_except(&active_dir, keep_active)? else {
-            break;
-        };
-        archive_turn_file(&oldest, &archive_dir)?;
-    }
-
-    while total_size(&archive_dir)? > cap.archive_max_bytes {
-        let Some(oldest_archive) = oldest_file_except(&archive_dir, None)? else {
-            break;
-        };
-        std::fs::remove_file(oldest_archive)?;
-    }
-    Ok(())
-}
-
-fn archive_turn_file(path: &Path, archive_dir: &Path) -> std::io::Result<()> {
-    let base_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "turn".to_string());
-    let archived = archive_dir.join(format!("{base_name}.gz"));
-    let archived = unique_archive_path(archived);
-
-    let mut input = File::open(path)?;
-    let output = File::create(&archived)?;
-    let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
-    std::io::copy(&mut input, &mut encoder)?;
-    encoder.finish()?;
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-
-fn unique_archive_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "turn.gz".to_string());
-    let mut i = 1u32;
-    loop {
-        let candidate = path.with_file_name(format!("{file_name}.{i}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-        i += 1;
-    }
-}
-
-fn total_size(dir: &Path) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
-        }
-    }
-    Ok(total)
-}
-
-fn oldest_file_except(dir: &Path, skip: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        if !metadata.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if skip.is_some_and(|skip| same_file_path(&path, skip)) {
-            continue;
-        }
-        let key = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        files.push((key, path));
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files.into_iter().map(|(_, path)| path).next())
-}
-
-fn same_file_path(a: &Path, b: &Path) -> bool {
-    let Ok(a) = std::fs::canonicalize(a) else {
-        return false;
-    };
-    let Ok(b) = std::fs::canonicalize(b) else {
-        return false;
-    };
-    a == b
-}
-
 fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
     let root = dir.join("log");
     if std::fs::create_dir_all(&root).is_err() {
@@ -1116,11 +985,6 @@ mod tests {
         dir
     }
 
-    fn write_turn(dir: &Path, name: &str, bytes: usize) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, vec![b'x'; bytes]).expect("写 turn 文件");
-        path
-    }
 
     #[test]
     fn room_chat_tail_preserves_legacy_rows_and_escapes() {
@@ -1201,9 +1065,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn file_count(dir: &Path) -> usize {
-        std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0)
-    }
 
     #[test]
     fn streamed_job_selection_matches_bulk_replay_on_legacy_records() {
@@ -1405,77 +1266,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 落盘位置 `{data}/log/t/<file>` 往上三级就是限额端要用的 data 目录。
-    #[test]
-    fn turn_log_dir_follows_write_layout() {
-        let data = PathBuf::from("/tmp/rumi-data");
-        let turn = data.join("log/t/abc.1.jsonl");
-        assert_eq!(turn_log_dir(&turn), Some(data.as_path()));
-        assert_eq!(turn_log_dir(Path::new("abc.jsonl")), None);
-        assert_eq!(turn_log_dir(Path::new("/tmp/x/log/other/f")), None);
-        assert_eq!(turn_log_dir(Path::new("/tmp/x/t/f")), None);
-    }
-
-    /// 写入端 `open_turn` 的落盘位置，反查回来必须正是它拿到的 data 目录：
-    /// 限额端与写入端作用在同一处，这一条是「不再作用在进程 cwd」的直接证据。
-    #[test]
-    fn cap_dir_matches_open_turn_data_dir() {
-        let dir = temp_dir("open");
-        let rec = open_turn(&dir, "probe1", "tester", "hi").expect("开一轮 turn log");
-        assert!(
-            rec.turn_path().starts_with(dir.join("log/t")),
-            "turn log 落在 {{data}}/log/t 下"
-        );
-        assert_eq!(turn_log_dir(rec.turn_path()), Some(dir.as_path()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-
-    /// 目录或 `log/t` 不存在：直接 Ok，不报错也不建空目录。
-    #[test]
-    fn missing_active_dir_is_a_no_op() {
-        let dir = temp_dir("missing");
-        enforce_turn_log_cap(
-            &dir,
-            None,
-            TurnLogCap {
-                active_max_bytes: 1,
-                archive_max_bytes: 1,
-            },
-        )
-        .expect("缺目录不该报错");
-        assert!(!dir.join("log").exists(), "不该建 log 目录");
-        assert!(!dir.join("log/t-archive").exists(), "不该建 archive 目录");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 越线后最老的轮次进 `log/t-archive`，活跃目录回落，正在跑的这轮不被动。
-    #[test]
-    fn over_cap_archives_oldest_and_keeps_active() {
-        let dir = temp_dir("over");
-        let active = dir.join("log/t");
-        std::fs::create_dir_all(&active).expect("建 log/t");
-        write_turn(&active, "001.1.jsonl", 400);
-        write_turn(&active, "002.1.jsonl", 400);
-        write_turn(&active, "003.1.jsonl", 400);
-        let keep = write_turn(&active, "004.1.jsonl", 400);
-        enforce_turn_log_cap(
-            &dir,
-            Some(&keep),
-            TurnLogCap {
-                active_max_bytes: 800,
-                archive_max_bytes: 10_000,
-            },
-        )
-        .expect("限额结算");
-        let archive = dir.join("log/t-archive");
-        assert!(archive.exists(), "越线要建出 log/t-archive");
-        assert!(
-            total_size(&active).unwrap() <= 800,
-            "活跃目录要回落到阈值内"
-        );
-        assert!(keep.exists(), "正在跑的这轮不能归档");
-        assert!(file_count(&archive) > 0, "归档目录里要有压好的轮次");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
