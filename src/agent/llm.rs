@@ -288,6 +288,8 @@ pub struct Opts {
     pub source_device: String,
     pub source_role: String,
     pub source_job_id: Option<String>,
+    /// 卡收尾唤醒来源会话的回执轮：正文是系统回执、不是用户新消息，不走首轮路由。
+    pub card_wake: bool,
     /// Checkpoint key (`room` or a sanitized DM pair). Empty skips history load.
     pub history_key: String,
     /// DM peer when history is a direct message; empty for the room.
@@ -328,6 +330,7 @@ impl Opts {
             source_device: String::new(),
             source_role: String::new(),
             source_job_id: None,
+            card_wake: false,
             history_key: String::new(),
             history_peer: String::new(),
             asker: String::new(),

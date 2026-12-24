@@ -5,7 +5,7 @@
 > 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
 
 > 现状口径：三态＋TODO 直接收尾（`maybe_finalize`→`settle_done`），失联三态去向、写侧收口与升卡入口按现行代码。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已移除。
-### `src/hub/jobs.rs`（4410 行）
+### `src/hub/jobs.rs`（4434 行）
 
 - 读取深度：全文读取（1–4174 行，含文件尾部测试模块 L4048–4174 与 `gateway_diag_archive_detail`）；行号已对账到当前代码
 - 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与直接收尾（finalize；TODO 全了结或回执声明无事可做即 `settle_done`）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
@@ -34,7 +34,7 @@
 
 **执行位置选择（本机/headless/外部执行器/runner）**
 - `launch`（2974）→ `launch_eligible`（2985）：`eligible` 不过返回 Blocked；`job_request`（3128）组装 `ServerMsg::Job`（voice、transcript、任务状态 JSON、`dispatch_input_excerpt` 注入 input_body、执行器名册（duty 取在线执行器卡）、link_mcp 提示（读在线设备上报的 MCP server 表）、房间上下文）；不携带 duty/rules_scope/mcp_config（执行端本地读）；置 `Life::Inflight` 并写 `execution_device`（本机取 `local_execution_device`，远端取 seat.device）；非交互先 `save_queue` 出队（失败回滚为 Queued，返回 QueueWriteFailed）。分派：
-  1. `request == None` 或 `job.chat` → `launch_local_chat`（675）：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(235) 限流转 `LocalJobEvent`）。duty 缺省取 RUMI；`job.mention`（点名对话）改注入被点名执行器的 duty+usage，并在主人身份且执行器有登记动作时挂 `executor_action_prepare` 回调（`rumi_executor` prepare_action 经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub）。
+  1. `request == None` 或 `job.chat` → `launch_local_chat`（675）：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(235) 限流转 `LocalJobEvent`）。duty 缺省取 RUMI；`job.mention`（点名对话）改注入被点名执行器的 duty+usage，并在主人身份且执行器有登记动作时挂 `executor_action_prepare` 回调（`rumi_executor` prepare_action 经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub）。卡收尾唤醒回执轮（`submission_id` 以 `task-wake` 开头，`is_wake_submission` 判）给 `Opts.card_wake`，会话线首轮路由跳过它（回执不是用户新消息）。
   2. `host == HUB_CHAT_HOST` 非 chat → `launch_local_job`（3081）：`uses_external_executor`（3067，非 rumi 且无本地 turn manifest）为真走 `external_backend`（3071，`executor::local_process` → Process，否则 `python_adapter` → Python）交 `super::external_executor::run`；否则本机 headless 执行 `crate::client::execution::run_from_server_job`。
   3. 其他 host → `send_to(&host, &request)` 发给远端 runner 客户端。
 - 取消：`send_job_cancel`（665）本机走 `local_job_cancels` watch 通道，远端发 `ServerMsg::Cancel`。

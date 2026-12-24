@@ -41,7 +41,7 @@
   - `load_preferred_hub`（L151）：合并配置 `rumi.config.json` 的 `prefer_hub` 节优先，无节才读 `prefer-hub.json`（NotFound＝默认空）；`validate_preferred_hub`（L186，host 须合法、port≠0）；`local_hub_token`（L202，先 `{data}/hub.token` 再 `{data}/token`）；`valid_hub_host`（L214，IP 或主机名：总长 ≤253、每段 ≤63、字母数字与 `-`、不以 `-` 开头结尾）；`save_preferred_hub`（L232，只换 host/port/token、fallback 原样保留、tmp+rename、0o600）。
 - 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/cli/channel/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
 
-### `src/client/execution.rs`（998 行）
+### `src/client/execution.rs`（1068 行）
 - 读取深度：全文读取（1–1010 行，分两页，含 L419–581 测试）。
 - 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备工作目录（任务 worktree）、执行上下文（卡快照拼 prompt、外部执行器命令）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。
 - 关键类型/函数/常量（按功能块）：

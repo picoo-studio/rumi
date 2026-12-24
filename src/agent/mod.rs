@@ -13,6 +13,7 @@ pub(crate) mod rig_memory;
 pub(crate) mod repeat_guard;
 pub(crate) mod rig_rmcp;
 pub(crate) mod rule_notes;
+mod session_route;
 pub(crate) mod shell_timeout;
 pub(crate) mod skills;
 pub(crate) mod task_thread;

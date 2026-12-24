@@ -799,6 +799,7 @@ pub(super) fn packed(
         source_device: String::new(),
         source_role: String::new(),
         source_job_id: None,
+        card_wake: false,
         history_key: String::new(),
         history_peer: String::new(),
         asker: String::new(),

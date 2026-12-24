@@ -152,7 +152,7 @@
 - 关键类型/函数/常量：`TaskLookup`＝`Arc<dyn Fn(Option<String>) -> Future<Result<Vec<ExecutorTask>,String>>>`（L7）；`ExecutorTask{task_id,title,executor,runner}`（L16）；`list`（L23）：`page>=1、1<=size<=100` 否则报「执行器分页要求…」；无 lookup 报「当前会话没有 Hub 在途任务查询能力」；返回 (页内行, total)。
 - 上下游：use `ledger::task::TaskRecord`；lookup 由 `agent::llm::Opts.executor_task_lookup` 注入（Hub 提供）；被 task_read.rs `list_tasks` 调用。
 
-### `src/agent/tools/task.rs`（2118 行）
+### `src/agent/tools/task.rs`（2146 行）
 - 读取深度：全文读取（1–2280 行）
 - 职责：`rumi_task` 完整任务工具：action 目录单一来源、参数校验（建卡门禁）、读侧本地投影（list/board/show/wait）、写侧编码为 `ClientMsg` 经三路由发 Hub；wait 用订阅+轮询观察落盘状态，超时不判失败不重派。
 - 关键类型/函数/常量：
@@ -168,7 +168,7 @@
   - 读侧：`SHOW_MAX_BYTES = 8*1024`（L827）、`SHOW_FIELD_BYTES = 1536`（L828）、`SHOW_DETAIL_PAGE_BYTES = 1024`（L830，源字节页大小，JSON 转义最多 6 倍膨胀）。`show_summary`（L856）按优先级装字段（delivery_state/dispatch 不封顶，其余每字段 ≤1536），超预算列 truncated_fields；detail 分页 offset 须落在 char boundary，回 next_offset。`observed_task`（L1085）结果预览 `PREVIEW_CHARS = 512`（L1086）。
   - `wait_task_with_poll`（L1034）：`TaskChanges::subscribe` 唤醒 + 250ms 轮询兜底；结案（Done）或 Todo 且已有交付（`has_delivery`）即返回 observed，Doing 继续等；指定 dispatch 被替换报 `wait_superseded`（不读新派单回执）；超时报 `wait_timeout, status:"unknown"`，不改卡不重派。create+await_result 把等待结果挂 `observation`，保留建卡证据。
   - 写路由 `resolve_task_route`（L1212）：InProcess（CONNECTION 已 configure）→ HubLocal（HUB_DISPATCH，owner=saved_name 或 DEFAULT_SOURCE）→ PreferredHub（`rpc_target` TCP）。`send_request`（L1280）编码 TaskCreate/TaskReassign/TaskUpdate/TaskControl（promote 与 create 同参时产出同一个 Create 请求，L470）；create 等 `RUMI_TASK_CREATED ` 前缀 JSON，其余走 `wait_simple_sys`（L1376，phase=reassign/update/control）。旧 TaskAnswer/TaskVerify 与 `TASK_VERIFY_RECEIPT` tag（历史遗留、现行代码不读写）已删除。
-  - `handoff_request`（L338）：识别 create/promote+handoff（非 await_result）供会话让位；`created_id`（L324）/`created_task_id`（L329）校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（L436，交互线单轮预算耗尽时按当前来源会话自动建卡转后台，返回卡号）。
+  - `handoff_request`（L338）：识别 create/promote+handoff（非 await_result）供会话让位；`created_id`（L324）/`created_task_id`（L329）校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（L436，交互线单轮预算耗尽或首轮路由判成建卡时按当前来源会话自动建卡转后台，返回卡号）；`session_handoff_continue`（L480，判成续办时把这句话续到在办卡（`rumi_task/continue`），不新建第二张，返回卡号）。
 - 上下游：use `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,ServerMsg,TaskAction}`（`TaskDispatchSpec` 走全路径）、`client::device::{rpc_target,HubCandidate}`、`prompts::task`；`crate::ledger::task`（投影/校验/订阅）与 `task_ops`（resolve/board/links）走全路径；被 mod.rs 两桥、task_read.rs（show_record/parameters 复用）、Hub（install_hub_dispatch/configure/set_owner）调用。
 
 ### `src/prompts/mod.rs`（22 行）
@@ -199,8 +199,8 @@
 - 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L5）；`task_result_history_line`（L14，标题截 40、首行截 80）；`followup_message_text`（L27）；`tool_activated_feedback`（L34，已按需装载并声明不是权限拒绝，请原样重发）/`renamed_tool_feedback`（L39，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L43，按需工具只列名字 schema 未展开，直接按名调用自动装载重试；首报 `unknown or disallowed tool` 属装载步骤不是权限拒绝，不要改用 shell／CLI 或宣布无接口）/`denied_tool_feedback`（L53）/`missing_tool_feedback`（L59）/`unavailable_tool_feedback`（L63）。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
-### `src/prompts/system.rs`（390 行）
-- 读取深度：全文读取（1–390 行）
+### `src/prompts/system.rs`（399 行）
+- 读取深度：全文读取（1–399 行）
 - 职责：系统提示词组装中心：执行助手 preamble＋优先级行＋duty＋规则笔记块＋可用技能清单；房间点名决策 prompt（ROOM_MENTION）、会话追问、进程证据；按轮类型决定回复口径是否附加。所有分区经 `sections` 统一拼接：固定顺序、空区跳过、标题统一二级（`##`），`# ` 一级标题不进入拼装结果。
 - 关键类型/函数/常量：
   - `PREAMBLE_LINE`（L9）：「你是 rumi 的执行助手。输出可读结论，必要时给出下一步。」；`RULE_NOTES_HEADER`（L10）/`RULE_NOTES_HINT`（L11）。
@@ -213,6 +213,7 @@
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
   - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；排障、查代码、改代码用 `rumi_task create` 建卡交给执行器，会话不自己翻源码，除非权限明确开放 `read`/`search`；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
+  - `SESSION_EXIT`（内核策略，同一条件下进系统提示词）：会话中途出口——会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。首轮去向由 `agent::session_route` 先定，这句管进对话循环之后半路才发现的事。
   - `TASK_TOOL_GUIDE`（内核策略，文案可调）：接卡执行侧的工具指引——先用六个内置工具（rumi_task、rumi_note、rumi_cron、rumi_skill、rumi_reach、rumi_dsbot）与 MCP 会话直达，够不到才用 shell；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。占用开场 8KiB 预算的字节靠两处腾位：`NOTE_PARA_BLOCK` 措辞精简、`rule_notes::FALLBACK_SUMMARY_MAX_CHARS` 55（无手写 summary 的兜底摘要）；技能清单保持不被挤掉（测试 `task_lane_opening_carries_tool_guide_within_budget`）。
   - `system_prompt`（L148）：preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block(scope)` 的可用技能清单（scope 取 `opts.rules_scope` 非空否则 `executor_scope`，与规则笔记同口径，只收窄清单不改可读范围）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`，task 轮不附加**（测试 L175 起验证）。
   - `compose_prompt`（L108）/`rule_notes_block`（L122，cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`（L140）/`duty_body_in`（L62，opts.duty→盘上 duty→内嵌）/`executor_scope`（L77，rumi-tui 归一到 RUMI）/`for_chat_reply`（L31，kind∈{chat,foreground}）。

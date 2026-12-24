@@ -1,9 +1,9 @@
 # 02 · Agent 运行时（模型网关、rig 循环、归档与记忆）
 
-本册覆盖 `src/agent/` 运行时全部 17 个文件：回合入口 llm、模型网关、rig 循环与钩子、通道闸门与重复失败保护、归档、记忆压缩、追问注入、MCP 装载、规则笔记、技能发现与任务线程。
-本组覆盖 rumi agent 运行时的四个核心文件。`llm.rs` 是回合统一入口：Hub 派下来的每一轮（chat/foreground/task/workspace/continue 等 kind）都从这里选择传输——配置了 `llm.json` 网关就走 `run_gateway_turn`（单次 HTTP 或 rig 循环），否则拉起 headless `llm --stdio` 子进程走 JSON-RPC；两条路都统一产出 `Ev` 事件流回给 Hub。`model_gateway.rs` 负责网关配置（`ChatConfig`，含上下文窗口/压缩/日志限额）、OpenAI 兼容 HTTP 直连传输和失败诊断（HttpRecord、公网 IP 探测、私网代理提示）。`rig_loop.rs` 是 rig 多轮工具循环：装配 preamble、工具面（两级 MCP 加载）、历史与压缩，驱动 `AgentBuilder` 流式执行，处理上下文溢出重试、未知工具纠正与建卡转交（handoff）收口。`rig_hook.rs` 实现 `AgentHook` 拦截点（completion 前/派发/结果/推理 delta），把 rig 内部事件翻译成 `Ev` 与轮次日志，并在 handoff 批次完成时停止循环。
+本册覆盖 `src/agent/` 运行时全部 18 个文件：回合入口 llm、模型网关、rig 循环与钩子、通道闸门与重复失败保护、归档、记忆压缩、追问注入、MCP 装载、规则笔记、技能发现与任务线程。
+本组覆盖 rumi agent 运行时的四个核心文件。`llm.rs` 是回合统一入口：Hub 派下来的每一轮（chat/foreground/task/workspace/continue 等 kind）都从这里选择传输——配置了 `llm.json` 网关就走 `run_gateway_turn`（单次 HTTP 或 rig 循环），否则拉起 headless `llm --stdio` 子进程走 JSON-RPC；两条路都统一产出 `Ev` 事件流回给 Hub。`model_gateway.rs` 负责网关配置（`ChatConfig`，含上下文窗口/压缩/日志限额）、OpenAI 兼容 HTTP 直连传输和失败诊断（HttpRecord、公网 IP 探测、私网代理提示）。`rig_loop.rs` 是 rig 多轮工具循环：装配 preamble、工具面（两级 MCP 加载）、历史与压缩，驱动 `AgentBuilder` 流式执行，处理上下文溢出重试、未知工具纠正与建卡转交（handoff）收口。`session_route.rs` 是会话线的首轮路由与中途出口：会话第一轮先做一次短分类（reply/inline/handoff），判成 handoff 就当轮建卡或续办到在办卡并回执。`rig_hook.rs` 实现 `AgentHook` 拦截点（completion 前/派发/结果/推理 delta），把 rig 内部事件翻译成 `Ev` 与轮次日志，并在 handoff 批次完成时停止循环。
 
-### `src/agent/llm.rs`（4460 行）
+### `src/agent/llm.rs`（4463 行）
 - 读取深度：全文读取（1–4241 行）
 - 职责：agent 回合入口与事件翻译层。选择模型网关或 headless JSON-RPC 子进程，把两路的原始事件统一折叠成 `Ev`（状态、增量、里程碑、工具回执、执行态、TurnStats）流回 Hub；管理 headless 引擎池、权限桥、工具桥与会话生命周期；另承载房间 @ 提及的结构化路由（`resolve_room_mention`）与会话模型单发（`SessionCompletion`）。
 - 关键类型/函数/常量：
@@ -58,7 +58,7 @@
 **关键限额实测（常量原值）**
 - 网关：timeout 120_000ms（合法域 100–120_000）；请求体 ≤128KiB、响应 ≤16KiB、失败正文预览 2KiB；失败原因 Hub 200 字符/用户 80 字符；公网 IP 探测 2s 超时、600s 缓存；全程 no_proxy。
 - 上下文：窗口 128_000 tok，回复预留 16_384，压缩保尾 20_000、保头 4_000；软压缩线 1_000_000（≈关闭，仅按窗口余量压）；单发 max_tokens 4096、temperature 0。
-- rig 循环：任务线 max_turns=usize::MAX（无硬轮次/总时长刹车；有 `repeat_guard` 结构化重复失败保护：同调用/同错误类别 3 次或连续 3 轮无新结果经现有 `Ev::Replace` 收口）；交互线（`chat`｜`foreground`）20 轮 / 300s 硬预算；超限收口先转后台，回用户那句由一次短推理生成；MCP ≥8 个工具才延迟装载；同一条未知工具反馈只重试一次。回合内历史超过 min(`history_trim_at_tokens` 默认 48_000, `compact_at_tokens`) 时 `ContextBudgetHook` 把早先工具输出压成「开头 `tool_result_head_chars` 默认 512 字＋原长度」（只改工具结果、不删消息、不调模型），尾部 `keep_recent_tokens` 原样保留（单条超预算的最后一条也压缩，防几 MB 工具输出撑爆窗口），落 `rig.context` 事件；配置每轮重读，改完下一条消息生效。
+- rig 循环：会话线（`chat`｜`foreground`）第一轮先过首轮路由（`session_route::classify` 三选一：reply／inline／handoff；handoff 不进对话循环，当轮建卡或续办到在办卡并回执；分类超时/失败按 inline 走原路）。中途出口两处：会话轮里模型建卡／续办成功即当轮停（`HANDOFF_STOP`）；会话轮里点了会话线未授权的工具（`tool_exists_in_system` 为真但本线 `policy.allow` 为假）也当轮建卡交接。原 20 轮／300s 硬预算与超限收口（先转后台，回用户那句由一次短推理生成）保留作路由漏网的兜底；卡收尾唤醒来源会话的回执轮（`opts.card_wake`）不走首轮路由。任务线 max_turns=usize::MAX（无硬轮次/总时长刹车；有 `repeat_guard` 结构化重复失败保护：同调用/同错误类别 3 次或连续 3 轮无新结果经现有 `Ev::Replace` 收口）；MCP ≥8 个工具才延迟装载；同一条未知工具反馈只重试一次。回合内历史超过 min(`history_trim_at_tokens` 默认 48_000, `compact_at_tokens`) 时 `ContextBudgetHook` 把早先工具输出压成「开头 `tool_result_head_chars` 默认 512 字＋原长度」（只改工具结果、不删消息、不调模型），尾部 `keep_recent_tokens` 原样保留（单条超预算的最后一条也压缩，防几 MB 工具输出撑爆窗口），落 `rig.context` 事件；配置每轮重读，改完下一条消息生效。
 - headless：session.create/send RPC 20s；模型/工具等待各 86_400s；abort/delete/权限与工具桥回传 2s/20s；帧 ≤8MiB。
 - 日志与展示：turn log 活跃 50MiB/归档 200MiB；规则注入 preamble ≤5_600 字符（full 模式、章节首句 0）；hook 失败原因 240/工具失败 300/目标 80 字符；思考 delta 400ms 节流、摘录 60 字；session progress ≤160 字符。
 
@@ -66,8 +66,21 @@
 
 本文件按当前源码全文重读 `src/agent/rig_loop.rs` 与 `src/agent/rig_hook.rs`，替换旧文档中这两个文件的条目。rig_loop 是 Rig agent 的执行驱动：一次性补全、主循环（上下文规划/压缩、工具面两级加载、前台预算、cancel/handoff/溢出重试）；rig_hook 是挂在循环上的可观测性钩子：轮次日志、房间事件、handoff 批次收口。
 
-### `src/agent/rig_loop.rs`（1950 行）
-- 读取深度：全文读取（1–1333 行，分三段：1–539、539–1000、1001–1333）。
+### `src/agent/session_route.rs`（404 行）
+- 读取深度：全文读取（1–404 行）。
+- 职责：会话线首轮路由与中途出口的判定与交接。会话（`Lane::Session`，chat／foreground）第一轮先做一次短分类，三选一：`reply` 问句／咨询／确认；`inline` 只读查证、清点、核对，当轮就地办完；`handoff` 要改代码、一轮做不完或会话线权限不够。分类过程不外露：reply/inline 照旧进对话循环，只在开场末尾补一句去向；handoff 不进循环，直接按当前会话轮建卡（已有在办卡就续办到那张）并回一句回执。分类超时、失败或解析不出都按 inline 走原路。
+- 关键类型/函数/常量：`Route`（Reply/Inline/Handoff）；`Decision { route, continue_task }`；`OpenCard { id, status, title }`；`Handoff`（Created/Continued，`reply()` 给回给用户的那句）；常量 `ROUTE_SECS = 15`（短分类时限，超时即走原路）、`PROMPT_MAX_CHARS = 800`、`RECENT_TURNS = 6`、`RECENT_TURN_MAX_CHARS = 240`、`OPEN_CARDS = 20`、`OPEN_CARD_TITLE_MAX_CHARS = 60`、`HANDOFF_CREATED_REPLY`／`HANDOFF_CONTINUED_REPLY`（不含任务／卡／预算这类内部说法）；`ROUTE_SYSTEM`（三选一与续办给 `continue` 卡号的决策提示）。
+  - `open_cards(data)`：读 `ledger::task::list_open` 前 `OPEN_CARDS` 张在办卡快照（无数据目录时给空表）。
+  - `route_messages(prompt, recent, open)`：分类请求体＝`ROUTE_SYSTEM` + 在办卡清单 + 最近 `RECENT_TURNS` 条对话（单条裁字）+ 「用户这句话」。
+  - `parse_route(reply)`：取首个 JSON 对象，认 `route` 三选一（大小写不敏感）与可选 `continue`/`continue_task`/`task_id`；非法值返回 None。
+  - `classify(config, prompt, recent, open)`：一次非流式短模型调用（`model_gateway::chat_completion`），超时／失败／解析不出返回 None。
+  - `handoff(prompt, asker, origin, decision, open)`：分类点名的在办卡仍在办（或无在办卡表可用）→ `tools::task::session_handoff_continue` 续办那张（失败回落新建）；否则 `tools::task::session_handoff_create` 按当前会话轮建卡。
+  - `route_note(route)`：判成 reply/inline 时补在开场末尾的「【首轮去向】」一句（含中途出口提醒），handoff 给空串。
+- 测试：三选一与 `continue` 卡号解析、非法回话拒绝、分类请求体内容与截断、`route_note` 分档、回执不含内部说法、续办到在办卡不新建第二张（`hub_dispatch` 只收到 `Continue`）、在办卡不再在办时回落新建、无续办目标时新建。
+- 上下游：依赖 `rig_memory::HistoryTurn`、`model_gateway::ChatConfig`/`chat_completion`、`ledger::task::{list_open, TaskOrigin}`、`tools::task::{session_handoff_create, session_handoff_continue}`。被 `rig_loop::run`（首轮分类与两处中途出口）与 `prompts::system`（`SESSION_EXIT` 注释互引）使用。
+
+### `src/agent/rig_loop.rs`（2545 行）
+- 读取深度：全文读取（1–2545 行）。
 - 职责：Rig 执行循环的唯一入口。对外提供极短一次性补全（`complete_once`）与主执行 `run()`：组装模型客户端、权限与 MCP 工具面、历史/checkpoint 上下文，流式驱动 agent 并处理压缩重试、未知工具纠正、交互线预算、cancel 与会话级 handoff/yield 收口。任务线不设硬轮次上限，另由 `repeat_guard` 做基于结构化数据（工具名＋规范化参数键／错误类别／重复次数）的重复失败保护，达阈值经既有 `Ev::Replace` 收口。
 - 关键类型/函数/常量（按功能块）：
   - 预算常量：`RIG_MAX_TURNS = usize::MAX`（rig API 要 usize，任务线不设轮次上限）；`SESSION_MAX_TURNS = 20`；`SESSION_MAX_SECS = 300`；`SESSION_BUDGET_SHORT_REPLY_SECS = 20`（收口短推理自己的时限）；`SESSION_BUDGET_BANNED`（短推理回话命中内部说法即算不可用）；`SESSION_BUDGET_FALLBACK`（短推理不可用时的自然兜底文案）——交互线 job 互斥，只给交互线加硬预算，任务线不受影响；`session_turn_budget`（由 `Lane::for_turn` 判交互线，`chat` 与 `foreground` 同样生效，任务线无硬预算）；`DEFER_MCP_TOOLS_MIN = 8`（L474，任务／cron lane 的 MCP 工具数达 8 才转两级加载：常驻 rumi 核心工具，MCP 只列名字，小规模安装不付首调往返；会话 lane 不折叠）。
@@ -75,6 +88,7 @@
   - 一次性补全：`complete_once`（L83）；`OneShotGateway`（L94：`load` L100 读密钥与 base_url；`complete` L107 默认 max_tokens=4096（L113）；`complete_limited` L116，temperature 0.0（L131），HTTP≥400 报状态码否则报 Rig 错误码，error/aborted 视为未完成）；`one_shot_text`（L148，拼接 Text 块、拒 ToolCall、`final_text` 清洗，空文本报错）。旧 `complete_short`（短推理补全）已移除。
   - 主循环 `run()`（L165–420）：发 Status/Execution(Running) → `llm_key` + `base_url_from_chat_url` 建 OpenAI 客户端 → `Lane::for_turn` 定权限线、加载会话 MCP（`allow_tools=false` 不装，L189）并吐 MCP 警告 → 历史来源三分支：任务线 `task_thread::load_turns`、房间 `hist.json` 的 `load_turns`、否则空 → `RigInbox::for_job` + `TurnInboxGuard` 接执行途中追问 → `ToolFace` 组装工具面。外层 loop 每轮：`prepare()` 编码工具预算 → `system_prompt` + SESSION_PROGRESS（仅 hub chat）+ deferred 工具名单块 → 交互线建 `HandoffBatch` → AgentBuilder 挂 `InboxHook`、`ObservabilityHook`、`ContextBudgetHook`，任务线另挂 `RepeatFailureHook` → `plan_context`（惰性加载 checkpoint）→ 需要则 `compact_with_gateway` 压缩（STOPPED 直接返回；失败记下 `compact_error` 供失败回执给出原因）→ 追加 inbox 追问与重试反馈 → `log_memory` → 交互线（`chat`｜`foreground`）限 `SESSION_MAX_TURNS=20`＋`SESSION_MAX_SECS=300`，超限（含 `MaxTurns`）走 `Ev::Replace`：`session_budget_reply` 先经 `session_budget_takeover` 用 `tools::task::session_handoff_create` 按本轮来源会话自动建卡转后台（无来源会话、未授权或建卡失败则 `handed_off=false`，文案回落 `session_budget_message`），再由 `session_budget_short_reply` 发一次非流式短推理（用户问题＋本轮进展＋后续去向）生成回给用户的那句；超时、失败或带内部说法回落固定文案；任务线 `RIG_MAX_TURNS=usize::MAX` 不限；`run_channel()` 流式驱动（事件 feed 丢弃防背压），select cancel → `STOPPED`。成功：`final_text` 非空则 `Ev::Replace` 返回；失败：`local_session_stop` 识别 Handoff（回执也走 `session_budget_short_reply`，不可用回落 `user_problem_ack`）或 Yield（「已转任务」回执），`repeat_failure_receipt` 识别任务线重复失败停止原因并按结构化记录输出「已有结论／缺什么・阻塞项／换哪条通道」作为正常收口；首次上下文溢出置 overflowed 重试；`UnknownToolCall` 走 `ToolFace::correct_unknown` 激活或反馈，同一反馈重复投递即报错退出。
   - 会话收口：`SessionStop`（Handoff/Yield）；`local_session_stop`（只认 `PromptError::Cancelled` 且 reason 恰为 `HANDOFF_STOP` 或 `YIELD_STOP_PREFIX`+合法卡号，嵌入文本不算）；任务线重复失败收口由 `repeat_guard::receipt` 识别 `REPEAT_FAILURE_STOP`，只读结构化记录，不做文本匹配。
+  - 首轮路由与中途出口（会话线）：`session_origin`（`Lane::Session` + `handoff_allowed` + `!opts.card_wake` 时的 `session_task_origin`）→ 开场前 `session_route::classify`：判 handoff 经 `session_route_handoff` 当轮建卡／续办并 `Ev::Replace` 回执直接返回（不进对话循环）；判 reply/inline 把 `session_route::route_note` 补在开场末尾。中途出口：会话轮里 `PromptError::UnknownToolCall` 指向的工具 `tool_exists_in_system` 为真但本线权限不给（`perm::load(..).allow` 为假）→ 同一出口当轮建卡交接；模型自己调 `rumi_task` 建卡／续办成功由 `HandoffBatch` 收口（既有）。`session_route_handoff` 统一出口：建卡失败只记日志返回 None，回落原路。
   - 工具面：`compose_tools_blob`（L445，按真实下发 schema 序列化含 MCP——旧实现少算约 100KB≈27K token 导致压缩阈值永远达不到）；`ToolFace`（L477，core/mcp/active/prepared）；`PreparedToolFace`（L484，active_mcp/deferred_block/deferred_count/budget）；`ToolBudget`（L491，tokens/chars）；`ToolCorrection`（L496，Activated/Feedback）；`ToolFace::new`（L502，Session 线或 MCP<8 全量激活）；`prepare`（L517，缓存编码结果，deferred 名单排序进提示块）；`correct_unknown`（MCP 未激活则按服务器前缀 `mcp_<server>_` 把同组按需工具一次全部激活再重跑，不逐个吃 unknown 往返；调用名是旧名／裸名且工具已装载时回 `renamed_tool_feedback` 给规范名，不误报不可用；本地工具按 missing/denied/unavailable 三种反馈，权限只对已知本地工具查）；`mcp_server_prefix`（MCP 工具名→服务器归组前缀）；`canonical_mcp_name`（L588，调用名→已装载 MCP 工具名：先精确，再按 `_<名>` 后缀唯一命中认旧裸名，本机工具同名时不认）。
   - URL：`base_url_from_chat_url`（L606，必须指向 `/chat/completions`，拒内嵌用户名密码，去 query/fragment）；`trim_trailing_slash`（L622）。
   - 测试（L633–1400）：one_shot 文本借用与拼接、工具预算编码投影、两级加载与纠正策略、本地 SSE 假网关干跑（请求数/重试数/工具完成数预算表）、流式推理实时状态、handoff 批次（多卡合批、失败/复用/等待交付/读结果不吞、超大输出不分页、create 期间追问不丢）、session_stop 拒嵌入标记、开场 duty/规则块顺序与 scope 收窄。
@@ -102,10 +116,10 @@
 
 本组覆盖 `src/agent/` 中围绕 rig 执行循环的十一件支撑设施：`archive.rs` 负责全部执行留档（`log/chat` 聊天行、`log/jobs` 派发快照、`log/t` 轮次全文、`log/out` 大输出落盘、`log/index` 轮次索引），全部追加写、不重写整文件；`rig_memory.rs` 负责房间/私信历史回放与「方案 B」滚动压缩（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；`rig_rmcp.rs` 负责 MCP 服务器装载（`mcp.json`、stdio/HTTP 双传输、工具白名单与命名消毒、stderr 落 `log/mcp/`）；`rule_notes.rs` 负责开场提示从磁盘现读 `R-` 规则笔记并按执行器 scope 注入；`skills.rs` 负责本机技能（`SKILL.md`）的发现、开场清单与按需读取；`task_thread.rs` 把任务卡快照＋任务日志重建成任务专属上下文线；`followup.rs`/`inbox.rs`/`rig_inbox.rs` 三件套实现执行途中追问注入与「让位」收口；`shell_timeout.rs` 只管单条 shell 命令超时；`mod.rs` 仅做模块接线。
 
-### `src/agent/mod.rs`（19 行）
-- 读取深度：全文读取（1–17 行）
+### `src/agent/mod.rs`（20 行）
+- 读取深度：全文读取（1–20 行）
 - 职责：agent 模块声明与接线，无任何逻辑。首行注释定性：「Local worker, model and tool implementations; wiring only.」
-- 关键类型/函数/常量：15 个子模块声明（L3–L17）。除 `mod rig_inbox;`（L9，私有，仅供 agent 内部使用）外全部 `pub(crate)`：archive、followup、inbox、llm、model_gateway、rig_hook、rig_loop、rig_memory、rig_rmcp、rule_notes、shell_timeout、skills、task_thread、tools。
+- 关键类型/函数/常量：16 个子模块声明（L3–L18）。除 `mod rig_inbox;`（L9）与 `mod session_route;`（L17）为私有外全部 `pub(crate)`：archive、followup、inbox、llm、model_gateway、rig_hook、rig_loop、rig_memory、rig_rmcp、rule_notes、session_route、shell_timeout、skills、task_thread、tools。
 - 上下游：被 `src/lib.rs`（crate 根）挂载；本组其余 9 个文件都由它声明。
 
 ### `src/agent/archive.rs`（1634 行）

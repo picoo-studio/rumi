@@ -813,6 +813,7 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let mention = job.mention;
+        let card_wake = is_wake_submission(&job.submission_id);
         let session_mcp = self.session_mcp_granted(&asker);
         if !session_mcp {
             crate::log_err(
@@ -921,6 +922,7 @@ impl Inner {
                 source_device,
                 source_role: "hub".into(),
                 source_job_id: Some(id.clone()),
+                card_wake,
                 history_key: session_key,
                 history_peer: to.clone().unwrap_or_default(),
                 asker: asker.clone(),
@@ -4217,6 +4219,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wake_submission_id_marks_only_card_wake_turns() {
+        assert!(is_wake_submission("task-wake:1a2a-1"));
+        assert!(is_wake_submission("task-wake-batch:1a2a-1+1a2a-2"));
+        assert!(!is_wake_submission(""));
+        assert!(!is_wake_submission("chat-turn-1"));
+        assert!(!is_wake_submission("task-wakeup"));
+    }
+
+    #[test]
     fn startup_pauses_live_rows_for_visible_cards_only() {
         use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
 
@@ -4265,6 +4276,17 @@ mod tests {
         }
         std::fs::remove_dir_all(data).unwrap();
     }
+}
+
+/// 卡收尾后唤起来源会话的那轮对话的提交号前缀。
+const WAKE_SUBMISSION_PREFIX: &str = "task-wake";
+
+/// 这个提交号是不是卡收尾唤醒来源会话的回执轮。
+fn is_wake_submission(id: &str) -> bool {
+    id == WAKE_SUBMISSION_PREFIX
+        || id
+            .strip_prefix(WAKE_SUBMISSION_PREFIX)
+            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with("-batch:"))
 }
 
 /// 卡收尾后唤起来源会话的那轮对话的正文：带卡号与结果，并声明不是用户新消息。

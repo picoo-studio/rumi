@@ -479,6 +479,34 @@ pub(crate) async fn session_handoff_create(
         .ok_or_else(|| "自动转后台未返回卡号".into())
 }
 
+/// 会话轮里发现要改的事已有在办卡：把这句话续到那张卡上，不新建第二张。
+/// 成功返回卡号；失败返回原因，由调用方回落新建或原路。
+pub(crate) async fn session_handoff_continue(
+    task_id: &str,
+    text: &str,
+    from: &str,
+) -> Result<String, String> {
+    let task_id = task_id.trim();
+    let text = text.trim();
+    if task_id.is_empty() || text.is_empty() {
+        return Err("续办在办卡缺少卡号或要求".into());
+    }
+    let config_dir = crate::data_dir();
+    if !action_surface(config_dir).allows(Action::Continue) {
+        return Err("permissions.task.allow 未开放 rumi_task/continue".into());
+    }
+    let req = TaskToolRequest::Continue {
+        task_id: task_id.to_string(),
+        text: text.to_string(),
+        from: from.trim().to_string(),
+    };
+    let data = config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::data_dir_or_default);
+    request_mutating_async(&data, req).await?;
+    Ok(task_id.to_string())
+}
+
 async fn execute_async_with_origin(
     data: &Path,
     args: &Value,
