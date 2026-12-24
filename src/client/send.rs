@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rumi_core::client::Client;
 
 use rumi_core::protocol::{
-    matches_runner_target, received_prefix, valid_name, valid_runner, valid_source, Phase, Scope,
+    matches_runner_target, received_prefix, valid_runner, valid_source, Phase,
     ServerMsg, DEFAULT_SOURCE,
 };
 
@@ -35,7 +35,6 @@ struct SendOpts {
     from: String,
     runner: Option<String>,
     device: Option<String>,
-    dm: Option<String>,
     host: String,
     port: u16,
     token: String,
@@ -72,7 +71,6 @@ where
     let mut from = DEFAULT_SOURCE.to_string();
     let mut runner = None;
     let mut device = None;
-    let mut dm = None;
     let mut host = "127.0.0.1".to_string();
     let mut port = 8787u16;
     let mut token = String::new();
@@ -99,7 +97,7 @@ where
                 }
                 device = Some(value);
             }
-            "--dm" => dm = Some(next_flag(&mut it, "--dm")?),
+            "--dm" => return Err("--dm 已移除：私信已下线，请直接在房间派发任务".into()),
             "--host" => host = next_flag(&mut it, "--host")?,
             "--port" => {
                 port = next_flag(&mut it, "--port")?
@@ -140,14 +138,6 @@ where
     if !valid_source(&from) {
         return Err("--from 来源须为 1-24 字符，不能含 / 或控制字符".into());
     }
-    if let Some(peer) = dm.as_deref() {
-        if device.is_some() {
-            return Err("--device 不能与 --dm 同用，请用 --to 指定执行器".into());
-        }
-        if !valid_name(peer) {
-            return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
-        }
-    }
     if let Some(target) = runner.as_deref() {
         let target = target.trim();
         if target.contains('/') {
@@ -163,7 +153,6 @@ where
         from,
         runner,
         device,
-        dm,
         host,
         port,
         token,
@@ -208,7 +197,6 @@ struct Watch {
     from: String,
     prefix: String,
     runner: String,
-    dm: Option<String>,
     job_id: Option<String>,
     acked: bool,
 }
@@ -236,10 +224,8 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
         }
         ServerMsg::Prog {
             job_id,
-            scope,
             asker,
             runner,
-            to,
             phase,
             text,
             ..
@@ -247,7 +233,6 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
             if !watch.acked
                 || asker != &watch.from
                 || !matches_runner_target(&watch.runner, runner)
-                || !same_column(watch, *scope, to)
             {
                 return Step::Quiet;
             }
@@ -268,10 +253,6 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
         }
         _ => Step::Quiet,
     }
-}
-
-fn same_column(watch: &Watch, _scope: Scope, _to: &Option<String>) -> bool {
-    watch.dm.is_none()
 }
 
 async fn execute(opts: SendOpts) -> i32 {
@@ -296,9 +277,7 @@ async fn execute(opts: SendOpts) -> i32 {
         Ok(agents) => agents,
         Err(e) => return fail(explain(e)),
     };
-    let runner = if let Some(peer) = opts.dm.clone() {
-        peer
-    } else if let Some(device) = &opts.device {
+    let runner = if let Some(device) = &opts.device {
         if opts
             .runner
             .as_deref()
@@ -326,7 +305,7 @@ async fn execute(opts: SendOpts) -> i32 {
             &text,
             &opts.from,
             Some(runner.clone()),
-            opts.dm.clone(),
+            None,
             opts.priority,
             opts.resources.clone(),
             Vec::new(),
@@ -339,7 +318,6 @@ async fn execute(opts: SendOpts) -> i32 {
         from: opts.from.clone(),
         prefix: received_prefix(&opts.from),
         runner,
-        dm: opts.dm,
         job_id: None,
         acked: false,
     };

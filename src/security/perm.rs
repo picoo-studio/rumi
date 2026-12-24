@@ -419,10 +419,10 @@ fn command_denial(tokens: &[String]) -> Option<String> {
         .is_some_and(|token| command_name(token) == "rumi")
     {
         if let Some(index) = first_rumi_subcommand(tokens) {
+            if tokens[index] == "channel" {
+                return Some("已拒绝 shell：rumi channel 仅供人工通道维护".into());
+            }
             match entry_command(&tokens[index]) {
-                Some(EntryCommand::Channel) => {
-                    return Some("已拒绝 shell：rumi channel 仅供人工通道维护".into());
-                }
                 Some(EntryCommand::Config) if !rumi_help_flag(tokens) => {
                     return Some("已拒绝 shell：rumi config 仅供人工配置维护".into());
                 }
@@ -1437,7 +1437,7 @@ mod tests {
 
     #[test]
     fn cli_dispatch_and_permission_checks_share_command_classification() {
-        for command in ["rumi prefs", "rumi worktree --help"] {
+        for command in ["rumi worktree --help"] {
             assert!(
                 reply(&Policy::AllowAll, &shell_request(command))
                     .denial
@@ -1447,6 +1447,7 @@ mod tests {
         }
         for (command, reason) in [
             ("rumi --data /tmp", "不得拉起 TUI"),
+            ("rumi prefs", "不得拉起 TUI"),
             ("rumi channel cron", "仅供人工通道维护"),
             ("rumi config migrate", "仅供人工配置维护"),
         ] {

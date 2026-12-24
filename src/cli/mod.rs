@@ -57,26 +57,12 @@ fn auto_spawn_hub_enabled(data: &Path) -> bool {
     }
 }
 
-fn removed_command(command: &str) -> Option<&'static str> {
-    Some(match command {
-        "fix" => "rumi fix 已移除；请改用 rumi_task 工具",
-        "task" => "rumi task 已移除；请改用 rumi_task 工具",
-        "jobs" | "log" => "rumi jobs/log 已移除；请改用 rumi_task 工具",
-        "cron" => "rumi cron 已移除；请在对话中管理定时，或使用 rumi channel cron",
-        "prefs" => "rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则",
-        "agent" => "rumi agent 已移除",
-        _ => return None,
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryCommand {
     Config,
     Send,
     Result,
-    Channel,
     Device,
-    Removed(&'static str),
 }
 
 pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
@@ -85,9 +71,8 @@ pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
         "config" => Config,
         "send" => Send,
         "result" => Result,
-        "channel" => Channel,
         "device" => Device,
-        _ => Removed(removed_command(name)?),
+        _ => return None,
     })
 }
 
@@ -110,9 +95,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Config => std::process::exit(crate::cli::config::entry(args)),
             Send => std::process::exit(crate::client::send::entry(args).await),
             Result => room_result::entry(args).await,
-            Channel => Err("rumi channel 已移除；请使用 TUI 定时页或 rumi_cron 工具".into()),
             Device => std::process::exit(crate::cli::device::entry(args).await),
-            Removed(message) => Err(message.into()),
         };
     }
     let mut args = parse_args()?;
@@ -463,19 +446,18 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi send [选项] TEXT 派发任务，默认等待执行完成
 
 命令
-  rumi config show      四个配置节与三个密钥各自由哪份文件在生效
-  rumi config init      首次配置：写默认 rumi.config.json（session／task 分 lane 权限）与 rumi.key（生成 hub_token）
-  rumi config llm       按引导配置模型后端（OpenAI 兼容网关或本机 headless CLI）
+  rumi config show      三个配置节与三个密钥各自由哪份文件在生效
+  rumi config init      首次配置：写默认 rumi.config.json 与 rumi.key（生成 hub_token）
+  rumi config llm       配置 Rig 模型网关
   rumi result <id>      读取房间长回复全文
   rumi device list      查看设备配置与 roles
-  rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
+  rumi device status    查看 Hub 汇总的源码与进程状态（可加 --device）
   rumi device role ...  设置设备通用职能标签
   rumi --version        显示版本
 
 连接与数据
   --host HOST           hub 地址；显式指定时跳过 prefer-hub.json
-                        客户端默认连 127.0.0.1；serve 与 service install hub
-                        未指定时默认监听 0.0.0.0
+                        客户端默认连 127.0.0.1；serve 未显式指定时默认监听 0.0.0.0
   --port PORT           hub 端口，覆盖偏好配置，缺省 8787
   --token TOKEN         共享口令，覆盖偏好配置
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
@@ -511,41 +493,24 @@ rumi — 多客户端聊天室，驱动本机 LLM
   /clear               清空当前会话，重开一列
   /quit                退出客户端（别名 /q）
 
-  /executor new ID [职责]  创建外部执行器骨架，不启动服务。
-
-房间：连接与更新
+房间：连接
   /reconnect           手动重连
   /restart             只重启当前 TUI
   /reload              重启本机 hub 和当前 TUI，不编译
-  /update              拉取、编译、原子安装；默认不自动重启 hub 或 TUI
-
   注意：重启 hub 会中断执行中的任务，其他客户端会断线重连。
-  /update 完成后需手动执行 /reload（hub+TUI）或 /restart（仅 TUI）使新版本生效。
-  CLI 可用 rumi update --restart 立即重启本机后台服务。
   本机连不上 hub 时自动后台拉起；发现旧版 hub 仅提示，不自动替换或重启。
 
 派发选项（rumi send）
   --from SOURCE        通知来源，默认 External；仅写通知，不进入房间
   --to RUNNER          指定执行器；省略时只在候选唯一时自动选择
-  --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi
-                        可与 --to 组合，不可与 --dm 同用
-  --dm PEER            改发私信，忽略 --to
+  --device NAME        指定执行设备；默认 agent 为 rumi，可与 --to 组合
   --no-wait            派发后立即退出
   --timeout SECS       等待超时，默认 600 秒
   房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，
   不写进入/离开记录。退出码：0 完成或已交接，1 失败或卡住，2 超时。
 
-HTTP 派发
-  POST /assign         JSON：text、from（默认 HTTP）、runner、
-                        to（私信对象）、wait（默认 false）
-  POST /webhook        接收 text、message、content 或纯文本；
-                        转为相同派发，from 默认 Webhook
-
-  鉴权：Authorization: Bearer 口令、X-Rumi-Token 或 ?token=，与 --token 相同。
-  不等待时返回 202，有 job id 则带上；wait=true 等到完成、失败或超时（600 秒）。
-
 记录与恢复
-  任务卡用 rumi_task；通道维护用 rumi channel
+  任务卡用 rumi_task
   log/jobs               内部执行留档
   log/chat             对话记录
   log/t/               每轮 LLM 全文
