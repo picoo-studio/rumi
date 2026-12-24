@@ -946,6 +946,20 @@ async fn invoke_builtin_async(
     origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> ToolReply {
     let policy = current_policy(lane);
+    if name == "rumi_cron" || name == "rumi_note" {
+        if !policy.allow(name) {
+            return ToolReply::failure(format!("工具未获授权: {name}"));
+        }
+        let result = if name == "rumi_cron" {
+            cron::call_async(args.clone()).await
+        } else {
+            note::execute_routed_async(args).await
+        };
+        return match result {
+            Ok(value) => ToolReply::success(text_of(value)),
+            Err(error) => ToolReply::failure(error),
+        };
+    }
     if !task::is_task_tool(name) {
         return invoke(&core_builtin(), &policy, name, args, task_ctx);
     }

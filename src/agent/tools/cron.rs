@@ -136,7 +136,7 @@ impl Tool for Cron {
     }
 }
 
-async fn call_async(args: Value) -> Result<Value, String> {
+pub(crate) async fn call_async(args: Value) -> Result<Value, String> {
     let args: Args =
         serde_json::from_value(args).map_err(|error| format!("rumi_cron 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;

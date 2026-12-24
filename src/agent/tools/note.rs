@@ -1303,19 +1303,41 @@ async fn request_remote_inner(
     .map_err(|_| "rumi_note 操作超时，结果未知；请稍后重试".to_string())?
 }
 
-fn execute_routed(args: &Value) -> Result<Value, String> {
-    let request = NoteToolRequest {
+fn request_from_args(args: &Value) -> NoteToolRequest {
+    NoteToolRequest {
         action: args
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
         args: args.clone(),
-    };
+    }
+}
+
+fn execute_routed(args: &Value) -> Result<Value, String> {
+    let request = request_from_args(args);
     if HUB_DISPATCH.lock().unwrap().is_some() {
         return request_local(request);
     }
     request_remote(request)
+}
+
+/// Await the Hub link directly when Rumi runs inside an async agent turn;
+/// spawning a fresh OS thread and Tokio runtime per note call is needless.
+pub(crate) async fn execute_routed_async(args: &Value) -> Result<Value, String> {
+    let request = request_from_args(args);
+    if HUB_DISPATCH.lock().unwrap().is_some() {
+        return request_local(request);
+    }
+    let connection = super::hub_link::current()
+        .ok_or("当前进程没有 Rumi 连接，rumi_note 不可用")?;
+    request_remote_inner(
+        connection.host,
+        connection.port,
+        connection.token,
+        request,
+    )
+    .await
 }
 
 pub(crate) fn execute_request_in(
