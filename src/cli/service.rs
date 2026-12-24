@@ -57,7 +57,6 @@ struct ServiceArgs {
     token_file: Option<PathBuf>,
     name: Option<String>,
     edit: bool,
-    accept_dm: bool,
     explicit_host: bool,
     explicit_port: bool,
     explicit_token: bool,
@@ -134,7 +133,6 @@ fn parse_args(raw: &[String]) -> Result<ServiceArgs, String> {
         token_file: None,
         name: None,
         edit: true,
-        accept_dm: true,
         explicit_host: false,
         explicit_port: false,
         explicit_token: false,
@@ -185,7 +183,6 @@ fn parse_args(raw: &[String]) -> Result<ServiceArgs, String> {
             }
             "--chat" => args.edit = false,
             "--edit" => args.edit = true,
-            "--no-accept-dm" => args.accept_dm = false,
             "-h" | "--help" => return Err("service 子命令不接受 --help".into()),
             other => return Err(format!("未知参数 {other}")),
         }
@@ -334,7 +331,6 @@ fn build_spec(target: Target, mut args: ServiceArgs) -> Result<ServiceSpec, Stri
                 host_explicit: true,
                 name: args.name,
                 allow_tools: true,
-                accept_dm: args.accept_dm,
                 edit: args.edit,
                 data: data.clone(),
             };
@@ -357,9 +353,6 @@ fn build_spec(target: Target, mut args: ServiceArgs) -> Result<ServiceSpec, Stri
                 argv.push("--edit".into());
             } else {
                 argv.push("--chat".into());
-            }
-            if !args.accept_dm {
-                argv.push("--no-accept-dm".into());
             }
             Ok(ServiceSpec {
                 label: target.label(),

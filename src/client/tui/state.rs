@@ -89,7 +89,6 @@ pub(super) struct UiState {
     /// 等待 Hub 回音的原帧；同一 Hub 重连时沿用原 ID。
     pub(super) pending_send: VecDeque<PendingSend>,
     pub(super) chat_epoch: String,
-    pub(super) accept_dm: bool,
     pub(super) queued: usize,
     /// 交互 lane 正在排队的条目（逐条列出，不再只给计数）。
     pub(super) queued_items: Vec<String>,
@@ -189,7 +188,6 @@ pub(super) fn bare(name: &str) -> UiState {
         conn_error: Default::default(),
         pending_send: Default::default(),
         chat_epoch: String::new(),
-        accept_dm: Default::default(),
         queued: Default::default(),
         queued_items: Default::default(),
         login: Default::default(),

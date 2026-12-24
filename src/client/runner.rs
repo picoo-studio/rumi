@@ -573,9 +573,6 @@ pub(crate) fn service(kind: &str, opts: &ClientOpts) -> Result<String, Box<dyn s
     if !opts.edit {
         args.push("--chat".into());
     }
-    if !opts.accept_dm {
-        args.push("--no-accept-dm".into());
-    }
     match kind {
         "launchd" => {
             let xml = |s: &str| {

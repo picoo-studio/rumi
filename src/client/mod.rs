@@ -48,7 +48,6 @@ pub struct ClientOpts {
     pub host_explicit: bool,
     pub name: Option<String>,
     pub allow_tools: bool,
-    pub accept_dm: bool,
     pub edit: bool,
     pub data: PathBuf,
 }
