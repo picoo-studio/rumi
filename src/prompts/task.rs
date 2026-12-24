@@ -158,7 +158,7 @@ pub(crate) fn task_acceptance_assemble_with(
         format!(
             "\n{AGENTS_READ_RULE}{}\n{}",
             texts.self_check,
-            r#"另起一行输出 RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线通过数,"diff_note":"改后与基线差异","artifacts":["交付物相对路径"],"commit":"交付commit","command":"可复跑验证命令","todos":[{"n":步骤号,"status":"completed|skipped|no_change","summary":"实际结果或跳过理由","no_change":{"reason":"具体理由","evidence":"依据"}}]}。有实际提交时，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。"#
+            r#"另起一行输出 RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线通过数,"diff_note":"改后与基线差异","artifacts":["交付物相对路径"],"commit":"交付commit","command":"可复跑验证命令","todos":[{"n":步骤号,"status":"completed|failed|skipped|no_change","summary":"实际结果、失败或跳过理由","no_change":{"reason":"具体理由","evidence":"依据"}}]}。有实际提交时，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。"#
         )
     } else {
         String::new()
