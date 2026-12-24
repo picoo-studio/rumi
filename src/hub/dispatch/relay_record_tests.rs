@@ -3121,22 +3121,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
 }
 
 #[tokio::test]
-async fn retired_auto_promotion_reports_error_without_creating_task() {
-    let mut inner = scratch_inner("retired-auto-promotion");
-    let outbox = super::super::outbox::Outbox::new();
-    inner.clients.insert("smc".into(), outbox.clone());
-    let old_msg = json!({"t": "promote_task", "job_id": "chat", "items": []});
-    inner.on_client("smc", serde_json::from_value(old_msg).unwrap());
-    let item = outbox.inner.lock().unwrap().q.pop_front().unwrap();
-    let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut item.frame.as_ref()).await;
-    assert!(matches!(reply, Ok(ServerMsg::Err { message })
-        if message.contains("会话不再自动转任务")));
-    assert!(inner.jobs.is_empty());
-    assert!(crate::ledger::task::matching(&inner.data, |_| true).is_empty());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
 async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     let mut inner = scratch_inner("legacy-review-receipt");
     let created = create(&mut inner, "回读样本", None);
@@ -3569,10 +3553,6 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
         let job = inner.jobs.get_mut(&id).unwrap();
         job.host = HUB_CHAT_HOST.into();
         job.life = Life::Inflight;
-        job.turn = Some(rumi_core::protocol::TurnStats {
-            tool_calls: events.len() as u32,
-            elapsed_ms: 1000,
-        });
         let receipt_count = events.len();
         for (action, target, result) in events {
             inner.on_task_event(HUB_CHAT_HOST, &id, action, target, result);
@@ -3592,7 +3572,7 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
         assert!(text.starts_with(answer), "{text}");
         assert!(!text.contains("〔核实〕"), "{text}");
         assert_eq!(tool_actions.len(), receipt_count);
-        assert!(turn.is_some());
+        assert!(turn.is_none());
         if receipt_count > 0 {
             assert_eq!(
                 tool_actions,
@@ -4563,86 +4543,6 @@ fn user_message_during_yield_starts_a_new_turn_without_waiting_for_the_card() {
         "插话不改卡"
     );
     let _ = Phase::Done;
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn long_task_broadcasts_one_progress_line_after_threshold_only() {
-    use rumi_core::protocol::{Hist, StepStatus, TaskStep, TurnStats, RUMI, TAG_RESULT};
-    let mut inner = scratch_inner("task-progress-line");
-    let origin = crate::ledger::task::TaskOrigin {
-        session: "room".into(),
-        anchor_job: "chat-room-1".into(),
-    };
-    let created = create_from_session(&mut inner, "把导出改成 CSV", origin);
-    let id = created["task_id"].as_str().unwrap().to_string();
-    // 结构化工具事件：同一调用连续失败 2 次（只看 StepStatus，不看正文）。
-    let mut record = crate::ledger::task::load(&inner.data, &id).unwrap();
-    for _ in 0..2 {
-        record.events.push(TaskStep {
-            title: "write".into(),
-            status: StepStatus::Failed,
-            job_id: id.clone(),
-            ..TaskStep::default()
-        });
-    }
-    crate::ledger::task::save(&inner.data, &record).unwrap();
-    {
-        let job = inner.jobs.get_mut(&id).unwrap();
-        job.host = HUB_CHAT_HOST.into();
-        job.life = Life::Inflight;
-    }
-    let stats = TurnStats {
-        tool_calls: 1,
-        elapsed_ms: 10,
-    };
-    let progress_count = |inner: &Inner| -> usize {
-        inner
-            .room
-            .iter()
-            .filter(|item| {
-                matches!(item, Hist::Prog { tag, task_id, text, .. }
-                    if tag == TAG_RESULT && task_id == &id && text.contains("进展："))
-            })
-            .count()
-    };
-
-    // 前两轮：未跨阈值，不播。
-    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
-    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
-    assert_eq!(progress_count(&inner), 0, "快速卡不额外播报");
-
-    // 第三轮：跨阈值，播一行结构化进展。
-    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
-    assert_eq!(progress_count(&inner), 1);
-    let line = inner
-        .room
-        .iter()
-        .rev()
-        .find_map(|item| match item {
-            Hist::Prog { text, .. } if text.contains("进展：") => Some(text.clone()),
-            _ => None,
-        })
-        .unwrap();
-    assert!(line.contains(&id), "{line}");
-    assert!(line.contains("第 3 轮"), "{line}");
-    assert!(line.contains("最近工具调用失败"), "{line}");
-    assert!(line.contains("同一调用连续失败 2 次"), "{line}");
-
-    // 频率上限：同一分钟内再报轮次也不重复播。
-    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
-    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
-    assert_eq!(progress_count(&inner), 1, "进展播报有频率上限");
-
-    // 收尾即停。
-    inner.finish_inflight(
-        HUB_CHAT_HOST,
-        &id,
-        rumi_core::protocol::Phase::Done,
-        "已改完并验证。".into());
-    inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
-    assert_eq!(progress_count(&inner), 1, "卡收尾后不再播报");
-    let _ = RUMI;
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 

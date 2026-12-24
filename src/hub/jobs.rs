@@ -22,9 +22,6 @@ const CONCLUDED_LOST_NOTE: &str =
 /// 反复失联或执行者未接通时的停留说明。
 const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
 /// 长任务进展播报：轮次阈值。到这一轮才往来源会话播一行，快速卡（少手轮）不额外播报。
-const PROGRESS_MIN_TURNS: u32 = 3;
-/// 同一张卡两次进展播报的最小间隔（频率上限）。
-const PROGRESS_INTERVAL_MS: u64 = 60_000;
 /// 「最近删除」一屏只放这么多条：够翻回误删的那几张，又不至于把一帧拖慢。
 const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
@@ -113,14 +110,6 @@ where
         }
     }
     None
-}
-
-/// 统计只落在交互 lane（会话与前台对话）的记录上；后台 lane 归任务卡管。
-fn interactive_turn(job: &Job) -> Option<rumi_core::protocol::TurnStats> {
-    if job.background() {
-        return None;
-    }
-    job.turn
 }
 
 /// 进度行落盘节流：执行侧 Pulse/Thinking 可能几毫秒一次，每条都写会把 Hub 锁拖住。
@@ -559,7 +548,6 @@ impl Inner {
             },
             None,
             Some(is_cron),
-            None,
             Some(rec.status.as_str()),
         );
     }
@@ -963,81 +951,6 @@ impl Inner {
         self.fanout(&msg, None);
     }
 
-    /// 执行侧报上来的一轮统计：只记在 job 上，终态时用一次。
-    pub(super) fn note_turn_stats(
-        &mut self,
-        host: &str,
-        job_id: &str,
-        stats: rumi_core::protocol::TurnStats,
-    ) {
-        let Some(job) = self.jobs.get_mut(job_id) else {
-            return;
-        };
-        if job_host(job) != host || job.life != Life::Inflight {
-            return;
-        }
-        job.turn = Some(stats);
-        job.turns = job.turns.saturating_add(1);
-        self.maybe_broadcast_task_progress(job_id);
-    }
-
-    /// 长任务在跑期间向发起方（来源会话）周期播报一行进展。
-    ///
-    /// 只用已有结构化字段（轮次、最近工具调用是否成功、同一调用连续失败次数）；
-    /// 不读自然语言、不新增状态；有轮次阈值与频率上限；卡收尾（job 不再 inflight）自然就停。
-    fn maybe_broadcast_task_progress(&mut self, job_id: &str) {
-        let Some(job) = self.jobs.get(job_id) else {
-            return;
-        };
-        if job.life != Life::Inflight
-            || job.chat
-            || job.cron_only()
-            || !(job.task || job.managed)
-        {
-            return;
-        }
-        let turns = job.turns;
-        if turns < PROGRESS_MIN_TURNS {
-            return;
-        }
-        let now = now_ms();
-        if now.saturating_sub(job.progress_ms) < PROGRESS_INTERVAL_MS {
-            return;
-        }
-        let Some(card) = crate::ledger::task::owner(&self.data, job_id) else {
-            return;
-        };
-        let Some(record) = crate::ledger::task::load(&self.data, &card) else {
-            return;
-        };
-        let Some((scope, asker, to)) = self.origin_route(Some(&record)) else {
-            return;
-        };
-        let text = task_progress_line(&record, &card, job_id, turns);
-        if let Some(job) = self.jobs.get_mut(job_id) {
-            job.progress_ms = now;
-        }
-        self.publish(
-            ServerMsg::Prog {
-                job_id: card.clone(),
-                scope,
-                asker,
-                runner: RUMI.to_string(),
-                to,
-                phase: Phase::Note,
-                text,
-                ts: now,
-                details: None,
-                tag: rumi_core::protocol::TAG_RESULT.to_string(),
-                task_id: card,
-            },
-            None,
-            Some(false),
-            None,
-            None,
-        );
-    }
-
     pub(super) fn on_job_prog(
         &mut self,
         host: &str,
@@ -1174,7 +1087,6 @@ impl Inner {
                     None,
                     None,
                     None,
-                    None,
                 );
                 return Some(card.id);
             }
@@ -1228,7 +1140,6 @@ impl Inner {
                     tag: (*tag).into(),
                     task_id: String::new(),
                 },
-                None,
                 None,
                 None,
                 None,
@@ -2952,10 +2863,7 @@ impl Inner {
                 resources: flags.resources,
                 depends_on: flags.depends_on,
                 held: false,
-                turn: None,
                 progress_archived_ms: 0,
-                turns: 0,
-                progress_ms: 0,
             },
         );
         let create_card = flags.create_card || flags.require_new_card;
@@ -3376,7 +3284,6 @@ impl Inner {
             },
             watch.as_deref(),
             lane,
-            interactive_turn(job),
             record.as_ref().map(|record| record.status.as_str()),
         );
         phase
@@ -3535,7 +3442,6 @@ impl Inner {
             job.watch.as_deref(),
             Some(hidden_report(job)),
             None,
-            None,
         );
     }
 
@@ -3593,7 +3499,6 @@ impl Inner {
                 },
                 job.watch.as_deref(),
                 Some(hidden_report(&job)),
-                None,
                 None,
             );
             self.promote(&runner);
@@ -3861,7 +3766,6 @@ impl Inner {
         mut msg: ServerMsg,
         watch: Option<&str>,
         lane: Option<bool>,
-        turn: Option<rumi_core::protocol::TurnStats>,
         card_status: Option<&str>,
     ) {
         let ServerMsg::Prog {
@@ -3898,7 +3802,7 @@ impl Inner {
             } else {
                 Vec::new()
             };
-            *details = rumi_core::protocol::TurnDetails::new(turn, tool_actions.clone());
+            *details = rumi_core::protocol::TurnDetails::new(None, tool_actions.clone());
             let hist = Hist::Prog {
                 job_id: job_id.clone(),
                 scope: *scope,
@@ -3908,7 +3812,7 @@ impl Inner {
                 phase: *phase,
                 text: text.clone(),
                 ts: *ts,
-                turn,
+                turn: None,
                 tool_actions,
                 card_status: card_status.map(str::to_string),
                 tag: tag.clone(),
@@ -4088,44 +3992,5 @@ fn wake_text_for_cards(cards: &[crate::ledger::task::TaskRecord]) -> String {
     let report = crate::ledger::task::task_chat_conclusions(cards);
     format!(
         "〔卡收尾回执，不是用户新消息〕\n{report}\n\n请据此向用户交代。只写每张卡一两句结论，并带上对应任务卡链接；不要粘贴全文、路径、哈希或进程号。多张卡合成一次回复。"
-    )
-}
-
-fn task_progress_line(
-    record: &crate::ledger::task::TaskRecord,
-    card: &str,
-    job_id: &str,
-    turns: u32,
-) -> String {
-    use rumi_core::protocol::StepStatus;
-    let steps: Vec<&rumi_core::protocol::TaskStep> = record
-        .events
-        .iter()
-        .filter(|step| step.job_id == job_id)
-        .collect();
-    let last_tool = match steps.last().map(|step| &step.status) {
-        Some(StepStatus::Done) | Some(StepStatus::NoChange) => "成功",
-        Some(StepStatus::Failed) => "失败",
-        _ => "无记录",
-    };
-    let mut streak = 0u32;
-    let mut same: Option<&str> = None;
-    for step in steps.iter().rev() {
-        if step.status != StepStatus::Failed {
-            break;
-        }
-        match same {
-            None => {
-                same = Some(step.title.as_str());
-                streak = 1;
-            }
-            Some(title) if title == step.title => streak = streak.saturating_add(1),
-            _ => break,
-        }
-    }
-    let title = record.title.trim();
-    let label = if title.is_empty() { "任务卡" } else { title };
-    format!(
-        "进展：[{label}](rumi-task:{card}) 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
     )
 }

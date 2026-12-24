@@ -571,12 +571,6 @@ pub enum ClientMsg {
         phase: Phase,
         text: String,
     },
-    /// 会话 lane 每轮的执行侧统计：执行侧算好报上来，hub 只在终态用一次。
-    TurnStats {
-        job_id: String,
-        #[serde(default)]
-        stats: TurnStats,
-    },
     Rename {
         name: String,
     },

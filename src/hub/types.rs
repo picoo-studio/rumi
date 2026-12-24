@@ -176,30 +176,15 @@ pub(super) struct Job {
     pub(super) depends_on: Vec<String>,
     #[serde(default)]
     pub(super) held: bool,
-    /// 这一轮的调用数与耗时：终态用一次，缺省不落盘。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) turn: Option<rumi_core::protocol::TurnStats>,
     /// 上次把 inflight 进度行写进 log/jobs 的时间（只在内存里节流）。
     #[serde(skip)]
     pub(super) progress_archived_ms: u64,
-    /// 已跑的轮数：任务线长任务进展播报的阈值与内容只看这个结构化字段。
-    #[serde(skip)]
-    pub(super) turns: u32,
-    /// 上次向来源会话播报进展的时间（只在内存里，用于频率上限）。
-    #[serde(skip)]
-    pub(super) progress_ms: u64,
 }
 
 impl Job {
     pub(super) fn cron_only(&self) -> bool {
         // Legacy Cron jobs were managed task cards and still settle through that path.
         self.cron && !self.managed
-    }
-
-    /// 后台 lane：定时、任务执行、agent 派发。独立会话，输出不进聊天历史。
-    /// 交互 lane（chat / foreground）只接用户消息触发的那一轮。
-    pub(super) fn background(&self) -> bool {
-        !self.chat && !self.foreground
     }
 }
 

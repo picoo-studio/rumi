@@ -803,9 +803,6 @@ impl Inner {
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
-            ClientMsg::TurnStats { job_id, stats } => {
-                self.note_turn_stats(name, &job_id, stats);
-            }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.packed_task_subscribers.remove(name);
