@@ -257,11 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn rumi_duty_splits_independent_gap_into_new_card() {
+    fn embedded_rumi_duty_is_the_product_level_workbench() {
         let duty = crate::prompts::duty::EMBEDDED_RUMI_DUTY;
-        assert!(duty.contains("另建一张新卡独立跟进"), "{duty}");
-        assert!(duty.contains("主卡按已达成的部分收尾"), "{duty}");
-        assert!(duty.contains("不把全部差距回炉重派"), "{duty}");
+        assert!(duty.contains("编排工作台"), "{duty}");
+        assert!(duty.contains("笔记管理"), "{duty}");
+        assert!(duty.contains("定时任务") && duty.contains("后台任务"), "{duty}");
     }
 
     #[test]
