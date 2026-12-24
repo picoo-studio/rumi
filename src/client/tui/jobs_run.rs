@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) struct RunnerLoc<'a> {
-    pub(super) bin: &'a std::path::Path,
     pub(super) cwd: &'a std::path::Path,
 }
 
@@ -42,7 +41,7 @@ pub(super) fn pump_backgrounds(
         *job_gen = job_gen.wrapping_add(1);
         let gen = *job_gen;
         let id = job.job_id.clone();
-        let running = start_job(job, net.clone(), notes.clone(), loc.bin, loc.cwd, true, gen);
+        let running = start_job(job, net.clone(), notes.clone(), loc.cwd, true, gen);
         backgrounds.insert(id, running);
     }
 }
@@ -96,7 +95,6 @@ pub(super) fn pump_job(
         job,
         net,
         notes.clone(),
-        loc.bin,
         loc.cwd,
         true,
         *job_gen,
@@ -125,7 +123,6 @@ pub(super) fn start_job(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,
     notes: mpsc::UnboundedSender<Note>,
-    bin: &std::path::Path,
     cwd: &std::path::Path,
     allow_tools: bool,
     gen: u64,
@@ -133,7 +130,6 @@ pub(super) fn start_job(
     let job = attach_tui_identity(job);
 
     let (cancel, cancel_rx) = watch::channel(false);
-    let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
     let kept = job.clone();
     let log = Arc::new(Mutex::new(RunLog::default()));
@@ -143,7 +139,6 @@ pub(super) fn start_job(
             run_rumi(
                 job,
                 net,
-                bin,
                 cwd,
                 cancel_rx,
                 false,
@@ -154,7 +149,7 @@ pub(super) fn start_job(
             )
             .await;
         } else {
-            run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None).await;
+            run_plain(job, net, cwd, allow_tools, cancel_rx, None).await;
         }
         let _ = notes.send(Note::JobIdle(gen));
     });
@@ -170,7 +165,6 @@ pub(super) fn start_side(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,
     notes: mpsc::UnboundedSender<Note>,
-    bin: &std::path::Path,
     cwd: &std::path::Path,
     log: Arc<Mutex<RunLog>>,
     gen: u64,
@@ -178,12 +172,11 @@ pub(super) fn start_side(
     let job = attach_tui_identity(job);
 
     let (cancel, cancel_rx) = watch::channel(false);
-    let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
     let kept = job.clone();
     let seen = log.clone();
     tokio::spawn(async move {
-        run_rumi(job, net, bin, cwd, cancel_rx, true, true, true, seen, None).await;
+        run_rumi(job, net, cwd, cancel_rx, true, true, true, seen, None).await;
         let _ = notes.send(Note::SideIdle(gen));
     });
     Inflight {
@@ -198,7 +191,6 @@ pub(super) fn start_voice(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,
     notes: mpsc::UnboundedSender<Note>,
-    bin: &std::path::Path,
     cwd: &std::path::Path,
     allow_tools: bool,
     gen: u64,
@@ -206,11 +198,10 @@ pub(super) fn start_voice(
     let job = attach_tui_identity(job);
 
     let (cancel, cancel_rx) = watch::channel(false);
-    let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
     let voice = voice_job_key(&job);
     tokio::spawn(async move {
-        run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None).await;
+        run_plain(job, net, cwd, allow_tools, cancel_rx, None).await;
         let _ = notes.send(Note::VoiceIdle(voice, gen));
     });
     cancel

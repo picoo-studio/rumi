@@ -825,7 +825,6 @@ impl Inner {
                 crate::executor::prompt_for(&data, RUMI)
             };
             let opts = crate::agent::llm::Opts {
-                bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),
                 prompt: text,
                 images,

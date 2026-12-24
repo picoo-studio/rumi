@@ -139,7 +139,6 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
     crate::agent::tools::note::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::cron::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::task::set_owner(&name);
-    let bin = llm::which_bin();
     let cwd = llm::cwd();
     let (stop, mut stopped) = watch::channel(false);
     let signals = tokio::spawn(async move {
@@ -147,7 +146,7 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
         let _ = stop.send(true);
         result
     });
-    reconnect(&mut opts, &bin, &cwd, &mut stopped).await;
+    reconnect(&mut opts, &cwd, &mut stopped).await;
     signals.await??;
     drop(lock);
     Ok(())
@@ -159,14 +158,13 @@ fn reconnect_delay(failures: u32) -> Duration {
 
 pub(super) async fn reconnect(
     opts: &mut ClientOpts,
-    bin: &Path,
     cwd: &Path,
     stopped: &mut watch::Receiver<bool>,
 ) {
     let mut failures = 0u32;
     while !*stopped.borrow() {
         let mut connected_at = None;
-        let result = connection_once(opts, bin, cwd, stopped, &mut connected_at).await;
+        let result = connection_once(opts, cwd, stopped, &mut connected_at).await;
         if *stopped.borrow() {
             break;
         }
@@ -233,7 +231,6 @@ impl Running {
         net: mpsc::Sender<ClientMsg>,
         data: &Path,
         source_device: &str,
-        bin: &Path,
         cwd: &Path,
         seat_can_edit: bool,
         allow_tools: bool,
@@ -246,7 +243,6 @@ impl Running {
         job.execution_device = source_device.to_string();
         job.execution_role = "runner".into();
         self.jobs.insert(job.job_id.clone(), (cancel, job.clone()));
-        let bin = bin.to_path_buf();
         let cwd = cwd.to_path_buf();
         let data = data.to_path_buf();
         let source = source_device.to_string();
@@ -316,7 +312,6 @@ impl Running {
                 run_rumi(
                     job,
                     net,
-                    bin,
                     cwd,
                     rx,
                     side,
@@ -327,7 +322,7 @@ impl Running {
                 )
                 .await;
             } else {
-                run_plain(job, net, bin, cwd, allow_tools, rx, Some(relay_tx)).await;
+                run_plain(job, net, cwd, allow_tools, rx, Some(relay_tx)).await;
             }
             let _ = chunk_task.await;
             id
@@ -337,7 +332,6 @@ impl Running {
 
 pub(crate) async fn connection_once(
     opts: &mut ClientOpts,
-    bin: &Path,
     cwd: &Path,
     stopped: &mut watch::Receiver<bool>,
     connected_at: &mut Option<std::time::Instant>,
@@ -491,7 +485,6 @@ pub(crate) async fn connection_once(
                                     net.clone(),
                                     &opts.data,
                                     &device,
-                                    bin,
                                     &dir,
                                     opts.edit,
                                     opts.allow_tools,

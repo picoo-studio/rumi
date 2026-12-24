@@ -197,7 +197,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut side_gen = 0u64;
     let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
     let mut voice_gen = 0u64;
-    let bin = llm::which_bin();
     let cwd = llm::cwd();
     let mut input_hist = InputHist::default();
     input_hist.items = load_persisted_history(&opts.data);
@@ -535,8 +534,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             net_tx.as_ref(),
                             &tx,
                             RunnerLoc {
-                                bin: &bin,
-                                cwd: &cwd,
+                                                                cwd: &cwd,
                             },
                             &mut job_gen,
                             &ui.name,
@@ -551,8 +549,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             net_tx.as_ref(),
                             &tx,
                             RunnerLoc {
-                                bin: &bin,
-                                cwd: &cwd,
+                                                                cwd: &cwd,
                             },
                             &mut job_gen,
                             background_limit,
@@ -618,7 +615,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             let gen = voice_gen;
                             let name = voice_job_key(&req);
                             let kept = req.clone();
-                            let cancel = start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
+                            let cancel = start_voice(req, net, tx.clone(), &cwd, true, gen);
                             voices.insert(name, (gen, kept, cancel));
                         }
                     } else if !req.foreground {
@@ -634,7 +631,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 job_gen = job_gen.wrapping_add(1);
                                 let id = req.job_id.clone();
                                 let running =
-                                    start_job(req, net, tx.clone(), &bin, &cwd, true, job_gen);
+                                    start_job(req, net, tx.clone(), &cwd, true, job_gen);
                                 backgrounds.insert(id, running);
                             }
                         } else {
@@ -662,8 +659,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                         req,
                                         net,
                                         tx.clone(),
-                                        &bin,
-                                        &cwd,
+                                                            &cwd,
                                         true,
                                         job_gen,
                                     ));
@@ -681,8 +677,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                         req,
                                         net,
                                         tx.clone(),
-                                        &bin,
-                                        &cwd,
+                                                            &cwd,
                                         log,
                                         side_gen,
                                     ));
@@ -864,8 +859,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         net_tx.as_ref(),
                         &tx,
                         RunnerLoc {
-                            bin: &bin,
-                            cwd: &cwd,
+                                                        cwd: &cwd,
                         },
                         &mut job_gen,
                         &ui.name,
@@ -882,8 +876,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     net_tx.as_ref(),
                     &tx,
                     RunnerLoc {
-                        bin: &bin,
-                        cwd: &cwd,
+                                                cwd: &cwd,
                     },
                     &mut job_gen,
                     background_limit,
@@ -894,7 +887,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     &mut queue,
                     net_tx.as_ref(),
                     &tx,
-                    &bin,
                     &cwd,
                     &mut side_gen,
                 );

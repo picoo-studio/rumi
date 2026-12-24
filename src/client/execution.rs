@@ -128,13 +128,11 @@ pub(crate) async fn run_from_server_job(
     req.execution_device = execution_device;
     req.execution_role = "hub".into();
     let rumi = req.rumi;
-    let bin = crate::agent::llm::which_bin();
     let cwd = crate::agent::llm::cwd();
     if rumi {
         run_rumi(
             req,
             net,
-            bin,
             cwd,
             cancel,
             false,
@@ -145,7 +143,7 @@ pub(crate) async fn run_from_server_job(
         )
         .await;
     } else {
-        run_plain(req, net, bin, cwd, true, cancel, None).await;
+        run_plain(req, net, cwd, true, cancel, None).await;
     }
 }
 
@@ -160,18 +158,16 @@ pub(super) fn job_in_clear(job: &JobReq, scope: Scope, a: &str, b: &str, me: &st
 pub(super) async fn run_plain(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,
-    bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
     allow_tools: bool,
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
+    if run_manual_continue(&job, &net, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
     if job.chat || job.foreground {
         let mut opts = packed(
-            bin,
             cwd,
             job.text.clone(),
             if job.foreground { "foreground" } else { "chat" },
@@ -192,7 +188,7 @@ pub(super) async fn run_plain(
         &prompt_text(&job.text),
         &job.transcript,
     );
-    let mut opts = packed(bin, cwd, prompt, "plain", rec);
+    let mut opts = packed(cwd, prompt, "plain", rec);
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
     let res = drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
@@ -202,7 +198,6 @@ pub(super) async fn run_plain(
 pub(super) async fn run_rumi(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,
-    bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
     cancel: watch::Receiver<bool>,
     side: bool,
@@ -211,7 +206,7 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
+    if run_manual_continue(&job, &net, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
     let asked = if job.chat {
@@ -223,7 +218,6 @@ pub(super) async fn run_rumi(
     run_rumi_turn(
         &job,
         &net,
-        bin,
         cwd,
         cancel,
         side,
@@ -239,7 +233,6 @@ pub(super) async fn run_rumi(
 async fn run_manual_continue(
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
-    bin: &std::path::Path,
     cwd: &std::path::Path,
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -259,7 +252,6 @@ async fn run_manual_continue(
         return true;
     }
     let mut opts = packed(
-        bin.into(),
         cwd.into(),
         request.prompt(),
         "continue",
@@ -363,7 +355,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(job.runner, "mac");
-        let mut opts = packed("worker".into(), ".".into(), job.text.clone(), "plain", None);
+        let mut opts = packed(".".into(), job.text.clone(), "plain", None);
         prepare_execution_context(&mut opts, &job, Some(&data))
             .await
             .unwrap();
@@ -414,7 +406,7 @@ mod tests {
         );
         assert_eq!(job.context_task_id(), None);
         assert_eq!(job.transcript.len(), 1);
-        let mut opts = packed("worker".into(), ".".into(), job.text.clone(), "plain", None);
+        let mut opts = packed(".".into(), job.text.clone(), "plain", None);
         opts.prompt_log = Some("audit".into());
         prepare_task_context(&mut opts, &job);
         assert_eq!(opts.prompt, job.text);
@@ -444,7 +436,7 @@ mod tests {
             let (net, mut events) = mpsc::channel(2);
             let (_stop, cancel) = watch::channel(false);
             let unused = std::path::Path::new("unused");
-            assert!(run_manual_continue(&job, &net, unused, unused, cancel, None).await);
+            assert!(run_manual_continue(&job, &net, unused, cancel, None).await);
             assert!(matches!(
                 events.try_recv().unwrap(),
                 ClientMsg::Prog { phase: Phase::Error, text, .. } if text.starts_with(expected)
@@ -458,7 +450,6 @@ mod tests {
 async fn run_rumi_turn(
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
-    bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
     cancel: watch::Receiver<bool>,
     side: bool,
@@ -492,7 +483,6 @@ async fn run_rumi_turn(
         }
     };
     let mut opts = packed(
-        bin,
         cwd,
         prompt,
         if job.foreground {
@@ -603,14 +593,12 @@ fn job_task_id(job: &JobReq) -> Option<String> {
 }
 
 pub(super) fn packed(
-    bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
     prompt: String,
     kind: &'static str,
     rec: Option<Arc<crate::agent::archive::Rec>>,
 ) -> Opts {
     Opts {
-        bin,
         cwd,
         prompt,
         prompt_log: None,

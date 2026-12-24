@@ -242,7 +242,6 @@ pub(super) fn fill_side(
     queue: &mut VecDeque<JobReq>,
     net: Option<&mpsc::Sender<ClientMsg>>,
     notes: &mpsc::UnboundedSender<Note>,
-    bin: &std::path::Path,
     cwd: &std::path::Path,
     side_gen: &mut u64,
 ) {
@@ -265,7 +264,6 @@ pub(super) fn fill_side(
         job,
         net,
         notes.clone(),
-        bin,
         cwd,
         log,
         *side_gen,

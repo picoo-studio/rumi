@@ -37,8 +37,6 @@ pub enum Ev {
 #[derive(Default)]
 pub struct Opts {
     pub cwd: PathBuf,
-    #[allow(dead_code)]
-    pub bin: PathBuf,
     pub prompt: String,
     pub images: Vec<Image>,
     /// Turn log stand-in for `prompt`. Set when the prompt carries a role file
@@ -122,7 +120,6 @@ impl Opts {
     pub(crate) fn for_test() -> Self {
         Self {
             cwd: PathBuf::from("."),
-            bin: PathBuf::from("rumi"),
         prompt: String::new(),
             images: Vec::new(),
             prompt_log: None,
@@ -514,12 +511,6 @@ fn record_gateway_outcome(
 fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
     rec.section(name, &gateway_log(body));
 }
-
-/// Compatibility label only: the active backend is always the in-process Rig gateway.
-pub fn which_bin() -> PathBuf {
-    PathBuf::from(std::env::var_os("RUMI_LLM_BIN").unwrap_or_else(|| "llm".into()))
-}
-
 
 pub fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
