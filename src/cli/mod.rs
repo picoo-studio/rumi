@@ -899,11 +899,8 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi channel --help   定时和可达性的人工维护入口
   rumi executor --help 用会话权限管理本机执行器
   rumi result <id>      读取房间长回复全文
-  rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
-  rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]
-  rumi device tunnel-status [--data DIR]
   rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi worktree land    在任务 worktree 内 rebase 到 origin/main 并推远端（主 checkout 不做 merge）
@@ -1001,8 +998,6 @@ HTTP 派发
 
   断线后自动重连，未完成任务重新向 hub 申请；已提交未入账的消息重连后补发，
   同一句不会记两次。同机可开多个客户端，互不踢出。
-  rumi device sync 读取 tailscale status --json，将设备名写入
-  {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
   rumi device role set --device NAME --roles ROLE[,ROLE...]
   可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。
   执行器离线时任务保留排队，不自动改派。"

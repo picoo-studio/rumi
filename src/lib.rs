@@ -7,7 +7,6 @@ mod device_rpc;
 mod device_state;
 mod executor;
 mod hub;
-mod hub_tunnel;
 mod integrations;
 mod ledger;
 mod limits;

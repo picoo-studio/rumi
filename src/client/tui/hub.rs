@@ -5,7 +5,6 @@
 
 use super::*;
 use crate::client::device::{HubCandidate, DEFAULT_HUB_PORT};
-use crate::integrations::tailscale::{self, PeerNode};
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
@@ -57,8 +56,6 @@ pub(super) struct HubPeek {
     running: bool,
     /// `host:port` → 端口通不通；没探过就没有这一条（不编状态）。
     reach: HashMap<String, bool>,
-    /// tailscale 快照：None＝还没探过；Some(Err)＝不可用，走降级。
-    nodes: Option<Result<Vec<PeerNode>, String>>,
 }
 
 impl HubPeek {
@@ -67,7 +64,7 @@ impl HubPeek {
     }
 }
 
-/// `/hub` 无参：当前连接与链首 → 已配置 fallback → Tailscale 发现。
+/// `/hub` 无参：当前连接与链首 → 已配置 fallback。
 /// 可达性读的是上一轮后台探测的缓存；本次 `/hub` 之后再去刷新，主循环不等。
 pub(super) fn report(ui: &UiState) -> String {
     let peek = ui
@@ -75,7 +72,7 @@ pub(super) fn report(ui: &UiState) -> String {
         .lock()
         .map(|peek| peek.clone())
         .unwrap_or_default();
-    let mut pending = peek.nodes.is_none();
+    let mut pending = false;
     let mut lines = vec!["## Hub 状态\n\n### 当前 Hub".to_string()];
     let current = connected_candidate(ui);
     if let Some(current) = current {
@@ -109,31 +106,6 @@ pub(super) fn report(ui: &UiState) -> String {
     if ui.hub_chain.len() <= 1 {
         lines.push("- 没有 fallback 候选".into());
     }
-    lines.push("\n### Tailscale 发现".into());
-    match &peek.nodes {
-        Some(Ok(nodes)) => {
-            lines.push(format!(
-                "仅列不在候选链的在线节点（探测端口 `{DEFAULT_HUB_PORT}`）。"
-            ));
-            let mut found = 0;
-            for node in nodes
-                .iter()
-                .filter(|node| node.online && !chain_refers_to(&ui.hub_chain, node))
-            {
-                found += 1;
-                let (line, known) = discovered_line(node, &peek);
-                pending |= !known;
-                lines.push(line);
-            }
-            if found == 0 {
-                lines.push("- 没有发现未在候选链上的 Tailscale 在线节点".into());
-            }
-        }
-        Some(Err(why)) => {
-            lines.push(format!("- Tailscale 不可用：{}", short(why)));
-        }
-        None => lines.push("- 尚无 Tailscale 快照".into()),
-    }
     lines.push("\n### 探测与状态口径".into());
     lines.push(
         match (peek.running, pending) {
@@ -146,7 +118,7 @@ pub(super) fn report(ui: &UiState) -> String {
     );
     lines.push("- 再运行 `/hub` 查看更新；没有结果时不判在线或离线。".into());
     lines.push("- **在线**：TCP 端口通。**离线**：端口连不上或超时。端口通不等于鉴权通过。".into());
-    lines.push("- **口令未验**：端口通，但该候选未配置口令。仅发现的节点未验证为 Hub。".into());
+    lines.push("- **口令未验**：端口通，但该候选未配置口令。".into());
     lines.push(
         "\n## Hub 用法\n\n\
          - `/hub`：查看当前 Hub、候选链及探测结果。\n\
@@ -188,63 +160,15 @@ fn paren(status: Option<Reach>, token: &str) -> String {
     }
 }
 
-/// 候选链上是否已有这台节点：主机名、MagicDNS 或 Tailscale IP 命中即算（同一台机器换个名字不重复报）。
-fn chain_refers_to(chain: &[HubCandidate], node: &PeerNode) -> bool {
-    chain.iter().any(|hop| node.matches(&hop.host))
-}
-
-/// 仅发现的一行：每行带「未验证」——Tailscale 在线不等于那台跑了 hub。
-fn discovered_line(node: &PeerNode, peek: &HubPeek) -> (String, bool) {
-    let name = node.display_name();
-    let host = node
-        .probe_host()
-        .map(str::to_string)
-        .unwrap_or_else(|| name.clone());
-    let port = DEFAULT_HUB_PORT;
-    let label = if name == host {
-        format!("`{host}:{port}`")
-    } else {
-        format!("{name} `{host}:{port}`")
-    };
-    let reach = peek.reach_of(&host, port);
-    let status = match reach {
-        Some(true) => "在线·未验证",
-        Some(false) => "离线·未验证",
-        None => "未验证",
-    };
-    (format!("- {label}（{status}）"), reach.is_some())
-}
-
-/// 降级说明只带首行与有限字数：tailscale 的报错带着整段 stderr，不能铺满屏幕。
-fn short(reason: &str) -> String {
-    let line = reason.lines().next().unwrap_or(reason).trim();
-    if line.chars().count() <= 120 {
-        return line.to_string();
-    }
-    let head: String = line.chars().take(120).collect();
-    format!("{head}…")
-}
-
-/// 本轮要测的 (host, port)：候选链每一跳 + 仅发现的在线节点（端口 8787），按地址去重。
-pub(super) fn peek_targets(chain: &[HubCandidate], nodes: &[PeerNode]) -> Vec<(String, u16)> {
+/// 本轮要测的 (host, port)：候选链每一跳，按地址去重。
+pub(super) fn peek_targets(chain: &[HubCandidate]) -> Vec<(String, u16)> {
     let mut targets: Vec<(String, u16)> = Vec::new();
-    let push = |host: String, port: u16, targets: &mut Vec<(String, u16)>| {
+    for hop in chain {
         if !targets
             .iter()
-            .any(|(known, known_port)| known.eq_ignore_ascii_case(&host) && *known_port == port)
+            .any(|(known, known_port)| known.eq_ignore_ascii_case(&hop.host) && *known_port == hop.port)
         {
-            targets.push((host, port));
-        }
-    };
-    for hop in chain {
-        push(hop.host.clone(), hop.port, &mut targets);
-    }
-    for node in nodes
-        .iter()
-        .filter(|node| node.online && !chain_refers_to(chain, node))
-    {
-        if let Some(host) = node.probe_host() {
-            push(host.to_string(), DEFAULT_HUB_PORT, &mut targets);
+            targets.push((hop.host.clone(), hop.port));
         }
     }
     targets
@@ -264,7 +188,7 @@ pub(super) fn probe_port(host: &str, port: u16, timeout: Duration) -> bool {
         .any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
 }
 
-/// `/hub` 触发的懒探测：tailscale 快照与每跳 TCP connect 都在后台线程做，
+/// `/hub` 触发的懒探测：每跳 TCP connect 都在后台线程做，
 /// 结果写进 `HubPeek` 由下一次 `/hub` 显示；主循环只加一次锁、起一个线程。
 pub(super) fn start_peek(peek: &Arc<Mutex<HubPeek>>, chain: &[HubCandidate]) {
     let Ok(mut cache) = peek.lock() else {
@@ -281,16 +205,13 @@ pub(super) fn start_peek(peek: &Arc<Mutex<HubPeek>>, chain: &[HubCandidate]) {
         .name("hub-peek".into())
         .spawn(move || {
             let _done = RunFlag(Arc::clone(&cache));
-            let nodes = tailscale::peer_nodes();
-            let discovered = nodes.as_deref().unwrap_or_default();
             let mut reach = HashMap::new();
-            for (host, port) in peek_targets(&chain, discovered) {
+            for (host, port) in peek_targets(&chain) {
                 let reachable = probe_port(&host, port, PEEK_TIMEOUT);
                 reach.insert(endpoint(&host, port), reachable);
             }
             if let Ok(mut cache) = cache.lock() {
                 cache.reach = reach;
-                cache.nodes = Some(nodes);
             }
         });
     if spawned.is_err() {
@@ -332,7 +253,7 @@ pub(super) fn command(ui: &mut UiState, arg: &str) {
             None => NO_CURRENT_HUB.into(),
         };
         say(ui, text);
-        // 本次只显示上一轮的缓存：tailscale 拉取与端口探测都在后台，下一次 `/hub` 才看到新结果。
+        // 本次只显示上一轮的缓存：端口探测在后台，下一次 `/hub` 才看到新结果。
         start_peek(&ui.hub_peek, &ui.hub_chain);
         return;
     }
@@ -526,52 +447,25 @@ mod tests {
         }
     }
 
-    fn node(host: &str, dns: &str, online: bool, ips: &[&str]) -> PeerNode {
-        PeerNode {
-            key: format!("key-{host}-{dns}"),
-            host: host.into(),
-            dns_name: dns.into(),
-            online,
-            ips: ips.iter().map(|ip| ip.to_string()).collect(),
-        }
-    }
-
-    /// 预置缓存：`reach` 是 (host, port, 端口通不通)，`nodes` 是 tailscale 快照。
-    fn peek_cache(
-        reach: &[(&str, u16, bool)],
-        nodes: Option<Result<Vec<PeerNode>, String>>,
-    ) -> Arc<Mutex<HubPeek>> {
-        let mut cache = HubPeek {
-            nodes,
-            ..Default::default()
-        };
+    /// 预置缓存：`reach` 是 (host, port, 端口通不通)。
+    fn peek_cache(reach: &[(&str, u16, bool)]) -> Arc<Mutex<HubPeek>> {
+        let mut cache = HubPeek::default();
         for (host, port, reachable) in reach {
             cache.reach.insert(endpoint(host, *port), *reachable);
         }
         Arc::new(Mutex::new(cache))
     }
 
-    /// 三段分组：链首进「当前」、fallback 进「已配置」、仅发现只留 Tailscale 在线且链上没有的节点。
+    /// 链首进「当前」、fallback 进「已配置」；不回显口令，也不写「可用」。
     #[test]
-    fn report_splits_current_configured_and_discovered() {
+    fn report_splits_current_and_configured() {
         let mut ui = super::state::bare("tester");
         ui.hub_chain = vec![
             candidate("mac", 8787, "secret-main"),
             candidate("10.0.0.9", 8788, ""),
         ];
         ui.hub_connected_index = Some(0);
-        ui.hub_peek = peek_cache(
-            &[
-                ("mac", 8787, true),
-                ("10.0.0.9", 8788, false),
-                ("100.64.0.6", 8787, true),
-            ],
-            Some(Ok(vec![
-                node("mac", "mac.tail.ts.net.", true, &["100.64.0.5"]),
-                node("mini", "mini.tail.ts.net.", true, &["100.64.0.6"]),
-                node("off", "off.tail.ts.net.", false, &["100.64.0.7"]),
-            ])),
-        );
+        ui.hub_peek = peek_cache(&[("mac", 8787, true), ("10.0.0.9", 8788, false)]);
         let text = report(&ui);
         assert!(
             text.contains("### 当前 Hub\n- 已连接：`mac:8787`（口令有·在线）"),
@@ -581,19 +475,6 @@ mod tests {
         assert!(
             text.contains("- 候选 1：`10.0.0.9:8788`（口令无·离线）"),
             "{text}"
-        );
-        assert!(text.contains("### Tailscale 发现"), "{text}");
-        assert!(
-            text.contains("- mini `100.64.0.6:8787`（在线·未验证）"),
-            "{text}"
-        );
-        assert!(
-            !text.lines().any(|line| line.starts_with("- mac")),
-            "链上已有的节点不重复进仅发现：{text}"
-        );
-        assert!(
-            !text.lines().any(|line| line.starts_with("- off")),
-            "离线节点不进仅发现：{text}"
         );
         assert!(!text.contains("secret"), "不该回显口令：{text}");
         assert!(!text.contains("可用"), "端口通也不写「可用」：{text}");
@@ -613,51 +494,10 @@ mod tests {
     fn report_marks_token_unverified_on_chain() {
         let mut ui = super::state::bare("tester");
         ui.hub_chain = vec![candidate("127.0.0.1", 8787, "")];
-        ui.hub_peek = peek_cache(&[("127.0.0.1", 8787, true)], Some(Ok(Vec::new())));
+        ui.hub_peek = peek_cache(&[("127.0.0.1", 8787, true)]);
         let text = report(&ui);
         assert!(
             text.contains("`127.0.0.1:8787`（口令无·口令未验）"),
-            "{text}"
-        );
-        assert!(text.contains("没有发现未在候选链上的 Tailscale 在线节点"));
-    }
-
-    /// 节点名与设备名对不上时回退 DNSName（去结尾点）：不留空、不写「—」。
-    #[test]
-    fn report_falls_back_to_dns_name() {
-        let mut ui = super::state::bare("tester");
-        ui.hub_chain = vec![candidate("10.0.0.1", 8787, "t")];
-        ui.hub_peek = peek_cache(
-            &[("10.0.0.1", 8787, true)],
-            Some(Ok(vec![node(
-                "",
-                "mini.tail.ts.net.",
-                true,
-                &["100.64.0.6"],
-            )])),
-        );
-        let text = report(&ui);
-        assert!(text.contains("mini.tail.ts.net"), "{text}");
-        assert!(!text.contains('—'), "不留占位符：{text}");
-        assert!(!text.contains("仅发现 :"), "名字不留空：{text}");
-    }
-
-    /// Tailscale 不可用不影响候选链，原因留在发现区。
-    #[test]
-    fn report_degrades_when_tailscale_unavailable() {
-        let mut ui = super::state::bare("tester");
-        ui.hub_chain = vec![candidate("10.0.0.1", 8787, "t")];
-        ui.hub_peek = peek_cache(
-            &[("10.0.0.1", 8787, true)],
-            Some(Err(
-                "执行 tailscale status 失败: No such file or directory".into()
-            )),
-        );
-        let text = report(&ui);
-        assert!(text.contains("`10.0.0.1:8787`（口令有·在线）"), "{text}");
-        assert!(text.contains("已配置"), "{text}");
-        assert!(
-            text.contains("### Tailscale 发现\n- Tailscale 不可用：执行 tailscale status 失败"),
             "{text}"
         );
     }
@@ -671,15 +511,12 @@ mod tests {
         );
         let mut ui = super::state::bare("tester");
         ui.hub_chain = vec![candidate("192.0.2.1", DEFAULT_HUB_PORT, "t")];
-        ui.hub_peek = peek_cache(
-            &[("192.0.2.1", DEFAULT_HUB_PORT, false)],
-            Some(Ok(Vec::new())),
-        );
+        ui.hub_peek = peek_cache(&[("192.0.2.1", DEFAULT_HUB_PORT, false)]);
         let text = report(&ui);
         assert!(text.contains("`192.0.2.1:8787`（口令有·离线）"), "{text}");
     }
 
-    /// 主循环口子只读缓存：200 台节点 + 3 跳的渲染不透支 50ms 预算。
+    /// 主循环口子只读缓存：3 跳的渲染不透支 50ms 预算。
     #[test]
     fn report_stays_within_main_loop_budget() {
         let mut ui = super::state::bare("tester");
@@ -688,17 +525,7 @@ mod tests {
             candidate("10.0.0.2", 8787, "t"),
             candidate("10.0.0.3", 8788, ""),
         ];
-        let nodes: Vec<PeerNode> = (0..200)
-            .map(|i| {
-                node(
-                    &format!("node{i}"),
-                    &format!("node{i}.tail.ts.net."),
-                    true,
-                    &[&format!("100.64.{}.{}", i / 250, i % 250 + 1)],
-                )
-            })
-            .collect();
-        ui.hub_peek = peek_cache(&[("10.0.0.1", 8787, true)], Some(Ok(nodes)));
+        ui.hub_peek = peek_cache(&[("10.0.0.1", 8787, true)]);
         let started = std::time::Instant::now();
         let text = report(&ui);
         let spent = started.elapsed();
@@ -709,25 +536,17 @@ mod tests {
         );
     }
 
-    /// 探测目标：链上每跳 + 仅发现的在线节点（8787），按地址去重。
+    /// 探测目标：候选链每跳，按地址去重。
     #[test]
-    fn peek_targets_covers_chain_and_discovered_once() {
+    fn peek_targets_covers_chain_once() {
         let chain = vec![
             candidate("mac", 8787, "t"),
             candidate("10.0.0.9", 9000, "t"),
-        ];
-        let nodes = vec![
-            node("mac", "mac.tail.ts.net.", true, &["100.64.0.5"]),
-            node("mini", "mini.tail.ts.net.", true, &["100.64.0.6"]),
-            node("off", "off.tail.ts.net.", false, &["100.64.0.7"]),
+            candidate("10.0.0.9", 9000, "t"),
         ];
         assert_eq!(
-            peek_targets(&chain, &nodes),
-            vec![
-                ("mac".to_string(), 8787),
-                ("10.0.0.9".to_string(), 9000),
-                ("100.64.0.6".to_string(), 8787),
-            ]
+            peek_targets(&chain),
+            vec![("mac".to_string(), 8787), ("10.0.0.9".to_string(), 9000)]
         );
     }
 
@@ -740,10 +559,6 @@ mod tests {
         let text = report(&ui);
         assert!(text.contains("没有 fallback"), "{text}");
         assert!(text.contains("显式 `--host`"), "{text}");
-        assert!(
-            text.contains("### Tailscale 发现\n- 尚无 Tailscale 快照"),
-            "{text}"
-        );
         assert!(text.contains("尚有探测结果未返回"), "{text}");
     }
 

@@ -18,7 +18,6 @@
 | python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py` 等 |
 | macOS：`scutil` | 取电脑名（本机设备名、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs`、`src/client/runner.rs` |
-| Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs`；`src/integrations/tailscale.rs` |
 
 **Rust 版本**：仓库**没有** `rust-toolchain`／`rust-toolchain.toml`，不钉版本，跟随本机 stable。一条需留意：`hyper-util` 要 rustc ≥1.85，已被 `Cargo.lock` 钉在 0.1.20（`Cargo.toml` 注释）。
 

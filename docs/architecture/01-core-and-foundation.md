@@ -105,7 +105,7 @@
 ### `src/process_util.rs`
 - 职责：进程/命令相关小工具：输出截断、shell 安全引用、可执行文件判定。
 - 关键类型/函数/常量：`clip_output(bytes, max_chars)`（lossy UTF-8 + trim，超长截断加 `...(truncated)`）；`shell_quote`（单引号包裹，内部 `'` → `'\''`）；`shell_word`（纯 `[A-Za-z0-9-_./=:,@%+]` 免引号，否则 quote）；`is_executable_file`（unix 查 mode & 0o111，非 unix 恒 true）。
-- 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/integrations/tailscale.rs`、`src/executor.rs`、`src/executor/process.rs`。
+- 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`、`src/executor/process.rs`。
 
 ### `src/backups.rs`
 - 职责：损坏数据/配置迁移前的安全备份批次：目录仅当前用户可访问（0700），文件 create_new + 0600 + sync_all，写失败删除不完整备份。
@@ -127,17 +127,6 @@
   - `worktree_status`：`git status --porcelain=v2 --branch --no-ahead-behind` 解析分支/HEAD/脏度；`collect_with_release`汇总为 `DeploymentState`，进程行以注册表 started_at 匹配 `scan_runtime_processes` 的扫描结果。
   - `report`：tokio 任务每 **30 秒**（`Duration::from_secs(30)`）采集并经 mpsc 发 `status_message`（附 `local_update_snapshot` 的 sha/update_state/update_error）；`Reporter` Drop 时 abort。
 - 上下游：依赖 `rumi_core::protocol`（BinaryState/DeploymentState/ProcessState/RepositoryState/ClientMsg）、`crate::client::device`（resolved_update_repo/scan_runtime_processes/local_update_snapshot）；被 `update.rs`（source_head_sha/worktree_status/collect_with_release/release_version/release_commit）与客户端设备上报调用。
-
-### `src/hub_tunnel.rs`
-- 职责：用系统 `ssh` 的控制主连接（`-M -S <socket>`）建立到远端 Hub 的本机 TCP 端口转发隧道，状态落盘可查；仅 Unix 支持 connect。
-- 关键类型/函数/常量：
-  - `Tunnel{destination, local_port, remote_port}`（`deny_unknown_fields`），序列化到 `<data>/runtime/hub-tunnel/state.json`；兼容旧目录 `<data>/hub-tunnel`（`tunnel_dirs` 返回新旧两处）。
-  - 锁文件 `<data>/runtime/hub-tunnel.lock`：connect 独占锁、status 共享 try_lock，撞独占锁时报 `"starting"` 而非 stale。
-  - `control_dir`：以 `control` socket 存在判定活动隧道；新旧目录都有控制路径时报错不自动选择。`control`执行 `ssh -S <socket> -O check|exit -- <dest>`。
-  - `status`：返回 running（含 destination/host=127.0.0.1/port/remote_port，`hub_authenticated: null`）/ stale / stopped / starting。
-  - `connect`（unix）：端口须 1–65535；`crate::integrations::tailscale::resolve_destination` 解析目标；目录 0o700、state.json 0o600；ssh 参数 `-f -N -M -S`、`BatchMode=yes`、**ConnectTimeout=10**、`ExitOnForwardFailure=yes`、**ServerAliveInterval=30**、**ServerAliveCountMax=3**、`-L 127.0.0.1:<local>:127.0.0.1:<remote>`。失败时只有控制 socket 不存在才清理目录（绝不动可能还活着的 socket）。`clear_stale_dir`只清「仅含 state.json」的残留目录。
-  - 非 Unix `connect` 直接报「SSH 隧道目前仅支持 Unix」。
-- 上下游：依赖 `crate::integrations::tailscale`（目标解析）与外部 ssh 二进制；被 CLI/Hub 的 tunnel-connect/tunnel-status 操作调用。
 
 ### `src/notify.rs`
 - 职责：任务**结案**事件的持久化 webhook 外发队列（`EventKind` 只剩 `TaskStatus`，`task_status`仅在 `Done` 时发，todo/doing 过程态不打扰订阅方；旧「待确认」事件已随确认链路移除）：事件按 hook 去重入队落盘，后台线程带指数退避投递，崩溃恢复后不确定态不盲重放；同时向桌面通知通道转发 TaskNotice。
