@@ -976,6 +976,7 @@ mod no_change_protocol_tests {
             status: TaskStatus::Doing,
             ..Default::default()
         };
+        card.conclusion = "已全部完成。".into();
         card.self_check = Some(crate::ledger::task::DeliverySelfCheck {
             blocked: Some(NoChangeNote {
                 reason: "缺少生产接口凭据，无法完成验证".into(),
@@ -985,7 +986,7 @@ mod no_change_protocol_tests {
         });
         let report = crate::ledger::task::task_chat_conclusion(&card);
         assert!(report.contains("受阻：缺少生产接口凭据"), "{report}");
-        assert!(!report.contains("已收尾"), "{report}");
+        assert!(!report.contains("已收尾") && !report.contains("已全部完成"), "{report}");
         assert_eq!(
             crate::ledger::task::blocked_conclusion(&card),
             "受阻：缺少生产接口凭据，无法完成验证"

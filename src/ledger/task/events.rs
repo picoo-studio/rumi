@@ -408,12 +408,29 @@ pub(crate) fn blocked_conclusion(card: &crate::ledger::task::TaskRecord) -> Stri
     }
 }
 
+/// 卡片首屏/对话汇报采用的结论：未结案受阻声明优先于旧短结论，
+/// 其余情况沿用执行器单独写出的短结论。
+pub(crate) fn public_task_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
+    if card.status != crate::ledger::task::TaskStatus::Done && delivery_declares_blocked(card) {
+        let blocked = blocked_conclusion(card);
+        if !blocked.is_empty() {
+            return blocked;
+        }
+    }
+    let explicit = stored_conclusion(card);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if card.status != crate::ledger::task::TaskStatus::Done {
+        blocked_conclusion(card)
+    } else {
+        String::new()
+    }
+}
+
 /// 对话里一条卡的汇报：单独保存的结论 + 任务卡链接。
 pub(crate) fn task_chat_conclusion(card: &crate::ledger::task::TaskRecord) -> String {
-    let mut conclusion = stored_conclusion(card);
-    if conclusion.is_empty() {
-        conclusion = blocked_conclusion(card);
-    }
+    let mut conclusion = public_task_conclusion(card);
     if conclusion.is_empty() {
         conclusion = if card.status == crate::ledger::task::TaskStatus::Done {
             "已收尾，卡上没有单独写出的结论。".to_string()
