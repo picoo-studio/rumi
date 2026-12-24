@@ -38,7 +38,11 @@ pub fn settle_done(rec: &mut TaskRecord, note: &str) {
 }
 
 /// 提出人拍板结案（close）：走同一 [`settle_done`]，保留结案说明。
+/// 明确结案后旧的受阻声明不再代表当前状态，清掉以免已结案卡仍展示受阻。
 pub fn close_by_owner(rec: &mut TaskRecord) {
+    if let Some(check) = rec.self_check.as_mut() {
+        check.blocked = None;
+    }
     settle_done(rec, "提出人拍板结案（close）");
 }
 
@@ -93,6 +97,24 @@ mod tests {
         assert_eq!(rec.steps[0].status, StepStatus::Skipped);
         assert_eq!(rec.cursor, 0);
         assert!(super::super::todos_all_checked(&rec));
+    }
+
+    #[test]
+    fn owner_close_clears_blocked_declaration_but_keeps_other_self_check() {
+        let mut rec = record();
+        rec.self_check = Some(crate::ledger::task::DeliverySelfCheck {
+            blocked: Some(rumi_core::protocol::NoChangeNote {
+                reason: "等待凭据".into(),
+                evidence: "已检查配置".into(),
+            }),
+            diff_note: "+1 验证".into(),
+            ..Default::default()
+        });
+        close_by_owner(&mut rec);
+        let check = rec.self_check.as_ref().expect("self_check");
+        assert!(check.blocked.is_none());
+        assert_eq!(check.diff_note, "+1 验证");
+        assert_eq!(rec.status, TaskStatus::Done);
     }
 
     /// 收尾判 done 清除待拍板标记：已结案不再留 owner_decision。
