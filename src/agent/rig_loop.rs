@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use rig_agent::completion::PromptError;
 use rig_agent::AgentBuilder;
-use rig_core::providers::openai::OpenAIConfig;
 use rig_core::tool::DynamicTool;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -360,8 +359,10 @@ pub(crate) async fn run(
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
-    let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
-    let model = openai.chat(config.model.clone());
+    // Provider construction belongs to rumi-runtime; the loop only builds Rig
+    // agents and hooks on top of this model handle.
+    let endpoint = rumi_runtime::model::ModelEndpoint::new(base_url, key, config.model.clone());
+    let model = rumi_runtime::model::agent_model(&endpoint);
     let history_key = if opts.history_key.is_empty() {
         "room".to_string()
     } else {
@@ -1902,10 +1903,9 @@ mod tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let model = OpenAIConfig::new("mock-key")
-            .with_base_url(url)
-            .client()
-            .chat("mock");
+        let model = rumi_runtime::model::agent_model(&rumi_runtime::model::ModelEndpoint::new(
+            url, "mock-key", "mock",
+        ));
         let tool = DynamicTool::new(
             ToolName::new("rumi_task").unwrap(),
             "fixture",

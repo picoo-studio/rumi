@@ -34,6 +34,17 @@ impl ModelEndpoint {
     }
 }
 
+/// Build a Rig agent model for an endpoint. All provider construction lives in
+/// this runtime crate; callers clone this handle for agents and retries.
+pub fn agent_model(
+    endpoint: &ModelEndpoint,
+) -> impl Into<rig_core::DynModel<rig_core::operation::Completion>> + Clone + 'static {
+    OpenAIConfig::new(endpoint.api_key.clone())
+        .with_base_url(endpoint.base_url.clone())
+        .client()
+        .chat(endpoint.model.clone())
+}
+
 /// Per-request generation settings translated to Rig's typed request builder.
 #[derive(Clone, Debug, Default)]
 pub struct RequestSettings {
@@ -247,10 +258,7 @@ where
 {
     use rig_agent::agent::AgentBuilder;
 
-    let client = OpenAIConfig::new(endpoint.api_key.clone())
-        .with_base_url(endpoint.base_url.clone())
-        .client();
-    let mut builder = AgentBuilder::new(client.chat(endpoint.model.clone()))
+    let mut builder = AgentBuilder::new(agent_model(endpoint))
         .preamble(instructions.to_string())
         .temperature(0.0);
     if let Some(max_tokens) = settings.max_tokens {
