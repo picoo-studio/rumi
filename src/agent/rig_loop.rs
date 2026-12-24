@@ -22,7 +22,7 @@ use crate::agent::rig_memory::{
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::presentation::final_text;
 use crate::prompts::system::system_prompt;
-use crate::security::perm::{Lane, PermissionPolicy};
+use crate::security::perm::Lane;
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
 // rig API 强制要求传入 usize；任务线不设硬轮次上限，使用 usize::MAX。
@@ -37,14 +37,14 @@ const RIG_MAX_CONSECUTIVE_MALFORMED_TURNS: usize = 4;
 
 /// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
 ///
-/// 交互线 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算，
-/// 任务线（后台）不受影响。超限时把剩余工作自动转后台继续；收口那句回话走一次短推理，
-/// 说本轮真有的进展；短推理给不出可用回话才回落固定文案。
+/// 交互线 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算。
+/// 超限只结束当前这一轮，是否成为任务是意图路由/显式工具调用的事，不由预算代决定；
+/// 收口回话走一次短推理，说本轮真有的进展，给不出就如实说明没有确认结论。
 const SESSION_MAX_TURNS: usize = 20;
 const SESSION_MAX_SECS: u64 = 300;
 const SESSION_BUDGET_FALLBACK: &str =
-    "这一轮先到这里；如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。";
-/// 收口短推理自己的时限：给得出就说进展，给不出就回落固定文案。
+    "这一轮还没有能确认的结果，我先停在这里；可以让我继续查，或把范围再说具体一点。";
+/// 收口短推理自己的时限：给得出就说进展，给不出就如实回落。
 const SESSION_BUDGET_SHORT_REPLY_SECS: u64 = 20;
 /// 收口回话不该出现的内部说法；命中即算不可用，回落固定文案。
 const SESSION_BUDGET_BANNED: [&str; 4] = ["rumi_task", "预算", "任务", "卡"];
@@ -56,21 +56,15 @@ const SESSION_BUDGET_SHORT_SYSTEM: &str =
 
 /// 超限收口的固定文案（短推理不可用时才用）：有本轮进展就先说这一轮做到哪里，
 /// 再说后续去向；不出现任务号与内部术语。没进展时退回自然短句，不用固定句式。
-fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
-    let progress = progress
+fn session_budget_message(progress: Option<&str>) -> String {
+    let Some(progress) = progress
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .map(|text| text.trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.')));
-    match (progress, handed_off) {
-        (Some(progress), true) => format!(
-            "{progress}。剩下的已转到后台继续处理，完成后把结果交到这里。"
-        ),
-        (Some(progress), false) => format!(
-            "{progress}。剩下的还没做完，如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。"
-        ),
-        (None, true) => "这一轮先到这里，剩下的事已经接过去了，完成后把结果交到这里。".into(),
-        (None, false) => SESSION_BUDGET_FALLBACK.into(),
-    }
+        .map(|text| text.trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.')))
+    else {
+        return SESSION_BUDGET_FALLBACK.into();
+    };
+    format!("{progress}。这一轮先停在这里，剩下的可以让我继续。")
 }
 
 /// 单轮预算只由交互线本身决定，不按具体渠道写死。
@@ -78,36 +72,25 @@ fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
     (Lane::for_turn(kind) == Lane::Session).then_some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
 }
 
-/// 短推理也给不出时的兑底回应：不暴露内部信息，也不复述用户问题。
-fn user_problem_ack(_opts: &Opts) -> String {
-    "好，我看一下".into()
-}
-
 /// 收口短推理的输入：用户的问题、本轮真有的进展、剩下的交给谁。
 /// 系统提示由 Rig 的 preamble 单独传，这里只构造 user 正文。
-fn session_budget_short_messages(prompt: &str, progress: Option<&str>, handed_off: bool) -> String {
+fn session_budget_short_messages(prompt: &str, progress: Option<&str>) -> String {
     let question = crate::clip_head(prompt.trim(), 400);
     let done = progress
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or("这一轮还在看，没有能确认的结论");
-    let ending = if handed_off {
-        "剩下的已经接手继续做，有结果就送到这里。"
-    } else {
-        "剩下的还没做完，用户说一声就能接着做。"
-    };
-    format!("用户的问题：{question}\n这一轮已经做到的：{done}\n后续：{ending}")
+    format!("用户的问题：{question}\n这一轮已经做到的：{done}\n后续：这一轮先停在这里，等用户决定是否继续。")
 }
 
 /// 收口前的短推理：一次短模型调用，把本轮真有的进展说成一句给用户的话。
-/// 超时、失败、空话或带内部说法都算给不出来，返回 None 由调用方回落固定文案。
+/// 超时、失败、空话或带内部说法都算给不出来，返回 None 由调用方回落诚实说明。
 async fn session_budget_short_reply(
     config: &ChatConfig,
     opts: &Opts,
     progress: Option<&str>,
-    handed_off: bool,
 ) -> Option<String> {
-    let content = session_budget_short_messages(&opts.prompt, progress, handed_off);
+    let content = session_budget_short_messages(&opts.prompt, progress);
     let gateway = OneShotGateway::load(crate::data_dir(), config).ok()?;
     let reply = tokio::time::timeout(
         Duration::from_secs(SESSION_BUDGET_SHORT_REPLY_SECS),
@@ -131,51 +114,14 @@ async fn session_budget_short_reply(
 async fn session_budget_reply(
     opts: &Opts,
     config: &ChatConfig,
-    allow_handoff: bool,
     tx: &mpsc::Sender<Ev>,
     progress: Option<String>,
 ) -> Result<String, String> {
-    // 先转后台照做，再让一次短推理把这一轮的进展说给用户；给不出才回落固定文案。
-    let (handed_off, fallback) =
-        session_budget_takeover(opts, allow_handoff, progress.clone()).await;
-    let text = session_budget_short_reply(config, opts, progress.as_deref(), handed_off)
+    let text = session_budget_short_reply(config, opts, progress.as_deref())
         .await
-        .unwrap_or(fallback);
+        .unwrap_or_else(|| session_budget_message(progress.as_deref()));
     let _ = tx.send(Ev::Replace(text.clone())).await;
     Ok(text)
-}
-
-/// 超限收口时自动把当前请求转成后台任务，让任务线接着跑；返回（是否转出去, 兜底文案）。
-/// 缺来源会话、未授权或建卡失败时回落自然文案，不向用户暴露内部术语。
-async fn session_budget_takeover(
-    opts: &Opts,
-    allow_handoff: bool,
-    progress: Option<String>,
-) -> (bool, String) {
-    if allow_handoff {
-        if let Some(origin) = crate::agent::tools::session_task_origin(
-            &opts.history_key,
-            opts.source_job_id.as_deref(),
-        ) {
-            match crate::agent::tools::task::session_handoff_create(
-                &opts.prompt,
-                &opts.asker,
-                &origin,
-            )
-            .await
-            {
-                Ok(id) => {
-                    // 进展原文里如果恰好出现这个任务号，就不引用它，只用兜底句。
-                    let progress = progress.filter(|text| !text.contains(&id));
-                    return (true, session_budget_message(progress.as_deref(), true));
-                }
-                Err(error) => {
-                    crate::log_err_here(&format!("交互线超限自动转后台失败：{error}"));
-                }
-            }
-        }
-    }
-    (false, session_budget_message(progress.as_deref(), false))
 }
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
@@ -351,8 +297,6 @@ pub(crate) async fn run(
         .as_deref()
         .or_else(|| crate::data_dir());
     let policy = crate::security::perm::load(mcp_data, lane);
-    let handoff_allowed = opts.allow_tools
-        && (policy.allow("rumi_task") || policy.allow("rumi_task/create"));
     let rmcp = if opts.allow_tools {
         crate::agent::rig_rmcp::load(mcp_data, opts.mcp_config.as_deref(), &policy, lane).await
     } else {
@@ -528,7 +472,6 @@ pub(crate) async fn run(
                             return session_budget_reply(
                                 opts,
                                 config,
-                                handoff_allowed,
                                 tx,
                                 turn_progress.latest(),
                             )
@@ -559,7 +502,6 @@ pub(crate) async fn run(
                     return session_budget_reply(
                         opts,
                         config,
-                        handoff_allowed,
                         tx,
                         turn_progress.latest(),
                     )
@@ -578,10 +520,9 @@ pub(crate) async fn run(
                         config,
                         opts,
                         turn_progress.latest().as_deref(),
-                        true,
                     )
                     .await
-                    .unwrap_or_else(|| user_problem_ack(opts));
+                    .unwrap_or_else(|| "已经接手继续处理，完成后把结果交到这里。".into());
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
@@ -1190,38 +1131,33 @@ mod tests {
 
     #[test]
     fn session_budget_message_carries_actual_progress_and_no_internal_terms() {
-        let first = session_budget_message(Some("查清了轮次上限在 rig_loop.rs"), true);
-        let second = session_budget_message(Some("跑通了相关单测"), true);
+        let first = session_budget_message(Some("查清了轮次上限在 rig_loop.rs"));
+        let second = session_budget_message(Some("跑通了相关单测"));
         assert_ne!(first, second);
         assert!(first.contains("查清了轮次上限在 rig_loop.rs"), "{first}");
         assert!(second.contains("跑通了相关单测"), "{second}");
-        for text in [&first, &second] {
-            for banned in ["rumi_task", "预算", "卡", "任务", "{id}"] {
+        for text in [&first, &second, &session_budget_message(None)] {
+            for banned in ["rumi_task", "预算", "卡", "任务", "{id}", "后台"] {
                 assert!(!text.contains(banned), "{banned} in {text}");
             }
         }
-        // 无进展走自然兜底句，与旧模板不同款。
-        assert_eq!(session_budget_message(None, false), SESSION_BUDGET_FALLBACK);
-        let fallback = session_budget_message(None, true);
-        assert!(!fallback.contains("({id})") && !fallback.contains("任务"));
-        assert_ne!(fallback, SESSION_BUDGET_FALLBACK);
-        // 没转出去但已有进展时，也不暴露内部术语。
-        let local = session_budget_message(Some("定位到两个相关文件。"), false);
+        // 无进展时如实说明没有确认结论，不承诺后台接续。
+        assert_eq!(session_budget_message(None), SESSION_BUDGET_FALLBACK);
+        assert!(SESSION_BUDGET_FALLBACK.contains("没有能确认的结果"));
+        let local = session_budget_message(Some("定位到两个相关文件。"));
         assert!(local.contains("定位到两个相关文件"), "{local}");
         assert!(!local.contains("。.") && !local.contains("。。"), "{local}");
     }
 
     #[test]
     fn session_budget_short_messages_carry_question_and_progress() {
-        let handed =
-            session_budget_short_messages("帮我看下超限那句回话", Some("查到了 rig_loop.rs"), true)
-                .to_string();
-        assert!(handed.contains("帮我看下超限那句回话"), "{handed}");
-        assert!(handed.contains("查到了 rig_loop.rs"), "{handed}");
-        assert!(handed.contains("已经接手继续做"), "{handed}");
-        let local = session_budget_short_messages("问一句", None, false).to_string();
+        let content = session_budget_short_messages("帮我看下超限那句回话", Some("查到了 rig_loop.rs"));
+        assert!(content.contains("帮我看下超限那句回话"), "{content}");
+        assert!(content.contains("查到了 rig_loop.rs"), "{content}");
+        assert!(content.contains("等用户决定是否继续"), "{content}");
+        let local = session_budget_short_messages("问一句", None);
         assert!(local.contains("没有能确认的结论"), "{local}");
-        assert!(local.contains("用户说一声就能接着做"), "{local}");
+        assert!(local.contains("等用户决定是否继续"), "{local}");
     }
 
     #[test]
@@ -1296,7 +1232,7 @@ mod tests {
 
         // 只数流式轮次；收口短推理那次非流式请求不计在内。
         assert_eq!(index.load(Ordering::Relaxed), SESSION_MAX_TURNS);
-        let expected = session_budget_message(Some("已管理定时 list"), false);
+        let expected = session_budget_message(Some("已管理定时 list"));
         assert_eq!(outcome.as_deref(), Ok(expected.as_str()));
         assert!(!SESSION_BUDGET_FALLBACK.contains("rumi_task"));
         assert!(!SESSION_BUDGET_FALLBACK.contains("预算"));
@@ -1452,7 +1388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_budget_hands_the_turn_to_a_background_task() {
+    async fn chat_budget_does_not_create_a_background_task() {
         let data = std::env::temp_dir().join(format!(
             "rumi-chat-budget-handoff-{}",
             rumi_core::protocol::nid()
@@ -1536,13 +1472,13 @@ mod tests {
         crate::agent::tools::task::clear_hub_dispatch();
         server.abort();
 
-        let reply = outcome.as_deref().expect("handoff should succeed");
+        let reply = outcome.as_deref().expect("budget close should reply");
         assert!(!reply.contains("card-auto-1"), "{reply}");
         assert!(!reply.contains("预算") && !reply.contains("rumi_task"), "{reply}");
-        assert!(!reply.contains("任务") && !reply.contains("卡"), "{reply}");
-        assert_eq!(reply, session_budget_message(Some("已管理定时 list"), true));
-        let captured = captured.lock().unwrap().clone().expect("create request");
-        assert_eq!(captured, (prompt.to_string(), "u1".into(), "room".into(), "job-1".into()));
+        assert!(!reply.contains("任务") && !reply.contains("卡") && !reply.contains("后台"), "{reply}");
+        assert_eq!(reply, session_budget_message(Some("已管理定时 list")));
+        let captured = captured.lock().unwrap().clone();
+        assert!(captured.is_none(), "预算耗尽不应自动建卡：{captured:?}");
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events
             .iter()
