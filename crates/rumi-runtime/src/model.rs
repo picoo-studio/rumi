@@ -21,7 +21,11 @@ pub struct ModelEndpoint {
 }
 
 impl ModelEndpoint {
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             api_key: api_key.into(),
@@ -102,7 +106,9 @@ impl ModelCallError {
 impl std::fmt::Display for ModelCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Provider(error) => write!(f, "模型请求失败（Rig：{}）", error.report().kind.code()),
+            Self::Provider(error) => {
+                write!(f, "模型请求失败（Rig：{}）", error.report().kind.code())
+            }
             Self::NotCompleted => f.write_str("模型未完成回复"),
             Self::ToolCallInsteadOfText => f.write_str("模型返回了工具调用，而不是正文"),
             Self::EmptyText => f.write_str("模型未返回正文"),
@@ -149,7 +155,10 @@ pub async fn complete_text(
     if !settings.additional_params.is_null() {
         request = request.additional_params(settings.additional_params.clone());
     }
-    let response = model.call(request).await.map_err(ModelCallError::Provider)?;
+    let response = model
+        .call(request)
+        .await
+        .map_err(ModelCallError::Provider)?;
     if response.error.is_some() || response.aborted.is_some() {
         return Err(ModelCallError::NotCompleted);
     }
@@ -189,8 +198,14 @@ mod tests {
     fn assistant_text_concatenates_text_blocks_and_rejects_empty_or_tool_calls() {
         let joined = assistant_text(vec![text("第一段"), text("，第二段")]).unwrap();
         assert_eq!(joined, "第一段，第二段");
-        assert!(matches!(assistant_text(vec![text("   ")]), Err(ModelCallError::EmptyText)));
-        assert!(matches!(assistant_text(vec![]), Err(ModelCallError::EmptyText)));
+        assert!(matches!(
+            assistant_text(vec![text("   ")]),
+            Err(ModelCallError::EmptyText)
+        ));
+        assert!(matches!(
+            assistant_text(vec![]),
+            Err(ModelCallError::EmptyText)
+        ));
     }
 
     #[test]
@@ -198,9 +213,14 @@ mod tests {
         let settings = RequestSettings::default()
             .with_temperature(0.0)
             .with_max_tokens(4096)
-            .with_additional_params(serde_json::json!({"chat_template_kwargs":{"enable_thinking":false}}));
+            .with_additional_params(
+                serde_json::json!({"chat_template_kwargs":{"enable_thinking":false}}),
+            );
         assert_eq!(settings.temperature, Some(0.0));
         assert_eq!(settings.max_tokens, Some(4096));
-        assert_eq!(settings.additional_params["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(
+            settings.additional_params["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
     }
 }

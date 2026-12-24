@@ -29,6 +29,10 @@ use rumi_core::protocol::{ExecutionState, STOPPED};
 // rig API 强制要求传入 usize；任务线不设硬轮次上限，使用 usize::MAX。
 // 任务线另有基于结构化数据的重复失败保护（repeat_guard），不加硬轮次上限。
 const RIG_MAX_TURNS: usize = usize::MAX;
+/// Native invalid-tool retries are bounded per distinct feedback by
+/// `UnknownToolHook`; this ceiling is only a safety net against a runaway
+/// provider that keeps inventing new wrong names.
+const RIG_INVALID_TOOL_RETRY_BUDGET: usize = 256;
 
 /// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
 ///
@@ -412,7 +416,9 @@ pub(crate) async fn run(
     let ckpt_dir = data.map(checkpoint_dir);
     let checkpoint = OnceCell::new();
     let mut pending_feedback: Option<String> = None;
-    let mut delivered_tool_feedback = HashSet::new();
+    // Shared with Rig's invalid-call hook: the hook delivers the first
+    // correction inside the run, the outer loop only owns MCP activation.
+    let delivered_tool_feedback = Arc::new(Mutex::new(HashSet::new()));
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
     let core_tools =
@@ -423,6 +429,10 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
+        // Snapshot before `prepare` borrows the face for this run. Active MCP
+        // membership only changes between runs, when the outer loop activates a
+        // deferred server group.
+        let tool_snapshot = tool_face.snapshot();
         let (tools, prepared_tools) = tool_face
             .prepare()
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
@@ -460,6 +470,11 @@ pub(crate) async fn run(
                 settings.history_trim_at_tokens,
                 settings.tool_result_head_chars,
                 opts.rec.clone(),
+            ))
+            .add_hook(super::unknown_tool::UnknownToolHook::new(
+                tool_snapshot,
+                lane,
+                Arc::clone(&delivered_tool_feedback),
             ));
         let builder = if let Some(state) = &repeat_state {
             builder.add_hook(super::repeat_guard::RepeatFailureHook::new(Arc::clone(state)))
@@ -520,9 +535,13 @@ pub(crate) async fn run(
             prepared_tools.budget.chars,
         );
 
+        // The hook itself stops repeated identical feedback; the large Rig
+        // budget only replaces the old outer-loop retry ceiling for distinct
+        // recoverable invalid tool calls.
         let mut run = agent
             .prompt(opts.prompt.as_str())
-            .max_turns(session_budget.map_or(RIG_MAX_TURNS, |(turns, _)| turns));
+            .max_turns(session_budget.map_or(RIG_MAX_TURNS, |(turns, _)| turns))
+            .max_invalid_tool_call_retries(RIG_INVALID_TOOL_RETRY_BUDGET);
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
@@ -608,7 +627,7 @@ pub(crate) async fn run(
                 let overflow_error = is_context_overflow(&raw_error);
                 if !overflowed && overflow_error {
                     overflowed = true;
-                    delivered_tool_feedback.clear();
+                    delivered_tool_feedback.lock().unwrap().clear();
                     continue;
                 }
                 let hint = context_failure_hint(
@@ -626,18 +645,21 @@ pub(crate) async fn run(
                     crate::security::perm::load(crate::data_dir(), lane).allow(name)
                 }) {
                     ToolCorrection::Activated(feedback) => {
-                        delivered_tool_feedback.clear();
+                        delivered_tool_feedback.lock().unwrap().clear();
                         pending_feedback = Some(feedback);
                         continue;
                     }
+                    // Normally unreachable: the native hook either retried with
+                    // this feedback inside the run or failed on a duplicate.
+                    // Keep the fallback for providers/drivers that decline hooks.
                     ToolCorrection::Feedback(feedback) => feedback,
                 };
-                if let Some(delivered) = retry_feedback {
-                    delivered_tool_feedback.insert(delivered);
-                }
-                if delivered_tool_feedback.contains(&feedback) {
+                let mut delivered = delivered_tool_feedback.lock().unwrap();
+                if delivered.contains(&feedback) {
                     return Err(message);
                 }
+                delivered.insert(feedback.clone());
+                drop(delivered);
                 pending_feedback = Some(feedback);
             }
         }
@@ -776,70 +798,52 @@ impl ToolFace {
         }
     }
 
+    /// Tool names and active set seen by one Rig run's invalid-call hook.
+    fn snapshot(&self) -> super::unknown_tool::ToolFaceSnapshot {
+        super::unknown_tool::ToolFaceSnapshot {
+            mcp_names: self
+                .mcp
+                .iter()
+                .map(|tool| tool.name().as_str().to_string())
+                .collect(),
+            active: self.active.iter().cloned().collect(),
+        }
+    }
+
+    /// 外层只负责需要重建工具面的激活；可原地重试/改名的情况已由
+    /// Rig 的 `UnknownToolHook` 在本次 run 内处理，这里保留同一分类器作为兜底。
     fn correct_unknown(
         &mut self,
         name: &str,
         allow_local: impl FnOnce(&str) -> bool,
     ) -> ToolCorrection {
-        // 通道被健康探测标注不可用：第一次点名就直返「不可用 + 替代通道」，不进重试。
-        if let Some(feedback) = crate::agent::channels::tool_feedback(name) {
-            return ToolCorrection::Feedback(feedback);
-        }
-        use crate::prompts::runtime::{
-            denied_tool_feedback, missing_tool_feedback, renamed_tool_feedback,
-            tool_activated_feedback, unavailable_tool_feedback,
-        };
-
-        if let Some(canonical) = self.canonical_mcp_name(name) {
-            if !self.active.contains(&canonical) {
+        use super::unknown_tool::{classify_unknown_tool, UnknownToolRecovery};
+        let mcp_names: Vec<String> = self
+            .mcp
+            .iter()
+            .map(|tool| tool.name().as_str().to_string())
+            .collect();
+        match classify_unknown_tool(name, &mcp_names, &self.active, allow_local) {
+            UnknownToolRecovery::Activate(canonical) => {
                 // 同一个 MCP 服务器的按需工具一次全部装载：一次首调代价就够，
                 // 不按工具逐个吃 unknown or disallowed 往返。
                 let group: Vec<String> = match mcp_server_prefix(&canonical) {
-                    Some(prefix) => self
-                        .mcp
+                    Some(prefix) => mcp_names
                         .iter()
-                        .map(|tool| tool.name().as_str().to_string())
                         .filter(|tool| tool.starts_with(&prefix))
+                        .cloned()
                         .collect(),
                     None => vec![canonical.clone()],
                 };
                 self.active.extend(group);
                 self.prepared = None;
-                return ToolCorrection::Activated(tool_activated_feedback(&canonical));
+                ToolCorrection::Activated(crate::prompts::runtime::tool_activated_feedback(&canonical))
             }
-            if canonical != name {
-                // 名字写旧了但工具就在手边：告诉规范名让它重发，不说「不可用」。
-                return ToolCorrection::Feedback(renamed_tool_feedback(name, &canonical));
+            UnknownToolRecovery::Repair { from, to } => {
+                ToolCorrection::Feedback(crate::prompts::runtime::renamed_tool_feedback(&from, &to))
             }
-            return ToolCorrection::Feedback(unavailable_tool_feedback(&canonical));
+            UnknownToolRecovery::Feedback(feedback) => ToolCorrection::Feedback(feedback),
         }
-        let feedback = if !crate::agent::tools::tool_exists_in_system(name) {
-            missing_tool_feedback(name)
-        } else if !allow_local(name) {
-            denied_tool_feedback(name)
-        } else {
-            unavailable_tool_feedback(name)
-        };
-        ToolCorrection::Feedback(feedback)
-    }
-
-    /// 调用名 → 已装载的 MCP 工具名。先精确匹配；旧卡／旧提示词里的裸工具名
-    /// （`send` 而不是 `mcp_demo_send`）只在唯一命中时认，且不与本机工具抢名字。
-    fn canonical_mcp_name(&self, name: &str) -> Option<String> {
-        if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
-            return Some(name.to_owned());
-        }
-        if crate::agent::tools::tool_exists_in_system(name) {
-            return None;
-        }
-        let suffix = format!("_{name}");
-        let mut hits = self
-            .mcp
-            .iter()
-            .map(|tool| tool.name().as_str())
-            .filter(|candidate| candidate.ends_with(&suffix));
-        let first = hits.next()?;
-        hits.next().is_none().then(|| first.to_owned())
     }
 }
 
@@ -1242,6 +1246,9 @@ mod tests {
                 }
             }
             let attempts = requests.iter().filter(|(_, asked)| *asked).count();
+            // Rig native invalid-call retries deliver Rumi's correction as a
+            // synthetic tool result (not a fresh user turn as the old outer
+            // loop did). Either carrier counts as a corrective retry here.
             let retries = requests
                 .iter()
                 .filter(|(request, _)| {
@@ -1250,7 +1257,7 @@ mod tests {
                         .unwrap()
                         .iter()
                         .any(|message| {
-                            message["role"] == "user"
+                            matches!(message["role"].as_str(), Some("user" | "tool"))
                                 && message["content"].to_string().contains("fixture_missing_")
                         })
                 })
