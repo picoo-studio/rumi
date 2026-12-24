@@ -291,9 +291,7 @@ pub(crate) fn show_detail_schema() -> Value {
 }
 
 impl Task {
-    /// schema 的动作面从 action 目录派生，随外层配置变化；dir=None 用默认面。
-    pub(crate) fn parameters_for(dir: Option<&Path>) -> Value {
-        let surface = action_surface(dir);
+    fn parameters_with_surface(surface: &ActionSurface) -> Value {
         json!({
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
@@ -322,16 +320,17 @@ impl Task {
             }
         })
     }
-}
 
-impl Task {
-    pub(crate) fn description() -> String {
-        let surface = action_surface(crate::data_dir());
-        prompt::tool_description(&surface.labels(), surface.advertises(Action::Wait))
+    /// schema 的动作面从 action 目录派生，随外层配置变化；dir=None 用默认面。
+    pub(crate) fn parameters_for(dir: Option<&Path>) -> Value {
+        Self::parameters_with_surface(&action_surface(dir))
     }
 
-    pub(crate) fn parameters() -> Value {
-        Self::parameters_for(crate::data_dir())
+    /// 一次读取动作面，同时生成描述与参数 schema，避免同一轮重复解析配置。
+    pub(crate) fn schema_for(dir: Option<&Path>) -> (String, Value) {
+        let surface = action_surface(dir);
+        let description = prompt::tool_description(&surface.labels(), surface.advertises(Action::Wait));
+        (description, Self::parameters_with_surface(&surface))
     }
 }
 

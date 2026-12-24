@@ -306,8 +306,9 @@ fn core_tools_for(
     lane: Lane,
     origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> Vec<DynamicTool> {
+    let (task_description, task_parameters) = task::Task::schema_for(crate::data_dir());
     let core = [
-        ("rumi_task", task::Task::description(), task::Task::parameters()),
+        ("rumi_task", task_description, task_parameters),
         ("rumi_note", note::Note::description(), note::Note::parameters()),
         ("rumi_cron", cron::Cron::description(), cron::Cron::parameters()),
     ];
@@ -987,7 +988,7 @@ mod tool_description_budget_tests {
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
-            ("rumi_task", task::Task::description().len()), ("rumi_note", note::Note::description().len()),
+            ("rumi_task", task::Task::schema_for(None).0.len()), ("rumi_note", note::Note::description().len()),
             ("rumi_cron", cron::Cron::description().len()),
         ]
     }
