@@ -487,6 +487,9 @@ pub struct DeliverySelfCheck {
     /// 本轮无事可做的声明（理由＋依据）；存在即视为执行器声明无新改动。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChangeNote>,
+    /// 本轮受阻、无法按目标完成的声明（理由＋依据）；存在即禁止自动结案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<NoChangeNote>,
     /// 收工 TODO 写回（命令式执行器无计划上报工具时的写回通道）：
     /// 只更新已有步骤的状态/摘要/no_change 登记，不新建、不删除步骤。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

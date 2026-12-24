@@ -936,6 +936,37 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 回执明确声明受阻时，即使 TODO 全完成也不能自动结案。
+    #[test]
+    fn blocked_receipt_prevents_auto_done() {
+        let dir = scratch("receipt-blocked");
+        let id = "1a283a1d9d7-b1";
+        dispatched_card(&dir, id);
+        let todos = vec![
+            Todo { n: Some(1), status: TodoStatus::Completed, summary: "已核对现有配置".into(), ..Default::default() },
+            Todo { n: Some(2), status: TodoStatus::Completed, summary: "已准备变更方案".into(), ..Default::default() },
+        ];
+        let mut check = serde_json::from_str::<serde_json::Value>(&receipt_with_todos(&todos).split_once("RUMI_SELFCHECK ").unwrap().1).unwrap();
+        check["blocked"] = serde_json::json!({"reason": "缺少生产接口凭据，无法完成验证", "evidence": "已检查本机配置与账号权限，均无可用凭据"});
+        let result = format!("本轮收工。\nRUMI_SELFCHECK {}", serde_json::to_string(&check).unwrap());
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &result,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(finished.steps.is_empty());
+        assert!(delivery_declares_blocked(&finished));
+        assert!(!finalize_ready(&finished), "受阻不能自动收尾为 done");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {
