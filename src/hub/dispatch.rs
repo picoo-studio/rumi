@@ -283,9 +283,8 @@ impl Inner {
             id = nid()
         );
         let scope = Scope::Room;
-        let peer: Option<String> = None;
         let job_id = self
-            .assign(&record.runner, scope, who, peer, request.encode(), flags)
+            .assign(&record.runner, scope, who, request.encode(), flags)
             .ok_or("继续请求未入队")?;
         crate::ledger::task::append_log(
             &self.data,
@@ -340,7 +339,6 @@ impl Inner {
                     chat: false,
                     runner: job.runner.clone(),
                     scope: job.scope,
-                    to: None,
                 });
             // 本进程自己跑的那轮：直接投进进程内收件箱，和对话线
             // `attach_chat_followup` 同一条路；别的执行端按连接投递。
@@ -422,7 +420,6 @@ impl Inner {
         let host = job_host(job).to_string();
         let runner = job.runner.clone();
         let scope = job.scope;
-        let to = None;
         let followup_id = format!("fu-{}", nid());
         self.followups
             .entry(job_id.to_string())
@@ -435,7 +432,6 @@ impl Inner {
                 chat: true,
                 runner: runner.clone(),
                 scope,
-                to: to.clone(),
             });
         if host == HUB_CHAT_HOST {
             // 本进程自己跑的那轮：直接投进进程内收件箱。
@@ -461,7 +457,6 @@ impl Inner {
                 if let Some(first) = chats.iter_mut().find(|first| {
                     first.runner == item.runner
                         && first.scope == item.scope
-                        && first.to == item.to
                         && first.who == item.who
                 }) {
                     first.text.push_str("\n\n");
@@ -487,7 +482,6 @@ impl Inner {
                 &item.runner,
                 item.scope,
                 &item.who,
-                item.to,
                 item.text,
                 flags,
             ) {
@@ -729,7 +723,7 @@ impl Inner {
                     }
                     return name.to_string();
                 }
-                if self.replay_line(name, &who, &id, Scope::Room, None) {
+                if self.replay_line(name, &who, &id, Scope::Room) {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
@@ -856,7 +850,6 @@ impl Inner {
                             &runner,
                             Scope::Room,
                             &who,
-                            None,
                             &text,
                             &images,
                             &id,
@@ -878,7 +871,7 @@ impl Inner {
                         flags.chat = true;
                         flags.mention = true;
                         if let Some(job_id) =
-                            self.assign(&runner, Scope::Room, &who, None, body.into_owned(), flags)
+                            self.assign(&runner, Scope::Room, &who, body.into_owned(), flags)
                         {
                             self.tag_assign_for_job(&job_id);
                         }
@@ -900,7 +893,7 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id.clone();
                     flags.chat = true;
-                    if let Some(job_id) = self.assign(&runner, Scope::Room, &who, None, text, flags)
+                    if let Some(job_id) = self.assign(&runner, Scope::Room, &who, text, flags)
                     {
                         self.tag_assign_for_job(&job_id);
                         if let Some(reason) = fallback_reason.as_deref() {
@@ -1093,7 +1086,7 @@ impl Inner {
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
-        let assigned = self.assign(&runner, Scope::Room, &from, None, text.clone(), flags);
+        let assigned = self.assign(&runner, Scope::Room, &from, text.clone(), flags);
         // 卡号就是 assign 落出来的 job id；回执只回派单方连接，不广播进房间。
         self.ack_dispatch(
             session,

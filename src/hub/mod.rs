@@ -49,7 +49,6 @@ pub(super) struct PendingFollowup {
     chat: bool,
     runner: String,
     scope: Scope,
-    to: Option<String>,
 }
 
 pub(super) struct Inner {

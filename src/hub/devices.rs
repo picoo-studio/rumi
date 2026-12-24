@@ -107,7 +107,7 @@ impl Inner {
                 let mut flags = AskFlags::task(None);
                 flags.task = true;
                 flags.managed = true;
-                self.assign(&target, Scope::Room, &from, None, text, flags)
+                self.assign(&target, Scope::Room, &from, text, flags)
                     .map(|job_id| json!({"target":target,"job_id":job_id,"status":"queued"}))
                     .ok_or_else(|| "设备任务未入队".to_string())
             }
@@ -332,7 +332,7 @@ impl Inner {
                 flags.task = true;
                 flags.managed = true;
                 let result = self
-                    .assign(&target, Scope::Room, &from, None, text, flags)
+                    .assign(&target, Scope::Room, &from, text, flags)
                     .map(|job_id| json!({"target":target,"job_id":job_id,"status":"queued"}))
                     .ok_or_else(|| "设备任务未入队".to_string());
                 self.devices_reply(who, id, result);

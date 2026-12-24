@@ -465,14 +465,13 @@ impl Inner {
                 flags.depends_on = rec.depends_on.clone();
                 flags.edit = self.edit_granted(&who, &runner);
                 let scope = Scope::Room;
-                let peer: Option<String> = None;
                 let text = crate::ledger::control::resume_prompt(
                     &rec.id,
                     &rec.goal,
                     &rec.result,
                     Some(&rec),
                 );
-                self.assign(&runner, scope, &who, peer, text, flags)
+                self.assign(&runner, scope, &who, text, flags)
             }
         };
         let Some(job_id) = requeued else {
@@ -1043,7 +1042,6 @@ impl Inner {
         runner: &str,
         scope: Scope,
         asker: &str,
-        to: Option<&str>,
         text: &str,
         images: &[Image],
         submission_id: &str,
@@ -1073,7 +1071,7 @@ impl Inner {
                         scope,
                         asker: asker.into(),
                         runner: runner.into(),
-                        to: to.map(str::to_string),
+                        to: None,
                         phase: Phase::Done,
                         text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                         ts: now_ms(),
@@ -1096,7 +1094,6 @@ impl Inner {
                     && self.same_executor_target(&shown_runner(job), runner)
                     && job.scope == scope
                     && (job.asker == asker || scope == Scope::Room && job.chat)
-                    && to.is_none()
                     && job.chat == flags.is_none_or(|flags| flags.chat)
                     && job.text == text
                     && job.images == images
@@ -1129,7 +1126,7 @@ impl Inner {
                     scope,
                     asker: asker.into(),
                     runner: runner.into(),
-                    to: to.map(str::to_string),
+                    to: None,
                     phase: Phase::Done,
                     text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                     ts: now_ms(),
@@ -1198,7 +1195,6 @@ impl Inner {
         who: &str,
         id: &str,
         scope: Scope,
-        to: Option<&str>,
     ) -> bool {
         if id.starts_with("chat-v1-") && !id.starts_with(&format!("chat-v1-{}-", self.chat_epoch)) {
             self.reject_chat(name, id, "Hub 已切换或重启，未重发消息；请核对历史".into());
@@ -1213,8 +1209,8 @@ impl Inner {
             .find_line(id)
             .or_else(|| receipt.and_then(|(_, item)| item.clone()));
         if stored.as_ref().is_some_and(|item| {
-            !matches!(item, Hist::Msg { from, scope: saved, to: peer, .. }
-                if from == who && *saved == scope && peer.as_deref() == to)
+            !matches!(item, Hist::Msg { from, scope: saved, .. }
+                if from == who && *saved == scope)
         }) {
             self.reject_chat(name, id, "消息 ID 已被占用".into());
             return true;
@@ -1223,7 +1219,6 @@ impl Inner {
             job.submission_id == id
                 && job.asker == who
                 && job.scope == scope
-                && to.is_none()
         });
         if let Some(job) = job {
             let msg = stored
@@ -1513,7 +1508,6 @@ impl Inner {
         who: &str,
         text: String,
         runner: String,
-        to: Option<String>,
         chat: bool,
         priority: i32,
         resources: Vec<String>,
@@ -1544,8 +1538,6 @@ impl Inner {
         };
         let error = if text.is_empty() {
             Some("任务或对话不能为空".to_string())
-        } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
-            Some("私信只能交给当前对方".to_string())
         } else if !runner.contains('/') && !rumi_core::protocol::valid_runner(runner) {
             Some("执行者名称不合法".to_string())
         } else {
@@ -1562,7 +1554,7 @@ impl Inner {
             );
             return Err(message);
         }
-        let runner_owned = if !chat && to.is_none() {
+        let runner_owned = if !chat {
             self.canonical_runner(runner)
         } else {
             runner.to_string()
@@ -1595,7 +1587,7 @@ impl Inner {
                 id: submission_id.clone(),
                 scope,
                 from: who.into(),
-                to: to.clone(),
+                to: None,
                 text: format!("@{runner} {text}"),
                 ts: now_ms(),
                 tag,
@@ -1631,7 +1623,6 @@ impl Inner {
             runner,
             scope,
             who,
-            to.as_deref(),
             &text,
             &[],
             &flags.submission_id,
@@ -1666,7 +1657,6 @@ impl Inner {
                 merge_runner,
                 scope,
                 who,
-                to.as_deref(),
                 &text,
                 &flags.submission_id,
                 &flags,
@@ -1689,7 +1679,7 @@ impl Inner {
         }
         // A create uses its initial job ID as the dispatch ID.
         let dispatch_bound = flags.create_card;
-        let job_id = self.assign_checked(runner, scope, who, to, text, flags)?;
+        let job_id = self.assign_checked(runner, scope, who, text, flags)?;
         let dispatch_id = dispatch_bound.then(|| job_id.clone());
         if let Some(reason) = fallback_reason.as_deref() {
             self.note_fallback_reason(&job_id, reason);
@@ -1748,7 +1738,6 @@ impl Inner {
         runner: &str,
         scope: Scope,
         asker: &str,
-        to: Option<&str>,
         text: &str,
         submission_id: &str,
         flags: &AskFlags,
@@ -1878,7 +1867,6 @@ impl Inner {
                     runner,
                     scope,
                     asker,
-                    to.map(str::to_string),
                     followup,
                     flags,
                 )
@@ -1899,12 +1887,12 @@ impl Inner {
             scope,
             submission_id,
             asker,
-            to,
+            None,
             &record.id,
             rumi_core::protocol::TAG_RELAY,
         );
         // 合并短回执不再进对话流：只留标记与快照，结论才回报。
-        let _ = (scope, asker, to);
+        let _ = (scope, asker);
         self.publish_tasks();
         MergeOutcome::Merged(record.id)
     }
@@ -2283,9 +2271,9 @@ impl Inner {
                 } else {
                     self.pinned_runner_for_resume(&task)
                 };
-                let (scope, peer, job_id) = (task.scope, task.peer.clone(), task.job_id.clone());
+                let (scope, job_id) = (task.scope, task.job_id.clone());
                 let id = task.id.clone();
-                let Some(assigned) = self.assign(&runner, scope, who, peer, text, flags) else {
+                let Some(assigned) = self.assign(&runner, scope, who, text, flags) else {
                     return Err("执行者不在线，任务未恢复".into());
                 };
                 if let Some(mut record) = crate::ledger::task::load(&self.data, &id) {
@@ -2519,8 +2507,8 @@ impl Inner {
         if let Some(note) = note {
             text.push_str(&format!("\n\n改派说明：{note}"));
         }
-        let (scope, peer) = (task.scope, task.peer.clone());
-        if self.assign(runner, scope, who, peer, text, flags).is_none() {
+        let scope = task.scope;
+        if self.assign(runner, scope, who, text, flags).is_none() {
             self.publish_tasks();
             return Err("任务已改派，但新执行者尚未入队".into());
         }
@@ -2667,7 +2655,6 @@ impl Inner {
         runner: &str,
         scope: Scope,
         asker: &str,
-        to: Option<&str>,
         exclude: Option<&str>,
     ) -> Option<&Job> {
         self.jobs
@@ -2678,7 +2665,6 @@ impl Inner {
                     && job.runner == runner
                     && job.scope == scope
                     && job.asker == asker
-                    && to.is_none()
                     && interactive(&self.data, job)
             })
             .min_by_key(|job| job.seq)
@@ -2689,11 +2675,10 @@ impl Inner {
         runner: &str,
         scope: Scope,
         asker: &str,
-        to: Option<String>,
         text: String,
         flags: AskFlags,
     ) -> Option<String> {
-        self.assign_checked(runner, scope, asker, to, text, flags)
+        self.assign_checked(runner, scope, asker, text, flags)
             .ok()
     }
 
@@ -2702,7 +2687,6 @@ impl Inner {
         runner: &str,
         scope: Scope,
         asker: &str,
-        to: Option<String>,
         text: String,
         mut flags: AskFlags,
     ) -> Result<String, String> {
@@ -2726,7 +2710,7 @@ impl Inner {
             && flags.images.is_empty()
         {
             if let Some(id) = self
-                .running_session_job(runner, scope, asker, to.as_deref(), None)
+                .running_session_job(runner, scope, asker, None)
                 .map(|job| job.id.clone())
             {
                 self.attach_chat_followup(&id, asker, &text);
@@ -3281,7 +3265,7 @@ impl Inner {
     /// 同来源、刚收尾的多张卡合流成一次汇报，避免一张卡一篇连续砸过来。
     /// 返回：是否已有（或刚起了）一轮唤醒会向用户汇报这张卡。
     fn wake_origin_session(&mut self, record: &crate::ledger::task::TaskRecord) -> bool {
-        let Some((scope, asker, to)) = self.origin_route(Some(record)) else {
+        let Some((scope, asker, _)) = self.origin_route(Some(record)) else {
             return false;
         };
         let anchor = record.source.anchor_job.trim();
@@ -3321,7 +3305,7 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.chat = true;
         flags.submission_id = wake_submission_id(&cards);
-        if let Err(message) = self.assign_checked(&runner, scope, &asker, to, text, flags) {
+        if let Err(message) = self.assign_checked(&runner, scope, &asker, text, flags) {
             crate::log_err(
                 &self.data,
                 &format!("卡 {} 收尾唤醒来源会话失败：{message}", record.id),

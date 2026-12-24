@@ -346,7 +346,6 @@ impl Inner {
                     &runner,
                     Scope::Room,
                     &record.source.from,
-                    None,
                     pending.text.clone(),
                     flags,
                 )
@@ -430,7 +429,7 @@ impl Inner {
             {
                 continue;
             }
-            let (scope, peer): (Scope, Option<String>) = (Scope::Room, None);
+            let scope = Scope::Room;
             let _ = &origin;
             let mut flags = AskFlags::task(None);
             flags.parent = parent;
@@ -443,7 +442,7 @@ impl Inner {
             flags.edit = self.edit_granted(&asker, &runner);
             let text = crate::ledger::control::resume_prompt(&record.id, &record.goal, "", None);
             if self
-                .assign(&runner, scope, &asker, peer, text, flags)
+                .assign(&runner, scope, &asker, text, flags)
                 .is_none()
             {
                 continue;
@@ -791,7 +790,6 @@ impl Inner {
                 &job.runner,
                 job.scope,
                 &job.asker,
-                None,
                 Some(&job.id),
             ) {
                 return Some(format!("等待同一会话 {} 收口", current.id));

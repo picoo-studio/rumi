@@ -292,7 +292,7 @@ impl Inner {
                 flags.room_context = context
                     .filter(|context| !context.trim().is_empty())
                     .or_else(|| flags.goal.clone());
-                match self.assign_checked(&runner, Scope::Room, &asker, None, text, flags) {
+                match self.assign_checked(&runner, Scope::Room, &asker, text, flags) {
                     Ok(job_id) => {
                         self.tag_assign_for_job(&job_id);
                         self.schedule();

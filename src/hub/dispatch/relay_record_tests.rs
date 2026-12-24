@@ -860,7 +860,6 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
             &runner,
             Scope::Room,
             "smc",
-            None,
             "检查本地预览".into(),
             flags,
         )
@@ -3330,7 +3329,6 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
                 "rumi",
                 Scope::Room,
                 "smc",
-                None,
                 "请记录这个例子".into(),
                 AskFlags {
                     chat: true,
@@ -3494,7 +3492,6 @@ fn chat_task_claim_publishes_only_current_receipts() {
                 RUMI,
                 Scope::Room,
                 "smc",
-                None,
                 "帮我看看任务".into(),
                 AskFlags {
                     chat: true,
@@ -3542,7 +3539,6 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
                 RUMI,
                 Scope::Room,
                 "smc",
-                None,
                 "派单后告诉我卡号".into(),
                 AskFlags {
                     chat: true,
@@ -3581,7 +3577,6 @@ async fn chat_completion_attaches_unverified_receipt_status_without_tools() {
             RUMI,
             Scope::Room,
             "smc",
-            None,
             "随便记一下".into(),
             AskFlags {
                 chat: true,
@@ -3983,7 +3978,6 @@ fn manual_talk_still_records_line() {
             "smc",
             "手打一句".into(),
             "rumi".into(),
-            None,
             false,
             0,
             Vec::new(),

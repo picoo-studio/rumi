@@ -491,7 +491,7 @@ impl Inner {
             run.run_id
         );
         flags.edit = self.edit_granted(&owner, &runner);
-        let Some(job_id) = self.assign(&runner, Scope::Room, &owner, None, text, flags) else {
+        let Some(job_id) = self.assign(&runner, Scope::Room, &owner, text, flags) else {
             return false;
         };
         run.job_id = job_id.clone();
