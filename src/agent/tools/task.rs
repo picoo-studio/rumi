@@ -586,7 +586,6 @@ fn prepare_with_origin(
             }
             let dispatch = optional_dispatch(&args)?;
             let runner = resolve_assignee(&args)?;
-            crate::agent::channels::executor_gate(&runner)?;
             if !args.confirm {
                 if let Some(receipt) = create_entry_reminder(data, &text, task_ctx, verb) {
                     return Ok(PreparedTask::Notice(receipt));
@@ -625,7 +624,6 @@ fn prepare_with_origin(
         }
         Action::Reassign => {
             let runner = require_reassign_target(&args)?;
-            crate::agent::channels::executor_gate(&runner)?;
             let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
             if is_current_task(data, &task_id, task_ctx) {
                 return Err("不能在本卡执行轮改派本卡；请从卡片发送 /reassign <执行器> 或由独立会话处理，不要在本轮自停".into());

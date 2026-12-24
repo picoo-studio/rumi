@@ -1,7 +1,6 @@
 //! Local worker, model and tool implementations; wiring only.
 
 pub(crate) mod archive;
-pub(crate) mod channels;
 pub(crate) mod followup;
 pub(crate) mod inbox;
 pub(crate) mod llm;

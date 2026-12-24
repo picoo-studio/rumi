@@ -51,10 +51,6 @@ pub(crate) fn classify_unknown_tool(
     active: &BTreeSet<String>,
     allow_local: impl FnOnce(&str) -> bool,
 ) -> UnknownToolRecovery {
-    // 通道被健康探测标注不可用：第一次点名就直返「不可用 + 替代通道」，不进重试。
-    if let Some(feedback) = crate::agent::channels::tool_feedback(name) {
-        return UnknownToolRecovery::Feedback(feedback);
-    }
     if let Some(canonical) = canonical_mcp_name(name, mcp_names) {
         if !active.contains(&canonical) {
             return UnknownToolRecovery::Activate(canonical);

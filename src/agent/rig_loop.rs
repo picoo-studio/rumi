@@ -456,7 +456,6 @@ pub(crate) async fn run(
         if session_progress {
             preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
         }
-        preamble.push_str(&crate::agent::channels::preamble_block());
         preamble.push_str(&prepared_tools.deferred_block);
         let handoff_batch = (lane == Lane::Session).then(|| {
             Arc::new(std::sync::Mutex::new(
