@@ -138,6 +138,8 @@ pub fn record(
                     task::close_by_owner(rec);
                 } else {
                     rec.status = TaskStatus::Todo;
+                    rec.self_check = None;
+                    rec.conclusion.clear();
                 }
                 if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
                     rec.result = super::task_fold::with_note(&rec.result, note);

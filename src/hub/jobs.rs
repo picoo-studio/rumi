@@ -2426,6 +2426,8 @@ impl Inner {
             // 改派＝继续：清除待提出人拍板标记。
             record.owner_decision = None;
             record.pause_req = false;
+            record.self_check = None;
+            record.conclusion.clear();
             record.status = crate::ledger::task::TaskStatus::Todo;
             if let Some(note) = note {
                 record

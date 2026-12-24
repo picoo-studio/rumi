@@ -106,6 +106,8 @@ pub fn merge_requirement(
     if rec.status == TaskStatus::Done {
         rec.status = TaskStatus::Todo;
         rec.finalize_failures = 0;
+        rec.self_check = None;
+        rec.conclusion.clear();
     }
     // 追加要求＝继续：清除待提出人拍板标记，让新要求重新执行与收尾判断。
     rec.owner_decision = None;

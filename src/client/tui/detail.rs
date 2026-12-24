@@ -2840,9 +2840,10 @@ fn cron_human_schedule(item: &CronItem) -> String {
 }
 
 fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
-    let blocked = task.blocked;
     match TaskStatus::from_name(&task.status) {
-        Some(status) => (
+        Some(status) => {
+            let blocked = task.blocked && status != TaskStatus::Done;
+            (
             if !task.await_owner && blocked {
                 "受阻".to_string()
             } else {
@@ -2857,7 +2858,8 @@ fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
             } else {
                 ui.palette.accent
             },
-        ),
+            )
+        }
         None => (
             if task.status.is_empty() {
                 "未知".to_string()

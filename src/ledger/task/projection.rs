@@ -667,7 +667,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         context_bytes: None,
         status: record.status.as_str().into(),
         await_owner: record.owner_decision.is_some(),
-        blocked: delivery_declares_blocked(&record),
+        blocked: record.status != TaskStatus::Done && delivery_declares_blocked(&record),
         result: crate::clip_ends(&record.result, 2000),
         delivery_result: delivery_preview(&record),
         conclusion: if record.conclusion.trim().is_empty() {
