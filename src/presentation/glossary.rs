@@ -26,7 +26,6 @@ fn link_kind_name(kind: &LinkKind) -> &str {
         LinkKind::Note => "note",
         LinkKind::Task => "task",
         LinkKind::Cron => "cron",
-        LinkKind::External => "external",
         LinkKind::Cmd => "cmd",
         LinkKind::Other(name) => name.as_str(),
     }

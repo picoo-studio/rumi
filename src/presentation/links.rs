@@ -4,7 +4,6 @@ pub(crate) enum LinkKind {
     Note,
     Task,
     Cron,
-    External,
     Cmd,
     Other(String),
 }
@@ -17,7 +16,6 @@ impl LinkKind {
             "task" => Self::Task,
             "cron" => Self::Cron,
             "cmd" => Self::Cmd,
-            "external" => Self::External,
             other => Self::Other(other.to_string()),
         }
     }

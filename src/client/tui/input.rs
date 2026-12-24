@@ -787,12 +787,6 @@ fn follow_link(
                 Err(error) => error,
             };
         }
-        LinkKind::External => {
-            ui.toast = match super::term_links::open_registered_link(&link.target) {
-                Ok(()) => format!("已打开 {}", link.target),
-                Err(error) => error,
-            };
-        }
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
         LinkKind::Note => {
             super::detail::open_note(ui, link.target.trim());
@@ -2184,26 +2178,6 @@ mod tests {
         assert!(!quit);
         assert!(!ui.detail.is_open());
         assert!(ui.toast.is_empty());
-    }
-
-    #[test]
-    fn retired_commands_are_not_wrapped_or_sent() {
-        let mut ui = bare("tester");
-        ui.name = "tester".into();
-        ui.input = "!rumi executor list".into();
-        ui.cursor = ui.input.chars().count();
-        let (tx, mut rx) = mpsc::channel(4);
-        room_key_tracked(
-            &mut ui,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut Vec::new(),
-            &mut None,
-            Some(&tx),
-            &mut None,
-        );
-        assert!(ui.toast.contains("会话命令已移除"));
-        assert!(ui.pending_send.is_empty());
-        assert!(rx.try_recv().is_err());
     }
 
     #[test]

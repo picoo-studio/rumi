@@ -248,10 +248,6 @@ pub(super) fn handle_cmd(
         }
         return false;
     }
-    if crate::hub::retired_command(text) {
-        ui.toast = crate::hub::RETIRED_COMMAND.into();
-        return false;
-    }
     if ui.name.is_empty() {
         ui.toast = if ui.busy {
             "还在连接，发不出去".into()

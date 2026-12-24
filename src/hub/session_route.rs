@@ -4,22 +4,6 @@ use rumi_core::protocol::Scope;
 
 use crate::agent::tools::task_read::{self, ExecutorTask};
 
-pub(crate) const RETIRED_COMMAND: &str =
-    "!rumi 会话命令已移除；管理执行器请在终端运行 rumi executor。";
-
-pub(crate) fn retired_command(text: &str) -> bool {
-    let text = rumi_core::protocol::replayed_text(text)
-        .unwrap_or(text)
-        .trim_start();
-    let text = if let Some((target, _)) = crate::client::mention::leading_room_mention(text) {
-        text[1 + target.len()..]
-            .trim_start_matches(|c: char| c.is_whitespace() || "，。！？、,?:：;；".contains(c))
-    } else {
-        text
-    };
-    text.split_whitespace().next() == Some("!rumi")
-}
-
 pub(super) fn visible_executor_tasks(
     hub: &super::Inner,
     scope: Scope,

@@ -632,20 +632,6 @@ impl Inner {
         }
 
         let who = self.person_of(name);
-        match &msg {
-            ClientMsg::Ask { text, id, .. }
-            | ClientMsg::Say { text, id, .. }
-                if super::session_route::retired_command(text) =>
-            {
-                self.reject_chat(
-                    name,
-                    &accept_line_id(id),
-                    super::session_route::RETIRED_COMMAND.into(),
-                );
-                return name.to_string();
-            }
-            _ => {}
-        }
         let (msg, images) = match msg {
             ClientMsg::Ask {
                 text,

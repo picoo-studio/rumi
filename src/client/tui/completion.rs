@@ -558,14 +558,15 @@ mod tests {
     }
 
     #[test]
-    fn slash_menu_shows_executor_and_omits_retired_commands() {
+    fn slash_menu_shows_active_commands_and_omits_retired_commands() {
         let mut ui = super::state::bare("tester");
         ui.input = "/".into();
         ui.cursor = 1;
         let list = shows(&hits(&ui));
-        for command in ["/executor", "/reconnect"] {
+        for command in ["/reconnect"] {
             assert!(list.iter().any(|entry| entry == command), "{command}");
         }
+        assert!(!list.iter().any(|entry| entry == "/executor"));
         for command in ["tasks", "cron", "task", "help", "chat"] {
             assert!(super::commands::Command::parse(command).is_none());
             assert!(!list.iter().any(|entry| entry == &format!("/{command}")));

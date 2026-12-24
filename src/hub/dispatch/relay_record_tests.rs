@@ -102,44 +102,6 @@ async fn named_executor_mention_routes_to_normal_chat_not_one_shot() {
 }
 
 #[test]
-fn retired_session_commands_are_rejected_before_chat_or_job_creation() {
-    let mut hub = scratch_inner("retired-session-commands");
-    let sender = Outbox::new();
-    hub.clients.insert("smc".into(), sender.clone());
-    for (id, message) in [
-        (
-            "chat-v1-old-task",
-            room_ask("chat-v1-old-task", "!rumi task card-123"),
-        ),
-        (
-            "chat-v1-old-replace",
-            room_ask(
-                "chat-v1-old-replace",
-                "↩ smc：!rumi replace `file` `old` `new`",
-            ),
-        ),
-        (
-            "chat-v1-old-script",
-            room_ask("chat-v1-old-script", "@rumi !rumi run-read health"),
-        ),
-    ] {
-        hub.on_client("smc", message);
-        assert!(
-            sender.inner.lock().unwrap().q.iter().any(|item| {
-                matches!(serde_json::from_slice(&item.frame[4..]),
-                Ok(ServerMsg::ChatRejected { id: rejected, message })
-                if rejected == id && message.contains("会话命令已移除"))
-            }),
-            "{id}"
-        );
-        assert!(hub.find_line(id).is_none());
-    }
-    assert!(hub.jobs.is_empty());
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[test]
 fn room_mention_picker_lists_only_logical_executor_names() {
     let mut hub = scratch_inner("room-mention-picker");
     for name in ["smc", "llm", RUMI] {
