@@ -309,28 +309,38 @@ pub(crate) async fn run(
             crate::agent::rig_rmcp::Loaded::default()
         }
     };
-    let turns_future = async {
-        match (data, thread_task.as_deref()) {
-            (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
-                dir,
-                task_id,
-                &opts.asker,
-                opts.source_job_id.as_deref(),
-            ),
-            (Some(dir), None) if !opts.asker.is_empty() || !opts.history_key.is_empty() => {
-                load_turns(
-                    &dir.join("hist.json"),
-                    if opts.history_key.is_empty() {
-                        "room"
-                    } else {
-                        &opts.history_key
-                    },
-                    &opts.asker,
-                    &opts.history_peer,
-                    &opts.runner,
-                )
-            }
-            _ => Vec::new(),
+    let turns_future = {
+        let data = data.map(Path::to_path_buf);
+        let thread_task = thread_task.clone();
+        let asker = opts.asker.clone();
+        let runner = opts.runner.clone();
+        let history_key = history_key.clone();
+        let source_job_id = opts.source_job_id.clone();
+        let history_peer = opts.history_peer.clone();
+        async move {
+            tokio::task::spawn_blocking(move || match (data.as_deref(), thread_task.as_deref()) {
+                (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
+                    dir,
+                    task_id,
+                    &asker,
+                    source_job_id.as_deref(),
+                ),
+                (Some(dir), None) if !asker.is_empty() || !history_key.is_empty() => {
+                    load_turns(
+                        &dir.join("hist.json"),
+                        &history_key,
+                        &asker,
+                        &history_peer,
+                        &runner,
+                    )
+                }
+                _ => Vec::new(),
+            })
+            .await
+            .unwrap_or_else(|error| {
+                crate::log_err_here(&format!("会话历史读取任务失败：{error}"));
+                Vec::new()
+            })
         }
     };
     let (rmcp, turns) = tokio::join!(rmcp_future, turns_future);
