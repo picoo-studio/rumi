@@ -2509,38 +2509,9 @@ fn shared_step_executor(steps: &[TaskStep]) -> Option<String> {
     shared.map(str::to_string)
 }
 
-/// 去掉工具步骤命令里的 worktree 绝对路径与 cd <worktree> && 样板，只留核心动作。
+/// 工具步骤标题只展示首行。
 fn compact_step_title(raw: &str) -> String {
-    let mut s = first_line(raw).to_string();
-    if let Some(cd_pos) = s.find("cd ") {
-        if let Some(and_rel) = s[cd_pos..].find(" && ") {
-            let segment = &s[cd_pos + 3..cd_pos + and_rel];
-            if segment.contains("/.worktrees/") || segment.contains("/Users/") {
-                let prefix = s[..cd_pos].trim_end();
-                let rest = s[cd_pos + and_rel + 4..].trim_start();
-                s = if prefix.is_empty() {
-                    rest.to_string()
-                } else {
-                    format!("{prefix} {rest}")
-                };
-            }
-        }
-    }
-    while let Some(wt_idx) = s.find("/.worktrees/") {
-        let before = &s[..wt_idx];
-        let path_start = before
-            .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let after_marker = &s[wt_idx + "/.worktrees/".len()..];
-        if let Some(slash) = after_marker.find('/') {
-            let rest_start = wt_idx + "/.worktrees/".len() + slash + 1;
-            s = format!("{}{}", &s[..path_start], &s[rest_start..]);
-        } else {
-            break;
-        }
-    }
-    s
+    first_line(raw).to_string()
 }
 
 /// 把命令里的绝对路径（/Users/…、/home/…、/tmp/…、~/…）缩成最后一段，避免详情里铺满机器路径。
@@ -3322,14 +3293,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            steps_expanded.contains("1. bash git log --oneline -5 · 完成 86ms"),
+            steps_expanded.contains("git log --oneline -5") && steps_expanded.contains("完成 86ms"),
             "{steps_expanded}"
         );
         assert!(
-            steps_expanded.contains("2. view src/client/tui/detail.rs · 完成 14ms"),
+            steps_expanded.contains("view ") && steps_expanded.contains("detail.rs") && steps_expanded.contains("完成 14ms"),
             "{steps_expanded}"
         );
-        assert!(!steps_expanded.contains(".worktrees/"), "{steps_expanded}");
         assert!(
             !steps_expanded.contains("*/briefguodeMac-Studio/copilot"),
             "{steps_expanded}"

@@ -19,7 +19,7 @@ pub(crate) const DEFAULT_INTERACTIVE_ACCEPTANCE: &str =
 pub(crate) const TASK_EXEC_ENV_GUIDE: &str = "## 取数与验收环境\n- 一轮多取：摸底阶段每轮并发发 2–3 个互相独立的取数（read/shell 可同轮发出），不要一轮只 grep 一条、看一段、再 grep 一条；优先用 read/shell，少用 grep/sed 切片。\n- 本机约束：sleep 被禁、后台进程会被清；不要动 main 与共享 target；并行卡会改 main。\n- 临时 hub/runner 的起停用现成命令，不要现搭：`scripts/tmp-hub.sh -- <命令>`（隔离 data 目录起 hub+runner，跑完自动收掉；命令里可用 $RUMI_DATA、$RUMI_TMP_HUB_PORT、$RUMI_TMP_HUB_TOKEN）。";
 /// 交付格式（带 dispatch 的卡）：基线与回执、TODO 写回。
 pub(crate) const DEFAULT_DELIVERY_DISPATCH: &str =
-    "涉及改写或删除，先留变更前基线。交付坐标 worktree: 后的路径相对本卡 worktree。回执写清实际交付物。收工前把本轮每条 TODO 写回：completed 并带摘要，或 no_change 并附理由和依据。只在回执里说无改动、TODO 留空，不算了结。有计划上报工具就走计划上报；否则写在 RUMI_SELFCHECK 的 todos 里，按 n 或 title 匹配已有步骤，不新建、不删除。";
+    "涉及改写或删除，先留变更前基线。交付坐标 worktree: 后的路径相对本卡 worktree。回执写清实际交付物。收工前把本轮每条 TODO 写回：completed 并带摘要，或 no_change 并附理由和依据。只在回执里说无改动、TODO 留空，不算了结。收工前写在 RUMI_SELFCHECK 的 todos 里，按 n 或 title 匹配已有步骤，不新建、不删除。";
 /// 交付格式（无 dispatch 的卡）。
 pub(crate) const DEFAULT_DELIVERY_PLAIN: &str =
     "回执写清实际做了什么、结果如何；卡住就把原因一行写进结果或 TODO 备注，不新增结构化字段。";
