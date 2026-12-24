@@ -2,26 +2,21 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
     HookContext, ObservationAction, OutcomeAction, OutcomeEvent, ReasoningDelta, RequestPatch,
 };
-use rig_core::completion::CompletionResponse;
 use rig_core::effect::EffectKind;
 use rig_core::message::{
-    AssistantContent, DocumentSourceKind, Message, MimeType, Text, ToolResult, ToolResultContent,
-    UserContent,
+    AssistantContent, Message, Text, ToolResult, ToolResultContent, UserContent,
 };
 use rig_core::tool::ToolOutput;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
 use crate::agent::rig_memory::message_tokens;
 use crate::presentation::split_reasoning;
@@ -30,8 +25,6 @@ use rumi_core::protocol::{now_ms, ExecutionState};
 
 pub(super) const HANDOFF_STOP: &str = "rumi-session-handoff";
 
-/// 写进轮次日志的失败原因上限（字符）。正文已经过脱敏。
-const LOG_REASON_MAX_CHARS: usize = 240;
 /// 工具事件目标摘要上限（低于 ledger 的 96 字符校验上限）。
 const TOOL_TARGET_MAX_CHARS: usize = 80;
 
@@ -41,14 +34,8 @@ struct Pending {
 }
 
 enum PendingKind {
-    Completion {
-        turn: usize,
-        input_bytes: Option<usize>,
-    },
-    Tool {
-        turn: usize,
-        arg_bytes: usize,
-    },
+    Completion { turn: usize },
+    Tool { turn: usize },
 }
 
 #[derive(Default)]
@@ -115,7 +102,6 @@ fn progress_line(text: &str) -> Option<String> {
 
 pub(super) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
-    rec: Option<Arc<Rec>>,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
     session_progress: bool,
     progress: Option<Arc<TurnProgress>>,
@@ -128,14 +114,12 @@ pub(super) struct ObservabilityHook {
 impl ObservabilityHook {
     pub(super) fn new(
         tx: mpsc::Sender<Ev>,
-        rec: Option<Arc<Rec>>,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
         session_progress: bool,
         progress: Option<Arc<TurnProgress>>,
     ) -> Self {
         Self {
             tx,
-            rec,
             handoff,
             session_progress,
             progress,
@@ -145,30 +129,19 @@ impl ObservabilityHook {
         }
     }
 
-    fn log_event(&self, payload: Value) {
-        let Some(rec) = &self.rec else {
-            return;
-        };
-        rec.event(&payload);
-    }
-
-    fn log_section(&self, name: &str, payload: &Value) {
-        let Some(rec) = &self.rec else {
-            return;
-        };
-        rec.section(name, &payload.to_string());
-    }
-
     async fn emit(&self, ev: Ev) {
         let _ = self.tx.send(ev).await;
     }
 }
 
+/// Translate Rig lifecycle hooks into Rumi's room-facing activity events.
+/// Telemetry, token accounting and durable turn logs belong to Rig/tracing and
+/// the Hub archive, not to this UI adapter.
 impl AgentHook for ObservabilityHook {
     async fn on_completion_call(
         &self,
         _ctx: &HookContext,
-        event: CompletionCallEvent<'_>,
+        _event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
         if let Some(handoff) = &self.handoff {
             let mut batch = handoff.lock().unwrap();
@@ -179,75 +152,35 @@ impl AgentHook for ObservabilityHook {
             }
             *batch = HandoffBatch::default();
         }
-        if self.rec.is_some() {
-            let prompt_bytes = encoded_len(&event.prompt);
-            let history_bytes: usize = event
-                .history
-                .iter()
-                .map(|message| encoded_len(message))
-                .sum();
-            self.log_event(json!({
-                "type": "rig.completion",
-                "phase": "prepare",
-                "turn": event.turn,
-                "history_messages": event.history.len(),
-                "prompt_bytes": prompt_bytes,
-                "history_bytes": history_bytes,
-                "input_bytes": prompt_bytes.saturating_add(history_bytes),
-            }));
-        }
         CompletionCallAction::Continue
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         match event.kind {
-            EffectKind::Completion { request, .. } => {
-                let input_bytes = self.rec.as_ref().map(|_| encoded_len(request));
+            EffectKind::Completion { .. } => {
                 self.pending.lock().unwrap().insert(
                     event.id.as_u64(),
                     Pending {
                         started: Instant::now(),
-                        kind: PendingKind::Completion {
-                            turn: event.turn,
-                            input_bytes,
-                        },
+                        kind: PendingKind::Completion { turn: event.turn },
                     },
                 );
-                if let Some(input_bytes) = input_bytes {
-                    self.log_event(json!({
-                        "type": "rig.completion",
-                        "phase": "start",
-                        "turn": event.turn,
-                        "input_bytes": input_bytes,
-                    }));
-                }
                 self.emit(Ev::Status(completion_status_text(event.turn)))
                     .await;
                 self.emit(Ev::Execution(ExecutionState::Running)).await;
             }
-            EffectKind::ToolCall { name, args } => {
-                let arg_bytes = args.len();
+            EffectKind::ToolCall { name, .. } => {
                 self.pending.lock().unwrap().insert(
                     event.id.as_u64(),
                     Pending {
                         started: Instant::now(),
-                        kind: PendingKind::Tool {
-                            turn: event.turn,
-                            arg_bytes,
-                        },
+                        kind: PendingKind::Tool { turn: event.turn },
                     },
                 );
                 self.inflight_tools
                     .lock()
                     .unwrap()
                     .insert(event.id.as_u64(), name.clone());
-                self.log_event(json!({
-                    "type": "rig.tool",
-                    "phase": "start",
-                    "turn": event.turn,
-                    "tool": name,
-                    "arg_bytes": arg_bytes,
-                }));
                 self.emit(Ev::Status(format!("正在{}", tool_display_name(&name))))
                     .await;
                 self.emit(Ev::Execution(ExecutionState::ToolWait {
@@ -267,6 +200,7 @@ impl AgentHook for ObservabilityHook {
             .as_ref()
             .map(|pending| pending.started.elapsed().as_millis() as u64)
             .unwrap_or(0);
+        let turn = pending.as_ref().map(|pending| pending.turn()).unwrap_or(event.turn);
 
         match event.kind {
             EffectKind::ToolCall { name, args } => {
@@ -274,56 +208,37 @@ impl AgentHook for ObservabilityHook {
                     .lock()
                     .unwrap()
                     .remove(&event.id.as_u64());
-                let arg_bytes = pending
-                    .as_ref()
-                    .map(|pending| match &pending.kind {
-                        PendingKind::Tool { arg_bytes, .. } => *arg_bytes,
-                        _ => args.len(),
-                    })
-                    .unwrap_or_else(|| args.len());
-                let turn = pending
-                    .as_ref()
-                    .map(|pending| match &pending.kind {
-                        PendingKind::Tool { turn, .. } => *turn,
-                        _ => event.turn,
-                    })
-                    .unwrap_or(event.turn);
-
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
                 let parsed_args = serde_json::from_str::<Value>(args);
                 let parsed = parsed_args.as_ref();
                 let is_tree = name == "search" && parsed.is_ok_and(|args| args["tree"] == true);
                 let output = event.tool_result().map(|result| result.output());
-                let rendered = OnceLock::new();
                 let raw = || {
-                    rendered
-                        .get_or_init(|| {
-                            let error = event
-                                .outcome
-                                .as_ref()
-                                .err()
-                                .map(|report| report.message.as_str());
-                            tool_output_text(output, error)
-                        })
+                    let error = event
+                        .outcome
                         .as_ref()
+                        .err()
+                        .map(|report| report.message.as_str());
+                    tool_output_text(output, error)
                 };
                 let created_id = if !failed
-                    && super::tools::task::is_task_tool(name)
+                    && super::tools::task::is_task_tool(&name)
                     && parsed.is_ok_and(|args| {
                         let action = tool_arg_action(args);
                         action.eq_ignore_ascii_case("create")
                             || action.eq_ignore_ascii_case("promote")
                     })
                 {
-                    super::tools::task::created_id(raw())
+                    super::tools::task::created_id(raw().as_ref())
                 } else {
                     None
                 };
                 let created_target = created_id.as_deref().map(|id| format!("create {id}"));
                 if let Some(handoff) = &self.handoff {
                     let candidate = created_id.and_then(|id| {
-                        super::tools::task::handoff_request(args).map(|requested| (id, requested))
+                        super::tools::task::handoff_request(args)
+                            .map(|requested| (id, requested))
                     });
                     let mut batch = handoff.lock().unwrap();
                     match candidate {
@@ -334,43 +249,6 @@ impl AgentHook for ObservabilityHook {
                         None => batch.require_reply(),
                     }
                 }
-                if self.rec.is_some() {
-                    let mut entry = json!({
-                        "type": "rig.tool",
-                        "phase": "end",
-                        "at_ms": rumi_core::protocol::now_ms(),
-                        "turn": turn,
-                        "tool": name,
-                        "arg_bytes": arg_bytes,
-                        "output_bytes": raw().len(),
-                        "elapsed_ms": elapsed_ms,
-                        "success": !failed,
-                    });
-                    let images = output.map(image_log).unwrap_or_default();
-                    if !images.is_empty() {
-                        // 日志只留 media_type 与字节数，base64 不进轮次日志。
-                        entry["images"] = json!(images);
-                    }
-                    if failed {
-                        // 失败时留下脱敏后的报错和参数字段名（不含参数值），事后能直接定位原因。
-                        entry["error"] = json!(clip_chars(
-                            sanitize_log_text(raw()).trim(),
-                            TOOL_FAILURE_LOG_MAX_CHARS
-                        ));
-                        entry["arg_keys"] = json!(tool_arg_keys(parsed));
-                        let action = parsed.map(tool_arg_action).unwrap_or_default();
-                        entry["sig"] = json!(crate::health::failure_sig(
-                            &name,
-                            &action,
-                            entry["error"].as_str().unwrap_or_default(),
-                        ));
-                        if !action.is_empty() {
-                            entry["action"] = json!(action);
-                        }
-                    }
-                    self.log_event(entry);
-                }
-
                 let result = tool_event_result(failed, elapsed_ms);
                 let action = if is_tree {
                     "列出文件".into()
@@ -401,27 +279,12 @@ impl AgentHook for ObservabilityHook {
                     self.emit(Ev::Execution(ExecutionState::Running)).await;
                     self.emit(Ev::Status("正在整理结果中".into())).await;
                 }
-
                 OutcomeAction::Proceed
             }
             EffectKind::Completion { .. } => {
-                let input_bytes = pending.as_ref().and_then(|pending| match pending.kind {
-                    PendingKind::Completion { input_bytes, .. } => input_bytes,
-                    _ => None,
-                });
-                let turn = pending
-                    .as_ref()
-                    .and_then(|pending| match pending.kind {
-                        PendingKind::Completion { turn, .. } => Some(turn),
-                        _ => None,
-                    })
-                    .unwrap_or(event.turn);
-                let (success, http_status, error, usage, thinking_note) = match event.outcome {
-                    Ok(answered) => {
-                        let response = event.completion();
-                        if let Some(text) =
-                            response.and_then(|response| session_progress(&response.choice))
-                        {
+                if event.outcome.is_ok() {
+                    if let Some(response) = event.completion() {
+                        if let Some(text) = session_progress(&response.choice) {
                             if self.session_progress && turn > 1 {
                                 self.emit(Ev::SessionProgress(text.clone())).await;
                             }
@@ -429,47 +292,8 @@ impl AgentHook for ObservabilityHook {
                                 progress.record_prose(&text);
                             }
                         }
-                        let usage = response.map(|response| {
-                            json!({
-                                "input_tokens": response.usage.input_tokens,
-                                "output_tokens": response.usage.output_tokens,
-                                "total_tokens": response.usage.total_tokens,
-                            })
-                        });
-                        let thinking_note =
-                            response.and_then(|response| completion_thinking_note(turn, response));
-                        let _ = answered;
-                        (true, None, None, usage, thinking_note)
                     }
-                    Err(report) => (
-                        false,
-                        report.http_status,
-                        Some(sanitize_log_text(&clip_chars(
-                            &report.message,
-                            LOG_REASON_MAX_CHARS,
-                        ))),
-                        None,
-                        None,
-                    ),
-                };
-                if let Some(note) = &thinking_note {
-                    self.emit(Ev::Milestone(note.clone())).await;
                 }
-                let payload = json!({
-                    "type": "rig.completion",
-                    "phase": "end",
-                    "turn": turn,
-                    "input_bytes": input_bytes,
-                    "elapsed_ms": elapsed_ms,
-                    "success": success,
-                    "http_status": http_status,
-                    "error": error,
-                    "usage": usage,
-                    "thinking_note": thinking_note,
-                });
-                // 只落 section，不再同时写一条 event：同一份 payload（含整段 thinking_note）
-                // 曾每轮写两遍，日志体积与排查噪声都翻倍。
-                self.log_section("rig_completion", &payload);
                 OutcomeAction::Proceed
             }
             _ => OutcomeAction::Proceed,
@@ -482,10 +306,7 @@ impl AgentHook for ObservabilityHook {
         event: ReasoningDelta<'_>,
     ) -> ObservationAction {
         // 只给交互会话吐流式思考：后台任务与独立复核不往房间灌推理碎屑。
-        if !self.session_progress {
-            return ObservationAction::Continue;
-        }
-        if reasoning_excerpt(event.aggregated).is_none() {
+        if !self.session_progress || reasoning_excerpt(event.aggregated).is_none() {
             return ObservationAction::Continue;
         }
         let now = Instant::now();
@@ -501,6 +322,14 @@ impl AgentHook for ObservabilityHook {
     }
 }
 
+impl Pending {
+    fn turn(&self) -> usize {
+        match self.kind {
+            PendingKind::Completion { turn } | PendingKind::Tool { turn } => turn,
+        }
+    }
+}
+
 /// 回合内上下文压缩：历史涨过压缩线就把早先的工具输出压成「开头 + 原长度」。
 /// 只改工具结果正文，不删消息、不动调用与结果的配对，也不额外调模型；
 /// 尾部最近消息按 `keep_recent_tokens` 原样保留。
@@ -512,8 +341,6 @@ pub(super) struct ContextBudgetHook {
     trim_at_tokens: u64,
     keep_recent_tokens: u64,
     head_chars: usize,
-    rec: Option<Arc<Rec>>,
-    logged: AtomicBool,
 }
 
 impl ContextBudgetHook {
@@ -522,14 +349,11 @@ impl ContextBudgetHook {
         keep_recent_tokens: u64,
         history_trim_at_tokens: u64,
         head_chars: usize,
-        rec: Option<Arc<Rec>>,
     ) -> Self {
         Self {
             trim_at_tokens: compact_at_tokens.min(history_trim_at_tokens),
             keep_recent_tokens,
             head_chars,
-            rec,
-            logged: AtomicBool::new(false),
         }
     }
 }
@@ -548,17 +372,6 @@ impl AgentHook for ContextBudgetHook {
         ) else {
             return CompletionCallAction::Continue;
         };
-        if !self.logged.swap(true, Ordering::Relaxed) {
-            if let Some(rec) = &self.rec {
-                rec.event(&json!({
-                    "type": "rig.context",
-                    "phase": "trim",
-                    "turn": event.turn,
-                    "history_messages": event.history.len(),
-                    "tokens_after": estimate_tokens(&history),
-                }));
-            }
-        }
         CompletionCallAction::Patch(RequestPatch {
             history: Some(history),
             ..RequestPatch::default()
@@ -669,30 +482,6 @@ fn reasoning_excerpt(aggregated: &str) -> Option<String> {
     (!line.is_empty()).then(|| crate::clip_head(line, 60))
 }
 
-#[derive(Default)]
-struct ByteCount(usize);
-
-impl io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
-    let mut count = ByteCount::default();
-    if serde_json::to_writer(&mut count, value).is_err() {
-        crate::log_err_here("无法计算 Rig 轮次日志的 JSON 字节数");
-        return 0;
-    }
-    count.0
-}
-
-
 fn tool_output_text<'a>(output: Option<&'a ToolOutput>, error: Option<&'a str>) -> Cow<'a, str> {
     match output {
         Some(output) => output
@@ -700,37 +489,6 @@ fn tool_output_text<'a>(output: Option<&'a ToolOutput>, error: Option<&'a str>) 
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(output.render())),
         None => Cow::Borrowed(error.unwrap_or_default()),
-    }
-}
-
-/// 工具返回里的图片块摘要：日志只记 media_type 与字节数，base64 不进日志。
-fn image_log(output: &ToolOutput) -> Vec<Value> {
-    output
-        .as_content()
-        .iter()
-        .filter_map(|block| match block {
-            ToolResultContent::Image(image) => Some(json!({
-                "media_type": image
-                    .media_type
-                    .as_ref()
-                    .map(MimeType::to_mime_type)
-                    .unwrap_or("image/*"),
-                "bytes": image_bytes(&image.data),
-            })),
-            _ => None,
-        })
-        .collect()
-}
-
-/// 图片源换算成原始字节数：base64 每 4 字符 3 字节，尾部 `=` 是补位。
-fn image_bytes(source: &DocumentSourceKind) -> usize {
-    match source {
-        DocumentSourceKind::Base64(text) => {
-            let padding = text.chars().rev().take_while(|ch| *ch == '=').count();
-            (text.len() / 4 * 3).saturating_sub(padding.min(2))
-        }
-        DocumentSourceKind::Raw(bytes) => bytes.len(),
-        _ => 0,
     }
 }
 
@@ -827,96 +585,6 @@ fn session_progress<'a>(choice: impl IntoIterator<Item = &'a AssistantContent>) 
 }
 
 /// 从单轮模型返回中提取脱敏后的推理/思路摘要，写入进行中任务的步骤明细。
-pub(crate) fn completion_thinking_note(
-    turn: usize,
-    response: &CompletionResponse,
-) -> Option<String> {
-    let mut reasoning_parts = Vec::new();
-    let mut prose_parts = Vec::new();
-    let mut tools = Vec::new();
-
-    for item in &response.choice {
-        match item {
-            AssistantContent::Reasoning(reasoning) if !reasoning.redacted => {
-                let text = reasoning.text.trim();
-                if !text.is_empty() {
-                    reasoning_parts.push(text.to_string());
-                }
-            }
-            AssistantContent::Text(text) => {
-                let (thinks, prose) = split_reasoning(&text.text);
-                reasoning_parts.extend(thinks);
-                if !prose.is_empty() {
-                    prose_parts.push(prose);
-                }
-            }
-            AssistantContent::ToolCall(call) => {
-                let label = tool_action_name(&call.function.name);
-                if !tools.contains(&label) {
-                    tools.push(label);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let has_tools = !tools.is_empty();
-    let (kind, raw_body) = if !reasoning_parts.is_empty() {
-        let mut combined = reasoning_parts.join("\n");
-        if has_tools && !prose_parts.is_empty() {
-            let prose = prose_parts.join("\n");
-            if !combined.contains(&prose) {
-                combined.push('\n');
-                combined.push_str(&prose);
-            }
-        }
-        ("推理", combined)
-    } else if has_tools && !prose_parts.is_empty() {
-        ("思路", prose_parts.join("\n"))
-    } else {
-        return None;
-    };
-
-    let body = format_thinking_body(&raw_body);
-    if body.is_empty() {
-        return None;
-    }
-    let turn_label = turn.max(1);
-    let header = if has_tools {
-        let shown: Vec<&str> = tools.iter().take(3).map(String::as_str).collect();
-        let suffix = if tools.len() > 3 {
-            format!(" 等 {} 项", tools.len())
-        } else {
-            String::new()
-        };
-        format!("第 {turn_label} 轮{kind} → {}{suffix}", shown.join("、"))
-    } else {
-        format!("第 {turn_label} 轮{kind}")
-    };
-    Some(format!("{header}\n{body}"))
-}
-
-fn format_thinking_body(raw: &str) -> String {
-    sanitize_log_text(raw)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-const TOOL_FAILURE_LOG_MAX_CHARS: usize = 300;
-
-/// 工具入参的顶层字段名；不是 JSON 对象时标出类型，便于区分“参数缺失”和“JSON 坏了”。
-fn tool_arg_keys(args: Result<&Value, &serde_json::Error>) -> Vec<String> {
-    match args {
-        Ok(Value::Object(map)) => map.keys().cloned().collect(),
-        Ok(_) => vec!["<非对象>".into()],
-        Err(_) => vec!["<不是合法 JSON>".into()],
-    }
-}
-
-/// 工具入参里的 action 字段（多动作工具的子命令），用于失败签名；没有则为空。
 fn tool_arg_action(args: &Value) -> String {
     args.get("action")
         .and_then(Value::as_str)
@@ -1016,6 +684,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use crate::agent::model_gateway::DEFAULT_HISTORY_TRIM_AT_TOKENS;
     use rig_core::message::{CallId, ToolName};
 
@@ -1087,17 +756,17 @@ mod tests {
     #[test]
     fn context_budget_line_follows_compact_at_tokens_below_the_cap() {
         assert_eq!(
-            ContextBudgetHook::new(20_000, 20_000, DEFAULT_HISTORY_TRIM_AT_TOKENS, 512, None)
+            ContextBudgetHook::new(20_000, 20_000, DEFAULT_HISTORY_TRIM_AT_TOKENS, 512)
                 .trim_at_tokens,
             20_000
         );
         assert_eq!(
-            ContextBudgetHook::new(1_000_000, 20_000, DEFAULT_HISTORY_TRIM_AT_TOKENS, 512, None)
+            ContextBudgetHook::new(1_000_000, 20_000, DEFAULT_HISTORY_TRIM_AT_TOKENS, 512)
                 .trim_at_tokens,
             DEFAULT_HISTORY_TRIM_AT_TOKENS
         );
         assert_eq!(
-            ContextBudgetHook::new(1_000_000, 20_000, 100_000, 512, None).trim_at_tokens,
+            ContextBudgetHook::new(1_000_000, 20_000, 100_000, 512).trim_at_tokens,
             100_000
         );
     }
@@ -1145,20 +814,6 @@ mod tests {
         let clipped = reasoning_excerpt(&long).unwrap();
         assert!(clipped.ends_with('…'));
         assert_eq!(clipped.chars().count(), 60);
-    }
-
-    #[test]
-    fn rig_diagnostics_count_encoded_history_bytes_instead_of_text_bytes() {
-        use rig_core::message::Message;
-
-        let history = [
-            Message::user("追问\n\"订单\"\u{0001}"),
-            Message::user(format!("{}🙂", "a\\b".repeat(4096))),
-        ];
-        assert_eq!(
-            encoded_len(&history),
-            serde_json::to_vec(&history).unwrap().len()
-        );
     }
 
     #[test]

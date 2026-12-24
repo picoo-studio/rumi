@@ -107,11 +107,6 @@
 - 关键类型/函数/常量：`clip_output(bytes, max_chars)`（lossy UTF-8 + trim，超长截断加 `...(truncated)`）；`shell_quote`（单引号包裹，内部 `'` → `'\''`）；`shell_word`（纯 `[A-Za-z0-9-_./=:,@%+]` 免引号，否则 quote）；`is_executable_file`（unix 查 mode & 0o111，非 unix 恒 true）。
 - 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/integrations/tailscale.rs`、`src/executor.rs`、`src/executor/process.rs`。
 
-### `src/health.rs`
-- 职责：工具失败签名：工具名 + action + 归一化报错的 SHA-256 前缀，让「同一工具同一 action 同类报错」聚成同一签名（供失败健康监测）。
-- 关键类型/函数/常量：`SIG_HEX_LEN: usize = 12`（health.rs，签名取 sha256 hex 前 12 位）；`SIG_TEXT_MAX_CHARS: usize = 160`（health.rs，归一化报错最多 160 字符）；`failure_sig(tool,action,error) -> String`（pub）；私有 `normalize_error`（中英引号内内容→`#`，含数字或 `/` 的词→`#`，其余词小写，空白折叠）、`is_word`、`closing`。
-- 上下游：依赖 `crate::sha256_hex`；调用方：`src/agent/rig_hook.rs`。
-
 ### `src/backups.rs`
 - 职责：损坏数据/配置迁移前的安全备份批次：目录仅当前用户可访问（0700），文件 create_new + 0600 + sync_all，写失败删除不完整备份。
 - 关键类型/函数/常量：`Kind::{ConfigMigration, CorruptHistory}`（分别落 `{data}/log/backups/config-migrate/`、`{data}/log/backups/history-corrupt/`）；`Batch::new(data,kind)`（批次目录名 `{nid}-{pid}`；已存在目录若 mode & 0o077 ≠ 0 拒绝使用；`log` 目录被非目录占位也拒绝）；`Batch::path`；`Batch::save(name,bytes)`（create_new 防覆盖，写后 sync_all，失败清理）。

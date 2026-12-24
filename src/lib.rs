@@ -6,7 +6,6 @@ mod config;
 mod device_rpc;
 mod device_state;
 mod executor;
-mod health;
 mod hub;
 mod hub_tunnel;
 mod integrations;

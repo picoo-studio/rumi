@@ -51,56 +51,18 @@
 - 上下游：依赖 `rig_agent`/`rig_core`（外部 crate）、`rumi-runtime`（一次性模型调用）、`super::inbox`/`rig_inbox`（追问）、`rig_memory`（plan_context/compact/checkpoint/溢出判定）、`rig_hook`（ObservabilityHook/HandoffBatch/HANDOFF_STOP）、`repeat_guard`（任务线重复失败保护）、`rig_rmcp`（MCP 装载）、`model_gateway::ChatConfig`、`tools::advertised_rig_for_session`/`tools::task::session_handoff_create`、`task_thread`、`prompts::system/runtime`、`security::perm`、`presentation::final_text`、`ledger::task`（session_handoff_reply/safe）、`followup::YIELD_STOP_PREFIX`、`rumi_core::protocol::{ExecutionState, STOPPED}`。被 `src/agent/llm.rs` 使用（调 run；/803 用 OneShotGateway）。旧 `rig_hook` 调 `complete_short` 生成思考短语已随短推理补全移除。
 
 ### `src/agent/rig_hook.rs`
-- 职责：Rig 循环的可观测性钩子（`AgentHook` 实现）：把 completion/tool 的派发与结果转成房间事件（Ev）和轮次日志（Rec），维护 handoff 批次决定是否在下一次模型调用前停住会话，为交互会话生成流式思考短语。
-- 关键类型/函数/常量（按功能块）：
-  - 常量：`HANDOFF_STOP = "rumi-session-handoff"`（会话收口的 Cancelled reason）；`LOG_REASON_MAX_CHARS = 240`（轮次日志失败原因字符上限，已脱敏）；`TOOL_TARGET_MAX_CHARS = 80`（事件目标摘要上限，低于 ledger 的 96 字符校验）；`TOOL_FAILURE_LOG_MAX_CHARS = 300`（失败报错进日志的字符上限）。旧 `SHORT_ACTION_SYSTEM/TIMEOUT/MAX_TOKENS`（思考短语短推理）已移除。内联阈值：思考占位节流 400ms、推理摘录裁 60 字、session_progress 正文 ≤160 字符、thinking note 工具名最多列 3 个。
-  - 状态类型：`Pending`/`PendingKind`（按 effect id 记起始时刻与 turn/字节数）；`HandoffBatch`（ids/requested/needs_reply；`require_reply` ——同批出现非 handoff-create 的工具结果就必须再给模型一轮回复，不吞失败/复用/等待）；`ObservabilityHook`（tx/rec/handoff/session_progress/pending/inflight_tools/reasoning_emit；`new`、`log_event`、`log_section`、`emit`）。旧 `ReasoningProgress`（短语 generation 序号）已随短推理链路移除。
-  - AgentHook 实现：
-    - `on_completion_call`：handoff 已请求且无需回复 → 排序去重 ids 后 `Stop(HANDOFF_STOP)`，否则重置批次；记 `rig.completion prepare`（prompt/history 编码字节数）。
-    - `on_dispatch`：Completion 记 pending + `rig.completion start` + 「正在思考中」+ Running；ToolCall 记 pending/inflight + `rig.tool start` + 「正在{工具显示名}」+ `ToolWait`。
-    - `on_outcome`：工具结果——判失败（outcome err 或 result.is_error）、`tool_output_text` 惰性渲染、task 工具 create 动作提取 `created_id`；handoff 候选（created_id + `handoff_request`）入批次，非候选 `require_reply`；日志记字节数/耗时/成败，图片只记 media_type+字节数（base64 不进日志），失败附脱敏报错、arg_keys（不含参数值）、`failure_sig` 与 action；发 `Ev::ToolEvent`（create 目标改写为 `create <id>`）；按剩余 inflight 工具恢复状态。Completion 结果——hub chat 且 turn>1 时提取 `session_progress` 发 `Ev::SessionProgress`；usage/thinking_note 记 `rig_completion` section（只落 section 不再重复写 event，避免同 payload 每轮写两遍）；失败原因脱敏裁 240 字符。
-    - `on_reasoning_delta`：仅交互会话（`session_progress` 为真；后台任务不往房间灌推理碎屑）吐流式思考；取累计推理最后一行裁 60 字，400ms 节流吐「正在思考中」占位。
-  - 思考摘录：`reasoning_excerpt`（取末行裁 60 字）。旧异步短推理短语链（`spawn_reasoning_phrase`/`drain_reasoning_phrases`/`short_action_phrase`/`sanitize_action_phrase`/`with_zhengzai_status`）已移除，思考阶段回到静态「正在思考中」占位。
-  - 计量：`ByteCount`/`encoded_len`（serde_json 编码字节数而非文本字节）；`tool_output_text`（纯文本借用 Cow::Borrowed，结构化 render）；`image_log`/`image_bytes`（base64 每 4 字符 3 字节扣补位）。旧 `ReviewOutput`/`review_receipt`（read/search 验收回执）已随验收链路移除。
-  - 展示文案（pub(crate)，供 llm.rs 复用）：`tool_event_result`（「完成/失败（Nms）」，最小 1ms）；`completion_status_text`；`tool_action_name`（rumi_* 与 read/write/edit/search/shell 的中文动作名，search tree 特判「列出文件」在 on_outcome）；`tool_display_name`（动作+安全工具名）；`tool_completion_status`；`session_progress`（仅带工具调用的轮次取公开 prose，≤160 字符、无控制字符、脱敏视图无改写才放行）；`completion_thinking_note`（推理/思路摘要 + 「第 N 轮推理 → 工具动作」头，写进行中任务步骤明细）；`format_thinking_body`。
-  - 参数摘要：`tool_arg_keys`（区分非对象/坏 JSON）；`tool_arg_action`（action 裁 40 字符）；`tool_event_target`（按工具取 path/pattern/command/action+id 等字段，脱敏、去控制字符、裁 80 字符）；`join_action_target`；`one_line_tool_name`/`normalized_tool_name`（取首行、按 `/`/`.` 取尾段小写）；`clip_chars`（超限截断加 `…`）。
-  - 测试：context_budget 只压旧工具输出、压缩线跟随 `compact_at_tokens` 且不超上限、小历史不动、session_progress 只收短公开文本、推理摘录末行裁剪、编码字节计量、工具回执借用纯文本/保结构化渲染。
-- 上下游：依赖 `rig_agent::agent`（AgentHook 各事件/动作）、`rig_core`（CompletionResponse/AssistantContent/ToolOutput）、`crate::agent::archive::Rec`（log/chat、log/jobs 归档写入）、`llm::Ev`、`model_gateway`、`tools::task`（is_task_tool/created_id/handoff_request）、`presentation::split_reasoning`、`security::log_redaction`（脱敏）、`health::failure_sig`、`rumi_core::protocol`。被 `src/agent/rig_loop.rs`（挂 hook、HANDOFF_STOP、HandoffBatch）、`src/agent/rig_inbox.rs`（HandoffBatch）、`src/agent/llm.rs`（复用 tool_action_name/tool_event_target）使用。旧 `llm::{ReviewReceipt, ReviewTool}` 与 `rig_loop::complete_short` 依赖已随验收/短推理链路移除。
-
----
-
-本组覆盖 `src/agent/` 中围绕 rig 执行循环的十一件支撑设施：`archive.rs` 负责全部执行留档（`log/chat` 聊天行、`log/jobs` 派发快照、`log/t` 轮次全文、`log/out` 大输出落盘、`log/index` 轮次索引），全部追加写、不重写整文件；`rig_memory.rs` 负责房间/私信历史回放与「方案 B」滚动压缩（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；`rig_rmcp.rs` 负责 MCP 服务器装载（`mcp.json`、stdio/HTTP 双传输、工具白名单与命名消毒、stderr 落 `log/mcp/`）；`rule_notes.rs` 负责开场提示从磁盘现读 `R-` 规则笔记并按执行器 scope 注入；`skills.rs` 负责本机技能（`SKILL.md`）的发现、开场清单与按需读取；`task_thread.rs` 把任务卡快照＋任务日志重建成任务专属上下文线；`followup.rs`/`inbox.rs`/`rig_inbox.rs` 三件套实现执行途中追问注入与「让位」收口；`shell_timeout.rs` 只管单条 shell 命令超时；`mod.rs` 仅做模块接线。
-
-### `src/agent/mod.rs`
-- 职责：agent 模块声明与接线，无任何逻辑。首行注释定性：「Local worker, model and tool implementations; wiring only.」
-- 关键类型/函数/常量：15 个子模块声明。除 `mod rig_inbox;`（私有，仅供 agent 内部使用）外全部 `pub(crate)`：archive、followup、inbox、llm、model_gateway、rig_hook、rig_loop、rig_memory、rig_rmcp、rule_notes、shell_timeout、skills、task_thread、tools。
-- 上下游：被 `src/lib.rs`（crate 根）挂载；本组其余 9 个文件都由它声明。
-
-### `src/agent/archive.rs`
-- 职责：执行留档的唯一写入端。追加写、不走 JSON 整文件重写；对话进 `log/chat`，执行全文进 `log/t/<毫秒时间戳>-<id>`，派发快照进 `log/jobs`（执行历史而非活跃索引），大输出整段落盘 `log/out`，轮次索引 `log/index` 只追加一次。头注释明确：不改 `hist.json`；不归档流式 `*_delta`；prompt 事件只留哈希＋字节数＋头尾；回放读 index 尾巴再开单个文件，不扫目录。
+- 职责：Rig 循环与 Rumi 房间事件之间的薄 UI 适配层（`AgentHook` 实现）：把手动派发/结果转成 `Ev` 活动事件、维护 handoff 批次、为交互会话做流式思考节流；同时包含上下文预算钩子。详细的轮次遥测/用量/失败签名日志已删除，不再维护第二套可观测性存储（运行时由 Rig 提供，持久归档仍由 `archive.rs` 负责）。
 - 关键类型/函数/常量：
-  - `CHAT_LOG_PATH = "log/chat"`；`SPILL_BYTES: usize = 256 * 1024`（单条输出超 256KiB 整段落盘）；`SPILL_KEEP: usize = 2048`（摘要头尾各留 2048 字节）。
-  - `Rec`：一轮的写入句柄，持 `Mutex<BufWriter<File>>`、`turn_path`、`out_dir`（`log/out`）、`spills` 计数、可选 relay 通道。`section`写 `\n--- <name>\n` 分节；`event`过滤 `*_delta`，对 `hook.start`/`user.message`/`system.message`/`model.message`/`messages_snapshot`/`*.messages_snapshot` 只存 `{type, rumi_prompt:{sha256, bytes, head, tail}}`（头尾各 `SPILL_KEEP`），其余超 `SPILL_BYTES` 的行写成 `{type, rumi_spilled}`；首次写事件补 `\n--- events\n` 节头；每 32 条 flush 一次（`n % 32 == 31`）。`spill_text`≤256KiB 原样返回（零拷贝），超线写 `log/out/<id>-<n>.txt` 并返回「头 2048＋省略提示（含路径）＋尾 2048」摘要（`spill`）；写盘失败原样返回不丢信息。
-  - `open_turn`/`open_turn_with_relay`：`safe_id`（仅 ASCII 字母数字与 `-`）校验；持 `index_mu`＋`log/index.lock` 文件锁串行；同 id 复用首次时间戳与文件（`turn_ts_cache` 增量扫 index）；兼容旧路径 `log/t/<id>`；新文件名 `turn_name`＝`format!("{ts:020}-{id}")`；新文件写头行 `<stamp> <id> <asker> <one_line(text)>`；index 行格式 `<ts> <id> <asker> <one_line>`（`append_index`）。`one_line`去控制字符、80 字符截断加 `…`。
-  - `keep`：房间/私信里值得留的行（`Hist::Sys`、`TaskMerged`、`Msg`、`Prog` 且 phase 为 Done/Error）追加进 `log/chat`，行格式 `ts\tscope\tfrom\t转义text\n`（`append_chat`；`escape_into` 转义 `\\`→`\\\\`、tab→`\t`、换行→`\n`、回车→`\r`）。`read_room_chat_tail(dir, limit)`只取 `scope=="room"` 的尾部 limit 行，复用行缓冲，id 合成 `chat-<ts>-<slot>`。
-  - `append_job_submission`：`log/jobs` 一行一快照，TSV 列序 `ts\tid\tfrom\trunner\tphase\ttask\tresult[\tparent][\tkind\tscope][\tsubmission_id]`（7–11 列，后段按需追加）；`jobs_mu` 按 `(文件长度, mtime)` 版本缓存 `JobSnapshots`，仅 `phase=="inflight"` 需要查重（同 id 同行内容不重复写）；外部改写后缓存失效重建。`read_job_lines`缺文件/坏行跳过；按 id 集合读取走流式 `read_selected_job_lines`。`parse_job_line`兼容旧 11 列（第 9 列为数字迭代号时 kind 列右移）；`job_fields`处理奇数反斜杠转义的 tab；`decode_log_field`只解 `\\ \t \n \r`，未知转义原样保留；`job_log_utf8`用 `std::str::from_utf8`。`JobLine`含 submission_id/ts/id/from/runner/phase/task/result/parent/kind/scope。
-  - 轮转：`TurnLogCap { active_max_bytes, archive_max_bytes }`；`enforce_turn_log_cap`：`log/t` 总字节超 active 线→按文件名序把最老文件（跳过 `keep_active` 本轮）gzip 进 `log/t-archive/<原名>.gz`（重名加 `.1/.2…`，`archive_turn_file`）；`log/t-archive` 超 archive 线→删最老。目录不存在直接 Ok 不建目录。`turn_log_dir`从 `…/log/t/<file>` 反推 data 目录，限额端与写入端同目录。**阈值默认值不在本文件**：`DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES = 50 * 1024 * 1024`（model_gateway.rs，50MiB）、`DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES = 200 * 1024 * 1024`（200MiB），经 serde default进 `ChatConfig`，llm.rs 组装 `TurnLogCap` 后在网关收口时执行。
-- 上下游：use `rumi_core::protocol::{now_ms, Hist, Phase, Scope}`、flate2（gzip）。调用方：`src/hub/history.rs`（keep/聊天尾读）、`src/hub/jobs.rs` 与 `src/hub/dispatch.rs`、`src/hub/mod.rs`（jobs 快照读写）、`src/ledger/run.rs`、`src/client/execution.rs`（open_turn）、`src/agent/llm.rs`（Rec、限额结算）；`rig_memory::log_memory` 往 `Rec.event` 写 `rig.memory` 事件。测试覆盖转义往返、旧列兼容、inflight 去重、spill、delta 过滤、限额保活。
-
-### `src/agent/channels.rs`
-- 职责：外部通道能力约定与「不可用」闸门。声明单一来源是编译期内嵌的 `data/channels/capabilities.json`；健康状态由 `scripts/channel-probe.py` 探测后写 `~/.rumi/channel-health.json`（带 TTL）。调用侧在第一次就判定：通道被标注为 `down` 时返回「不可用 + 替代通道」，不调用该通道也不重试；AIDE 专属概念已移除，只保留通用通道闸门与链接规则。
-- 关键类型/函数/常量：`CONTRACT_TEXT`（`include_str!("../../data/channels/capabilities.json")`）；`Channel`/`ChannelMatch`/`Fallback`/`Health`/`Entry`；`Health::parse`/`mark_down`解析健康文件并按 TTL 过期；`channel_for_tool`/`channel_for_mcp_server`/`channel_for_executor` 按契约做名到通道的匹配；`mcp_server_feedback`/`tool_feedback`/`executor_gate`（不可用时直接报错，不建卡也不改派）/`preamble_block`（注入开场提示的不可用替代说明）；`state_path`定位健康文件。
-- 上下游：读 `~/.rumi/channel-health.json` 与编译期契约 JSON。调用方：`agent/rig_loop.rs`（开场提示、工具回执前闸门）、`agent/rig_rmcp.rs`（MCP server 闸门）、`agent/tools/task.rs`（派单闸门）。
-
-### `src/agent/followup.rs`
-- 职责：追问收件箱——任务执行中 hub 按 job 投递追问，执行端取走插入同一轮：rig 循环在下一次模型调用前注入，headless 引擎（llm.rs `turn_session`）用 `session.send` 的 immediate 模式在工具→模型边界插话、见 `user.message` 回显才确认；只按 job id 归属，不跨任务、不进聊天。
-- 关键类型/函数/常量：`INJECTED_ACTION = "followup_injected"`（执行端回报「已插入」的动作名）；`TEXT_MAX_CHARS: usize = 6_000`（只限注入模型上下文的追问长度，收件箱与续跑保留原文）。`Followup{id,text}`；静态 `INBOX: Inbox<Followup>`。`push`：空 job/空文本忽略；按 id 去重。`drain`/`clear`（本轮结束丢弃残留，hub 另行续跑）。`message_text`委托 `prompts::runtime`。
-- 上下游：use `super::inbox::Inbox`。调用方：`rig_inbox.rs`（drain/push/message_text）、`llm.rs`（headless drain/push/message_text）、`agent/rig_loop.rs`（push）、`hub/dispatch.rs`（push）、`client/runner.rs`、`inbox.rs` 的 Guard（clear）。
-
-### `src/agent/inbox.rs`
-- 职责：按 job 分桶的进程内收件箱原语与轮次守卫，为 followup 提供去重投递与自动清理。
-- 关键类型/函数/常量：`Inbox<T>(LazyLock<Mutex<HashMap<String, Vec<T>>>>)`：`push`按调用方给的 `is_duplicate` 谓词去重后追加；`drain`整桶取走；`clear`整桶丢弃。`TurnInboxGuard<'a>(Option<&'a str>)`：Drop 时对非空 job id 调 `followup::clear`，保证一轮结束不残留追问与让位信号。无常量。
-- 上下游：`pub(super)` 仅供 agent 模块内使用；被 `followup.rs`（静态 INBOX）与 `rig_inbox.rs`/`rig_loop.rs`（Guard）使用。测试验证按 id 去重、让位写入、Guard 只清自己的 job。
+  - `HANDOFF_STOP = "rumi-session-handoff"`；`TOOL_TARGET_MAX_CHARS = 80`；`TURN_PROGRESS_MAX_CHARS = 60`；`HandoffBatch`（ids/requested/needs_reply/require_reply）；`TurnProgress`（记录本轮最近进展供短回执复用）；`Pending { started, kind: Completion|Tool }` 仅保留耗时/轮次。
+  - `ObservabilityHook` 字段：tx/handoff/session_progress/progress/pending/inflight_tools/reasoning_emit。
+    - `on_completion_call`：handoff 已请求且无需回复 → ids 排序去重后 `Stop(HANDOFF_STOP)`，否则重置批次。
+    - `on_dispatch`：Completion 记 pending、发完成状态文案与 Running；ToolCall 记 pending/inflight、发「正在{工具显示名}」与 ToolWait。
+    - `on_outcome`：工具结果判失败、惰性渲染输出，task 工具 create/promote 提取 `created_id` 并更新 handoff 批次；发 `Ev::ToolEvent` 与状态，按剩余 inflight 工具恢复执行状态。Completion 成功且 hub chat turn>1 时提取 `session_progress` 发 `Ev::SessionProgress` 并记录本轮进展。
+    - `on_reasoning_delta`：仅交互会话，末行裁 60 字，400ms 节流发「正在思考中」。
+  - `ContextBudgetHook`：在 `on_completion_call` 按 `compact_at_tokens.min(history_trim_at_tokens)` 触发，保留最近尾部预算，把旧工具结果压成「开头字符 + 原长度」，不重写可见历史、不改工具调用/结果配对。
+  - 展示文案（pub(crate)，llm.rs 复用）：`tool_event_result`、`completion_status_text`、`tool_action_name`、`tool_display_name`、`tool_completion_status`、`tool_event_target`；内部辅助 `progress_line`、`reasoning_excerpt`、`session_progress`、`trim_history`/`shrunken_message`/`estimate_tokens`、`tool_output_text`、`tool_arg_action`、`join_action_target`、`one_line_tool_name`、`normalized_tool_name`、`clip_chars`。
+  - 测试：ContextBudget 只压旧工具输出/超大最新输出、头部字符数可配、压缩线跟随 `compact_at_tokens` 且不超上限、小历史不动；session_progress 仅短公开文本；reasoning_excerpt 末行裁剪；工具回执借用纯文本/保留结构化渲染。
+- 上下游：依赖 `rig_agent::agent` hooks、`rig_core`（AssistantContent/Message/Text/ToolOutput/EffectKind）、`llm::Ev`、`tools::task`（is_task_tool/created_id/handoff_request）、`presentation::split_reasoning`、`security::log_redaction`、`rumi_core::protocol`。被 `rig_loop.rs`（挂 hook）、`rig_inbox.rs`（HandoffBatch）、`llm.rs`（动作/目标文案）使用。
 
 ### `src/agent/rig_inbox.rs`
 - 职责：把 followup 收件箱接到 rig 的模型调用边界：每次 completion 前取走追问、以 user 消息插进本轮历史；收到让位信号则让本轮 Stop 收口。注入是「每请求补丁」，历史本体不被改写。

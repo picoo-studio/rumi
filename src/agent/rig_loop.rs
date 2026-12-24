@@ -475,7 +475,6 @@ pub(crate) async fn run(
             ))
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
-                opts.rec.clone(),
                 handoff_batch.clone(),
                 session_progress,
                 Some(Arc::clone(&turn_progress)),
@@ -485,7 +484,6 @@ pub(crate) async fn run(
                 settings.keep_recent_tokens,
                 settings.history_trim_at_tokens,
                 settings.tool_result_head_chars,
-                opts.rec.clone(),
             ))
             .add_hook(super::unknown_tool::UnknownToolHook::new(
                 tool_snapshot,
@@ -2012,7 +2010,6 @@ mod tests {
             ))
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx,
-                None,
                 Some(batch.clone()),
                 false,
                 None,
