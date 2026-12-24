@@ -59,14 +59,6 @@ pub(crate) struct ChatConfig {
     #[serde(default)]
     pub rule_notes_scope: String,
     pub timeout_ms: u64,
-    #[serde(default = "default_turn_log_active_max_bytes")]
-    pub turn_log_active_max_bytes: u64,
-    #[serde(default = "default_turn_log_archive_max_bytes")]
-    pub turn_log_archive_max_bytes: u64,
-    /// 遗留配置位：公网 IP 探测随直连传输一起退役，字段保留只为兼容旧 `llm.json`。
-    #[allow(dead_code)]
-    #[serde(default = "default_failure_public_ip_probe_url")]
-    pub failure_public_ip_probe_url: String,
     #[serde(default = "default_shell_timeout_secs")]
     pub shell_timeout_secs: u64,
     #[serde(default = "default_shell_timeout_max_secs")]
@@ -125,9 +117,6 @@ pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 1_000_000;
 pub(crate) const DEFAULT_HISTORY_TRIM_AT_TOKENS: u64 = 48_000;
 /// 工具输出被压短时保留的开头字符数。
 pub(crate) const DEFAULT_TOOL_RESULT_HEAD_CHARS: u64 = 512;
-const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
-const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
-const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
 pub(crate) const GATEWAY_NO_PROXY: bool = true;
 
 /// 私网段判定：网关落在这些段里只能直连，任何系统代理都会把它挡在门外。
@@ -246,22 +235,6 @@ fn default_rule_notes_preamble_max_chars() -> u64 {
     DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS
 }
 
-fn default_turn_log_active_max_bytes() -> u64 {
-    DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES
-}
-
-fn default_turn_log_archive_max_bytes() -> u64 {
-    DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES
-}
-
-fn default_failure_public_ip_probe_url() -> String {
-    if cfg!(test) {
-        String::new()
-    } else {
-        DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL.into()
-    }
-}
-
 fn default_shell_timeout_secs() -> u64 {
     crate::agent::shell_timeout::DEFAULT_SHELL_TIMEOUT_SECS
 }
@@ -297,9 +270,6 @@ impl Default for ChatConfig {
             rule_notes_section_lead_max_chars: default_rule_notes_section_lead_max_chars(),
             rule_notes_scope: String::new(),
             timeout_ms: default_gateway_timeout_ms(),
-            turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
-            turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),
-            failure_public_ip_probe_url: default_failure_public_ip_probe_url(),
             shell_timeout_secs: default_shell_timeout_secs(),
             shell_timeout_max_secs: default_shell_timeout_max_secs(),
             card_goal_max_chars: default_card_goal_max_chars(),
@@ -328,9 +298,6 @@ pub(crate) fn config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
 pub(crate) fn gateway_timeout(config: &ChatConfig) -> Result<Duration, String> {
     if !(100..=120_000).contains(&config.timeout_ms) {
         return Err("gateway timeout must be within 100–120000 ms".into());
-    }
-    if config.turn_log_active_max_bytes == 0 || config.turn_log_archive_max_bytes == 0 {
-        return Err("turn log cap must be greater than 0".into());
     }
     Ok(Duration::from_millis(config.timeout_ms))
 }

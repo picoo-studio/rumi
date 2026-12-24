@@ -50,10 +50,7 @@ pub(crate) const SECTIONS: [(&str, Option<&str>); 4] = [PERMISSIONS, PREFER_HUB,
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
-pub(crate) const RUNTIME_FIELDS: [&str; 11] = [
-    "turn_log_active_max_bytes",
-    "turn_log_archive_max_bytes",
-    "log_total_max_bytes",
+pub(crate) const RUNTIME_FIELDS: [&str; 7] = [
     "card_goal_max_chars",
     "rule_notes_preamble_max_chars",
     "rule_notes_preamble_mode",
@@ -61,7 +58,6 @@ pub(crate) const RUNTIME_FIELDS: [&str; 11] = [
     "rule_notes_scope",
     "shell_timeout_secs",
     "shell_timeout_max_secs",
-    "llm_bin",
 ];
 
 pub(crate) fn config_path(dir: &Path) -> PathBuf {
@@ -155,10 +151,6 @@ pub(crate) fn section(dir: &Path, (name, legacy): (&str, Option<&str>)) -> Optio
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Runtime {
-    pub turn_log_active_max_bytes: Option<u64>,
-    pub turn_log_archive_max_bytes: Option<u64>,
-    /// `log/` 目录总量上限（字节）。Hub 清理直接读本节（`hub::prune`），不进 ChatConfig。
-    pub log_total_max_bytes: Option<u64>,
     pub card_goal_max_chars: Option<u64>,
     pub rule_notes_preamble_max_chars: Option<u64>,
     pub rule_notes_preamble_mode: Option<String>,
@@ -166,19 +158,11 @@ pub(crate) struct Runtime {
     pub rule_notes_scope: Option<String>,
     pub shell_timeout_secs: Option<u64>,
     pub shell_timeout_max_secs: Option<u64>,
-    /// 旧 headless 命令字段，仅保留读取兼容；唯一后端为 `llm.json` 的 Rig 模型网关。
-    pub llm_bin: Option<String>,
 }
 
 impl Runtime {
     /// 把本节显式写了的字段盖到 `ChatConfig` 上；没写的保持 `llm.json` 或内建默认。
     pub(crate) fn apply(&self, config: &mut crate::agent::model_gateway::ChatConfig) {
-        if let Some(value) = self.turn_log_active_max_bytes {
-            config.turn_log_active_max_bytes = value;
-        }
-        if let Some(value) = self.turn_log_archive_max_bytes {
-            config.turn_log_archive_max_bytes = value;
-        }
         if let Some(value) = self.card_goal_max_chars {
             config.card_goal_max_chars = value;
         }
