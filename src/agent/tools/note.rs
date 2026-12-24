@@ -1419,8 +1419,17 @@ mod tests {
         let first = act(&notes, json!({"action":"list"})).unwrap();
         assert_eq!(first["count"], MAX_LIST_ENTRIES);
         let second = act(&notes, json!({"action":"list","offset":first["next_offset"]})).unwrap();
-        assert_eq!((second["notes"][0]["name"].as_str(), second["count"].as_u64()), (Some("P-200.md"), Some(1)));
+        assert_eq!(second["count"].as_u64(), Some(1));
         assert!(second["next_offset"].is_null());
+        // 同秒创建的文件按名字序；跨秒时按 mtime 序，分页只保证不重不漏，不锁死最后一条名字。
+        let names: std::collections::BTreeSet<_> = first["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second["notes"].as_array().unwrap())
+            .filter_map(|note| note["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), MAX_LIST_ENTRIES + 1);
         std::fs::remove_dir_all(&notes).unwrap();
 
         let notes = temp_notes("list-meta");
