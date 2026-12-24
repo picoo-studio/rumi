@@ -301,6 +301,7 @@ pub(crate) async fn run(
         .as_deref()
         .or_else(|| crate::data_dir());
     let policy = crate::security::perm::load(mcp_data, lane);
+    let shell_timeout = ShellTimeoutSettings::from_config(config);
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
@@ -323,6 +324,8 @@ pub(crate) async fn run(
         let history_peer = opts.history_peer.clone();
         let prompt_opts = opts.clone();
         let prompt_config = config.clone();
+        let policy_for_tools = policy.clone();
+        let fallback_policy = policy.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 let turns = match (data.as_deref(), thread_task.as_deref()) {
@@ -346,16 +349,25 @@ pub(crate) async fn run(
                 // Rules/duty notes are read from disk each run; do that expensive
                 // synchronous scan beside MCP discovery instead of after it.
                 let base_prompt = system_prompt(&prompt_config, &prompt_opts);
-                (turns, base_prompt)
+                let core_tools = crate::agent::tools::advertised_rig_for_session(
+                    &prompt_opts,
+                    shell_timeout,
+                    &policy_for_tools,
+                );
+                (turns, base_prompt, core_tools)
             })
             .await
             .unwrap_or_else(|error| {
                 crate::log_err_here(&format!("会话准备任务失败：{error}"));
-                (Vec::new(), system_prompt(config, opts))
+                (
+                    Vec::new(),
+                    system_prompt(config, opts),
+                    crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &fallback_policy),
+                )
             })
         }
     };
-    let (rmcp, (turns, base_prompt)) = tokio::join!(rmcp_future, turns_future);
+    let (rmcp, (turns, base_prompt, core_tools)) = tokio::join!(rmcp_future, turns_future);
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
@@ -379,10 +391,6 @@ pub(crate) async fn run(
     // Shared with Rig's invalid-call hook: the hook delivers the first
     // correction inside the run, the outer loop only owns MCP activation.
     let delivered_tool_feedback = Arc::new(Mutex::new(HashSet::new()));
-    let shell_timeout = ShellTimeoutSettings::from_config(config);
-
-    let core_tools =
-        crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
     let session_progress = opts.source_role == "hub" && opts.kind == "chat";
     let turn_progress = Arc::new(super::rig_hook::TurnProgress::default());
