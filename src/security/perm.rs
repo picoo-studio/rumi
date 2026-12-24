@@ -632,9 +632,6 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
         return false;
     }
     let index = first_rumi_subcommand(tokens);
-    if index.is_some_and(|index| entry_command(&tokens[index]) == Some(EntryCommand::ReloadHub)) {
-        return true;
-    }
     if rumi_help_flag(tokens) {
         return false;
     }
@@ -648,7 +645,6 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
         return false;
     };
     match entry_command(&tokens[index]) {
-        Some(EntryCommand::Update) => true,
         Some(EntryCommand::Service) => tokens.get(index + 1).map(String::as_str) != Some("status"),
         _ => tokens[index] == "serve",
     }
@@ -1479,7 +1475,6 @@ mod tests {
             ("rumi --data /tmp", "不得拉起 TUI"),
             ("rumi channel cron", "仅供人工通道维护"),
             ("rumi config migrate", "仅供人工配置维护"),
-            ("rumi __reload-hub", "禁止本地 hub 重启"),
         ] {
             let denial = reply(&Policy::AllowAll, &shell_request(command))
                 .denial

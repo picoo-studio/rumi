@@ -59,7 +59,6 @@ pub(super) enum Note {
     JobIdle(u64),
     SideIdle(u64),
     VoiceIdle(String, u64),
-    Update(Result<String, String>),
 }
 
 pub(super) struct UiState {
@@ -108,7 +107,6 @@ pub(super) struct UiState {
     pub(super) exit_confirm: Option<Instant>,
     pub(super) want_restart: bool,
     pub(super) want_reload: bool,
-    pub(super) want_update: bool,
     pub(super) want_reconnect: bool,
     /// 当前 hub 候选链：链首是首选地址，其后是 fallback。
     /// 启动时由 `hub_candidates` 算，`/hub` 切换后按新目标重算。
@@ -199,7 +197,6 @@ pub(super) fn bare(name: &str) -> UiState {
         exit_confirm: Default::default(),
         want_restart: Default::default(),
         want_reload: Default::default(),
-        want_update: Default::default(),
         want_reconnect: Default::default(),
         hub_chain: Default::default(),
         hub_connected_index: None,

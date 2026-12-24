@@ -18,7 +18,7 @@ mod repo_policy;
 mod result_page;
 mod security;
 mod task_ops;
-mod update;
+mod reload;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

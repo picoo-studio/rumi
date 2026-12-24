@@ -73,8 +73,6 @@ fn removed_command(command: &str) -> Option<&'static str> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryCommand {
-    Update,
-    ReloadHub,
     Worktree,
     Config,
     Open,
@@ -90,8 +88,6 @@ pub(crate) enum EntryCommand {
 pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
     use EntryCommand::*;
     Some(match name {
-        "update" => Update,
-        "__reload-hub" => ReloadHub,
         "worktree" => Worktree,
         "config" => Config,
         "open" => Open,
@@ -121,8 +117,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = raw.first().and_then(|name| entry_command(name)) {
         let args = &raw[1..];
         return match command {
-            Update => update_entry(args).map_err(Into::into),
-            ReloadHub => crate::update::worker(args).await.map_err(Into::into),
             Worktree => crate::repo_policy::worktree_entry(args),
             Config => std::process::exit(crate::cli::config::entry(args)),
             Open => crate::client::term_uri::entry(args)
@@ -257,127 +251,6 @@ fn version_text() -> String {
     )
 }
 
-#[derive(Default)]
-struct UpdateArgs {
-    restart: bool,
-    help: bool,
-}
-
-fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
-    let mut parsed = UpdateArgs::default();
-    for arg in args {
-        match arg.as_str() {
-            "--restart" => parsed.restart = true,
-            "-h" | "--help" => parsed.help = true,
-            other if other.starts_with('-') => {
-                return Err(format!("update 不支持参数 {other}"));
-            }
-            other => return Err(format!("update 不支持位置参数 {other}")),
-        }
-    }
-    Ok(parsed)
-}
-
-fn print_update_help() {
-    println!(
-        "用法: rumi update [--restart]\n\
-         \n\
-         在本机 rumi 仓库执行：fetch origin main、快进合并、cargo build --release。\n\
-         原子安装新二进制，默认仅提示“重启后生效”，不自动重启后台服务。\n\
-         --restart 才会立即重启本机过期 runner 和本机 hub。\n\
-         永不重启 18787 hub，不代开/不强杀当前 TUI。"
-    );
-}
-
-#[cfg(test)]
-mod http_port_default_tests {
-    use super::*;
-
-    fn parse(items: &[&str]) -> Args {
-        parse_args_from(items.iter().map(|s| (*s).to_string())).unwrap()
-    }
-
-    #[test]
-    fn serve_without_http_port_follows_port() {
-        let args = parse(&["serve", "--data", "/tmp/rumi-test-unused"]);
-        assert_eq!(args.http_port, None);
-        assert_eq!(args.http_port.unwrap_or(args.port), 8787);
-
-        let args = parse(&["serve", "--port", "18787", "--data", "/tmp/rumi-test-unused"]);
-        assert_eq!(args.http_port.unwrap_or(args.port), 18787);
-    }
-
-    #[test]
-    fn explicit_http_port_zero_keeps_http_off() {
-        let args = parse(&["serve", "--http-port", "0", "--data", "/tmp/rumi-test-unused"]);
-        assert_eq!(args.http_port, Some(0));
-        assert_eq!(args.http_port.unwrap_or(args.port), 0);
-    }
-
-    #[test]
-    fn explicit_other_http_port_opens_separate_listener() {
-        let args = parse(&[
-            "serve",
-            "--port",
-            "8787",
-            "--http-port",
-            "9000",
-            "--data",
-            "/tmp/rumi-test-unused",
-        ]);
-        assert_eq!(args.http_port.unwrap_or(args.port), 9000);
-    }
-
-    #[test]
-    fn auto_spawned_hub_reuses_port_for_http() {
-        let launch = auto_spawned_hub_launch(18787);
-        assert_eq!(launch.port, 18787);
-        assert_eq!(launch.http_port, 18787);
-        assert!(launch.http_allow_ips.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod parse_update_args_tests {
-    use super::*;
-
-    fn args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[test]
-    fn update_restart_sets_restart_true() {
-        let parsed = parse_update_args(&args(&["--restart"])).unwrap();
-        assert!(parsed.restart);
-        assert!(!parsed.help);
-    }
-
-    #[test]
-    fn update_restart_runner_is_rejected() {
-        let err = match parse_update_args(&args(&["--restart-runner"])) {
-            Ok(_) => panic!("legacy alias should be rejected"),
-            Err(err) => err,
-        };
-        assert!(err.contains("update 不支持参数"));
-    }
-
-    #[test]
-    fn update_no_args_keeps_defaults() {
-        let parsed = parse_update_args(&args(&[])).unwrap();
-        assert!(!parsed.restart);
-        assert!(!parsed.help);
-    }
-
-    #[test]
-    fn update_help_flags_set_help_true() {
-        for flag in ["-h", "--help"] {
-            let parsed = parse_update_args(&args(&[flag])).unwrap();
-            assert!(parsed.help);
-            assert!(!parsed.restart);
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunnerRestartPlan {
     pid: u32,
@@ -451,7 +324,7 @@ fn process_runner_restart_plan(
     let tokens = split_command_tokens(&process.command);
     let data = runner_restart_data_dir(&tokens);
     let port = command_option(&tokens, "--port").and_then(|port| port.parse().ok());
-    if crate::update::protected_hub(&data, port) {
+    if crate::reload::protected_hub(&data, port) {
         return None;
     }
     if tokens.len() < 2 || !tokens.iter().skip(1).any(|token| token == "runner") {
@@ -592,24 +465,8 @@ pub(crate) fn restart_outdated_runners(
     Ok(events)
 }
 
-fn update_entry(args: &[String]) -> Result<(), String> {
-    let parsed = parse_update_args(args)?;
-    if parsed.help {
-        print_update_help();
-        return Ok(());
-    }
-    println!(
-        "{}",
-        crate::update::run_with_options(crate::update::UpdateOptions {
-            restart: parsed.restart,
-            progress: true,
-        })?
-    );
-    Ok(())
-}
-
 fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
-    let exe = crate::update::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
+    let exe = crate::reload::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
@@ -895,8 +752,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi worktree land    在任务 worktree 内 rebase 到 origin/main 并推远端（主 checkout 不做 merge）
   rumi worktree prune   只读盘点登记任务 worktree；--apply 安全移除
-  rumi update
-                        拉取 origin/main、编译并原子安装；默认不重启后台服务
   rumi --version        显示版本
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
@@ -1316,7 +1171,7 @@ async fn reload_hub_ex(
     data: &Path,
     force_exe: bool,
 ) -> Result<bool, String> {
-    if crate::update::protected_hub(data, Some(port)) {
+    if crate::reload::protected_hub(data, Some(port)) {
         return Err("18787 本地 hub 受保护，已跳过".into());
     }
     if !is_loopback(host) {

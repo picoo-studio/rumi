@@ -91,9 +91,6 @@ use state::*;
 use terminal::*;
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
-    let started = std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .and_then(|meta| meta.modified())?;
     let _runtime =
         crate::device_state::Registration::new(&opts.data, "tui").map_err(io::Error::other)?;
     let _jobs_cache = crate::ledger::TuiJobsCache::open(opts.data.clone()).await?;
@@ -152,7 +149,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         exit_confirm: None,
         want_restart: false,
         want_reload: false,
-        want_update: false,
         want_reconnect: false,
         hub_chain: Vec::new(),
         hub_connected_index: None,
@@ -234,15 +230,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         );
     }
 
-    let mut version_check = tokio::time::interval(Duration::from_secs(3));
     // 心跳 30s 一次：本地还攥着的 job（排队的、在跑的、语音的）都要上报，
     // 否则 hub 的 180s 租约到了就按失联杀回去排队。
     let mut job_heartbeat = tokio::time::interval(Duration::from_secs(30));
     // cron 卡排队到线就跳过：定时任务下一轮自己再来，堆着只会让每一轮都迟到。
     let mut cron_queue_check = tokio::time::interval(Duration::from_secs(5));
-    let mut version_notified = false;
     let mut reload_pending = None;
-    let mut update_running = false;
     // 一帧最密 16ms：note 再密也只画一帧。
     // 键盘与滚轮也走这个闸门：一次滚轮手势是几十个事件，逐条全屏重绘会让长列表
     // 一滚就吃满一个核（实测滚 400 张卡时每帧 12ms，事件一密就 100%）。
@@ -254,7 +247,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             && backgrounds.is_empty()
             && queue.is_empty()
             && voices.is_empty()
-            && !update_running
             && !ui.busy
             && ui.input.is_empty();
         if reload_pending.is_some_and(|at| tokio::time::Instant::now() >= at) && idle {
@@ -323,16 +315,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
                 continue;
             }
-            _ = version_check.tick() => {
-                if !version_notified && crate::update::path_binary()
-                    .is_some_and(|binary| crate::update::newer_binary(&binary, started))
-                {
-                    version_notified = true;
-                    ui.toast = "已有新版本，/reload 生效".into();
-                    dirty = true;
-                }
-                continue;
-            }
             request = link_rx.recv(), if link_bridge.is_some() && !link_rx.is_closed() => {
                 request.map(Note::TermOpen)
             }
@@ -381,13 +363,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
                 if ui.want_reload {
                     ui.want_reload = false;
-                    match crate::update::reload(
-                        &opts.data,
-                        &opts.host,
-                        opts.port,
-                        &opts.token,
-                        started,
-                    ) {
+                    match crate::reload::reload(&opts.data, &opts.host, opts.port, &opts.token) {
                         Ok((summary, reload_tui)) => {
                             ui.toast = summary;
                             if reload_tui {
@@ -399,25 +375,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = e;
                         }
                     }
-                }
-                if ui.want_update {
-                    ui.want_update = false;
-                    if update_running {
-                        ui.toast = "更新仍在执行".into();
-                        continue;
-                    }
-                    update_running = true;
-                    ui.toast = "在编译".into();
-                    let notes = tx.clone();
-                    let data = opts.data.clone();
-                    tokio::spawn(async move {
-                        let result =
-                            tokio::task::spawn_blocking(move || crate::update::run_at(&data))
-                                .await
-                                .map_err(|e| format!("更新任务失败：{e}"))
-                                .and_then(|result| result);
-                        let _ = notes.send(Note::Update(result));
-                    });
                 }
                 if ui.stop_side {
                     if let Some(job) = side.take() {
@@ -898,10 +855,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     );
                 }
             }
-            Note::Update(result) => {
-                update_running = false;
-                apply_update_result(&mut ui, result);
-            }
             idle @ (Note::JobIdle(_) | Note::SideIdle(_)) => {
                 let pump_foreground = match idle {
                     Note::JobIdle(gen) => {
@@ -1002,9 +955,3 @@ fn handle_cmd(
     base_commands::handle_cmd(ui, text, net_tx, inflight)
 }
 
-fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
-    match result {
-        Ok(summary) => ui.toast = summary,
-        Err(e) => ui.toast = e,
-    }
-}
