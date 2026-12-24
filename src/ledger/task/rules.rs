@@ -108,6 +108,14 @@ pub fn merge_requirement(
         rec.finalize_failures = 0;
         rec.self_check = None;
         rec.conclusion.clear();
+    } else if rec
+        .self_check
+        .as_ref()
+        .is_some_and(|check| check.blocked.is_some())
+    {
+        // 用户追加的新要求/新线索可能解除阻塞；旧受阻声明不再代表当前输入。
+        rec.self_check = None;
+        rec.conclusion.clear();
     }
     // 追加要求＝继续：清除待提出人拍板标记，让新要求重新执行与收尾判断。
     rec.owner_decision = None;
