@@ -1098,6 +1098,29 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 空错误终态也不能沿用上一轮成功短结论/自验声明。
+    #[test]
+    fn empty_error_terminal_clears_previous_success_state() {
+        let dir = scratch("receipt-error-empty");
+        let id = "1a283a1d9d7-e1";
+        dispatched_card(&dir, id);
+        let first = "本轮已完成。\nRUMI_CONCLUSION {\"text\":\"上一轮已完成\"}";
+        on_job(
+            &dir,
+            &JobEvent { id, dispatch_id: id, phase: "done", kind: "managed_task", result: first, ..JobEvent::default() },
+        )
+        .unwrap();
+        let failed = on_job(
+            &dir,
+            &JobEvent { id, dispatch_id: id, phase: "error", kind: "managed_task", result: "", ..JobEvent::default() },
+        )
+        .unwrap();
+        assert!(failed.conclusion.is_empty());
+        assert!(failed.self_check.is_none());
+        assert!(failed.delivery_result.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 公共投影的 blocked 随未结案状态派生，owner 显式结案后不再显示受阻。
     #[test]
     fn public_task_blocked_flag_follows_open_state() {

@@ -336,8 +336,11 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     // 折写要并上一轮的「已做」，先留一份覆盖前的正文。
     let previous_result = rec.result.clone();
     let late_failure = rec.status == TaskStatus::Done && matches!(ev.phase, "error" | "failed");
-    if ev.phase == "done" && ev.result.trim().is_empty() && !late_failure {
-        // 空终态回执没有新结论：不能用上一轮回执/短结论把本轮自动写成完成。
+    if matches!(ev.phase, "done" | "error" | "failed")
+        && ev.result.trim().is_empty()
+        && !late_failure
+    {
+        // 空终态回执没有新结论：不能沿用上一轮成功回执/短结论，也不能据此自动结案。
         rec.conclusion.clear();
         rec.self_check = None;
         rec.delivery_result.clear();
