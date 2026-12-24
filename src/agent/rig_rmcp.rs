@@ -456,7 +456,10 @@ pub(crate) async fn load(
         }
     };
     let cache = CACHE.get_or_init(CatalogCache::default);
-    let mut used_names = HashSet::new();
+    // MCP servers are independent processes/endpoints. Start cold discovery and
+    // handshakes together so one slow server does not serialize the whole tool
+    // face; admission stays in config order so generated tool names are stable.
+    let mut pending = tokio::task::JoinSet::new();
     for (server, cfg) in &parsed.servers {
         let allowed = match lane {
             Lane::Session => policy.explicitly_allows_mcp_server(server),
@@ -465,7 +468,30 @@ pub(crate) async fn load(
         if cfg.is_disabled() || !allowed {
             continue;
         }
-        match catalog(cache, server, cfg, fetch_catalog).await {
+        let server = server.clone();
+        let cfg = cfg.clone();
+        pending.spawn(async move {
+            let result = catalog(cache, &server, &cfg, fetch_catalog).await;
+            (server, cfg, result)
+        });
+    }
+    let mut discovered = HashMap::new();
+    while let Some(joined) = pending.join_next().await {
+        match joined {
+            Ok((server, cfg, result)) => {
+                discovered.insert(server, (cfg, result));
+            }
+            Err(error) => {
+                loaded.warnings.push(format!("rig-rmcp 目录加载任务失败：{error}"));
+            }
+        }
+    }
+    let mut used_names = HashSet::new();
+    for (server, cfg) in &parsed.servers {
+        let Some((_, result)) = discovered.remove(server) else {
+            continue;
+        };
+        match result {
             Ok(catalog) => {
                 loaded.warnings.extend(catalog.notes.iter().cloned());
                 loaded.admit(server, cfg, policy, lane, &mut used_names, &catalog.tools)
