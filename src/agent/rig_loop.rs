@@ -187,15 +187,9 @@ fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     })
 }
 
-/// 失败回执：5xx 追加私网/代理诊断；上下文压缩失败或超出窗口时写明具体原因。
-fn failure_message(error: &str, config: &ChatConfig, context_hint: Option<&str>) -> String {
+/// 失败回执：上下文压缩失败或超出窗口时写明具体原因。
+fn failure_message(error: &str, context_hint: Option<&str>) -> String {
     let mut message = format!("Rig loop 失败：{error}");
-    if is_gateway_5xx(&message) {
-        if let Some(hint) = crate::agent::model_gateway::gateway_hint(config) {
-            message.push('｜');
-            message.push_str(&hint);
-        }
-    }
     if let Some(hint) = context_hint {
         message.push('｜');
         message.push_str(hint);
@@ -231,27 +225,6 @@ fn context_failure_hint(
             "模型上下文超限（约 {tokens_after} tokens，窗口 {}）",
             settings.context_window_tokens
         )
-    })
-}
-
-/// 网关 5xx：只有这里会附加私网/代理诊断，其余错误原样抛出。
-/// 判定靠状态码字面（`status 503` 与 `HTTP 503` 两种写法都有），不猜语义。
-fn is_gateway_5xx(message: &str) -> bool {
-    const PHRASES: [&str; 3] = ["Service Unavailable", "Bad Gateway", "Gateway Timeout"];
-    if PHRASES.iter().any(|phrase| message.contains(phrase)) {
-        return true;
-    }
-    ["status ", "HTTP "].iter().any(|prefix| {
-        let mut rest = message;
-        while let Some(at) = rest.find(prefix) {
-            let tail = &rest[at + prefix.len()..];
-            let code: String = tail.chars().take(3).collect();
-            if matches!(code.as_str(), "500" | "502" | "503" | "504") {
-                return true;
-            }
-            rest = tail;
-        }
-        false
     })
 }
 
@@ -639,7 +612,7 @@ pub(crate) async fn run(
                     compact_error.as_deref(),
                     overflow_error,
                 );
-                let message = failure_message(&raw_error, config, hint.as_deref());
+                let message = failure_message(&raw_error, hint.as_deref());
                 let PromptError::UnknownToolCall { tool_name, .. } = &error else {
                     return Err(message);
                 };
@@ -895,7 +868,6 @@ mod tests {
 
     #[test]
     fn failure_message_names_the_context_cause_only_when_known() {
-        let config = ChatConfig::default();
         let settings = MemorySettings {
             context_window_tokens: 128_000,
             reserve_tokens: 16_384,
@@ -907,7 +879,7 @@ mod tests {
         };
         let raw = "ProviderResponseError: status 400 Bad Request: refused";
         assert_eq!(
-            failure_message(raw, &config, None),
+            failure_message(raw, None),
             format!("Rig loop 失败：{raw}")
         );
         assert_eq!(
@@ -926,7 +898,7 @@ mod tests {
             .unwrap()
             .contains("模型上下文超限"));
         assert_eq!(
-            failure_message(raw, &config, Some("会话上下文压缩失败")),
+            failure_message(raw, Some("会话上下文压缩失败")),
             format!("Rig loop 失败：{raw}｜会话上下文压缩失败")
         );
     }

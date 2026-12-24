@@ -7,7 +7,6 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::Url;
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -112,47 +111,6 @@ pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 1_000_000;
 pub(crate) const DEFAULT_HISTORY_TRIM_AT_TOKENS: u64 = 48_000;
 /// 工具输出被压短时保留的开头字符数。
 pub(crate) const DEFAULT_TOOL_RESULT_HEAD_CHARS: u64 = 512;
-pub(crate) const GATEWAY_NO_PROXY: bool = true;
-
-/// 私网段判定：网关落在这些段里只能直连，任何系统代理都会把它挡在门外。
-/// 返回应加进代理 Bypass 的 CIDR，用于给出可执行的修法而不只是描述现象。
-fn bypass_cidr(ip: std::net::IpAddr) -> Option<&'static str> {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            if v4.is_loopback() {
-                Some("127.0.0.0/8")
-            } else if o[0] == 100 && (64..128).contains(&o[1]) {
-                Some("100.64.0.0/10")
-            } else if o[0] == 10 {
-                Some("10.0.0.0/8")
-            } else if o[0] == 172 && (16..32).contains(&o[1]) {
-                Some("172.16.0.0/12")
-            } else if o[0] == 192 && o[1] == 168 {
-                Some("192.168.0.0/16")
-            } else {
-                None
-            }
-        }
-        std::net::IpAddr::V6(v6) => v6.is_loopback().then_some("::1/128"),
-    }
-}
-
-/// 5xx 失败诊断：网关是私网地址时，常见成因是本地代理（SSR/Clash 增强模式）劫持了私网段，
-/// 服务端在公网回不到这台机器。只补成因与修法，不改判定。
-pub(crate) fn gateway_hint(config: &ChatConfig) -> Option<String> {
-    let url = Url::parse(&config.url).ok()?;
-    let host = url.host_str()?.to_string();
-    let ip: std::net::IpAddr = host.parse().ok()?;
-    let cidr = bypass_cidr(ip)?;
-    if !GATEWAY_NO_PROXY {
-        return None;
-    }
-    Some(format!(
-        "网关 {host} 是私网地址，rumi 已禁用代理；若同时开着系统代理或 SSR/Clash 增强模式，把 {cidr} 加进 Bypass 再试"
-    ))
-}
-
 fn default_gateway_timeout_ms() -> u64 {
     DEFAULT_GATEWAY_TIMEOUT_MS
 }
