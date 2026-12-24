@@ -1051,27 +1051,7 @@ impl Inner {
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
             ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
-            ClientMsg::Clear { to } => return self.clear(name, to),
-            ClientMsg::Compact { to } => {
-                let _ = to;
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "/compact 已移除".into(),
-                    },
-                );
-                return name.to_string();
-            }
-            ClientMsg::CompactResult { id, summary, error } => {
-                let _ = (id, summary, error);
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "/compact 已移除".into(),
-                    },
-                );
-                return name.to_string();
-            }
+            ClientMsg::Clear {} => return self.clear(name),
             ClientMsg::Retry { job_id, images } => {
                 if let Err(message) = self.retry_job(name, &who, &job_id, images) {
                     self.send_to(name, &ServerMsg::Err { message });

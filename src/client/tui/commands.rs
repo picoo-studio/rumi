@@ -230,7 +230,7 @@ pub(super) fn handle_cmd(
             }
             Command::Clear => match net_tx {
                 Some(tx) if !ui.name.is_empty() => {
-                    if tx.try_send(ClientMsg::Clear { to: None }).is_err() {
+                    if tx.try_send(ClientMsg::Clear {}).is_err() {
                         ui.toast = "清空没发出去".into();
                     }
                 }

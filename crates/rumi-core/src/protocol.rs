@@ -584,22 +584,8 @@ pub enum ClientMsg {
         to: String,
         text: String,
     },
-    /// Drop the current column. `to` empty means the room; otherwise that DM.
-    Clear {
-        #[serde(default)]
-        to: Option<String>,
-    },
-    /// Compress only the model context of the current column.
-    Compact {
-        #[serde(default)]
-        to: Option<String>,
-    },
-    CompactResult {
-        id: String,
-        summary: String,
-        #[serde(default)]
-        error: String,
-    },
+    /// Clear the room history (DM columns removed).
+    Clear {},
     /// 订阅 Cron 列表（回 `ServerMsg::Crons`，之后有变化就推）。旧 hub 当坏帧丢掉。
     Crons,
     CronControl {
