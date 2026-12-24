@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
 use rig_core::message::ToolName;
-use rig_core::tool::DynamicTool;
+use rig_core::tool::{DynamicTool, ToolContext};
 use rig_rmcp::rmcp::transport::{
     ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
 };
@@ -26,6 +26,9 @@ type CatalogCache = Mutex<HashMap<String, HashMap<ServerConfig, CatalogSlot>>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
+/// Mention-read calls used to wrap the raw rmcp peer in a 40s timeout; keep that
+/// budget while letting Rig's McpTool own validation, timeout and cancellation.
+const MENTION_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Clone, Default)]
 pub(crate) struct Loaded {
@@ -262,24 +265,40 @@ impl MentionTools {
         name: &str,
         arguments: Map<String, Value>,
     ) -> Result<(MentionReadReceipt, Option<Value>), String> {
-        let catalog = self
-            .selection
-            .as_ref()
-            .filter(|selection| selection.definitions().any(|tool| tool.name == name))
-            .map(|selection| &selection.catalog)
+        let selection = self.selection.as_ref().ok_or("所选工具不在目标执行器已授权的会话清单中")?;
+        let index = selection
+            .allowed
+            .iter()
+            .copied()
+            .find(|&index| selection.catalog.tools[index].definition().name == name)
             .ok_or("所选工具不在目标执行器已授权的会话清单中")?;
         let summary = serde_json::to_string(&arguments)
             .map(crate::security::log_redaction::tool_log_owned)
             .map_err(|error| format!("编码工具调用参数失败：{error}"))?;
-        let mut params = rig_rmcp::rmcp::model::CallToolRequestParams::new(name.to_owned());
-        params.arguments = Some(arguments);
-        let result = tokio::time::timeout(
-            Duration::from_secs(40),
-            catalog.connection.peer().call_tool(params),
-        )
-        .await
-        .map_err(|_| format!("工具 {name} 调用超时"))?
-        .map_err(|_| format!("工具 {name} 未返回有效 MCP 回执"))?;
+        // Use the same Rig adapter the agent loop uses: it sends the original MCP
+        // name, validates object arguments, owns the per-call timeout/cancellation
+        // and publishes the raw CallToolResult to ToolContext for host-side reads.
+        let tool = selection.catalog.tools[index]
+            .clone()
+            .with_timeout(Some(MENTION_TOOL_CALL_TIMEOUT));
+        let dynamic = DynamicTool::try_from(tool)
+            .map_err(|error| format!("工具 {name} 无法调用：{error}"))?;
+        let mut context = ToolContext::new();
+        let call = dynamic
+            .run_with(&mut context, Value::Object(arguments))
+            .await;
+        let raw = context
+            .result::<rig_rmcp::McpCallToolResult>()
+            .map_err(|_| format!("工具 {name} 未返回有效 MCP 回执"))?;
+        let Some(raw) = raw else {
+            return Err(match call {
+                Err(error) if error.kind() == rig_core::tool::ToolErrorKind::Timeout => {
+                    format!("工具 {name} 调用超时")
+                }
+                _ => format!("工具 {name} 未返回有效 MCP 回执"),
+            });
+        };
+        let result = raw.0;
         let (text, unchanged_structure) = if let Some(value) = result.structured_content {
             structured_read_body(value)
         } else {
@@ -861,8 +880,9 @@ mod tests {
     use super::*;
     use rig_rmcp::rmcp::{
         model::{
-            ErrorData, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-            ServerConfig as ServerInfo, Tool, ToolAnnotations,
+            CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, ListToolsResult,
+            PaginatedRequestParams, ServerCapabilities, ServerConfig as ServerInfo, Tool,
+            ToolAnnotations,
         },
         service::{RequestContext, RoleServer},
         ServerHandler,
@@ -976,6 +996,21 @@ mod tests {
             ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
         }
 
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            if request.name != "allowed" {
+                return Err(ErrorData::invalid_params("unknown fixture tool", None));
+            }
+            let mut response = CallToolResult::structured(
+                serde_json::json!({"items":[{"name":"fixture"}]}),
+            );
+            response.content.clear();
+            Ok(response.into())
+        }
+
         async fn list_tools(
             &self,
             _: Option<PaginatedRequestParams>,
@@ -1002,6 +1037,31 @@ mod tests {
                     .to_vec(),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn mention_call_goes_through_rig_adapter_and_keeps_structured_receipt() {
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(ToolServer.serve(server));
+        let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试")
+            .await
+            .unwrap();
+        let tools = connection.tools().await.unwrap();
+        let catalog = Arc::new(Catalog {
+            connection,
+            tools,
+            notes: Vec::new(),
+        });
+        let policy = Policy::AllowList {
+            patterns: vec!["mcp/test/allowed".into()],
+            shell: Vec::new(),
+        };
+        let mentions = select_mention_tools("test", &ServerConfig::default(), &policy, catalog);
+        let (receipt, structured) = mentions.call("allowed", Map::new()).await.unwrap();
+        assert_eq!(receipt.label, "工具调用 `allowed` {}：");
+        assert_eq!(receipt.body, r#"{"items":[{"name":"fixture"}]}"#);
+        assert_eq!(structured, Some(serde_json::json!({"items":[{"name":"fixture"}]})));
+        server.abort();
     }
 
     #[tokio::test]
