@@ -139,25 +139,21 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
             job_id: job_id.into(),
             phase: Phase::Thinking,
             text,
-            gateway_diag: None,
         }),
         crate::agent::llm::Ev::Milestone(text) => Some(LocalJobEvent::Prog {
             job_id: job_id.into(),
             phase: Phase::Note,
             text,
-            gateway_diag: None,
         }),
         crate::agent::llm::Ev::Delta(text) => Some(LocalJobEvent::Prog {
             job_id: job_id.into(),
             phase: Phase::Streaming,
             text,
-            gateway_diag: None,
         }),
         crate::agent::llm::Ev::Replace(text) => Some(LocalJobEvent::Prog {
             job_id: job_id.into(),
             phase: Phase::Replace,
             text,
-            gateway_diag: None,
         }),
         crate::agent::llm::Ev::Execution(state) => {
             serde_json::to_string(&state)
@@ -166,7 +162,6 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
                     job_id: job_id.into(),
                     phase: Phase::Pulse,
                     text,
-                    gateway_diag: None,
                 })
         }
 
@@ -578,7 +573,6 @@ impl Inner {
                 phase: Phase::Error,
                 text: notice,
                 ts: now_ms(),
-                gateway_diag: None,
                 details: None,
                 tag: rumi_core::protocol::TAG_RESULT.to_string(),
                 task_id: rec.id.clone(),
@@ -769,7 +763,6 @@ impl Inner {
             phase: Phase::Thinking,
             text: job.status.clone(),
             ts: now_ms(),
-            gateway_diag: None,
             details: None,
             tag: String::new(),
             task_id: String::new(),
@@ -888,7 +881,6 @@ impl Inner {
             let (ev_tx, ev_rx) = mpsc::channel(32);
             let rec = crate::agent::archive::open_turn(&data, &id, &asker, &text);
             let source_device = local_device;
-            let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             // 点名对话着重被点名执行器：注入它的 duty 与 usage；其余仍走正常会话。
             let (duty, rules_scope) = if mention {
                 let duty = mention_duty.clone();
@@ -925,7 +917,6 @@ impl Inner {
                 history_peer: to.clone().unwrap_or_default(),
                 asker: asker.clone(),
                 runner: runner.clone(),
-                gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
                 executor_task_lookup: Some(executor_task_lookup),
                 executor_action_prepare,
@@ -940,12 +931,10 @@ impl Inner {
                 Ok(text) => (Phase::Done, text),
                 Err(error) => (Phase::Error, error),
             };
-            let gateway_diag = gateway_diag.lock().ok().and_then(|mut slot| slot.take());
             let _ = event_tx.send(LocalJobEvent::Prog {
                 job_id: id,
                 phase,
                 text,
-                gateway_diag,
             });
         });
     }
@@ -993,8 +982,7 @@ impl Inner {
                 job_id,
                 phase,
                 text,
-                gateway_diag,
-            } => self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text, gateway_diag),
+            } => self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text),
             LocalJobEvent::TaskEvent {
                 job_id,
                 action,
@@ -1116,7 +1104,6 @@ impl Inner {
                 phase: Phase::Note,
                 text,
                 ts: now,
-                gateway_diag: None,
                 details: None,
                 tag: rumi_core::protocol::TAG_RESULT.to_string(),
                 task_id: card,
@@ -1134,7 +1121,6 @@ impl Inner {
         job_id: String,
         phase: Phase,
         text: String,
-        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         let Some(job) = self.jobs.get(&job_id) else {
             return;
@@ -1200,7 +1186,6 @@ impl Inner {
                     phase,
                     text: display_text,
                     ts,
-                    gateway_diag: None,
                     details: None,
                     tag: String::new(),
                     task_id: String::new(),
@@ -1214,7 +1199,7 @@ impl Inner {
                 self.tag_assign_for_job(&job_id);
             }
             Phase::Done | Phase::Error => {
-                self.finish_inflight(host, &job_id, phase, text, gateway_diag);
+                self.finish_inflight(host, &job_id, phase, text);
                 self.tag_assign_for_job(&job_id);
             }
         }
@@ -1259,7 +1244,6 @@ impl Inner {
                         phase: Phase::Done,
                         text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                         ts: now_ms(),
-                        gateway_diag: None,
                         details: None,
                         tag: String::new(),
                         task_id: card.id.clone(),
@@ -1317,7 +1301,6 @@ impl Inner {
                     phase: Phase::Done,
                     text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                     ts: now_ms(),
-                    gateway_diag: None,
                     details: None,
                     tag: (*tag).into(),
                     task_id: String::new(),
@@ -1337,7 +1320,6 @@ impl Inner {
             asker,
             runner,
             to,
-            gateway_diag: _,
             ..
         } = msg
         else {
@@ -3177,7 +3159,6 @@ impl Inner {
                         job,
                         Phase::Error,
                         format!("{}{message}", crate::agent::llm::STARTUP_FAILED),
-                        None,
                     );
                 }
                 return LaunchResult::Handled;
@@ -3490,7 +3471,7 @@ impl Inner {
     }
 
     pub(super) fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
-        self.emit_terminal_with_archive_detail(job, phase, text, None, None);
+        self.emit_terminal_with_archive_detail(job, phase, text, None);
     }
 
     fn emit_terminal_with_archive_detail(
@@ -3499,9 +3480,8 @@ impl Inner {
         phase: Phase,
         text: String,
         archive_detail: Option<&str>,
-        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) -> Phase {
-        self.emit_terminal_as(job, phase, text, archive_detail, gateway_diag)
+        self.emit_terminal_as(job, phase, text, archive_detail)
     }
 
     fn emit_terminal_as(
@@ -3510,7 +3490,6 @@ impl Inner {
         phase: Phase,
         text: String,
         archive_detail: Option<&str>,
-        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) -> Phase {
         if job.cron_only() {
             self.settle_cron_job(job, phase, &text);
@@ -3577,7 +3556,6 @@ impl Inner {
                 phase,
                 text: report,
                 ts: now_ms(),
-                gateway_diag,
                 details: None,
                 tag,
                 task_id,
@@ -3749,7 +3727,6 @@ impl Inner {
                 phase: Phase::Error,
                 text: report,
                 ts,
-                gateway_diag: None,
                 details: None,
                 tag: String::new(),
                 task_id: String::new(),
@@ -3769,7 +3746,6 @@ impl Inner {
         job_id: &str,
         mut phase: Phase,
         mut text: String,
-        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         self.local_job_cancels.remove(job_id);
         let Some(job) = self.jobs.get(job_id) else {
@@ -3788,7 +3764,7 @@ impl Inner {
             }
             let job = self.jobs.remove(job_id).expect("validated inflight job");
             self.followups.remove(job_id);
-            self.settle(job, phase, text, gateway_diag);
+            self.settle(job, phase, text);
             return;
         }
         // cron 卡在客户端本地队列等太久被跳过：落 paused，不记 error——定时任务下一轮
@@ -3810,7 +3786,6 @@ impl Inner {
                     phase,
                     text,
                     ts,
-                    gateway_diag,
                     details: None,
                     tag: String::new(),
                     task_id: String::new(),
@@ -3854,7 +3829,7 @@ impl Inner {
             self.promote(&runner);
             return;
         }
-        self.settle(job, phase, text, gateway_diag);
+        self.settle(job, phase, text);
         if !stop && !leftovers.is_empty() {
             self.requeue_followups(leftovers);
         }
@@ -3865,17 +3840,12 @@ impl Inner {
         mut job: Job,
         phase: Phase,
         full: String,
-        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         if job.cron_only() {
             self.settle_cron_job(&job, phase, &full);
             self.promote(&job.runner);
             return;
         }
-        let gateway_archive_detail = gateway_diag
-            .as_ref()
-            .filter(|_| phase == Phase::Error)
-            .map(|diag| gateway_diag_archive_detail(&full, diag));
         if job.submission_id.starts_with("manual-continue:") {
             let request = crate::task_ops::ContinueRequest::decode(&job.text);
             match request {
@@ -3885,8 +3855,7 @@ impl Inner {
                         &job,
                         phase,
                         conclusion.clone(),
-                        gateway_archive_detail.as_deref(),
-                        gateway_diag.clone(),
+                        None,
                     );
                     if let Some(mut record) =
                         crate::ledger::task::load(&self.data, &request.task_id)
@@ -3943,8 +3912,7 @@ impl Inner {
                         &job,
                         Phase::Error,
                         "手动继续请求损坏，未自动续跑".into(),
-                        gateway_archive_detail.as_deref(),
-                        gateway_diag.clone(),
+                        None,
                     );
                 }
             }
@@ -3967,8 +3935,7 @@ impl Inner {
                 &job,
                 phase,
                 report.clone(),
-                gateway_archive_detail.as_deref(),
-                gateway_diag.clone(),
+                None,
             );
             if phase == Phase::Done {
                 self.retire_superseded_queued_jobs(&job);
@@ -3985,8 +3952,7 @@ impl Inner {
                 &job,
                 phase,
                 full,
-                gateway_archive_detail.as_deref(),
-                gateway_diag.clone(),
+                None,
             );
             self.promote(&job.runner);
             return;
@@ -4005,13 +3971,8 @@ impl Inner {
             self.mark_blocked(&job, &reason);
         } else {
             let shown = room_line(&full, "已完成");
-            let reported = self.emit_terminal_with_archive_detail(
-                &job,
-                phase,
-                shown.clone(),
-                gateway_archive_detail.as_deref(),
-                gateway_diag,
-            );
+            let reported =
+                self.emit_terminal_with_archive_detail(&job, phase, shown.clone(), None);
             if reported == Phase::Done {
                 if job.task && !empty {
                     self.archive(&job, "accepted", "");
@@ -4085,7 +4046,6 @@ impl Inner {
                 phase,
                 text: text.to_string(),
                 ts: now_ms(),
-                gateway_diag: None,
                 details: None,
                 tag: String::new(),
                 task_id: String::new(),
@@ -4112,7 +4072,6 @@ impl Inner {
             phase,
             text,
             ts,
-            gateway_diag,
             tag,
             task_id,
             details,
@@ -4148,7 +4107,6 @@ impl Inner {
                 phase: *phase,
                 text: text.clone(),
                 ts: *ts,
-                gateway_diag: gateway_diag.clone(),
                 turn,
                 tool_actions,
                 card_status: card_status.map(str::to_string),
@@ -4372,41 +4330,5 @@ fn task_progress_line(
     let label = if title.is_empty() { "任务卡" } else { title };
     format!(
         "进展：[{label}](rumi-task:{card}) 第 {turns} 轮 · 最近工具调用{last_tool} · 同一调用连续失败 {streak} 次"
-    )
-}
-
-/// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。
-fn gateway_diag_archive_detail(result: &str, diag: &rumi_core::protocol::GatewayDiag) -> String {
-    let status = diag
-        .status
-        .map(|code| code.to_string())
-        .unwrap_or_else(|| "未知".into());
-    let device = if diag.device.trim().is_empty() {
-        "未知设备"
-    } else {
-        diag.device.trim()
-    };
-    let role = if diag.role.trim().is_empty() {
-        "unknown"
-    } else {
-        diag.role.trim()
-    };
-    let reason = if diag.reason.trim().is_empty() {
-        "未知"
-    } else {
-        diag.reason.trim()
-    };
-    let public_ip = if diag.public_ip.trim().is_empty() {
-        "未知"
-    } else {
-        diag.public_ip.trim()
-    };
-    let request_id = if diag.request_id.trim().is_empty() {
-        "无"
-    } else {
-        diag.request_id.trim()
-    };
-    format!(
-        "{result}\n\n--- gateway_diag\n设备: {device}\n角色: {role}\n状态码: {status}\n原因摘要: {reason}\n公网出口: {public_ip}\n请求编号: {request_id}"
     )
 }

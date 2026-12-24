@@ -7,7 +7,7 @@
 - 职责：agent 回合入口与事件翻译层。选择模型网关或 headless JSON-RPC 子进程，把两路的原始事件统一折叠成 `Ev`（状态、增量、里程碑、工具回执、执行态、TurnStats）流回 Hub；管理 headless 引擎池、权限桥、工具桥与会话生命周期；另承载房间 @ 提及的结构化路由（`resolve_room_mention`）与会话模型单发（`SessionCompletion`）。
 - 关键类型/函数/常量：
   - `Ev`：回合事件枚举——`Status/Delta/Replace/Milestone/SessionProgress/Activity/TurnStats/ToolEvent/ReviewReceipt/Execution/Trace`；`Trace` 只进运行日志不进房间。
-  - `Opts`：回合参数——bin、command_only/command_args（外部执行器 argv）、cwd、prompt/images、kind、allow_tools、mcp_config、rec（归档）、source_device/role/job_id、history_key/peer、gateway_diag、task_id、duty、rules_scope、session_options（执行器清单声明的会话参数，原样并入并覆盖钉死模型）。
+  - `Opts`：回合参数——bin、command_only/command_args（外部执行器 argv）、cwd、prompt/images、kind、allow_tools、mcp_config、rec（归档）、source_device/role/job_id、history_key/peer、task_id、duty、rules_scope、session_options（执行器清单声明的会话参数，原样并入并覆盖钉死模型）。
   - `TurnBudget::default`：`request: 20s`（session.create/send 的 RPC 预算）、`model: 86_400s`、`tool: 86_400s`——模型/工具等待实质不限时；`compact` kind 不触发 deadline（`std::future::pending`）。
   - `TurnClock`：按事件切分模型等待/工具等待相位，统计 model_calls/tool_calls/input_tokens/cache_read_tokens，产出 `timing` 报告与 `ExecutionState`。
   - `feed(acc, event, out)`：headless 事件 → `Ev` 的核心折叠器；处理 `assistant.turn_start/message_delta/message`、`tool.execution_start/complete`、`permission.requested/denied`、`session.error/idle` 等；带 toolRequests 的正文不作为终稿流式扇出。

@@ -65,7 +65,7 @@
 - `reassign_task`/`apply_reassign`：仅主人/发起人/rumi；在途须先停；换 runner、`begin_dispatch(nid)` 新批次、note 入 requirement_updates、`control:reassign` 日志、resume_prompt 续派；改派回执截 96/256 存卡。
 - `release_yielded_cards`：让位交接卡等老 job 真收口才放行（仅 Todo 卡），用 `tool_event_lines` 重算事实清单防重复写操作；每次调度扫一遍即重启自愈。
 
-**其他**：`card_link` 把卡写成标题 Markdown 链接，`wake_text` 唤醒回执与 `task_progress_line` 进展行均带标题链接而非裸卡号；`retag_msg`/`tag_assign_for_job`真建卡后把发起发言标 assign+卡号；`result_marker`任务终态标 TAG_RESULT；`publish`后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`；`terminal_report`Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要；`gateway_diag_archive_detail`网关诊断附进归档正文。文件内测试：MCP 快照缺失/为空回落 Hub 配置、启动 paused 投影只对可见卡生效；快照瘦身单测随投影下沉 task_publication。
+**其他**：`card_link` 把卡写成标题 Markdown 链接，`wake_text` 唤醒回执与 `task_progress_line` 进展行均带标题链接而非裸卡号；`retag_msg`/`tag_assign_for_job`真建卡后把发起发言标 assign+卡号；`result_marker`任务终态标 TAG_RESULT；`publish`后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`；`terminal_report`Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要。文件内测试：MCP 快照缺失/为空回落 Hub 配置、启动 paused 投影只对可见卡生效；快照瘦身单测随投影下沉 task_publication。
 
 #### 上下游
 

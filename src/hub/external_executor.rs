@@ -35,7 +35,6 @@ pub(super) async fn run(
             job_id: job_id.clone(),
             phase,
             text,
-            gateway_diag: None,
         })
     };
     let work = async {

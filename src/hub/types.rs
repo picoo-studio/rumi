@@ -96,7 +96,6 @@ pub(super) enum LocalJobEvent {
         job_id: String,
         phase: Phase,
         text: String,
-        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     },
     TaskEvent {
         job_id: String,

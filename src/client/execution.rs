@@ -216,9 +216,8 @@ pub(super) async fn run_plain(
             turn_rec_with_relay(&job, relay.clone()),
         );
         attach_session(&mut opts, &job);
-        let (res, gateway_diag) =
-            drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
-        finish_with_diag(&net, &job, res, gateway_diag).await;
+        let res = drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
+        finish(&net, &job, res).await;
         return;
     }
     let _ = net
@@ -234,8 +233,8 @@ pub(super) async fn run_plain(
     let mut opts = packed(bin, cwd, prompt, "plain", rec);
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
-    let (res, gateway_diag) = drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
-    finish_with_diag(&net, &job, res, gateway_diag).await;
+    let res = drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
+    finish(&net, &job, res).await;
 }
 
 pub(super) async fn run_rumi(
@@ -678,9 +677,8 @@ async fn run_rumi_turn(
     );
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
-    let (res, gateway_diag) =
-        drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await;
-    finish_with_diag(net, job, res, gateway_diag).await;
+    let res = drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await;
+    finish(net, job, res).await;
 }
 
 fn resolve_rumi_tool_access(
@@ -803,7 +801,6 @@ pub(super) fn packed(
         history_peer: String::new(),
         asker: String::new(),
         runner: String::new(),
-        gateway_diag: None,
         task_id: None,
         executor_task_lookup: None,
         executor_action_prepare: None,
@@ -822,10 +819,7 @@ pub(super) async fn drive(
     side: bool,
     voice: &str,
     log: Option<Arc<Mutex<RunLog>>>,
-) -> (
-    Result<String, String>,
-    Option<rumi_core::protocol::GatewayDiag>,
-) {
+) -> Result<String, String> {
     opts.images = job.images.clone();
     opts.source_device = job.execution_device.clone();
     opts.source_role = job.execution_role.clone();
@@ -834,10 +828,8 @@ pub(super) async fn drive(
     } else {
         Some(job.job_id.clone())
     };
-    let gateway_diag = Arc::new(Mutex::new(None));
-    opts.gateway_diag = Some(gateway_diag.clone());
     if let Err(error) = prepare_execution_context(&mut opts, job, crate::data_dir()).await {
-        return (Err(error), None);
+        return Err(error);
     }
     let mut artifact = start_artifact_receipt(&opts, job).await;
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
@@ -922,8 +914,7 @@ pub(super) async fn drive(
     };
     let (res, artifact) = tokio::join!(work, forward);
     send_artifact_receipt(net, job, artifact, &res).await;
-    let gateway_diag = gateway_diag.lock().ok().and_then(|mut slot| slot.take());
-    (res, gateway_diag)
+    res
 }
 
 async fn start_artifact_receipt(opts: &Opts, job: &JobReq) -> Option<ArtifactReceipt> {
@@ -1027,34 +1018,14 @@ pub(super) async fn finish(
     job: &JobReq,
     res: Result<String, String>,
 ) {
-    finish_with_diag(net, job, res, None).await;
-}
-
-pub(super) async fn finish_with_diag(
-    net: &mpsc::Sender<ClientMsg>,
-    job: &JobReq,
-    res: Result<String, String>,
-    gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
-) {
     let (phase, text) = match res {
         Ok(text) => (Phase::Done, text),
         Err(e) => (Phase::Error, e),
     };
-    let _ = net
-        .send(prog_with_diag(job, phase, text, gateway_diag))
-        .await;
+    let _ = net.send(prog(job, phase, text)).await;
 }
 
 pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {
-    prog_with_diag(job, phase, text, None)
-}
-
-pub(super) fn prog_with_diag(
-    job: &JobReq,
-    phase: Phase,
-    text: String,
-    gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
-) -> ClientMsg {
     ClientMsg::Prog {
         job_id: job.job_id.clone(),
         scope: job.scope,
@@ -1062,6 +1033,5 @@ pub(super) fn prog_with_diag(
         to: job.to.clone(),
         phase,
         text,
-        gateway_diag,
     }
 }

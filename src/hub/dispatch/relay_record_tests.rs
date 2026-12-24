@@ -1549,7 +1549,7 @@ fn session_update_is_private_and_preserves_the_final_reply() {
     assert!(hist_line(log.back().unwrap()).is_none());
     assert!(inner.jobs[&id].life == Life::Inflight);
 
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已核对完毕。".into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已核对完毕。".into());
     inner.on_local_job_event(update());
     let log = &inner.dms[&pair("smc", RUMI)];
     assert_eq!(log.len(), 2);
@@ -1649,7 +1649,7 @@ async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
         .unwrap();
     assert!(job.chat && job.life == Life::Inflight);
     let id = job.id.clone();
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "你好。".into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "你好。".into());
     assert!(!inner.jobs.contains_key(&id));
     assert!(inner.room.iter().any(|item| {
         matches!(item, Hist::Prog { job_id, phase: Phase::Done, text, .. }
@@ -1914,7 +1914,7 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
     }
     assert!(listed);
     assert!(!inner.followups.contains_key(&id));
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer);
     assert!(inner.jobs.is_empty());
     assert!(crate::ledger::task::matching(&inner.data, |_| true).is_empty());
     server.abort();
@@ -2008,7 +2008,7 @@ fn session_stack_falls_back_once_and_does_not_cross_dialogues() {
     }
     assert!(inner.jobs.values().any(|job| job.scope == Scope::Dm));
     crate::agent::followup::drain(&id);
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "首轮结束".into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "首轮结束".into());
     assert_eq!(inner.jobs.len(), 4);
     let followup_jobs: Vec<_> = inner
         .jobs
@@ -2510,10 +2510,8 @@ fn cron_only_runs_write_results_in_cron_without_task_cards() {
             "test-runner",
             started.job_id.clone(),
             Phase::Note,
-            "正在巡检".into(),
-            None,
-        );
-        inner.finish_inflight("test-runner", &started.job_id, phase, result.into(), None);
+            "正在巡检".into());
+        inner.finish_inflight("test-runner", &started.job_id, phase, result.into());
         let saved = cron::load(&log, &def.id).unwrap();
         let recorded = saved.last().unwrap();
         assert_eq!(recorded.status, expected);
@@ -2561,7 +2559,7 @@ fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
     let error = format!(
         "{CRON_WORKTREE_PREP_FAILED}：worktree 管理锁不可用（不自动移除已有锁）：等待 60.0s 后仍被占用：File exists (os error 17)"
     );
-    inner.finish_inflight("test-runner", &second.job_id, Phase::Error, error, None);
+    inner.finish_inflight("test-runner", &second.job_id, Phase::Error, error);
     let saved = cron::load(&log, &def.id).unwrap();
     let recorded = saved.last().unwrap();
     assert_eq!(recorded.status, RunStatus::Skipped);
@@ -2607,7 +2605,7 @@ fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
     let job = inner.jobs.get_mut(&first.job_id).unwrap();
     job.life = Life::Inflight;
     job.host = "test-runner".into();
-    inner.finish_inflight("test-runner", &first.job_id, Phase::Error, STOPPED.into(), None);
+    inner.finish_inflight("test-runner", &first.job_id, Phase::Error, STOPPED.into());
     let saved = cron::load(&log, &def.id).unwrap();
     assert_eq!(saved.fail_streak, 2);
     inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
@@ -2618,7 +2616,7 @@ fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
     let error = format!(
         "{CRON_WORKTREE_PREP_FAILED}：worktree 管理锁不可用（不自动移除已有锁）：等待 60.0s 后仍被占用：File exists (os error 17)"
     );
-    inner.finish_inflight("test-runner", &third.job_id, Phase::Error, error, None);
+    inner.finish_inflight("test-runner", &third.job_id, Phase::Error, error);
     let saved = cron::load(&log, &def.id).unwrap();
     assert_eq!(saved.last().unwrap().status, RunStatus::Failed);
     assert_eq!(saved.fail_streak, 3);
@@ -2753,9 +2751,7 @@ fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source
         "test-runner",
         &started.job_id,
         Phase::Done,
-        result.to_string(),
-        None,
-    );
+        result.to_string());
     assert_eq!(
         cron::load(&log, &def.id).unwrap().last().unwrap().status,
         RunStatus::NoChange
@@ -2826,9 +2822,7 @@ fn cron_follows_latest_task_and_resumes_after_closure() {
             "test-runner",
             &run.job_id,
             Phase::Done,
-            report.to_string(),
-            None,
-        );
+            report.to_string());
     };
     let create = |inner: &mut Inner, run: &cron::CronRun, id: &str, status| {
         task::save(
@@ -2939,9 +2933,7 @@ fn cron_progress_requires_matching_write_receipt_and_output_change() {
             "test-runner",
             &started.job_id,
             Phase::Done,
-            result.to_string(),
-            None,
-        );
+            result.to_string());
         assert_eq!(
             cron::load(&log, &def.id).unwrap().last().unwrap().status,
             expected
@@ -3232,7 +3224,7 @@ fn no_change_declaration_closes_directly_without_judge() {
     job.host = "rumi".into();
     job.life = Life::Inflight;
     let receipt = "核对完成，本轮无新改动。\nRUMI_SELFCHECK {\"tests_passed\":684,\"baseline_passed\":683,\"diff_note\":\"+1\",\"artifacts\":[\"src/hub/jobs.rs\"],\"commit\":\"abc1234\",\"command\":\"cargo test\",\"no_change\":{\"reason\":\"测试已存在\",\"evidence\":\"relay_record_tests.rs:2440\"}}";
-    inner.finish_inflight("rumi", &id, Phase::Done, receipt.into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, receipt.into());
     // 结构化声明无事可做即直接结案：不依赖模型配置，不续派。
     let rec = task::load(&inner.data, &id).unwrap();
     assert_eq!(rec.status, TaskStatus::Done);
@@ -3262,7 +3254,7 @@ fn all_todos_checked_closes_without_judge_round() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into());
     let rec = task::load(&inner.data, &id).unwrap();
     assert_eq!(rec.status, TaskStatus::Done, "TODO 全勾即直接结案");
     assert!(rec.owner_decision.is_none());
@@ -3296,7 +3288,7 @@ fn independent_gap_splits_into_new_card_while_main_card_settles() {
     let job = inner.jobs.get_mut(&main_id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &main_id, Phase::Done, "主体改造已完成。".into(), None);
+    inner.finish_inflight("rumi", &main_id, Phase::Done, "主体改造已完成。".into());
 
     let main_rec = task::load(&inner.data, &main_id).unwrap();
     assert_eq!(main_rec.status, TaskStatus::Done, "主卡按已达成的部分收尾");
@@ -3418,7 +3410,7 @@ fn done_reclaims_clean_task_worktree_and_branch() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into());
     assert_eq!(
         task::load(&inner.data, &id).unwrap().status,
         TaskStatus::Done
@@ -3451,7 +3443,7 @@ fn done_reclaims_branch_confirmed_merged_into_main() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into());
     assert_eq!(
         task::load(&inner.data, &id).unwrap().status,
         TaskStatus::Done
@@ -3484,7 +3476,7 @@ fn done_keeps_clean_unmerged_branch_and_reports_reason() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into());
     assert_eq!(
         task::load(&inner.data, &id).unwrap().status,
         TaskStatus::Done
@@ -3524,7 +3516,7 @@ fn done_keeps_dirty_task_worktree_and_still_closes_card() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into());
     assert_eq!(
         task::load(&inner.data, &id).unwrap().status,
         TaskStatus::Done
@@ -3555,7 +3547,7 @@ fn reclaim_failure_does_not_block_done_persistence() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into(), None);
+    inner.finish_inflight("rumi", &id, Phase::Done, "已完成。".into());
     assert_eq!(
         task::load(&inner.data, &id).unwrap().status,
         TaskStatus::Done
@@ -3617,9 +3609,7 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
         HUB_CHAT_HOST,
         id,
         Phase::Done,
-        "样本第一行原文".into(),
-        None,
-    );
+        "样本第一行原文".into());
     let mut delivered = task::load(&inner.data, id).unwrap();
     delivered.dispatch_spec.as_mut().unwrap().executor = Some("retired-v1".into());
     task::save(&inner.data, &delivered).unwrap();
@@ -3995,7 +3985,7 @@ fn card_reassign_command_never_creates_an_original_runner_continuation() {
         Some("请先停止任务再改派")
     );
 
-    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Error, STOPPED.into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Error, STOPPED.into());
     assert!(inner
         .continue_task("smc", id, "/reassign workerone")
         .unwrap()
@@ -4134,7 +4124,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         .any(|t| t.id == blocked && t.status == "todo" && t.result.contains("等待依赖")));
 
     // 无独立收尾裁判：执行 done 即直接结案，依赖据此放行。
-    inner.finish_inflight("workerone", &left, Phase::Done, "left-marker".into(), None);
+    inner.finish_inflight("workerone", &left, Phase::Done, "left-marker".into());
     assert_eq!(
         task::load(&inner.data, &left).unwrap().status,
         task::TaskStatus::Done
@@ -4146,9 +4136,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "workertwo",
         &right,
         Phase::Done,
-        "right-marker".into(),
-        None,
-    );
+        "right-marker".into());
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&three), [join.clone()]);
@@ -4156,9 +4144,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "workerthree",
         &join,
         Phase::Done,
-        "join-marker".into(),
-        None,
-    );
+        "join-marker".into());
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&one), [tail]);
@@ -4191,7 +4177,7 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     job.host = HUB_CHAT_HOST.into();
     job.life = Life::Inflight;
     let output = "样本常量为 42。";
-    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into());
     let before = crate::ledger::task::load(&inner.data, id).unwrap();
     assert_eq!(before.delivery_result, output);
     assert_eq!(before.status.as_str(), "done");
@@ -4534,7 +4520,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
         job.host = "workerone".into();
         job.life = Life::Inflight;
         inner.remember_job(id, "inflight", "");
-        inner.finish_inflight("workerone", id, phase, output.into(), None);
+        inner.finish_inflight("workerone", id, phase, output.into());
 
         let card = crate::ledger::task::load(&inner.data, id).unwrap();
         assert_eq!(card.jobs, [id]);
@@ -4627,7 +4613,7 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
         for (action, target, result) in events {
             inner.on_task_event(HUB_CHAT_HOST, &id, action, target, result);
         }
-        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer.into(), None);
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer.into());
         let Some(Hist::Prog {
             phase: actual,
             text,
@@ -4778,7 +4764,7 @@ fn chat_task_claim_publishes_only_current_receipts() {
         if let Some((target, result)) = event {
             inner.on_task_event(HUB_CHAT_HOST, &id, "管理任务", target, result);
         }
-        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer.into(), None);
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer.into());
         let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
             panic!("missing chat result");
         };
@@ -4835,7 +4821,7 @@ fn chat_handoff_reports_only_cards_from_the_current_receipts() {
                 "完成",
             );
         }
-        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer);
         let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
             panic!("missing chat result");
         };
@@ -4865,7 +4851,7 @@ async fn chat_completion_attaches_unverified_receipt_status_without_tools() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = HUB_CHAT_HOST.into();
     job.life = Life::Inflight;
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已写入笔记。".into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已写入笔记。".into());
     let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
         panic!("missing chat result");
     };
@@ -4901,7 +4887,6 @@ async fn private_turn_details_follow_the_terminal_frame_only_to_its_participants
             phase: Phase::Done,
             text: "已核对。".into(),
             ts: 1,
-            gateway_diag: None,
             details: None,
             tag: String::new(),
             task_id: String::new(),
@@ -5960,9 +5945,7 @@ fn task_result_returns_to_origin_session_with_card_association() {
         HUB_CHAT_HOST,
         &id,
         Phase::Done,
-        "已改完并验证。".into(),
-        None,
-    );
+        "已改完并验证。".into());
 
     let dm_result = inner
         .dms
@@ -6080,7 +6063,7 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
         job.life = Life::Inflight;
     }
     // 会话那一轮已经让位（anchor job 不在跑）→ 卡收尾应唤醒来源会话。
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into());
 
     let wake = inner
         .jobs
@@ -6136,7 +6119,7 @@ fn card_finishing_inside_the_session_turn_does_not_start_a_second_turn() {
         job.life = Life::Inflight;
     }
     // 建卡的那轮对话还在跑：结果会由这一轮的 chat_task_report 直出，不另起一轮。
-    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into(), None);
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已改完并验证。".into());
     assert!(
         !inner
             .jobs
@@ -6258,9 +6241,7 @@ fn long_task_broadcasts_one_progress_line_after_threshold_only() {
         HUB_CHAT_HOST,
         &id,
         rumi_core::protocol::Phase::Done,
-        "已改完并验证。".into(),
-        None,
-    );
+        "已改完并验证。".into());
     inner.note_turn_stats(HUB_CHAT_HOST, &id, stats);
     assert_eq!(progress_count(&inner), 1, "卡收尾后不再播报");
     let _ = RUMI;

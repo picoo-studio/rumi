@@ -1423,12 +1423,11 @@ impl Inner {
                 to,
                 phase,
                 text,
-                gateway_diag,
             } => {
                 let _ = scope;
                 let _ = asker;
                 let _ = to;
-                self.on_job_prog(name, job_id, phase, text, gateway_diag);
+                self.on_job_prog(name, job_id, phase, text);
             }
             other => {
                 if !self.handle_workspace_request(name, Some(&who), other) {

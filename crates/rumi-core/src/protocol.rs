@@ -671,8 +671,6 @@ pub enum ClientMsg {
         to: Option<String>,
         phase: Phase,
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gateway_diag: Option<GatewayDiag>,
     },
     /// 会话 lane 每轮的执行侧统计：执行侧算好报上来，hub 只在终态用一次。
     TurnStats {
@@ -739,17 +737,6 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct GatewayDiag {
-    pub device: String,
-    pub role: String,
-    pub status: Option<u16>,
-    pub reason: String,
-    pub public_ip: String,
-    pub request_id: String,
 }
 
 /// One peer agent or device target in the room. `state` is `online` or `ready`.
@@ -1115,8 +1102,6 @@ pub enum ServerMsg {
         phase: Phase,
         text: String,
         ts: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gateway_diag: Option<GatewayDiag>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<TurnDetails>,
         /// 同 `Sys`：写入端定的性质。空串＝普通回答，`result`＝任务终态回灌。
@@ -1686,8 +1671,6 @@ pub enum Hist {
         phase: Phase,
         text: String,
         ts: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gateway_diag: Option<GatewayDiag>,
         /// 这一轮的调用数与耗时。老记录没有，缺省不写进 hist.json。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnStats>,

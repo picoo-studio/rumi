@@ -290,7 +290,6 @@ pub struct Opts {
     pub history_peer: String,
     pub asker: String,
     pub runner: String,
-    pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub task_id: Option<String>,
     pub(crate) executor_task_lookup: Option<task_read::TaskLookup>,
     /// 点名对话：把执行器写动作的草稿准备交回 Hub；仅主人身份挂载。
@@ -328,7 +327,6 @@ impl Opts {
             history_peer: String::new(),
             asker: String::new(),
             runner: String::new(),
-            gateway_diag: None,
             task_id: None,
             executor_task_lookup: None,
             executor_action_prepare: None,

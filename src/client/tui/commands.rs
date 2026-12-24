@@ -677,7 +677,6 @@ mod tests {
             phase: Phase::Accepted,
             text: "已排入当前会话".into(),
             ts: 2,
-            gateway_diag: None,
             details: None,
             tag: String::new(),
             task_id: String::new(),

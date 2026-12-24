@@ -296,7 +296,6 @@ impl Inner {
                 turn: None,
                 tool_actions: Vec::new(),
                 card_status: None,
-                gateway_diag: None,
                 tag: String::new(),
                 task_id: String::new(),
             };
