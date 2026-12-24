@@ -556,13 +556,6 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         id: String,
     },
-    /// Resume an interrupted execution, not a new human submission.
-    /// Old clients may continue to use Say/Dm; new clients preserve the job link.
-    Retry {
-        job_id: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<Image>,
-    },
     Prog {
         job_id: String,
         scope: Scope,

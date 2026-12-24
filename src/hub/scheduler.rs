@@ -736,6 +736,7 @@ impl Inner {
             .filter(|host| !self.draining_runners.contains(host))
     }
 
+    #[cfg(test)]
     pub(super) fn eligible(&self, job: &Job) -> bool {
         self.eligible_if_dependencies(job, || {
             blocking_dependency(&self.data, &job.depends_on).is_none()

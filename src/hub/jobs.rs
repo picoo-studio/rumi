@@ -2906,17 +2906,6 @@ impl Inner {
         Ok(job_id)
     }
 
-    pub(super) fn launch(&mut self, id: &str) -> LaunchResult {
-        if self
-            .jobs
-            .get(id)
-            .is_some_and(|job| job.life == Life::Queued && !self.eligible(job))
-        {
-            return LaunchResult::Blocked;
-        }
-        self.launch_eligible(id)
-    }
-
     pub(super) fn launch_eligible(&mut self, id: &str) -> LaunchResult {
         let Some(job) = self.jobs.get(id) else {
             return LaunchResult::Handled;

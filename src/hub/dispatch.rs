@@ -1036,11 +1036,6 @@ impl Inner {
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Clear {} => return self.clear(name),
-            ClientMsg::Retry { job_id, images } => {
-                if let Err(message) = self.retry_job(name, &who, &job_id, images) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                }
-            }
             ClientMsg::Say {
                 text,
                 ask,
@@ -1261,101 +1256,6 @@ impl Inner {
             }
         }
         name.to_string()
-    }
-
-    pub(super) fn retry_job(
-        &mut self,
-        name: &str,
-        who: &str,
-        id: &str,
-        images: Vec<Image>,
-    ) -> Result<(), String> {
-        validate_images(&images)?;
-        let rows = crate::ledger::query(
-            &self.data,
-            &crate::ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let source = rows
-            .iter()
-            .find(|row| row.id == id)
-            .ok_or("重连任务记录缺失，不能安全重放")?;
-        let origin = crate::ledger::root(&rows, id).ok_or("重连任务链缺失")?;
-        if origin.from != who || source.kind == "managed_task" || source.kind == "review" {
-            return Err("不能重放他人任务或独立任务".into());
-        }
-        if super::session_route::retired_command(&origin.task) {
-            return Err(super::session_route::RETIRED_COMMAND.into());
-        }
-        if let Some(live) = self.jobs.values().find(|job| {
-            crate::ledger::root(&rows, &job.id).is_some_and(|root| root.id == origin.id)
-        }) {
-            let live_id = live.id.clone();
-            if job_host(live) == name {
-                self.launch(&live_id);
-                return Ok(());
-            }
-            return Err("原任务仍在执行或等工具；没有启动第二条链".into());
-        }
-        if rows.iter().any(|row| {
-            crate::ledger::root(&rows, &row.id).is_some_and(|root| root.id == origin.id)
-                && (matches!(row.phase.as_str(), "accepted" | "cleared") || row.result == STOPPED)
-        }) || source.result != "断线取消"
-        {
-            return Err("原任务并非断线取消；先核对结果，不能自动重放".into());
-        }
-        let source = rows
-            .iter()
-            .find(|row| {
-                crate::ledger::root(&rows, &row.id).is_some_and(|root| root.id == origin.id)
-                    && !rows.iter().any(|child| child.parent == row.id)
-            })
-            .ok_or("重连任务活链无法判定")?;
-        if source.result != "断线取消" {
-            return Err("原链已有新的结果，不能重放僵尸任务".into());
-        }
-        let scope = Scope::Room;
-        let mut text = rumi_core::protocol::replayed_text(&origin.task)
-            .unwrap_or(&origin.task)
-            .to_string();
-        let mut flags = AskFlags::task(None);
-        flags.parent = source.id.clone();
-        flags.goal = Some(origin.task.clone());
-        flags.images = images;
-        flags.edit = self.edit_granted(who, &source.runner);
-        flags.rumi = rumi_core::protocol::is_rumi(&source.runner);
-        flags.submission_id = origin.submission_id.clone();
-        if let Some(record) = crate::ledger::task::load(&self.data, &origin.id) {
-            if record.cursor > 0 || !record.result.trim().is_empty() {
-                text = crate::ledger::control::resume_prompt(
-                    &origin.id,
-                    &record.goal,
-                    &record.result,
-                    Some(&record),
-                );
-            }
-        }
-        let record = crate::ledger::task::load(&self.data, &origin.id);
-        let runner = pinned_runner_parts(
-            &source.runner,
-            record
-                .as_ref()
-                .map(|record| record.execution_device.as_str())
-                .unwrap_or(""),
-            rumi_core::protocol::is_rumi(&source.runner),
-        );
-        self.assign(
-            &runner,
-            scope,
-            who,
-            None,
-            text,
-            flags,
-        )
-        .ok_or_else(|| String::from("重连执行者不在线，任务未启动"))?;
-        Ok(())
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
