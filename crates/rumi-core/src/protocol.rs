@@ -379,7 +379,6 @@ pub enum ClientMsg {
     TaskCreate {
         text: String,
         runner: String,
-        to: Option<String>,
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,

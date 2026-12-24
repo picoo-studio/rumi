@@ -2364,12 +2364,11 @@ fn test_dispatch() -> Option<rumi_core::protocol::TaskDispatchSpec> {
     )
 }
 
-fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Value {
+fn create(inner: &mut Inner, text: &str, _to: Option<String>) -> serde_json::Value {
     inner
         .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
             text: text.into(),
             runner: "rumi".into(),
-            to,
             priority: 0,
             resources: Vec::new(),
             depends_on: Vec::new(),
@@ -2646,7 +2645,6 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
         .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
             text: "检查样本记录".into(),
             runner: "worker-alpha".into(),
-            to: None,
             priority: 0,
             resources: Vec::new(),
             depends_on: Vec::new(),
@@ -2861,7 +2859,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
             .task_tool_local(TaskToolRequest::Create {
                 text: format!("生成并返回测试标记 {label}"),
                 runner: runner.into(),
-                to: None,
                 priority,
                 resources,
                 depends_on,
@@ -3066,7 +3063,6 @@ async fn silent_create_validates_dispatch_and_persists_the_card() {
         let msg = ClientMsg::TaskCreate {
             text: "生成清单".into(),
             runner: "rumi".into(),
-            to: None,
             priority: 0,
             resources: vec![],
             depends_on: vec![],
@@ -3259,7 +3255,6 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
             .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
                 text: format!("读取序列号：{output}"),
                 runner: "workerone".into(),
-                to: None,
                 priority: 0,
                 resources: vec![],
                 depends_on: vec![],
@@ -3808,7 +3803,6 @@ async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
         .task_tool_local(TaskToolRequest::Create {
             text: "依赖未结案不得开跑".into(),
             runner: "workerone".into(),
-            to: None,
             priority: 0,
             resources: Vec::new(),
             depends_on: vec![parent.into()],
@@ -3948,7 +3942,6 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
                 .task_tool_local(TaskToolRequest::Create {
                     text: text.into(),
                     runner: "rumi".into(),
-                    to: None,
                     priority: i32::from(change == "priority"),
                     resources: if change == "resource" {
                         vec!["fixture".into()]
@@ -4125,7 +4118,6 @@ fn create_from_session(
         .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
             text: text.into(),
             runner: "rumi".into(),
-            to: None,
             priority: 0,
             resources: Vec::new(),
             depends_on: Vec::new(),

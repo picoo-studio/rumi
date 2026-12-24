@@ -959,7 +959,6 @@ impl Inner {
             ClientMsg::TaskCreate {
                 text,
                 runner,
-                to,
                 priority,
                 resources,
                 depends_on,
@@ -970,7 +969,6 @@ impl Inner {
                 let reply = self.create_task_from_silent(
                     text,
                     runner,
-                    to,
                     priority,
                     resources,
                     depends_on,

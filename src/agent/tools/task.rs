@@ -45,7 +45,6 @@ pub(crate) enum TaskToolRequest {
     Create {
         text: String,
         runner: String,
-        to: Option<String>,
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,
@@ -237,11 +236,9 @@ pub(crate) struct TaskArgs {
     pub(crate) dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(default)]
     pub(crate) assignee: Option<String>,
-    /// 以下两个字段不在 schema 里下发，只做兼容解析。
+    /// 兼容字段：不在 schema 里下发，只做旧输入解析。
     #[serde(default)]
     pub(crate) runner: Option<String>,
-    #[serde(default)]
-    pub(crate) to: Option<String>,
     /// 旧验收项兼容解析（reach assign 仍会转交）：不再作门禁，并入目标正文。
     #[serde(default)]
     pub(crate) acceptance: Option<Vec<String>>,
@@ -451,7 +448,6 @@ pub(crate) async fn session_handoff_create(
     let req = TaskToolRequest::Create {
         text: text.to_string(),
         runner: String::new(),
-        to: None,
         priority: crate::ledger::task::AUTO_PRIORITY,
         resources: Vec::new(),
         depends_on: Vec::new(),
@@ -585,7 +581,6 @@ fn prepare_with_origin(
                 TaskToolRequest::Create {
                     text,
                     runner,
-                    to: args.to.filter(|to| !to.trim().is_empty()),
                     priority: args.priority.unwrap_or(crate::ledger::task::AUTO_PRIORITY),
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
@@ -1336,7 +1331,6 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
         TaskToolRequest::Create {
             text,
             runner,
-            to,
             priority,
             resources,
             depends_on,
@@ -1348,7 +1342,6 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 .send(ClientMsg::TaskCreate {
                     text,
                     runner,
-                    to,
                     priority,
                     resources,
                     depends_on,
@@ -1701,8 +1694,8 @@ mod tests {
         assert!(matches!(reply, TaskReply::Create { await_result: false }));
         let PreparedTask::Mutate(create_req, _) = make("create", false) else { panic!("create 应走建卡通道") };
         let fields = |r: TaskToolRequest| match r {
-            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch, .. } =>
-                (text, runner, to, priority, resources, depends_on, from, dispatch),
+            TaskToolRequest::Create { text, runner, priority, resources, depends_on, from, dispatch, .. } =>
+                (text, runner, priority, resources, depends_on, from, dispatch),
             _ => panic!("应复用 Create 请求"),
         };
         let promote_fields = fields(req);
