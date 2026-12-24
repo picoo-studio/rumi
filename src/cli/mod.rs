@@ -475,7 +475,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi config show      四个配置节与三个密钥各自由哪份文件在生效
   rumi config init      首次配置：写默认 rumi.config.json（session／task 分 lane 权限）与 rumi.key（生成 hub_token）
   rumi config llm       按引导配置模型后端（OpenAI 兼容网关或本机 headless CLI）
-  rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
   rumi result <id>      读取房间长回复全文
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）

@@ -480,8 +480,6 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         meta_only: bool,
     },
-    /// Old clients may still send this; the Hub rejects it without creating a card.
-    PromoteTask {},
     TaskEvent {
         job_id: String,
         action: String,

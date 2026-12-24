@@ -651,15 +651,6 @@ impl Inner {
 
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
-            ClientMsg::PromoteTask {} => {
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "会话不再自动转任务；请用 rumi_task create 建卡".into(),
-                    },
-                );
-                return name.into();
-            }
             ClientMsg::Executors { mcp_servers } => {
                 self.set_executors(name, mcp_servers);
                 return name.into();
@@ -809,7 +800,6 @@ impl Inner {
         };
         match msg {
             ClientMsg::RunnerDrain { .. }
-            | ClientMsg::PromoteTask {}
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),

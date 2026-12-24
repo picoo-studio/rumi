@@ -1,12 +1,6 @@
-//! `rumi config`：rumi 自有配置与密钥的落点查询，以及一次性迁移。
+//! `rumi config`：rumi 自有配置与密钥的落点查询、初始化与显式网关配置。
 //!
-//! 迁移只搬 rumi 自己的东西：`prefer-hub.json`／`notify.json` 整份搬进 `rumi.config.json`，
-//! `llm.json` 里 rumi 自身的参数搬进同一文件的 `runtime` 节（连接参数留在原地），
-//! `llm.key`／`hub.token`／`llm.token` 的值复制进 `rumi.key`。
-//! `permissions` 节只认 `rumi.config.json`，没有旧文件迁移。
-//!
-//! 修改前在 `log/backups/config-migrate/` 按批备份原始文件，保留原文件名；
-//! `llm.key`／`hub.token`／`llm.token` 原地不动（外部消费者与 `--token-file` 仍在读）。
+//! 只保留显式配置与初始化；旧配置文件迁移入口已移除。
 
 use std::io::Write;
 use std::path::Path;
@@ -14,10 +8,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::cli::data_dir;
-use crate::config::{
-    config_path, describe_sources, key_path, read_legacy_key, KEY_SOURCES, RUNTIME, RUNTIME_FIELDS,
-    SECTIONS,
-};
+use crate::config::{config_path, describe_sources, key_path};
 
 const USAGE: &str = "rumi config —— rumi 自有配置与密钥
 
@@ -31,21 +22,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
   rumi config llm [--data DIR]
       显式配置 OpenAI 兼容模型网关（写 llm.json + rumi.key 密钥）：
       rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]。
-  rumi config migrate [--data DIR] [--force]
-      把 prefer-hub.json／notify.json 并进 rumi.config.json，
-      llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
-      llm.key／hub.token／llm.token 复制进 rumi.key（0600）。
-      修改前在 log/backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
-      两个新文件已存在时拒绝覆盖，确认要重写再加 --force。";
-
-/// 迁移时整份搬走的文件（runtime 节由 llm.json 单独处理；permissions 没有旧文件）。
-fn moved_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SECTIONS
-        .iter()
-        .copied()
-        .filter(|source| *source != RUNTIME)
-        .filter_map(|(section, legacy)| legacy.map(|legacy| (section, legacy)))
-}
+";
 
 pub(crate) fn entry(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("llm") {
@@ -53,7 +30,6 @@ pub(crate) fn entry(args: &[String]) -> i32 {
     }
     let mut action: Option<String> = None;
     let mut data_flag: Option<String> = None;
-    let mut force = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -67,7 +43,6 @@ pub(crate) fn entry(args: &[String]) -> i32 {
                     }
                 }
             }
-            "--force" => force = true,
             "-h" | "--help" | "help" => action = Some("help".into()),
             token if token.starts_with('-') => {
                 eprintln!("未知选项 {token}\n\n{USAGE}");
@@ -95,18 +70,6 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             0
         }
         Some("init") => match init(&data) {
-            Ok(notes) => {
-                for note in notes {
-                    println!("{note}");
-                }
-                0
-            }
-            Err(message) => {
-                eprintln!("{message}");
-                1
-            }
-        },
-        Some("migrate") => match migrate(&data, force) {
             Ok(notes) => {
                 for note in notes {
                     println!("{note}");
@@ -391,109 +354,6 @@ pub(crate) fn set_gateway(
     Ok(notes)
 }
 
-fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
-    if !data.is_dir() {
-        return Err(format!("数据目录不存在：{}", data.display()));
-    }
-    let (target_config, target_key) = (config_path(data), key_path(data));
-    if !force && (target_config.exists() || target_key.exists()) {
-        return Err(format!(
-            "{} 或 {} 已存在；确认要重写就加 --force",
-            target_config.display(),
-            target_key.display()
-        ));
-    }
-    let mut notes = Vec::new();
-    let mut config = Map::new();
-    let mut renamed: Vec<(&str, &str)> = Vec::new();
-    for (section, legacy) in moved_files() {
-        let path = data.join(legacy);
-        let Some(bytes) = read_optional(&path)? else {
-            continue;
-        };
-        let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-            format!(
-                "{legacy} 不是合法 JSON（第 {} 行第 {} 列），先修好再迁移",
-                error.line(),
-                error.column()
-            )
-        })?;
-        config.insert(section.to_string(), value);
-        renamed.push((section, legacy));
-    }
-    // llm.json：只摘 rumi 自身的字段，LLM 连接参数留在原地。
-    let (runtime_section, llm_file) = RUNTIME;
-    let llm_file = llm_file.expect("runtime 保留 llm.json 回落");
-    let llm_path = data.join(llm_file);
-    let mut runtime = Map::new();
-    let mut stripped: Option<Value> = None;
-    if let Some(bytes) = read_optional(&llm_path)? {
-        let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-            format!(
-                "llm.json 不是合法 JSON（第 {} 行第 {} 列），先修好再迁移",
-                error.line(),
-                error.column()
-            )
-        })?;
-        if let Value::Object(mut map) = value {
-            for field in RUNTIME_FIELDS {
-                if let Some(item) = map.remove(field) {
-                    runtime.insert(field.to_string(), item);
-                }
-            }
-            if !runtime.is_empty() {
-                stripped = Some(Value::Object(map));
-            }
-        }
-    }
-    if !runtime.is_empty() {
-        notes.push(format!(
-            "llm.json 的 {} 个 rumi 自身参数并进 runtime 节",
-            runtime.len()
-        ));
-        config.insert(runtime_section.to_string(), Value::Object(runtime));
-    }
-    // 密钥：只复制值，旧文件原地保留。
-    let mut keys = Map::new();
-    for (field, file) in KEY_SOURCES {
-        if let Some(text) = read_legacy_key(&data.join(file)) {
-            keys.insert(field.to_string(), Value::String(text));
-        }
-    }
-    if config.is_empty() && keys.is_empty() {
-        return Err(format!("{} 里没有可迁移的旧配置", data.display()));
-    }
-    let result = (|| -> Result<(), String> {
-        if !config.is_empty() {
-            write_private(&target_config, &pretty(&Value::Object(config)), false)?;
-            notes.push(format!("已写 {}", target_config.display()));
-        }
-        if !keys.is_empty() {
-            let count = keys.len();
-            write_private(&target_key, &pretty(&Value::Object(keys)), true)?;
-            notes.push(format!(
-                "已写 {}（0600，{count} 项密钥）",
-                target_key.display(),
-            ));
-            notes.push(
-                "llm.key／hub.token／llm.token 原地保留（外部消费者与 --token-file 仍在读）".into(),
-            );
-        }
-        if let Some(value) = stripped {
-            write_private(&llm_path, &pretty(&value), false)?;
-            notes.push("已从 llm.json 摘去迁入 runtime 的字段".into());
-        }
-        for (section, legacy) in renamed {
-            std::fs::remove_file(data.join(legacy))
-                .map_err(|error| format!("移除旧配置 {legacy} 失败：{error}"))?;
-            notes.push(format!("{section} 节来自 {legacy}，原文件已移除"));
-        }
-        Ok(())
-    })();
-    result?;
-    Ok(notes)
-}
-
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -553,81 +413,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
-    }
-
-    #[test]
-    fn migrate_moves_config_and_keeps_llm_connection() {
-        let dir = temp_dir("full");
-        std::fs::write(dir.join("prefer-hub.json"), r#"{"host":"hub.example"}"#).unwrap();
-        std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).expect("写 notify");
-        let llm_original = r#"{"url":"http://gw","model":"m","card_goal_max_chars":6000,"turn_log_active_max_bytes":10}"#;
-        std::fs::write(dir.join("llm.json"), llm_original).expect("写 llm.json");
-        std::fs::write(dir.join("llm.key"), "sk-test\n").expect("写口令");
-        std::fs::write(dir.join("hub.token"), "hub-token\n").expect("写 hub 口令");
-        std::fs::write(dir.join("llm.token"), "test-github\n").expect("写 GitHub 令牌");
-
-        let notes = migrate(&dir, false).expect("迁移成功");
-        assert!(!notes.is_empty());
-
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(config_path(&dir)).expect("读新配置"))
-                .expect("新配置是 JSON");
-        assert_eq!(config["runtime"]["card_goal_max_chars"], 6000);
-        assert!(config["notify"]["hooks"].is_array());
-        let hub = crate::client::device::load_preferred_hub(&dir).unwrap();
-        assert_eq!(hub.host.as_deref(), Some("hub.example"));
-        assert!(!dir.join("prefer-hub.json").exists());
-        assert!(!dir.join("notify.json").exists());
-
-        let llm: Value = serde_json::from_slice(&std::fs::read(dir.join("llm.json")).expect("读"))
-            .expect("llm.json 是 JSON");
-        assert_eq!(llm["url"], "http://gw");
-        assert!(llm.get("card_goal_max_chars").is_none());
-
-        let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).expect("读密钥"))
-            .expect("密钥是 JSON");
-        assert_eq!(keys["llm"], "sk-test");
-        assert_eq!(keys["hub_token"], "hub-token");
-        assert_eq!(keys["github"], "test-github");
-        assert!(dir.join("hub.token").exists(), "hub.token 文件原地保留");
-        assert_eq!(crate::config::hub_token(&dir).as_deref(), Some("hub-token"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 目标文件已存在时拒绝，不覆盖用户手写的新配置。
-    #[test]
-    fn migrate_refuses_existing_target() {
-        let dir = temp_dir("refuse");
-        std::fs::write(config_path(&dir), "{}").expect("写新配置");
-        let error = migrate(&dir, false).expect_err("应拒绝");
-        assert!(error.contains("--force"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn force_migration_replaces_targets_privately() {
-        let dir = temp_dir("force");
-        std::fs::write(config_path(&dir), r#"{"old":true}"#).unwrap();
-        std::fs::write(key_path(&dir), r#"{"llm":"old"}"#).unwrap();
-        std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).unwrap();
-        std::fs::write(dir.join("llm.key"), "new").unwrap();
-        let notes = migrate(&dir, true).unwrap();
-        assert!(notes.iter().any(|note| note.contains("已写")));
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
-        assert!(config["notify"]["hooks"].is_array());
-        let keys: Value =
-            serde_json::from_slice(&std::fs::read(key_path(&dir)).unwrap()).unwrap();
-        assert_eq!(keys["llm"], "new");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                key_path(&dir).metadata().unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
