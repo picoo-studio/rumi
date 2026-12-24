@@ -596,8 +596,6 @@ fn without_redirections(tokens: &[String]) -> Vec<String> {
 }
 
 fn touches_local_hub_restart(tokens: &[String]) -> bool {
-    use crate::cli::{entry_command, EntryCommand};
-
     if tokens.is_empty() {
         return false;
     }
@@ -606,10 +604,7 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
     {
         return true;
     }
-    if tokens
-        .iter()
-        .any(|token| token.contains(crate::cli::service::HUB_LABEL))
-    {
+    if tokens.iter().any(|token| token.contains("org.rumi.hub")) {
         return true;
     }
     if command_name(&tokens[0]) != "rumi" {
@@ -628,10 +623,7 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
     let Some(index) = index else {
         return false;
     };
-    match entry_command(&tokens[index]) {
-        Some(EntryCommand::Service) => tokens.get(index + 1).map(String::as_str) != Some("status"),
-        _ => tokens[index] == "serve",
-    }
+    tokens[index] == "serve"
 }
 
 fn first_rumi_subcommand(tokens: &[String]) -> Option<usize> {
@@ -1445,7 +1437,7 @@ mod tests {
 
     #[test]
     fn cli_dispatch_and_permission_checks_share_command_classification() {
-        for command in ["rumi prefs", "rumi worktree --help", "rumi service status"] {
+        for command in ["rumi prefs", "rumi worktree --help"] {
             assert!(
                 reply(&Policy::AllowAll, &shell_request(command))
                     .denial

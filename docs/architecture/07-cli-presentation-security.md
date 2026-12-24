@@ -27,11 +27,6 @@
 - 关键类型/函数/常量：`entry`（手写 argv 解析；端口参数校验 1–65535 且仅 tunnel-connect 可用）、`sync_tailscale`、`run_status`（外部命令 `tailscale status --json`，stderr 截 2000 字节）、`labels_from_status`（Self+Peer 收集进 BTreeSet 去重排序）、`collect_label`、`node_label`（HostName 优先，否则 DNSName 首段，经 `normalize_device` 归一）。无本地数值常量（2000 为 `clip_output` 实参）。
 - 上下游：依赖 `crate::client::device`（linked_devices_path/load/save/roles/normalize）、`crate::device_rpc::device_status`、`crate::hub_tunnel`、`crate::process_util::clip_output`、`crate::cli::data_dir`；被 `cli/mod.rs` 的 `Device` 分流调用。
 
-### `src/cli/service.rs`
-- 职责：`rumi service install|uninstall|status [hub|runner]`，仅 macOS：生成用户级 LaunchAgent plist 并用 launchctl bootout/bootstrap/kickstart 安装 hub 或 runner 守护；hub 带 KeepAlive，runner 不带（断线重连由进程内负责，launchd 只管开机拉起）。
-- 关键类型/函数/常量：`HUB_LABEL: &str = "org.rumi.hub"`、`RUNNER_LABEL: &str = "org.rumi.runner"`、`Action`/`Target` 枚举、`ServiceArgs`（默认 port 8787、http_port 0）、`ServiceSpec`、`entry`、`parse_args`（install hub 未显式 --host 时改 0.0.0.0）、`install`、`uninstall`、`status`、`build_spec`（hub 走 `--token-file`；runner 先读 prefer-hub 再 `runner::login` 拿名字）、`resolve_token_file_for_hub/runner`（回落 `{data}/hub.token`、`{data}/runner.token`）、`write_secret_file`（tmp+rename，0600）、`plist_xml`（XML 转义、注入 HOME/PATH、日志 `{data}/{hub|runner}.stdout.log`/`.stderr.log`）、`launch_agent_plist_path`（`~/Library/LaunchAgents/{label}.plist`）、`launchd_domain`（`gui/{uid}`）、`launchctl_list`/`parse_launchctl_pid`/`launchctl`（stderr 截 2000）、`clip_utf8`、`ensure_macos`。
-- 上下游：依赖 `crate::client::runner::login`、`crate::client::ClientOpts`、`crate::client::device::load_preferred_hub`、`crate::cli::{data_dir, DEFAULT_CLIENT_HOST, DEFAULT_HUB_BIND_HOST}`；被 `cli/mod.rs` 的 `Service` 分流调用；`HUB_LABEL` 被 `security/perm.rs::touches_local_hub_restart` 用于硬拒触碰 hub 守护的命令。
-
 ### `src/cli/room_result.rs`
 - 职责：`rumi result <id>`：静默连接 hub，用 `ClientMsg::RoomResult` 按 offset 分页拉取房间长回复全文写到 stdout；防续读位置不前进的死循环。
 - 关键类型/函数/常量：`entry`（唯一函数；默认 host 127.0.0.1、port 8787；连接与每页请求均 10s 超时（`Duration::from_secs(10)`）；`next_offset` 未前进报错，`None` 结束）。

@@ -17,7 +17,6 @@
 | 模型网关（`llm.json`）**或** headless 命令（`RUMI_LLM_BIN` 或 PATH 中的 `llm`） | Rumi agent 默认回合需要其一，不是 Hub 启动或外部执行器接入的前置条件 | §3.4 |
 | python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py` 等 |
 | macOS：`scutil` | 取电脑名（本机设备名、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs` |
-| macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs`、`src/client/runner.rs` |
 
 **Rust 版本**：仓库**没有** `rust-toolchain`／`rust-toolchain.toml`，不钉版本，跟随本机 stable。一条需留意：`hyper-util` 要 rustc ≥1.85，已被 `Cargo.lock` 钉在 0.1.20（`Cargo.toml` 注释）。
 
@@ -130,7 +129,7 @@ rumi runner
 | `serve` | 前台运行 hub；不给 `--host` 默认监听 `0.0.0.0`，端口缺省 8787 | `src/cli/mod.rs` |
 | `--edit` | 默认值，作为「rumi 工作空间」接入；`--chat` 只聊天、不占工作空间 | `src/cli/mod.rs` |
 | `runner` | 只连已有 Hub、与同设备 TUI 共用一个执行端；断线任务回池、进程内指数退避重连、同 data 目录只跑一个实例 | `src/cli/mod.rs` |
-| 开机自起 | `service` 子命令装 `runner` 守护（Linux 为 systemd） | `src/cli/service.rs` |
+| 开机自起 | 由外部 shell / 系统服务管理器自行配置；`rumi service` 已移除 | — |
 
 **临时 hub + runner 自测（不碰 `~/.rumi`）**：`scripts/tmp-hub.sh` 在 mktemp 出来的空 data 目录里一条命令起停 hub 与 runner：等端口可连后执行给它的命令，跑完（无论成败）收掉两个进程并删临时目录，不用 sleep，后台进程不跨命令残留。
 
@@ -351,7 +350,7 @@ chmod 600 ~/.rumi/rumi.key
 | `hub_token` | 本机 hub 口令 | 回落 `{data}/hub.token`，再没有才要 `--token`／`--token-file` | 同上 |
 | `github` | 注入环境变量 `RUMI_GITHUB_TOKEN` | 不注入 | 同上 |
 
-口令另有三条通道：`--token TOKEN`、`--token-file FILE`（不进进程参数，`src/cli/service.rs`）、loopback 下客户端自动读（`src/client/device.rs`）。`rumi.key` 只排最前。
+口令另有三条通道：`--token TOKEN`、`--token-file FILE`（不进进程参数，`src/client/device.rs`）、loopback 下客户端自动读（`src/client/device.rs`）。`rumi.key` 只排最前。
 
 旧文件 `llm.key`／`hub.token`／`llm.token` 仍在读，新文件优先但旧文件不删（`src/cli/config.rs`）。
 

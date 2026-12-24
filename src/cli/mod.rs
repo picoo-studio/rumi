@@ -18,8 +18,7 @@ use rumi_core::protocol::now_ms;
 pub(crate) mod config;
 pub(crate) mod device;
 mod room_result;
-pub(crate) mod service;
-
+pub(crate) 
 struct Args {
     serve: bool,
     runner: bool,
@@ -77,7 +76,6 @@ pub(crate) enum EntryCommand {
     Result,
     Channel,
     Device,
-    Service,
     Removed(&'static str),
 }
 
@@ -89,7 +87,6 @@ pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
         "result" => Result,
         "channel" => Channel,
         "device" => Device,
-        "service" => Service,
         _ => Removed(removed_command(name)?),
     })
 }
@@ -115,7 +112,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Result => room_result::entry(args).await,
             Channel => Err("rumi channel 已移除；请使用 TUI 定时页或 rumi_cron 工具".into()),
             Device => std::process::exit(crate::cli::device::entry(args).await),
-            Service => std::process::exit(crate::cli::service::entry(args)),
             Removed(message) => Err(message.into()),
         };
     }
@@ -474,7 +470,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
   rumi device role ...  设置设备通用职能标签
-  rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi --version        显示版本
 
 连接与数据

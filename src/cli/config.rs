@@ -119,7 +119,7 @@ fn init(data: &Path) -> Result<Vec<String>, String> {
         notes.push("配置与口令已存在，未改动".into());
     }
     notes.push(
-        "下一步：重新运行 `rumi`。若之前有旧 hub 还在运行，先 `rumi service uninstall hub` 或 `pkill -f 'rumi serve'`。"
+        "下一步：重新运行 `rumi`。若之前有旧 hub 还在运行，先结束旧 hub 进程（如 `pkill -f 'rumi serve'`）。"
             .into(),
     );
     Ok(notes)
