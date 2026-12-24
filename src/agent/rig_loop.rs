@@ -1620,7 +1620,7 @@ mod tests {
                 let round = served.fetch_add(1, Ordering::Relaxed);
                 async move {
                     let choice = if round < 5 {
-                        tool_call("search", json!({"tree": true, "depth": 0}))
+                        tool_call("read", json!({}))
                     } else {
                         answer("fixture should not reach this round")
                     };
@@ -1653,7 +1653,7 @@ mod tests {
             "已有结论：",
             "缺什么/阻塞项：",
             "换哪条通道：",
-            "search",
+            "read",
             "invalid_args",
             "3 次",
         ] {
@@ -1689,7 +1689,7 @@ mod tests {
                 async move {
                     // Valid JSON, but not a JSON object: Rig answers it with a
                     // synthetic correction and counts it as a malformed turn.
-                    let choice = tool_call("search", json!([1, 2]));
+                    let choice = tool_call("read", json!([1, 2]));
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
                         .body(axum::body::Body::from(sse_reply(&choice)))

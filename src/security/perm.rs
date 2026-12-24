@@ -1277,7 +1277,7 @@ mod tests {
         }
         let empty = temp_dir("empty");
         let session = load(Some(&empty), Lane::Session);
-        assert!(!session.allow("read") && !session.allow("search"));
+        assert!(!session.allow("read"));
         assert!(session.allow("rumi_task"));
         assert!(session.allow("rumi_skill"));
         assert!(!session.allow("edit") && !session.allow("shell") && !session.allow("rumi_note"));

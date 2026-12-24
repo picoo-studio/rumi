@@ -10,8 +10,6 @@ pub(crate) mod task_read;
 pub(crate) mod note;
 pub(crate) mod cron;
 pub(crate) mod reach;
-mod read_url;
-mod search;
 pub(crate) mod task;
 
 use std::path::{Component, Path, PathBuf};
@@ -99,7 +97,7 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
     crate::security::perm::load(crate::data_dir(), lane)
 }
 
-const CODING_TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "search", "shell"];
+const CODING_TOOL_NAMES: [&str; 4] = ["read", "write", "edit", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
     if CODING_TOOL_NAMES.contains(&name) || name == executor::NAME {
@@ -273,19 +271,15 @@ fn session_lane_needs_explicit_permission_to_browse_source() {
             !session.contains("read"),
             "{kind} 默认不该读源码：{session:?}"
         );
-        assert!(
-            !session.contains("search"),
-            "{kind} 默认不该翻源码：{session:?}"
-        );
         assert!(session.contains("rumi_task"));
         let allowed = names(kind, &crate::security::perm::Policy::AllowAll);
         assert!(
-            allowed.contains("read") && allowed.contains("search"),
+            allowed.contains("read"),
             "{kind} 显式放行时应可读源码：{allowed:?}"
         );
     }
     let task = names("workspace", &task_default);
-    assert!(task.contains("read") && task.contains("search"));
+    assert!(task.contains("read"));
 }
 
 #[cfg(test)]
@@ -375,8 +369,8 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     std::fs::write(
         dir.join(crate::config::CONFIG_FILE),
         r#"{"permissions":{
-            "session":{"allow":["read","search","rumi_task","rumi_note","write"]},
-            "task":{"allow":["search","shell"]}
+            "session":{"allow":["read","rumi_task","rumi_note","write"]},
+            "task":{"allow":["shell"]}
         }}"#,
     )
     .unwrap();
@@ -402,10 +396,10 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     // 会话 lane 默认不给 read/search；写进 session.allow 就生效（配置决定）。
     assert_eq!(
         results.0,
-        ["edit", "read", "rumi_note", "rumi_task", "search", "write"]
+        ["edit", "read", "rumi_note", "rumi_task", "write"]
     );
     assert_eq!(results.1, results.0);
-    assert_eq!(results.2, ["search", "shell"]);
+    assert_eq!(results.2, ["shell"]);
 }
 
 fn rig_tools_for(
@@ -493,12 +487,6 @@ fn coding_tools_for(
         policy,
         shell_timeout,
         lane,
-    );
-    push_multi_root_coding_tool(
-        &mut tools,
-        |root| search::Search { root },
-        &roots,
-        policy,
     );
     let mut shell = rig_tools::Shell::default();
     if let Some(cwd) = cwd {
@@ -613,11 +601,7 @@ fn push_multi_root_coding_tool<T, F>(
             .collect()
     };
     let base = adapters[0].tool();
-    let base_description = if T::NAME == "read" {
-        format!("{}{}", base.description(), workspace_prompt::READ_URL_HINT)
-    } else {
-        base.description()
-    };
+    let base_description = base.description();
     let description = scoped_tool_description_for_roots(&base_description, &scope);
     let parameters = base.parameters();
     let annotations = base.annotations();
@@ -627,11 +611,6 @@ fn push_multi_root_coding_tool<T, F>(
             let scope = scope.clone();
             Box::pin(async move {
                 let mut args = args;
-                if T::NAME == "read" {
-                    if let Some(url) = read_url::url_arg(&args) {
-                        return read_url::read(&args, url).await;
-                    }
-                }
                 let result = match select_root_for_path_arg(&mut args, &scope) {
                     Ok(index) => adapters[index].run_with(context, args).await,
                     Err(error) => Err(error),
@@ -719,7 +698,7 @@ fn push_coding_tool<T>(
     let adapter = Arc::new(ToolAdapter::new(tool));
     let description = if T::NAME == "shell" {
         shell_tool_description(shell_timeout, lane)
-    } else if matches!(T::NAME, "read" | "write" | "edit" | "search") {
+    } else if matches!(T::NAME, "read" | "write" | "edit") {
         scoped_tool_description(&adapter.tool().description())
     } else {
         adapter.tool().description()
@@ -756,7 +735,7 @@ fn push_coding_tool<T>(
                         .await;
                 }
                 let result = adapter.run_with(context, args).await;
-                if matches!(T::NAME, "read" | "write" | "edit" | "search") {
+                if matches!(T::NAME, "read" | "write" | "edit") {
                     return with_outside_root_guidance(result);
                 }
                 result
@@ -1109,53 +1088,7 @@ mod outside_root_guidance_tests {
         }
     }
 
-    #[tokio::test]
-    async fn read_tool_takes_file_url_outside_its_roots_and_still_confines_paths() {
-        let root = temp_dir("read-url-root");
-        let shot_dir = temp_dir("read-url-shot");
-        let shot = shot_dir.join("shot.png");
-        fs::write(&shot, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
-        let other = shot_dir.join("other.txt");
-        fs::write(&other, "ok").unwrap();
-        let roots = CodingRoots {
-            primary: tool_root_from_base(&root),
-            readable_roots: vec![normalize_path(&root)],
-        };
-        let policy = crate::security::perm::Policy::AllowAll;
-        let mut tools = Vec::new();
-        push_multi_root_coding_tool(
-            &mut tools,
-            |root| rig_tools::Read {
-                root,
-                seen: rig_tools::Seen::default(),
-            },
-            &roots,
-            &policy,
-        );
-        assert_eq!(tools.len(), 1);
-        let read = &tools[0];
-        assert_eq!(read.name().as_str(), "read");
-        assert!(read.definition().description.contains("file://"));
-        let url = url::Url::from_file_path(&shot).unwrap().to_string();
-        let output = read
-            .run(json!({ "path": url.clone() }))
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
-        assert!(
-            output
-                .as_content()
-                .iter()
-                .any(|block| matches!(block, rig_core::message::ToolResultContent::Image(_))),
-            "{output:?}"
-        );
-        let refused = read
-            .run(json!({ "path": other.display().to_string() }))
-            .await
-            .expect_err("本地路径仍限根目录内");
-        assert!(refused.message().contains("is outside"), "{}", refused.message());
-        let _ = fs::remove_dir_all(shot_dir);
-        let _ = fs::remove_dir_all(root);
-    }
+
 }
 
 /// 描述长度预算：描述是发给模型的常驻上下文，加句子前先看这里还有没有余量。

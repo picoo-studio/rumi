@@ -212,7 +212,6 @@ impl AgentHook for ObservabilityHook {
                     || event.tool_result().is_some_and(|result| result.is_error());
                 let parsed_args = serde_json::from_str::<Value>(args);
                 let parsed = parsed_args.as_ref();
-                let is_tree = name == "search" && parsed.is_ok_and(|args| args["tree"] == true);
                 let output = event.tool_result().map(|result| result.output());
                 let raw = || {
                     let error = event
@@ -250,11 +249,7 @@ impl AgentHook for ObservabilityHook {
                     }
                 }
                 let result = tool_event_result(failed, elapsed_ms);
-                let action = if is_tree {
-                    "列出文件".into()
-                } else {
-                    tool_action_name(&name)
-                };
+                let action = tool_action_name(&name);
                 let target = created_target
                     .or_else(|| parsed.ok().map(|args| tool_event_target(&name, args)))
                     .unwrap_or_default();
@@ -514,7 +509,6 @@ pub(crate) fn tool_action_name(name: &str) -> String {
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
         "edit" => "修改文件".into(),
-        "search" => "检索代码".into(),
         "shell" => "执行命令".into(),
         _ => {
             let shown = one_line_tool_name(name);
@@ -539,7 +533,6 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
         "edit" => "修改文件".into(),
-        "search" => "检索代码".into(),
         "shell" => "执行命令".into(),
         _ => {
             return crate::agent::llm::safe_tool_name(name)
@@ -608,12 +601,6 @@ pub(crate) fn tool_event_target(name: &str, args: &Value) -> String {
     };
     let raw = match normalized_tool_name(name).as_str() {
         "read" | "write" | "edit" => field(&["path", "file_path", "dir"]),
-        "search" => match (field(&["pattern", "query"]), field(&["path", "paths"])) {
-            (Some(pat), Some(path)) => Some(format!("{pat} ({path})")),
-            (Some(pat), None) => Some(pat),
-            (None, Some(path)) => Some(path),
-            (None, None) => None,
-        },
         "shell" => field(&["command", "cmd"]),
         name if super::tools::task::is_task_tool(name) => {
             join_action_target(field(&["action"]), field(&["task_id", "id"]))

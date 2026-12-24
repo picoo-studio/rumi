@@ -71,28 +71,6 @@
   - 路由 `execute_routed`：prefer_remote 时 HUB_DISPATCH→CONNECTION 远端（edit 失败不回落本地，其余仅「远端不可用」类错误回落）→本地 `execute_action_in`。`execute_request_in`是 Hub 侧入口。UI 辅助 `list_notes_for_ui`/`read_note_for_ui` 翻页聚合远端列表。
 - 上下游：use `rumi_core::client/protocol`（Note/NoteResult）、`agent::rule_notes`（frontmatter）、`crate::note_name`（stem/is_rule/is_archived）、`prompts::tools::note`；被 mod.rs 注册、Hub note 派发、TUI 笔记页、prompts/system.rs（notes_dir）使用。
 
-### `src/agent/tools/search.rs`
-- 职责：rig 会话的 `search` 工具：在 `rig_tools::Search`（正文/文件搜索）之上扩展 `tree=true` 目录树模式，带噪声目录跳过、glob 过滤与 offset 分页；只读（annotations read_only=true）。两种模式都先拒绝过宽根（家目录、数据目录 `~/.rumi` 及其祖先），并受单次 30 秒上限约束（`guard`）。
-- 关键类型/函数/常量：
-  - `NOISE_DIRS: [&str; 12] = [".git","target","cargo-target","node_modules","__pycache__",".venv","venv","dist","build","coverage",".next",".cache"]`（`cargo-target` 是自定义 `CARGO_TARGET_DIR` 名，数据目录里 27G 编译缓存曾整棵扫完）。
-  - `DEFAULT_DEPTH = 1`、`MAX_DEPTH = 5`、`DEFAULT_LIMIT = 200`、`MAX_LIMIT = 500`。
-  - `Search { root: Root }`，`NAME = "search"`；parameters 基于 rig_tools::Search schema 去掉 required、追加 tree/depth/limit/offset 字段；tree 模式禁传 pattern/files。
-  - `call`：tree 走本地 `tree`；pattern/files 把 `self.root.workspace` 包进 `guard::Bounded`（限时 + 跳过构建缓存）再交 `rig_tools::Search::call`，路径解析与回执仍由 rig 负责。
-  - `refuse_broad_root`：家目录、数据目录或其祖先直接 `refused`，报错提示把 `path` 指到具体项目目录或用 `glob` 限定，不要原样重试。
-  - `Listing`（tree 模式）：`deadline: Instant`（`SEARCH_TIMEOUT`），walk 每目录先查超时；`Listing::walk` 按名排序 DFS，噪声目录只列一层；`limit+1` 探测得 `next_offset`；结果经 `context.insert_result(FilesListed{…})` 回写 rig 事实。
-  - `glob_match`/`wildcard_match`：自实现 `*`/`?` 通配；含 `/` 的 pattern 匹配全路径，否则名字或全路径。
-  - `footprint`：`Touches::Reads(Scope::Paths)` 声明只读触达。
-- 上下游：use `rig_core::tool`、`rig_tools::{Search, FilesListed, workspace::Root}`、`guard`；仅被 mod.rs `coding_tools_for` 以多根适配器方式装配（每个可读根一个实例；是否下发由权限名单决定，会话 lane 默认不含）。
-
-### `src/agent/tools/search/guard.rs`
-- 职责：给 `search` 的正文/文件查找加单次查找硬边界——拒绝过宽根、跳过构建缓存、到点即停，避免整棵树扫几十秒到上百秒。
-- 关键类型/函数/常量：
-  - `SEARCH_TIMEOUT = 30s`；`TIMEOUT_HINT`（超时错误文案，提示缩小 `path` 或用 `glob`，不要原样重试）。
-  - `too_broad(root, home, data)`：文件系统根、家目录/数据目录及其祖先为过宽根。
-  - `Bounded { inner: Arc<dyn Workspace>, deadline: Instant }`：实现 `rig_tools::workspace::Workspace`，除 `files`/`read_files` 外全部转发内层；`files` 用 `ignore::WalkBuilder`（沿用 `Listing::keeps` 与 `.gitignore`）加噪声目录过滤并逐条检查 deadline，超时返回 `io::Error`；`read_files` 超时后把余下文件记为 `Observation::Failed`。
-  - 测试：过宽根判定、跳过 `cargo-target`/`node_modules`/`target`、零预算立即超时。
-- 上下游：use `ignore`（新增直接依赖，版本已在 Cargo.lock）、`rig_tools::workspace::{Workspace, Listing, Listed, Observation, …}`；被 search.rs 在 `call`/`tree` 两处使用。
-
 ### `src/agent/tools/skill.rs`
 - 职责：`rumi_skill` 工具：列本机技能、加载命中技能的 `SKILL.md` 正文与分册清单、按相对路径读该技能目录内的分册。只读、不经 Hub；发现与读取口径全在 `agent::skills`，本文件只做参数面与回执装配。
 - 关键类型/函数/常量：
@@ -111,11 +89,6 @@
   - `call`：`run_async_in_new_thread` 里按 Request 转 `crate::reach::{list,probe,ssh}`；Assign 转 `super::task::call_async_task`。
   - 测试：缺参先拒、ssh 超时缺省与上下限、assign 装配成 create（assignee/text/acceptance/dispatch 对齐）、未知动作/未知字段拒、schema 只广告四个动作。
 - 上下游：use `crate::reach`、`prompts::tools::reach`、`super::{run_async_in_new_thread, task::call_async_task}`；被 mod.rs `core_builtin` 注册（两条桥都广告，会话 lane 默认放行）。
-
-### `src/agent/tools/read_url.rs`
-- 职责：`read` 工具的 URL 输入支持：`file://` 读本机路径（与 shell 能读的范围一致，不经工作区根目录边界），`http(s)://` 直接下载；按内容而非后缀/命名判断返回类型——图片按图片返回（上限同 `rig_tools::attach`），其余按文本给行，`offset`/`limit` 照用。
-- 关键类型/函数/常量：`IMAGE_MAX_BYTES`（5 MB 的 3/4）、`TEXT_MAX_BYTES = rig_tools::MAX_FILE_BYTES`、`TIMEOUT = 20s`；`url_arg(args) -> Option<&str>`（只认 `http://`/`https://`/`file://` 前缀）；`read(args, url)`（异步：`http(s)` 走下载、`file` 读本地、其它协议报错），下载与大小上限在 `fetch`。
-- 上下游：由 `agent/tools/mod.rs`（声明，在 `read` 工具执行路径分派）调用；依赖 `rig_core`/`rig_tools` 的图片与 `ReadArgs` 类型、`base64`；图片上限与附件逻辑对齐 rig 工具。
 
 ### `src/agent/tools/task_read.rs`
 - 职责：会话（chat/foreground）里 `rumi_task` 的读侧实现：board/show/tasks 三个只读 action，按发言人可见性过滤账本（房间只见 room 卡；私信只见自己提出的 dm 卡），非读 action 回落完整任务工具。连上 Hub 后 board/show 经 `ClientMsg::TaskRead` 交 Hub 过滤后回执，避免读本机空账本；也提供 headless `definition`。

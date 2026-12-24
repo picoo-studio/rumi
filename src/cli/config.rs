@@ -129,10 +129,9 @@ pub(crate) fn entry(args: &[String]) -> i32 {
 
 /// 初始化默认会话白名单（`permissions.session.allow`）：会话可自查资料、跑命令、
 /// 记笔记、定时与建卡；改文件与改代码仍建议建卡交执行器，故不含 `write`／`edit`。
-const DEFAULT_SESSION_ALLOW: [&str; 9] = [
+const DEFAULT_SESSION_ALLOW: [&str; 8] = [
     "shell",
     "read",
-    "search",
     "rumi_reach",
     "rumi_task",
     "rumi_note",
@@ -934,7 +933,7 @@ mod tests {
         assert!(config["permissions"].get("allow").is_none());
         use crate::security::perm::{load, Lane, PermissionPolicy};
         let session = load(Some(&dir), Lane::Session);
-        assert!(session.allow("shell") && session.allow("read") && session.allow("search"));
+        assert!(session.allow("shell") && session.allow("read"));
         assert!(
             session.allow("rumi_reach")
                 && session.allow("rumi_note")

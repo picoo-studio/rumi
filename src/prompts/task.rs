@@ -348,7 +348,7 @@ fn task_lane_prompt_prints_full_text_and_checks_three_fixes() {
     // (4) B/C 口径：一轮多取与验收环境摩擦确实进任务线提示词（不是只写在文档里）。
     for part in [
         "每轮并发发 2–3 个互相独立的取数",
-        "优先用 search/read，少用 grep/sed 切片",
+        "优先用 read/shell，少用 grep/sed 切片",
         "sleep 被禁",
         "后台进程会被清",
         "不要动 main 与共享 target",
