@@ -2840,7 +2840,7 @@ fn cron_human_schedule(item: &CronItem) -> String {
 }
 
 fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
-    let blocked = task.conclusion.trim_start().starts_with("受阻：");
+    let blocked = task.blocked;
     match TaskStatus::from_name(&task.status) {
         Some(status) => (
             if !task.await_owner && blocked {
@@ -4058,6 +4058,7 @@ mod tests {
                 title: "推进 GPOS 结算会话收口".into(),
                 status: "doing".into(),
                 await_owner: false,
+                blocked: false,
                 result: String::new(),
                 delivery_result: String::new(),
                 conclusion: String::new(),
@@ -4090,6 +4091,7 @@ mod tests {
                 title: "核对异常卡".into(),
                 status: "todo".into(),
                 await_owner: true,
+                blocked: false,
                 result: "执行端失联".into(),
                 delivery_result: String::new(),
                 conclusion: String::new(),

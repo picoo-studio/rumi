@@ -1115,6 +1115,9 @@ pub struct Task {
     /// 对外三态之一「等你拍板」：卡上有待提出人拍板标记时为 true。
     #[serde(default)]
     pub await_owner: bool,
+    /// 本轮回执声明受阻；由既有 self_check 派生，仅用于展示，不是新的生命周期状态。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked: bool,
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub delivery_result: String,

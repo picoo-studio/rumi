@@ -376,6 +376,7 @@ pub(crate) fn task_list(
                 title: crate::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
                 await_owner: false,
+                blocked: false,
                 result: crate::clip_ends(&row.result, 2000),
                 created_ms: origin.created_ms,
                 updated_ms: row.updated_ms,

@@ -103,10 +103,9 @@ pub(super) fn classify_background_task(
         || task.result.contains("进程已不在")
         || task.result.contains("客户端断线")
         || task.result.contains("未自动排队");
-    let blocked = task.conclusion.trim_start().starts_with("受阻：");
     if is_anomaly {
         Some(StatusBadgeKind::Anomaly)
-    } else if task.await_owner || blocked {
+    } else if task.await_owner || task.blocked {
         Some(StatusBadgeKind::Decision)
     } else if crate::ledger::task::TaskStatus::from_name(&task.status)
         == Some(crate::ledger::task::TaskStatus::Doing)
@@ -280,6 +279,7 @@ mod tests {
                 title: id.into(),
                 status: status.into(),
                 await_owner,
+                blocked: false,
                 result: result.into(),
                 delivery_result: String::new(),
                 conclusion: String::new(),
@@ -332,6 +332,7 @@ mod tests {
             "runner": "rumi",
             "title": "等待生产凭据",
             "status": "doing",
+            "blocked": true,
             "result": "受阻",
             "conclusion": "受阻：缺少生产接口凭据",
             "source": "slash",
@@ -393,6 +394,7 @@ mod tests {
             title: id.into(),
             status: status.into(),
             await_owner: false,
+            blocked: false,
             result: result.into(),
             delivery_result: String::new(),
             conclusion: String::new(),
