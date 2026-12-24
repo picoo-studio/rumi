@@ -306,12 +306,17 @@ fn core_tools_for(
     lane: Lane,
     origin: Option<&crate::ledger::task::TaskOrigin>,
 ) -> Vec<DynamicTool> {
-    let (task_description, task_parameters) = task::Task::schema_for(crate::data_dir());
-    let core = [
-        ("rumi_task", task_description, task_parameters),
-        ("rumi_note", note::Note::description(), note::Note::parameters()),
-        ("rumi_cron", cron::Cron::description(), cron::Cron::parameters()),
-    ];
+    let mut core = Vec::new();
+    if policy.allow("rumi_task") {
+        let (description, parameters) = task::Task::schema_for(crate::data_dir());
+        core.push(("rumi_task", description, parameters));
+    }
+    if policy.allow("rumi_note") {
+        core.push(("rumi_note", note::Note::description(), note::Note::parameters()));
+    }
+    if policy.allow("rumi_cron") {
+        core.push(("rumi_cron", cron::Cron::description(), cron::Cron::parameters()));
+    }
     core.into_iter()
         .filter(|(name, _, _)| cli_name_ok(name) && policy.allow(name))
         .filter_map(|(tool_name, description, parameters)| {
