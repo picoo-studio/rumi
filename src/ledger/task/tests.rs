@@ -907,6 +907,35 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 即使回执带了充分的 no_change，已经明确失败/跳过的步骤也不能被它盖成完成。
+    #[test]
+    fn failed_step_blocks_no_change_finalize() {
+        let dir = scratch("receipt-failed-nochange");
+        let id = "1a283a1d9d7-f2";
+        dispatched_card(&dir, id);
+        let receipt = serde_json::json!({
+            "no_change": {"reason": "其余事项无需改动", "evidence": "已核对当前文件"},
+            "todos": [{"n": 1, "status": "failed", "summary": "依赖服务不可用"}]
+        });
+        let result = format!("本轮收工。\nRUMI_SELFCHECK {receipt}");
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &result,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(finished.steps.iter().any(|step| step.status == StepStatus::Failed));
+        assert!(delivery_declares_no_change(&finished));
+        assert!(!finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {
