@@ -263,28 +263,6 @@ fn drop_peer_on_delivery_fail(msg: &ServerMsg) -> bool {
 mod tests {
     use super::*;
 
-    async fn test_desktop(address: SocketAddr, name: &str) -> (TcpStream, ServerMsg) {
-        let mut socket = TcpStream::connect(address).await.unwrap();
-        rumi_core::wire::write_msg(
-            &mut socket,
-            &ClientMsg::Join {
-                name: name.into(),
-                token: "test-token".into(),
-                agent: false,
-                editor: false,
-                silent: false,
-                device: "test-desktop".into(),
-                client_kind: ClientKind::Desktop,
-                session: String::new(),
-            },
-        )
-        .await
-        .unwrap();
-        let welcome = read_msg::<ServerMsg>(&mut socket).await.unwrap();
-        assert!(matches!(welcome, ServerMsg::Ok { .. }));
-        (socket, welcome)
-    }
-
     /// 旧版派发通知存在私聊日志里（Hist::Sys），回放时升进房间列；
     /// 房间 /clear 必须把它们摘掉，否则重连又冒回来。私聊人话保留。
     #[test]

@@ -17,21 +17,6 @@ pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<Path
     Ok(repo_root.join(".worktrees").join(task_id))
 }
 
-/// 旧布局：worktree 曾建在主仓父目录 `<name>-worktrees/<task>` 下。
-/// 仅用于让已登记的旧目录仍能被 prune 认出归属（不清它就永远堆着），不再用于新建。
-fn legacy_task_worktree_path(repo_root: &Path, task_id: &str) -> Option<PathBuf> {
-    let name = repo_root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())?;
-    Some(
-        repo_root
-            .parent()?
-            .join(format!("{name}-worktrees"))
-            .join(task_id),
-    )
-}
-
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .arg("--no-pager")
