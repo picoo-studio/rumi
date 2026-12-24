@@ -297,7 +297,9 @@ fn resolve_from(explicit: Option<String>) -> Result<Option<String>, String> {
 /// 写操作统一入口：Hub 在本进程就走锁内本地派发，否则 TCP 回落到配置的 Hub。
 async fn mutate(data: &Path, req: CronToolRequest) -> Result<Value, String> {
     if let Some(dispatch) = hub_dispatch() {
-        return dispatch(req);
+        return tokio::task::spawn_blocking(move || dispatch(req))
+            .await
+            .map_err(|error| format!("rumi_cron 执行任务失败：{error}"))?;
     }
     let (msg, phase) = match req {
         CronToolRequest::Put { def, from } => (ClientMsg::CronSave { def, from }, "saved"),
