@@ -53,21 +53,24 @@ pub(crate) fn advertised_rig_for_session(
     shell_timeout: ShellTimeoutSettings,
     policy: &dyn PermissionPolicy,
 ) -> Vec<DynamicTool> {
+    if !opts.allow_tools {
+        return Vec::new();
+    }
     let origin = session_task_origin(&opts.history_key, opts.source_job_id.as_deref());
-    let mut tools = advertised_rig_for_session_with_policy(
+    let read_access = task_read::Access::for_turn(opts)
+        .filter(|_| policy.allow(task_read::NAME));
+    let has_read_replacement = read_access.is_some();
+    let mut tools = advertised_rig_for_at(
         policy,
-        opts.kind,
-        opts.allow_tools,
-        &opts.cwd,
+        Some(&opts.cwd),
         shell_timeout,
         opts.task_id.as_deref(),
         origin.as_ref(),
+        Lane::for_turn(opts.kind),
+        !has_read_replacement,
     );
-    if let Some(access) = task_read::Access::for_turn(opts) {
-        if policy.allow(task_read::NAME) {
-            tools.retain(|tool| tool.name().as_str() != task_read::NAME);
-            tools.push(task_read::rig(access, opts.task_id.clone()));
-        }
+    if let Some(access) = read_access {
+        tools.push(task_read::rig(access, opts.task_id.clone()));
     }
     tools
 }
@@ -79,8 +82,9 @@ fn advertised_rig_for_at(
     task_id: Option<&str>,
     origin: Option<&crate::ledger::task::TaskOrigin>,
     lane: Lane,
+    include_task: bool,
 ) -> Vec<DynamicTool> {
-    let mut tools = core_tools_for(policy, task_id, lane, origin);
+    let mut tools = core_tools_for(policy, task_id, lane, origin, include_task);
     tools.extend(coding_tools_for(policy, cwd, shell_timeout, lane));
     tools
 }
@@ -90,6 +94,7 @@ pub(crate) fn is_session_lane(kind: &str) -> bool {
     Lane::for_turn(kind) == Lane::Session
 }
 
+#[cfg(test)]
 fn advertised_rig_for_session_with_policy(
     policy: &dyn PermissionPolicy,
     kind: &str,
@@ -103,7 +108,7 @@ fn advertised_rig_for_session_with_policy(
         return Vec::new();
     }
     let lane = Lane::for_turn(kind);
-    advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, origin, lane)
+    advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, origin, lane, true)
 }
 
 #[cfg(test)]
@@ -305,9 +310,10 @@ fn core_tools_for(
     task_id: Option<&str>,
     lane: Lane,
     origin: Option<&crate::ledger::task::TaskOrigin>,
+    include_task: bool,
 ) -> Vec<DynamicTool> {
     let mut core = Vec::new();
-    if policy.allow("rumi_task") {
+    if include_task && policy.allow("rumi_task") {
         let (description, parameters) = task::Task::schema_for(crate::data_dir());
         core.push(("rumi_task", description, parameters));
     }
