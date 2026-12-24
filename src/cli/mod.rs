@@ -145,13 +145,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !args.serve && !args.runner && crate::security::perm::in_task_process() {
         return Err("已拒绝命令：任务执行者不得拉起 TUI（rumi 交互界面）".into());
     }
-    // TUI 首启自动配置：补配置/口令，探测本机网关写 llm.json；新生成的口令需要重新解析。
+    // TUI 首启只补基础配置与口令；模型网关/MCP 由用户显式配置。
     if !args.serve && !args.runner && std::io::stdin().is_terminal() {
         let setup_data = data_dir(args.data.as_deref());
-        if !crate::onboarding::auto_setup(&setup_data).is_empty() {
-            if let Ok(refreshed) = parse_args() {
-                args = refreshed;
-            }
+        let _ = crate::cli::config::ensure_base_setup(&setup_data);
+        if let Ok(refreshed) = parse_args() {
+            args = refreshed;
         }
     }
     let data = data_dir(args.data.as_deref());

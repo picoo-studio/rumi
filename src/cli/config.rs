@@ -163,9 +163,6 @@ fn init(data: &Path) -> Result<Vec<String>, String> {
             notes.extend(gateway_notes);
         }
     }
-    if let Some(guide) = crate::onboarding::setup_guide(data) {
-        notes.push(guide);
-    }
     notes.push(
         "下一步：重新运行 `rumi`。若之前有旧 hub 还在运行，先 `rumi service uninstall hub` 或 `pkill -f 'rumi serve'`。"
             .into(),
@@ -230,27 +227,9 @@ fn llm_unconfigured(data: &Path) -> bool {
     !data.join("llm.json").exists()
 }
 
-/// 未配置模型后端且探测到本机网关时，自动写入第一个；返回写入说明，未探测到返回 Ok(None)。
-pub(crate) fn auto_configure_llm(data: &Path) -> Result<Option<Vec<String>>, String> {
-    if !llm_unconfigured(data) {
-        return Ok(None);
-    }
-    let detected = crate::onboarding::detect_gateways();
-    let Some(gateway) = detected.first() else {
-        return Ok(None);
-    };
-    let Some(model) = gateway.default_model() else {
-        return Ok(None);
-    };
-    let mut notes = vec![format!(
-        "检测到本机网关 {}，已自动写入模型后端：",
-        gateway.summary()
-    )];
-    notes.extend(set_gateway(data, &gateway.chat_url, model, None)?);
-    for other in detected.iter().skip(1) {
-        notes.push(format!("另有已探测网关（未使用）：{}", other.chat_url));
-    }
-    Ok(Some(notes))
+/// 自动网关探测已移除；未配置模型后端时返回 Ok(None)，交给显式配置。
+pub(crate) fn auto_configure_llm(_data: &Path) -> Result<Option<Vec<String>>, String> {
+    Ok(None)
 }
 
 fn random_token() -> String {
@@ -356,33 +335,18 @@ fn llm_status(data: &Path) -> Vec<String> {
         }
     ));
     lines.push("Rig 模型网关是唯一本地执行后端；未配置 llm.json 时 Rumi agent 无法开始回合".into());
-    let detected = crate::onboarding::detect_gateways();
-    if detected.is_empty() {
-        lines.push("本机常用端口未发现 OpenAI 兼容网关".into());
-    } else {
-        lines.push("检测到本机网关：".into());
-        for gateway in &detected {
-            lines.push(format!("  · {}", gateway.summary()));
-        }
-        lines.push("可运行 `rumi config llm --detect` 自动写入第一个".into());
-    }
+    lines.push("可运行 `rumi config llm` 手动配置模型网关".into());
     lines
 }
 
 fn llm_wizard(data: &Path) -> Result<Vec<String>, String> {
-    let detected = crate::onboarding::detect_gateways();
     for line in llm_status(data) {
         println!("{line}");
     }
     println!("配置 OpenAI 兼容模型网关（写 llm.json；密钥存 rumi.key）");
     let defaults = crate::agent::model_gateway::ChatConfig::default();
-    let detected_first = detected.first();
-    let default_url = detected_first
-        .map(|gateway| gateway.chat_url.as_str())
-        .unwrap_or(&defaults.url);
-    let default_model = detected_first
-        .and_then(|gateway| gateway.default_model())
-        .unwrap_or(&defaults.model);
+    let default_url = defaults.url.as_str();
+    let default_model = defaults.model.as_str();
     let url = ask("网关 URL", default_url)?;
     let model = ask("模型名", default_model)?;
     let key = ask("API 密钥（本机网关留空即可）", "")?;

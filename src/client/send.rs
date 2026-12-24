@@ -281,10 +281,7 @@ async fn execute(opts: SendOpts) -> i32 {
     }
     let data = crate::cli::data_dir(opts.data.as_deref());
     crate::set_data(data.clone());
-    let explain = |error: String| {
-        let loopback = crate::client::device::is_loopback_host(&opts.host);
-        crate::onboarding::explain_connect_error(&data, &error, loopback).unwrap_or(error)
-    };
+    let explain = |error: String| error;
     if let Err(e) = crate::cli::ensure_hub(&opts.host, opts.port, &opts.token, &data).await {
         return fail(explain(e));
     }

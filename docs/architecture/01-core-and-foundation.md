@@ -209,7 +209,3 @@
   - `probe`：未配置 process.probe 则拒绝运行。
 - 上下游：依赖 `crate::process_util::is_executable_file`、`crate::security::perm::TASK_ENV`、`crate::agent::llm::kill_pid`；被父模块（test_runtime/local_process/set_process）与 hub 的 process 执行路径调用。
 
-### `src/onboarding.rs`
-- 职责：首次配置与连接失败引导：缺配置/网关/MCP/模型后端时给出可照做的下一步，而不是一句底层报错；含本机 OpenAI 兼容网关探测、TUI 配置向导、连接错误解释与模型协议提示。引导链接指向 `docs/GETTING-STARTED.md` 的「快速开始」与「Rumi agent 回合后端」。
-- 关键类型/函数/常量：`QUICKSTART_URL`/`LLM_GUIDE_URL`；`COMMON_GATEWAY_PORTS`（3425 magpie / 11434 Ollama / 1234 LM Studio / 4000 LiteLLM / 8000、8080）；`DetectedGateway` 与 `detect_gateways`按端口探测本机网关并给默认模型；`auto_setup(data)`首次拉起前补齐配置并回传用户可读提示；`drain_pending_notes`/`take_init_changed`/`stop_stale_local_hub(data, port)`；`SetupWizard`/`WizardReply`、`setup_wizard(data)`与 `setup_guide(data)`；`explain_connect_error(data, error, loopback)`；`llm_protocol_hint(stderr)`识别不支持 `--headless --stdio` 的后端并给替代方案。
-- 上下游：use `crate::config::{config_path, hub_token, key_path}` 与 `client::device` 配置路径；调用方：`cli/mod.rs`（auto_setup）、`cli/config.rs`（setup_guide/detect_gateways）、`client/tui/mod.rs`（setup_wizard/setup_guide/drain_pending_notes/stop_stale_local_hub/explain_connect_error）、`client/send.rs`（explain_connect_error）、`agent/llm.rs`（llm_protocol_hint）。

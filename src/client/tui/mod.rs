@@ -144,8 +144,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         limits,
         busy: false,
         want_join: None,
-        setup: None,
-        auto_reload: false,
         view_h: 1,
         comp_i: 0,
         comp_key: String::new(),
@@ -185,19 +183,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         progress: progress::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
-    for note in crate::onboarding::drain_pending_notes() {
-        ui.bubbles.push(sys_bubble(note));
-    }
-    let mut setup = crate::onboarding::setup_wizard(&opts.data);
-    if let Some(wizard) = &setup {
-        ui.bubbles.push(sys_bubble(wizard.question()));
-    }
-    ui.setup = setup.take();
-    if ui.setup.is_none() {
-        if let Some(guide) = crate::onboarding::setup_guide(&opts.data) {
-            ui.bubbles.push(sys_bubble(guide));
-        }
-    }
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let (link_tx, mut link_rx) = mpsc::channel(8);
     let link_bridge = match crate::client::term_uri::Bridge::start(link_tx) {
@@ -256,10 +241,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     // cron 卡排队到线就跳过：定时任务下一轮自己再来，堆着只会让每一轮都迟到。
     let mut cron_queue_check = tokio::time::interval(Duration::from_secs(5));
     let mut version_notified = false;
-    let mut stale_hub_retry = false;
     let mut reload_pending = None;
-    let mut auto_reload_at: Option<tokio::time::Instant> = None;
-    let mut pending_init_reload = crate::onboarding::take_init_changed();
     let mut update_running = false;
     // 一帧最密 16ms：note 再密也只画一帧。
     // 键盘与滚轮也走这个闸门：一次滚轮手势是几十个事件，逐条全屏重绘会让长列表
@@ -275,28 +257,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             && !update_running
             && !ui.busy
             && ui.input.is_empty();
-        if auto_reload_at.is_some_and(|at| tokio::time::Instant::now() >= at) && idle {
-            auto_reload_at = None;
-            let target = ui
-                .hub_connected_index
-                .and_then(|index| ui.hub_chain.get(index))
-                .cloned();
-            let (host, port, token) = target
-                .map(|candidate| (candidate.host, candidate.port, candidate.token))
-                .unwrap_or_else(|| (opts.host.clone(), opts.port, opts.token.clone()));
-            match crate::update::reload(&opts.data, &host, port, &token, started) {
-                Ok((summary, reload_tui)) => {
-                    ui.toast = summary;
-                    if reload_tui {
-                        reload_pending = Some(tokio::time::Instant::now());
-                    }
-                }
-                Err(e) => {
-                    crate::log_err(&opts.data, &format!("/reload: {e}"));
-                    ui.toast = e;
-                }
-            }
-        }
         if reload_pending.is_some_and(|at| tokio::time::Instant::now() >= at) && idle {
             ui.want_restart = true;
             break;
@@ -677,25 +637,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         } else if let Some(note) = crate::cli::take_hub_note() {
                             ui.toast = note;
                         }
-                        if pending_init_reload || ui.auto_reload {
-                            pending_init_reload = false;
-                            ui.auto_reload = false;
-                            let loopback = ui.hub_chain.get(connected_index).is_some_and(
-                                |candidate| {
-                                    crate::client::device::is_loopback_host(&candidate.host)
-                                },
-                            );
-                            if loopback {
-                                auto_reload_at = Some(
-                                    tokio::time::Instant::now() + Duration::from_secs(2),
-                                );
-                                ui.toast = "初始化完成，稍后自动重载 Hub 和 TUI".into();
-                                ui.bubbles.push(sys_bubble(
-                                    "初始化完成，2 秒后自动重载本机 Hub 和 TUI 使新配置生效…"
-                                        .into(),
-                                ));
-                            }
-                        }
                         commands::replay_pending_sends(&mut ui, net_tx.as_ref());
                         if let Some(net) = &net_tx {
                             if net.try_send(tasks_request(&ui)).is_err() {
@@ -709,74 +650,21 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         // 空列表必须能说出为什么，不只靠一句几秒后消失的 toast。
                         crate::log_err(&opts.data, &format!("连接 hub 失败: {e}"));
                         if switching.is_none() {
-                            let loopback = ui.hub_chain.first().map_or_else(
-                                || crate::client::device::is_loopback_host(&opts.host),
-                                |candidate| {
-                                    crate::client::device::is_loopback_host(&candidate.host)
-                                },
-                            );
-                            let explained =
-                                crate::onboarding::explain_connect_error(&opts.data, &e, loopback);
-                            let port = ui
-                                .hub_chain
-                                .first()
-                                .map_or(opts.port, |candidate| candidate.port);
-                            let stopped = if explained.is_some()
-                                && loopback
-                                && !stale_hub_retry
-                                && net_tx.is_none()
-                            {
-                                stale_hub_retry = true;
-                                crate::onboarding::stop_stale_local_hub(&opts.data, port)
+                            ui.conn_error = Some(e.clone());
+                            if ui.name.is_empty() {
+                                ui.toast = e;
                             } else {
-                                None
-                            };
-                            if let Some(pid) = stopped {
-                                ui.conn_error = None;
-                                ui.bubbles.push(sys_bubble(format!(
-                                    "已停止占用端口 {port} 的旧 hub（PID {pid}），正在用当前口令重新启动 hub…"
-                                )));
-                                ui.toast = "旧 hub 已停止，正在重启".into();
-                                ui.busy = true;
-                                let tx2 = tx.clone();
+                                let why = format!("重连失败: {e}");
                                 let chain = ui.hub_chain.clone();
-                                let who = if ui.name.is_empty() {
-                                    ui.login.clone()
-                                } else {
-                                    ui.name.clone()
-                                };
-                                let session = ui.session.clone();
-                                let data = opts.data.clone();
-                                let editor = opts.edit;
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(700)).await;
-                                    let result =
-                                        dial_chain(&chain, who, session, &data, editor).await;
-                                    let _ = tx2.send(Note::Boot(result));
-                                });
-                            } else {
-                                ui.conn_error =
-                                    Some(explained.clone().unwrap_or_else(|| e.clone()));
-                                if ui.name.is_empty() {
-                                    if let Some(message) = explained {
-                                        ui.bubbles.push(sys_bubble(message));
-                                        ui.toast = "连接被拒：看房间里的处理步骤".into();
-                                    } else {
-                                        ui.toast = e;
-                                    }
-                                } else {
-                                    let why = format!("重连失败: {e}");
-                                    let chain = ui.hub_chain.clone();
-                                    schedule_reconnect(
-                                        &mut ui,
-                                        &mut recon_fails,
-                                        &recon_gen,
-                                        &tx,
-                                        &opts,
-                                        &chain,
-                                        &why,
-                                    );
-                                }
+                                schedule_reconnect(
+                                    &mut ui,
+                                    &mut recon_fails,
+                                    &recon_gen,
+                                    &tx,
+                                    &opts,
+                                    &chain,
+                                    &why,
+                                );
                             }
                         }
                     }
