@@ -301,10 +301,6 @@ impl Inner {
                 }
                 return;
             }
-            Ok(RoomMentionRoute::Write { .. }) => {
-                self.room_mention_failed(&asker, &runner, id, "执行器写动作已移除；未执行".into());
-                return;
-            }
             Err(error) => {
                 let message = format!("@{runner} 未处理，未派单：{error}");
                 crate::log_err(&self.data, &message);

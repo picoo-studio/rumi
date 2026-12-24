@@ -16,9 +16,6 @@ use crate::presentation::links::{LinkResolver, LinkRule};
 pub(crate) use duty::{executor_prompt, prompt_for, sync_duties};
 pub(crate) use process::Process;
 
-#[cfg(test)]
-pub(crate) const HEADLESS_TRANSPORT_ARGS: [&str; 2] = ["--headless", "--stdio"];
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(crate) enum HeadlessCommand {
@@ -412,14 +409,3 @@ fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-fn resolve_program(bin: &Path) -> Option<PathBuf> {
-    if bin.is_absolute() {
-        return crate::process_util::is_executable_file(bin).then(|| bin.to_path_buf());
-    }
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(bin))
-            .find(|path| crate::process_util::is_executable_file(path))
-    })
-}

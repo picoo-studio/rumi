@@ -95,18 +95,6 @@ impl PermissionPolicy for Policy {
 }
 
 impl Policy {
-    pub(crate) fn explicitly_allows(&self, key: &str) -> bool {
-        let Self::AllowList { patterns, .. } = self else {
-            return false;
-        };
-        let key = normalize(key);
-        patterns.iter().any(|pattern| normalize(pattern) == key)
-    }
-
-    /// 会话 MCP 的服务器门：服务器名必须被字面点名，工具段可以是 `*` 通配
-    /// （`mcp/demo/**`、`mcp/demo/read_*`）。服务器段也可以用非空字面前缀加 `*`
-    /// 点名（`mcp/mind_**` 放行 `mind_<任意后缀>`，工具段规则不变、可省略）。
-    /// `mcp`、`mcp/*`、`mcp/**` 这类没点名服务器的条目不开门。
     pub(crate) fn explicitly_allows_mcp_server(&self, server: &str) -> bool {
         let Self::AllowList { patterns, .. } = self else {
             return false;

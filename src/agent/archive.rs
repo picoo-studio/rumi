@@ -574,6 +574,7 @@ pub(crate) fn job_log_id(raw: &str) -> Option<&str> {
     (count == 2).then_some(id)
 }
 
+#[cfg(test)]
 pub(crate) fn job_log_id_and_phase(raw: &str) -> Option<(&str, &str)> {
     let ([_, id, _, _, phase], count) = job_fields::<5>(raw);
     (count == 5).then_some((id, phase))

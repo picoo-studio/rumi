@@ -98,14 +98,6 @@ impl Process {
         Ok(argv)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn probe(&self, directory: &Path) -> Result<String, String> {
-        let args = self
-            .probe
-            .as_deref()
-            .ok_or("未配置 process.probe；未运行")?;
-        self.run(directory, args).await
-    }
 
     pub(crate) async fn run(&self, directory: &Path, args: &[String]) -> Result<String, String> {
         run_command(&self.program, directory, args).await

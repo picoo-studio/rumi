@@ -112,15 +112,6 @@ async fn named_executor_mention_routes_to_normal_chat_not_one_shot() {
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
-async fn next_local_event(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<LocalJobEvent>,
-) -> LocalJobEvent {
-    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 #[test]
 fn retired_session_commands_are_rejected_before_chat_or_job_creation() {
     let mut hub = scratch_inner("retired-session-commands");

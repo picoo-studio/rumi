@@ -155,10 +155,6 @@ pub fn prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) ->
 }
 
 pub(crate) enum RoomMentionRoute {
-    Write {
-        action: String,
-        arguments: serde_json::Map<String, Value>,
-    },
     Reply {
         text: String,
     },
@@ -202,10 +198,6 @@ pub(crate) enum CronConclusion {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RoomMentionDecision {
-    Write {
-        action: String,
-        arguments: serde_json::Map<String, Value>,
-    },
     Reply {
         text: String,
     },
@@ -253,9 +245,6 @@ pub(crate) async fn resolve_room_mention(
         .extract_typed(&system, prompt, images, 1)
         .await?;
     match decision {
-        RoomMentionDecision::Write { .. } => {
-            Err("执行器写动作与确认流程已移除；未执行".into())
-        }
         RoomMentionDecision::Reply { text } => {
             let text = text.trim();
             if text.is_empty() {
