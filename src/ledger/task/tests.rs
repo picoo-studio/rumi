@@ -1023,6 +1023,38 @@ mod no_change_protocol_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 公共投影的 blocked 随未结案状态派生，owner 显式结案后不再显示受阻。
+    #[test]
+    fn public_task_blocked_flag_follows_open_state() {
+        let dir = scratch("blocked-projection");
+        let id = "1a283a1d9d7-p1";
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "等待凭据".into(),
+            goal: "完成交付".into(),
+            scope: "room".into(),
+            dispatch_id: "dispatch-1".into(),
+            source: TaskSource { from: "alice".into(), ..Default::default() },
+            status: TaskStatus::Doing,
+            ..Default::default()
+        };
+        card.self_check = Some(DeliverySelfCheck {
+            blocked: Some(NoChangeNote {
+                reason: "缺少生产凭据".into(),
+                evidence: "已检查配置".into(),
+            }),
+            ..Default::default()
+        });
+        save(&dir, &card).unwrap();
+        let view = crate::ledger::task::detail(&dir, "alice", id).unwrap();
+        assert!(view.blocked);
+        card.status = TaskStatus::Done;
+        save(&dir, &card).unwrap();
+        let view = crate::ledger::task::detail(&dir, "alice", id).unwrap();
+        assert!(!view.blocked, "已结案卡不能再被展示为受阻");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
     #[test]
     fn receipt_todos_no_change_without_evidence_stays_pending() {
