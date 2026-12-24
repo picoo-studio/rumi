@@ -2513,7 +2513,7 @@ mod tests {
     /// 自己发起的派单真建了卡：建卡后同一条 id 再投一次只补 tag/task_id，
     /// 这一行要从气泡改成通知行，并与同卡的结果回灌落进同一个容器。
     #[test]
-    fn own_dispatch_with_card_folds_and_shares_the_card_group() {
+    fn own_dispatch_with_card_folds_while_result_returns_as_bubble() {
         let mut ui = ui();
         let text = "把这轮评审稿的跟进项全部落卡";
         let msg = |tag: &str, task_id: &str| ServerMsg::Msg {
@@ -2568,12 +2568,11 @@ mod tests {
             tag: rumi_core::protocol::TAG_RESULT.to_string(),
             task_id: CARD.to_string(),
         };
-        assert!(is_notice(&ui, &index, &result), "回灌结论也是通知");
-        assert_eq!(
-            notice_key(&index, b),
-            notice_key(&index, &result),
-            "派发与同卡回灌同键，收在同一个容器"
+        assert!(
+            !is_notice(&ui, &index, &result),
+            "任务结果回到主对话气泡，不折成派发通知"
         );
+        assert_eq!(notice_card(&index, &result), CARD);
     }
 
     /// 自己说的话带派发标记但没卡号（没真建卡）：仍走气泡，不因为标记就折。
@@ -2724,7 +2723,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("
 ");
-        assert!(surfaced_text.contains(TITLE), "终态交付要冒泡：{surfaced_text}");
+        assert!(surfaced_text.contains("已交付结果"), "终态交付要冒泡：{surfaced_text}");
     }
 
 
