@@ -1,7 +1,6 @@
 //! rumi 自有配置与密钥：`~/.rumi/rumi.config.json` 与 `~/.rumi/rumi.key`。
 //!
-//! 合并范围（与用户定，口径见 `docs/GETTING-STARTED.md`）：配置文件里四个节 ——
-//! `permissions`、`prefer_hub`、`notify`，外加 `runtime`（原 `llm.json` 里
+//! 合并范围：配置文件里三个节 —— `permissions`、`prefer_hub`、`runtime`（原 `llm.json` 里
 //! 属于 rumi 自身的参数，不是 LLM 连接参数）；密钥文件里三个 —— `llm`、`hub_token`、`github`。
 //! **不并**：`mcp.json`（设备本机任务运行环境与 Hub 会话清单）、`linked-devices.json`
 //! （device sync 写）、`hub.token` 文件本身
@@ -35,7 +34,6 @@ pub(crate) const KEY_SOURCES: [(&str, &str); 3] = [LLM_KEY, HUB_TOKEN, GITHUB_TO
 
 pub(crate) const PERMISSIONS: (&str, Option<&str>) = ("permissions", None);
 pub(crate) const PREFER_HUB: (&str, Option<&str>) = ("prefer_hub", Some("prefer-hub.json"));
-pub(crate) const NOTIFY: (&str, Option<&str>) = ("notify", Some("notify.json"));
 pub(crate) const RUNTIME: (&str, Option<&str>) = ("runtime", Some("llm.json"));
 pub(crate) const TOOL_ROOTS: (&str, Option<&str>) = ("tool_roots", None);
 /// 笔记前缀的注入口径（`rules.inject`）。没有旧文件映射；节缺失或非法时由
@@ -46,7 +44,7 @@ pub(crate) const RULES: (&str, Option<&str>) = ("rules", None);
 pub(crate) const PROMPTS: (&str, Option<&str>) = ("prompts", None);
 
 /// `rumi config show` 和 `migrate` 管理的顶层节；tool_roots 不作为独立节迁移。
-pub(crate) const SECTIONS: [(&str, Option<&str>); 4] = [PERMISSIONS, PREFER_HUB, NOTIFY, RUNTIME];
+pub(crate) const SECTIONS: [(&str, Option<&str>); 3] = [PERMISSIONS, PREFER_HUB, RUNTIME];
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
@@ -357,7 +355,6 @@ mod tests {
         )
         .expect("写配置");
         assert!(section(&dir, PREFER_HUB).is_some());
-        assert!(section(&dir, NOTIFY).is_none());
         assert_eq!(
             runtime_with_legacy(&dir, None).and_then(|runtime| runtime.card_goal_max_chars),
             Some(6000)

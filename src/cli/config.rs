@@ -14,7 +14,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
 
 用法
   rumi config show [--data DIR]
-      打印四个节（permissions／prefer_hub／notify／runtime）与三个密钥
+      打印三个节（permissions／prefer_hub／runtime）与三个密钥
       （llm／hub_token／github）各自由哪份文件在生效。
   rumi config init [--data DIR]
       首次配置：写出默认 rumi.config.json（session／task 分 lane 权限）和 rumi.key（生成 hub_token，0600）。
