@@ -179,15 +179,6 @@ pub(super) fn job_in_clear(job: &JobReq, scope: Scope, a: &str, b: &str, me: &st
     true
 }
 
-pub(super) fn dm_other(me: &str, a: &str, b: &str) -> Option<String> {
-    if me == a && !b.is_empty() {
-        Some(b.to_string())
-    } else if me == b && !a.is_empty() {
-        Some(a.to_string())
-    } else {
-        None
-    }
-}
 pub(super) async fn run_plain(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,

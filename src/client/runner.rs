@@ -16,7 +16,7 @@ use super::handshake::{send_join_and_confirm, write_msg_with_timeout, CONNECT_TI
 use super::run_log::RunLog;
 use super::ClientOpts;
 use crate::agent::llm;
-use rumi_core::protocol::{ClientKind, ClientMsg, Scope, ServerMsg};
+use rumi_core::protocol::{ClientKind, ClientMsg, ServerMsg};
 use rumi_core::wire::{read_msg, skippable_frame};
 
 pub(crate) const SESSION: &str = "headless-runner";

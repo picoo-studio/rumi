@@ -1580,7 +1580,6 @@ async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
 }
 
 #[test]
-#[test]
 fn natural_approval_and_followup_stay_in_chat_with_the_preceding_choice() {
     let mut inner = scratch_inner("natural-followup-history");
     inner.on_client("smc", room_ask("initial", "订单预览现在该怎么处理？"));

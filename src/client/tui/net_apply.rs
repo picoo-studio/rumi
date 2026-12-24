@@ -11,9 +11,9 @@ pub(super) fn tasks_request(ui: &UiState) -> ClientMsg {
 }
 
 pub(super) fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
-    let other = dm_other(&ui.name, a, b);
+    let _ = (a, b);
     ui.bubbles
-        .retain(|bubble| !bubble_in_clear(bubble, scope, other.as_deref()));
+        .retain(|bubble| !bubble_in_clear(bubble, scope, None));
     if scope == Scope::Room {
         ui.follow = true;
         ui.scroll = 0;
@@ -55,7 +55,8 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
             text,
             ts,
         } => {
-            let peer = dm_peer(&ui.name, *scope, asker, to.as_deref());
+            let peer: Option<String> = None;
+            let _ = (asker, to);
             ui.bubbles.iter().any(|b| {
                 b.kind == Kind::Sys
                     && b.scope == *scope
@@ -102,7 +103,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
         } => {
-            let peer = dm_peer(&ui.name, scope, &asker, to.as_deref());
+            let peer: Option<String> = None;
+            let _ = (&asker, to);
             park_above_live(
                 ui,
                 Bubble {
@@ -262,7 +264,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             tag,
             task_id,
         } => {
-            let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
+            let peer: Option<String> = None;
+            let _ = to;
             if from == ui.name {
                 if let Some(i) = ui
                     .pending_send
@@ -714,9 +717,7 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
     }
 }
 
-pub(super) fn dm_peer(_me: &str, _scope: Scope, _from: &str, _to: Option<&str>) -> Option<String> {
-    None
-}
+
 
 pub(super) fn visible(b: &Bubble) -> bool {
     b.scope == Scope::Room

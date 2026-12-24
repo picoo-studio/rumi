@@ -137,15 +137,6 @@ impl Inner {
     }
 }
 
-pub(super) fn hist_ts(h: &Hist) -> u64 {
-    match h {
-        Hist::Sys { ts, .. }
-        | Hist::TaskMerged { ts, .. }
-        | Hist::Msg { ts, .. }
-        | Hist::Prog { ts, .. } => *ts,
-    }
-}
-
 pub(super) fn trim(log: &mut VecDeque<Hist>) {
     while log.len() > HISTORY {
         log.pop_front();

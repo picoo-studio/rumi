@@ -118,7 +118,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
         crate::device_rpc::clear_hub_dispatch();
         crate::agent::tools::task::clear_hub_dispatch();
         crate::agent::tools::note::clear_hub_dispatch();
