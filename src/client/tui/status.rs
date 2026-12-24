@@ -103,9 +103,10 @@ pub(super) fn classify_background_task(
         || task.result.contains("进程已不在")
         || task.result.contains("客户端断线")
         || task.result.contains("未自动排队");
+    let blocked = task.conclusion.trim_start().starts_with("受阻：");
     if is_anomaly {
         Some(StatusBadgeKind::Anomaly)
-    } else if task.await_owner {
+    } else if task.await_owner || blocked {
         Some(StatusBadgeKind::Decision)
     } else if crate::ledger::task::TaskStatus::from_name(&task.status)
         == Some(crate::ledger::task::TaskStatus::Doing)
@@ -320,6 +321,26 @@ mod tests {
         assert!(hits[0].1 >= 4 && hits[1].1 >= 4);
     }
 
+
+    #[test]
+    fn blocked_background_task_counts_as_waiting_for_decision() {
+        let blocked: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t-blocked",
+            "job_id": "t-blocked",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等待生产凭据",
+            "status": "doing",
+            "result": "受阻",
+            "conclusion": "受阻：缺少生产接口凭据",
+            "source": "slash",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+        }))
+        .expect("卡");
+        assert_eq!(classify_background_task(&blocked), Some(StatusBadgeKind::Decision));
+    }
 
     #[test]
     fn awaiting_decision_badge_is_gold_and_clickable() {
