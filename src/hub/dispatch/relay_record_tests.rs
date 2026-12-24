@@ -2439,6 +2439,35 @@ fn all_todos_checked_closes_without_judge_round() {
 }
 
 #[test]
+fn blocked_receipt_reports_reason_to_room_without_completing() {
+    use crate::ledger::task::{self, TaskStatus};
+    use rumi_core::protocol::{Hist, Phase};
+    let mut inner = scratch_inner("blocked-final-report");
+    let created = create(&mut inner, "等待生产凭据", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    let result = "本轮受阻。\nRUMI_SELFCHECK {\"blocked\":{\"reason\":\"缺少生产凭据\",\"evidence\":\"已检查配置\"}}";
+    inner.finish_inflight("rumi", &id, Phase::Done, result.into());
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_ne!(rec.status, TaskStatus::Done, "受阻回执不能自动结案");
+    assert!(rec.delivery_result.contains("本轮受阻"));
+    let report = inner
+        .room
+        .iter()
+        .rev()
+        .find_map(|line| match line {
+            Hist::Prog { job_id, text, phase: Phase::Done, .. } if job_id == &id => Some(text.clone()),
+            _ => None,
+        })
+        .expect("受阻结果应回到来源房间");
+    assert!(report.contains("受阻：缺少生产凭据"), "{report}");
+    assert!(report.contains(&format!("rumi-task:{id}")), "{report}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn all_todos_checked_without_conclusion_does_not_complete() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("direct-close-no-conclusion");
