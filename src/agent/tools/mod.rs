@@ -5,7 +5,6 @@
 
 pub(crate) mod executor;
 pub(crate) mod hub_link;
-pub(crate) mod skill;
 pub(crate) mod task_read;
 pub(crate) mod note;
 pub(crate) mod cron;
@@ -88,7 +87,6 @@ fn core_builtin() -> Registry {
     reg.register(task::Task);
     reg.register(note::Note);
     reg.register(cron::Cron);
-    reg.register(skill::Skill);
     reg.register(reach::Reach);
     reg
 }
@@ -293,7 +291,7 @@ fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join(crate::config::CONFIG_FILE),
-        r#"{"permissions":{"session":{"allow":["read","rumi_skill"],"shell":["dws"]}}}"#,
+        r#"{"permissions":{"session":{"allow":["read","rumi_note"],"shell":["dws"]}}}"#,
     )
     .unwrap();
     let policy = crate::security::perm::load(Some(&dir), Lane::Session);
@@ -311,7 +309,7 @@ fn session_lane_shell_rules_advertise_shell_and_skill_reading() {
     .collect();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(names.iter().any(|name| name == "shell"), "{names:?}");
-    assert!(names.iter().any(|name| name == "rumi_skill"), "{names:?}");
+    assert!(names.iter().any(|name| name == "rumi_note"), "{names:?}");
     assert!(!names.iter().any(|name| name == "write"), "{names:?}");
 }
 
@@ -332,7 +330,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         "rumi_task",
         "rumi_note",
         "rumi_cron",
-        "rumi_skill",
         "rumi_reach",
     ];
     for name in common {
@@ -1117,17 +1114,17 @@ mod tool_description_budget_tests {
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
-    const BUDGET: [(&str, usize, usize); 6] = [
+    const BUDGET: [(&str, usize, usize); 5] = [
         ("rumi_task", 255, 283), ("rumi_note", 500, 516), ("rumi_executor", 256, 272),
-        ("rumi_cron", 202, 208), ("rumi_skill", 179, 192), ("rumi_reach", 163, 176),
+        ("rumi_cron", 202, 208), ("rumi_reach", 163, 176),
     ];
-    const TOTAL_BUDGET: usize = 1449;
+    const TOTAL_BUDGET: usize = 1270;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()), ("rumi_note", note::Note.description().len()),
             ("rumi_executor", executor::Executor.description().len()), ("rumi_cron", cron::Cron.description().len()),
-            ("rumi_skill", skill::Skill.description().len()), ("rumi_reach", reach::Reach.description().len()),
+            ("rumi_reach", reach::Reach.description().len()),
         ]
     }
 

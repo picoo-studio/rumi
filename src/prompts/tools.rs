@@ -20,13 +20,6 @@ pub(crate) mod cron {
     pub(crate) const PATCH: &str = "update 的改动；card 字段可写顶层或 card 下";
 }
 
-pub(crate) mod skill {
-    pub(crate) const DESCRIPTION: &str = "读本机技能手册：不带 skill 列清单；给 skill 出正文与分册清单；再加 path 读该技能目录内的分册。命中清单里的技能先读正文再动手。";
-    pub(crate) const SKILL: &str = "技能名；省略则列出全部已发现技能";
-    pub(crate) const PATH: &str =
-        "技能目录内的相对路径（如 references/routing.md）；省略读 SKILL.md 正文";
-}
-
 pub(crate) mod reach {
     pub(crate) const DESCRIPTION: &str = "reach：list 列可达目标，probe 探活，assign 派任务，ssh 在目标上跑命令。target 取 list 回执里 agents 的 target；ssh 默认 60s 超时。";
     pub(crate) const ACTION: &str = "list 名册；probe 探活；assign 派单；ssh 远端命令";

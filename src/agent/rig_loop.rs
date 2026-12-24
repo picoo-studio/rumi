@@ -1057,7 +1057,7 @@ mod tests {
             (
                 REPLAY_PROMPT,
                 {
-                    let mut first = tool_call("rumi_skill", json!({}));
+                    let mut first = tool_call("rumi_cron", json!({"action":"list"}));
                     first["message"]["content"] = json!("I am getting started.");
                     let mut next = first.clone();
                     next["message"]["content"] = json!(ANCHOR);
@@ -1230,7 +1230,7 @@ mod tests {
             if completed_tools != 0 {
                 assert!(requests[1].0["messages"]
                     .to_string()
-                    .contains("\\\"skills\\\""));
+                    .contains("\\\"crons\\\""));
             }
         }
         std::fs::remove_dir_all(data).unwrap();
@@ -1315,7 +1315,7 @@ mod tests {
                     }
                     let round = served.fetch_add(1, Ordering::Relaxed);
                     let choice = if round < SESSION_MAX_TURNS {
-                        tool_call("rumi_skill", json!({}))
+                        tool_call("rumi_cron", json!({"action":"list"}))
                     } else {
                         answer("fixture should not reach this round")
                     };
@@ -1344,13 +1344,14 @@ mod tests {
 
         // 只数流式轮次；收口短推理那次非流式请求不计在内。
         assert_eq!(index.load(Ordering::Relaxed), SESSION_MAX_TURNS);
-        assert_eq!(outcome.as_deref(), Ok(SESSION_BUDGET_FALLBACK));
+        let expected = session_budget_message(Some("已管理定时 list"), false);
+        assert_eq!(outcome.as_deref(), Ok(expected.as_str()));
         assert!(!SESSION_BUDGET_FALLBACK.contains("rumi_task"));
         assert!(!SESSION_BUDGET_FALLBACK.contains("预算"));
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events
             .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text == SESSION_BUDGET_FALLBACK)));
+            .any(|event| matches!(event, Ev::Replace(text) if text == &expected)));
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1375,8 +1376,8 @@ mod tests {
             axum::routing::post(move || async move {
                 let choice = answer_with_tool(
                     "已查清轮次上限在 rig_loop.rs 里",
-                    "rumi_skill",
-                    json!({"skill": "demo"}),
+                    "rumi_cron",
+                    json!({"action": "list"}),
                 );
                 axum::response::Response::builder()
                     .header("content-type", "text/event-stream")
@@ -1449,8 +1450,8 @@ mod tests {
                     }
                     let choice = answer_with_tool(
                         "已查清轮次上限在 rig_loop.rs 里",
-                        "rumi_skill",
-                        json!({"skill": "demo"}),
+                        "rumi_task",
+                        json!({"action": "list"}),
                     );
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
@@ -1528,7 +1529,7 @@ mod tests {
                     }
                     let round = served.fetch_add(1, Ordering::Relaxed);
                     let choice = if round < SESSION_MAX_TURNS {
-                        tool_call("rumi_skill", json!({}))
+                        tool_call("rumi_cron", json!({"action":"list"}))
                     } else {
                         answer("fixture should not reach this round")
                     };
@@ -1587,7 +1588,7 @@ mod tests {
         assert!(!reply.contains("card-auto-1"), "{reply}");
         assert!(!reply.contains("预算") && !reply.contains("rumi_task"), "{reply}");
         assert!(!reply.contains("任务") && !reply.contains("卡"), "{reply}");
-        assert_eq!(reply, session_budget_message(None, true));
+        assert_eq!(reply, session_budget_message(Some("已管理定时 list"), true));
         let captured = captured.lock().unwrap().clone().expect("create request");
         assert_eq!(captured, (prompt.to_string(), "u1".into(), "room".into(), "job-1".into()));
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();

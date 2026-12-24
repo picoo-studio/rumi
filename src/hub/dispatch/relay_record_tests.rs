@@ -1897,7 +1897,7 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
         .send(response(
             json!({
                 "role": "assistant", "content": "接下来查看资料清单。",
-                "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"rumi_skill","arguments":"{}"}}]
+                "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"rumi_cron","arguments":"{\"action\":\"list\"}"}}]
             }),
             "tool_calls",
         ))
@@ -1920,7 +1920,7 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
             result,
         } = event
         {
-            listed |= action == "读取技能" && result.starts_with("完成");
+            listed |= action == "管理定时" && result.starts_with("完成");
             if action == followup::INJECTED_ACTION {
                 inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
             }

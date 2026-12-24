@@ -332,13 +332,10 @@ fn task_lane_prompt_prints_full_text_and_checks_three_fixes() {
     );
     // (1) 内置工具速查要点进 task lane 开场，未超 8KiB、技能清单仍在。
     assert!(opening.contains(&crate::prompts::texts::texts().task_tool_guide));
-    for part in ["rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_reach", "MCP 会话直达", "够不到才用 shell"] {
+    for part in ["rumi_task", "rumi_note", "rumi_cron", "rumi_reach", "MCP 会话直达", "够不到才用 shell"] {
         assert!(prompt.contains(part), "缺 {part}");
     }
     assert!(opening.len() <= crate::prompts::system::OPENING_MAX_BYTES);
-    if !crate::agent::skills::preamble_block("mac").is_empty() {
-        assert!(prompt.contains("## 可用技能"), "技能清单被挤掉");
-    }
     // (2) Archive- 按现行口径：开场判据写明不注入、不进索引（工具说明同口径见 system 测）。
     assert!(prompt.contains("`Archive-`＝Archives 归档，不注入、不进索引。"));
     // (3) 交互类改动验收固定句。

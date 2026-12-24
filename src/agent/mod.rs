@@ -13,7 +13,6 @@ pub(crate) mod repeat_guard;
 pub(crate) mod rig_rmcp;
 pub(crate) mod rule_notes;
 pub(crate) mod shell_timeout;
-pub(crate) mod skills;
 pub(crate) mod task_thread;
 pub(crate) mod tools;
 pub(crate) mod unknown_tool;

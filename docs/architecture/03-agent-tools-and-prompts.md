@@ -71,15 +71,6 @@
   - 路由 `execute_routed`：prefer_remote 时 HUB_DISPATCH→CONNECTION 远端（edit 失败不回落本地，其余仅「远端不可用」类错误回落）→本地 `execute_action_in`。`execute_request_in`是 Hub 侧入口。UI 辅助 `list_notes_for_ui`/`read_note_for_ui` 翻页聚合远端列表。
 - 上下游：use `rumi_core::client/protocol`（Note/NoteResult）、`agent::rule_notes`（frontmatter）、`crate::note_name`（stem/is_rule/is_archived）、`prompts::tools::note`；被 mod.rs 注册、Hub note 派发、TUI 笔记页、prompts/system.rs（notes_dir）使用。
 
-### `src/agent/tools/skill.rs`
-- 职责：`rumi_skill` 工具：列本机技能、加载命中技能的 `SKILL.md` 正文与分册清单、按相对路径读该技能目录内的分册。只读、不经 Hub；发现与读取口径全在 `agent::skills`，本文件只做参数面与回执装配。
-- 关键类型/函数/常量：
-  - `NAME = "rumi_skill"`；`Skill` 实现 `Tool`，描述取 `prompts::tools::skill::DESCRIPTION`。
-  - `Args`（`deny_unknown_fields`）：可选 `skill`（技能名，省略＝列清单）与 `path`（技能目录内相对路径，省略＝读 `SKILL.md`）；schema `additionalProperties=false`、无 required。
-  - `call`：空 skill → `{"skills":[{name,description}]}`；命中 skill 无 path → `{"skill","dir","content"(去 frontmatter 正文),"files"[,"files_truncated"]}`；带 path → `{"skill","path","content"}`。未命中报「没有技能 X；不带 skill 参数调用可列全」，路径越界与超限由 `skills::read_file` 拒。
-  - 测试：未知技能与未知字段都拒且不读盘；schema 只广告 skill/path 两字段。
-- 上下游：use `agent::skills`（discover/find/read_file/files/body）、`prompts::tools::skill`；被 mod.rs `core_builtin` 注册（两条桥都广告，会话 lane 默认放行）。
-
 ### `src/agent/tools/reach.rs`
 - 职责：`rumi_reach` 工具：名册（list）、探活（probe）、派单（assign）、远端命令（ssh）。本文件只管参数面与校验，怎么走由 `crate::reach` 决定；人工通道 `rumi channel reach` 共用同一入口。**assign 不自己建卡**：装配成 `rumi_task create` 入参转交 `task::call_async_task`，dispatch（可选）与 `permissions.task.allow` 由建卡侧校验，旧 acceptance 只并入目标正文，派单只有一条路径。
 - 关键类型/函数/常量：
@@ -202,4 +193,4 @@
   - `mod skill`：DESCRIPTION（「读本机技能手册：不带 skill 列清单；给 skill 出正文与分册清单；再加 path 读该技能目录内的分册。命中清单里的技能先读正文再动手。」179 字节）＋SKILL（技能名，省略列全部）/PATH（技能目录内相对路径，省略读 SKILL.md 正文）。
   - `mod reach`：DESCRIPTION（「reach：list 列可达目标，probe 探活，assign 派任务，ssh 在目标上跑命令。target 取 list 回执里 agents 的 target；ssh 默认 60s 超时。」163 字节）＋ACTION/TARGET/TEXT/COMMAND/TIMEOUT_SECS/ACCEPTANCE（「可选：核对参考，并入目标正文供交付对照（不再是建卡门禁）」）/DISPATCH（同 rumi_task create）；文案只说 reach，不出现 device/tailscale。
   - `mod workspace`：`NOTES_PATH_HINT`（「~/.rumi/notes 下路径请改用 rumi_note get/write。」）、`OUTSIDE_ROOT_HINT`（「其余目录外路径请改用 shell。」）、`SHELL_OBJECT_REQUIRED`/`SHELL_COMMAND_REQUIRED`；`scoped_description(base, roots)`：根目录写进描述＋「此限制不是安全边界」；`shell(default_secs, max_secs, session)`：sh -c 执行、默认/最大超时，session lane 注明同受 allow 名单与黑名单约束。
-- 上下游：workspace 子模块 use `std::path::PathBuf`；被 tools/note.rs、tools/cron.rs、tools/skill.rs、tools/reach.rs、tools/mod.rs（编码工具描述与 shell 报错）引用。
+- 上下游：workspace 子模块 use `std::path::PathBuf`；被 tools/note.rs、tools/cron.rs、tools/reach.rs、tools/mod.rs（编码工具描述与 shell 报错）引用。

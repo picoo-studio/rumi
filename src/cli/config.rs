@@ -129,13 +129,12 @@ pub(crate) fn entry(args: &[String]) -> i32 {
 
 /// 初始化默认会话白名单（`permissions.session.allow`）：会话可自查资料、跑命令、
 /// 记笔记、定时与建卡；改文件与改代码仍建议建卡交执行器，故不含 `write`／`edit`。
-const DEFAULT_SESSION_ALLOW: [&str; 8] = [
+const DEFAULT_SESSION_ALLOW: [&str; 7] = [
     "shell",
     "read",
     "rumi_reach",
     "rumi_task",
     "rumi_note",
-    "rumi_skill",
     "rumi_cron",
     "rumi_executor",
 ];
@@ -937,7 +936,6 @@ mod tests {
         assert!(
             session.allow("rumi_reach")
                 && session.allow("rumi_note")
-                && session.allow("rumi_skill")
                 && session.allow("rumi_cron")
         );
         assert!(!session.allow("write") && !session.allow("edit"));

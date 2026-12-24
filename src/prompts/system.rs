@@ -20,8 +20,6 @@ pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
 - 五前缀：`Rule-`＝Rules 硬规矩全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects；`A-`＝Areas 长期口径注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives 归档，不注入、不进索引。\n\
 - 新建或改名前先 rumi_note list 对齐既有族；按「我现在和它的关系」不按学科主题。\n\
 - 命名 `<前缀>-<域>-<主题>`；同族合并，不无限增篇；新增域先问用户。";
-pub(crate) const SKILLS_HEADER: &str = "\n## 可用技能\n";
-pub(crate) const SKILLS_HINT: &str = "命中技能先用 rumi_skill 读正文。\n";
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
@@ -164,13 +162,8 @@ fn rule_notes_render_opts(config: &ChatConfig, rules_scope: &str, executor: &str
     render
 }
 
-fn assemble_opening(head: &str, rules: &str, skills: &str, tail: &str) -> String {
-    sections([
-        head.to_string(),
-        rules.to_string(),
-        skills.to_string(),
-        tail.to_string(),
-    ])
+fn assemble_opening(head: &str, rules: &str, tail: &str) -> String {
+    sections([head.to_string(), rules.to_string(), tail.to_string()])
 }
 
 pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
@@ -181,14 +174,7 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         PRECEDENCE.to_string(),
         duty_body_in(crate::data_dir(), opts),
     ]);
-    let scope = opts.rules_scope.trim();
-    let scope = if scope.is_empty() { executor.as_str() } else { scope };
     let mut rules = crate::prompts::system::rule_notes_block(&notes, config, &opts.rules_scope, &executor);
-    let mut skills = if opts.allow_tools {
-        crate::agent::skills::preamble_block(scope)
-    } else {
-        String::new()
-    };
     let mut tail = Vec::new();
     if for_chat_reply(opts.kind) {
         if executor == rumi_core::protocol::RUMI {
@@ -206,29 +192,20 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         tail.push(crate::prompts::texts::texts().task_tool_guide);
     }
     let tail = sections(tail);
-    let mut prompt = assemble_opening(&head, &rules, &skills, &tail);
+    let mut prompt = assemble_opening(&head, &rules, &tail);
     if prompt.len() > OPENING_MAX_BYTES {
         let original_prompt = prompt.len();
         let original_rules = rules.len();
-        let original_skills = skills.len();
-        let empty = assemble_opening(&head, "", "", &tail);
+        let empty = assemble_opening(&head, "", &tail);
         // 非空块在 sections 里多占一个空行分隔（2 字节），块自身预算需先扣除。
         let rules_budget = OPENING_MAX_BYTES.saturating_sub(empty.len() + 2);
         rules = crate::prompts::system::rule_notes_block_within(
             &notes, config, &opts.rules_scope, &executor, rules_budget,
         );
-        let without_skills = assemble_opening(&head, &rules, "", &tail);
-        let skills_budget = OPENING_MAX_BYTES.saturating_sub(without_skills.len() + 2);
-        skills = if opts.allow_tools {
-            crate::agent::skills::preamble_block_within(scope, skills_budget)
-        } else {
-            String::new()
-        };
-        prompt = assemble_opening(&head, &rules, &skills, &tail);
+        prompt = assemble_opening(&head, &rules, &tail);
         crate::log_err_here(&format!(
-            "开场注入超限：{original_prompt} 字节 > 上限 {OPENING_MAX_BYTES} 字节；规则笔记 {original_rules}→{} 字节，技能清单 {original_skills}→{} 字节，截断后 {} 字节",
+            "开场注入超限：{original_prompt} 字节 > 上限 {OPENING_MAX_BYTES} 字节；规则笔记 {original_rules}→{} 字节，截断后 {} 字节",
             rules.len(),
-            skills.len(),
             prompt.len()
         ));
     }
@@ -349,7 +326,7 @@ mod tests {
         println!("=== task lane 开场 {} / {} 字节 ===\n{task}\n=== end ===", task.len(), OPENING_MAX_BYTES);
         assert!(task.contains(&guide), "task lane 开场缺工具指引");
         for part in [
-            "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "rumi_skill", "rumi_reach", "MCP 会话直达",
+            "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "rumi_reach", "MCP 会话直达",
             "够不到才用 shell",
         ] {
             assert!(default_guide.contains(part), "内建缺省工具指引缺 {part}");

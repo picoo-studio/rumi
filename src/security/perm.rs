@@ -186,7 +186,6 @@ fn default_for_lane(lane: Lane) -> Policy {
                 "rumi_task",
                 "rumi_executor",
                 "rumi_cron",
-                "rumi_skill",
                 "rumi_reach",
             ]
             .map(str::to_owned)
@@ -1279,7 +1278,6 @@ mod tests {
         let session = load(Some(&empty), Lane::Session);
         assert!(!session.allow("read"));
         assert!(session.allow("rumi_task"));
-        assert!(session.allow("rumi_skill"));
         assert!(!session.allow("edit") && !session.allow("shell") && !session.allow("rumi_note"));
         assert_eq!(load(Some(&empty), Lane::Task), Policy::AllowAll);
         // 独立的 permissions.json 已不再是配置来源，写了也不生效。
