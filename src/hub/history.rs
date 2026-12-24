@@ -280,7 +280,6 @@ pub(super) fn load_for_startup(
 }
 
 fn read_disk(dir: &Path) -> std::io::Result<Disk> {
-    use crate::backups::{Batch, Kind};
     use std::io::{Error, ErrorKind};
 
     let path = dir.join("hist.json");
@@ -300,33 +299,20 @@ fn read_disk(dir: &Path) -> std::io::Result<Disk> {
     match serde_json::from_slice(&bytes) {
         Ok(disk) => Ok(disk),
         Err(parse_error) => {
-            let batch = Batch::new(dir, Kind::CorruptHistory)
-                .and_then(|batch| {
-                    batch.save("hist.json", &bytes)?;
-                    Ok(batch)
-                })
-                .map_err(|error| {
-                    Error::new(
-                        error.kind(),
-                        format!("hist.json 损坏且备份失败，已保留原文件：{error}"),
-                    )
-                })?;
-            std::fs::remove_file(&path).map_err(|error| {
+            let saved = dir.join(format!("hist.json.corrupt-{}", nid()));
+            std::fs::rename(&path, &saved).map_err(|error| {
                 Error::new(
                     error.kind(),
-                    format!(
-                        "无法移开损坏的 hist.json：{error}；备份：{}",
-                        batch.path().display()
-                    ),
+                    format!("无法移开损坏的 hist.json：{error}；原件仍在 {}", path.display()),
                 )
             })?;
             crate::log_err(
                 dir,
                 &format!(
-                    "hist.json 无法解析（第 {} 行第 {} 列），原件已备份到 {}",
+                    "hist.json 无法解析（第 {} 行第 {} 列），原件已移到 {}",
                     parse_error.line(),
                     parse_error.column(),
-                    batch.path().display()
+                    saved.display()
                 ),
             );
             Ok(Disk::default())
@@ -684,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_history_is_saved_per_incident_without_overwriting_previous_copy() {
+    fn corrupt_history_moves_aside_without_overwriting_previous_copy() {
         let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
         std::fs::create_dir(&dir).unwrap();
         let history = dir.join("hist.json");
@@ -693,26 +679,21 @@ mod tests {
             assert!(load_disk(&dir).unwrap().0.is_empty());
             assert!(!history.exists());
         }
-        let mut copies: Vec<_> = std::fs::read_dir(dir.join("log/backups/history-corrupt"))
+        let mut copies: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
-            .map(|entry| std::fs::read(entry.unwrap().path().join("hist.json")).unwrap())
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_string_lossy().to_string();
+                if !name.starts_with("hist.json.corrupt-") {
+                    return None;
+                }
+                std::fs::read(path).ok()
+            })
             .collect();
         copies.sort();
         assert_eq!(copies, [b"{bad".to_vec(), b"\xff".to_vec()]);
         assert!(!dir.join("hist.json.bak").exists());
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn corrupt_history_stays_in_place_when_backup_fails() {
-        let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
-        std::fs::create_dir(&dir).unwrap();
-        let history = dir.join("hist.json");
-        std::fs::write(&history, b"{bad").unwrap();
-        std::fs::create_dir(dir.join("log")).unwrap();
-        std::fs::write(dir.join("log/backups"), b"occupied").unwrap();
-        assert!(matches!(load_disk(&dir), Err(error) if error.to_string().contains("备份失败")));
-        assert_eq!(std::fs::read(history).unwrap(), b"{bad");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }

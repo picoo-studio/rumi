@@ -1,5 +1,4 @@
 mod agent;
-mod backups;
 mod cli;
 mod client;
 mod config;

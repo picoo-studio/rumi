@@ -38,7 +38,7 @@
   - 地址/身份：`device_agent_target`（`owner/device/agent`，空白与 `/%@` 按 %XX 转义）、`is_device_agent_target`/`device_agent_parts`、`same_agent`（仅显示归属）、`same_requester_identity`（控制权限，认 rumi 别名）、`matches_runner_target`（仅目标 owner 可用 `*` 通配，设备名忽略 `.local` 后缀与大小写）。
   - 名字/图片：`valid_name`（1–24 字符、无空白无 `/`、保留 rumi/llm）、`valid_runner`、`valid_source`（允许空格）；`Image`/`validate_images`/`valid_png_chunks`（逐 chunk 校验 CRC32，不解压像素）。
   - 其它：`DeploymentState`（needs_restart/summary，sha 前缀比对）、`Device`、`CronItem`/`CronRunItem`/`CronAction`（Pause/Resume/Run/Dry/Delete）、`MullTerm`/`MullKind`/`MullEvidence`/`MullLink`/`LoopIntent`（历史遗留、现行代码不读写，仅线上兼容）、`now_ms`/`nid`（`{ms:x}-{seq:x}`）/`hhmm`/`hhmmss`/`stamp`（经内嵌 `libc_tm` FFI 调 `localtime_r`）、`replayed_text`/`is_quote_line`/`unquoted`。
-- 上下游：依赖 serde/serde_json、base64、flate2、crc32fast；被 `wire.rs`（MAX_FRAME）、`client.rs`（消息类型）、`src/limits.rs`（BACKGROUND_SLOTS、device_agent_target）、`src/result_page.rs`（ResultPage）、`src/backups.rs`（nid）、`src/lib.rs`（stamp）及 hub/client/ledger/agent 全线使用。
+- 上下游：依赖 serde/serde_json、base64、flate2、crc32fast；被 `wire.rs`（MAX_FRAME）、`client.rs`（消息类型）、`src/limits.rs`（BACKGROUND_SLOTS、device_agent_target）、`src/result_page.rs`（ResultPage）、`src/lib.rs`（stamp）及 hub/client/ledger/agent 全线使用。
 
 ### `crates/rumi-core/src/wire.rs`
 - 职责：帧编解码。写侧在序列化过程中即卡 MAX_FRAME（不先分配整个载荷）；读侧超长帧用 `io::sink` 有界排空后返回可跳过错误，保住流边界。
@@ -106,11 +106,6 @@
 - 职责：进程/命令相关小工具：输出截断、shell 安全引用、可执行文件判定。
 - 关键类型/函数/常量：`clip_output(bytes, max_chars)`（lossy UTF-8 + trim，超长截断加 `...(truncated)`）；`shell_quote`（单引号包裹，内部 `'` → `'\''`）；`shell_word`（纯 `[A-Za-z0-9-_./=:,@%+]` 免引号，否则 quote）；`is_executable_file`（unix 查 mode & 0o111，非 unix 恒 true）。
 - 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`、`src/executor/process.rs`。
-
-### `src/backups.rs`
-- 职责：损坏数据/配置迁移前的安全备份批次：目录仅当前用户可访问（0700），文件 create_new + 0600 + sync_all，写失败删除不完整备份。
-- 关键类型/函数/常量：`Kind::{ConfigMigration, CorruptHistory}`（分别落 `{data}/log/backups/config-migrate/`、`{data}/log/backups/history-corrupt/`）；`Batch::new(data,kind)`（批次目录名 `{nid}-{pid}`；已存在目录若 mode & 0o077 ≠ 0 拒绝使用；`log` 目录被非目录占位也拒绝）；`Batch::path`；`Batch::save(name,bytes)`（create_new 防覆盖，写后 sync_all，失败清理）。
-- 上下游：依赖 `rumi_core::protocol::nid`；调用方：`src/cli/config.rs`（配置迁移）、`src/hub/history.rs`（hist.json 损坏时先备份再移开）。
 
 ### `src/device_rpc.rs`
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。

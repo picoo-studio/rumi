@@ -13,7 +13,6 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::backups::{Batch, Kind};
 use crate::cli::data_dir;
 use crate::config::{
     config_path, describe_sources, key_path, read_legacy_key, KEY_SOURCES, RUNTIME, RUNTIME_FIELDS,
@@ -525,7 +524,6 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let mut config = Map::new();
     let mut renamed: Vec<(&str, &str)> = Vec::new();
-    let mut originals = Vec::new();
     for (section, legacy) in moved_files() {
         let path = data.join(legacy);
         let Some(bytes) = read_optional(&path)? else {
@@ -540,7 +538,6 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
         })?;
         config.insert(section.to_string(), value);
         renamed.push((section, legacy));
-        originals.push((legacy, bytes));
     }
     // llm.json：只摘 rumi 自身的字段，LLM 连接参数留在原地。
     let (runtime_section, llm_file) = RUNTIME;
@@ -563,7 +560,6 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
                 }
             }
             if !runtime.is_empty() {
-                originals.push((llm_file, bytes));
                 stripped = Some(Value::Object(map));
             }
         }
@@ -585,37 +581,6 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
     if config.is_empty() && keys.is_empty() {
         return Err(format!("{} 里没有可迁移的旧配置", data.display()));
     }
-    if force {
-        for (will_write, path, name) in [
-            (
-                !config.is_empty(),
-                &target_config,
-                crate::config::CONFIG_FILE,
-            ),
-            (!keys.is_empty(), &target_key, crate::config::KEY_FILE),
-        ] {
-            if will_write {
-                if let Some(bytes) = read_optional(path)? {
-                    originals.push((name, bytes));
-                }
-            }
-        }
-    }
-    let batch = if originals.is_empty() {
-        None
-    } else {
-        let batch = Batch::new(data, Kind::ConfigMigration)
-            .map_err(|error| format!("创建配置迁移备份失败，未修改原配置：{error}"))?;
-        for (name, bytes) in originals {
-            batch.save(name, &bytes).map_err(|error| {
-                format!(
-                    "备份 {name} 到 {} 失败，未修改原配置：{error}",
-                    batch.path().display()
-                )
-            })?;
-        }
-        Some(batch)
-    };
     let result = (|| -> Result<(), String> {
         if !config.is_empty() {
             write_private(&target_config, &pretty(&Value::Object(config)), false)?;
@@ -638,18 +603,12 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
         }
         for (section, legacy) in renamed {
             std::fs::remove_file(data.join(legacy))
-                .map_err(|error| format!("移除已备份的旧配置 {legacy} 失败：{error}"))?;
-            notes.push(format!("{section} 节来自 {legacy}，原文件已备份"));
+                .map_err(|error| format!("移除旧配置 {legacy} 失败：{error}"))?;
+            notes.push(format!("{section} 节来自 {legacy}，原文件已移除"));
         }
         Ok(())
     })();
-    if let Some(batch) = batch {
-        result.map_err(|error| format!("{error}；原文件备份：{}", batch.path().display()))?;
-        notes.push(format!("本批原文件备份：{}", batch.path().display()));
-        notes.push("退回办法：将备份按原文件名复制回数据目录；若要回退本次新建的合并文件，先移开它们，否则仍会优先生效。".into());
-    } else {
-        result?;
-    }
+    result?;
     Ok(notes)
 }
 
@@ -714,13 +673,6 @@ mod tests {
         dir
     }
 
-    fn backup_dir(data: &Path) -> PathBuf {
-        let mut batches = std::fs::read_dir(data.join("log/backups/config-migrate")).unwrap();
-        let batch = batches.next().unwrap().unwrap().path();
-        assert!(batches.next().is_none());
-        batch
-    }
-
     #[test]
     fn migrate_moves_config_and_keeps_llm_connection() {
         let dir = temp_dir("full");
@@ -743,17 +695,12 @@ mod tests {
         let hub = crate::client::device::load_preferred_hub(&dir).unwrap();
         assert_eq!(hub.host.as_deref(), Some("hub.example"));
         assert!(!dir.join("prefer-hub.json").exists());
-        let batch = backup_dir(&dir);
         assert!(!dir.join("notify.json").exists());
 
         let llm: Value = serde_json::from_slice(&std::fs::read(dir.join("llm.json")).expect("读"))
             .expect("llm.json 是 JSON");
         assert_eq!(llm["url"], "http://gw");
         assert!(llm.get("card_goal_max_chars").is_none());
-        assert_eq!(
-            std::fs::read_to_string(batch.join("llm.json")).unwrap(),
-            llm_original
-        );
 
         let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).expect("读密钥"))
             .expect("密钥是 JSON");
@@ -776,47 +723,28 @@ mod tests {
     }
 
     #[test]
-    fn force_migration_backs_up_replaced_targets_privately() {
+    fn force_migration_replaces_targets_privately() {
         let dir = temp_dir("force");
         std::fs::write(config_path(&dir), r#"{"old":true}"#).unwrap();
         std::fs::write(key_path(&dir), r#"{"llm":"old"}"#).unwrap();
         std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).unwrap();
         std::fs::write(dir.join("llm.key"), "new").unwrap();
-        migrate(&dir, true).unwrap();
-        let batch = backup_dir(&dir);
-        assert_eq!(
-            std::fs::read_to_string(batch.join(crate::config::CONFIG_FILE)).unwrap(),
-            r#"{"old":true}"#
-        );
-        let backup_key = batch.join(crate::config::KEY_FILE);
-        assert_eq!(
-            std::fs::read_to_string(&backup_key).unwrap(),
-            r#"{"llm":"old"}"#
-        );
+        let notes = migrate(&dir, true).unwrap();
+        assert!(notes.iter().any(|note| note.contains("已写")));
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
+        assert!(config["notify"]["hooks"].is_array());
+        let keys: Value =
+            serde_json::from_slice(&std::fs::read(key_path(&dir)).unwrap()).unwrap();
+        assert_eq!(keys["llm"], "new");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for (path, mode) in [
-                (&batch, 0o700),
-                (&backup_key, 0o600),
-                (&key_path(&dir), 0o600),
-            ] {
-                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
-            }
+            assert_eq!(
+                key_path(&dir).metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn migration_keeps_originals_when_backup_is_unavailable() {
-        let dir = temp_dir("blocked");
-        let old = dir.join("notify.json");
-        std::fs::write(&old, r#"{"hooks":[]}"#).unwrap();
-        std::fs::create_dir(dir.join("log")).unwrap();
-        std::fs::write(dir.join("log/backups"), "occupied").unwrap();
-        assert!(migrate(&dir, false).unwrap_err().contains("备份失败"));
-        assert_eq!(std::fs::read_to_string(old).unwrap(), r#"{"hooks":[]}"#);
-        assert!(!config_path(&dir).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
