@@ -728,7 +728,7 @@ impl Inner {
             tag: String::new(),
             task_id: String::new(),
         };
-        if let Err(error) = self.persist_chat_item(&hist, None) {
+        if let Err(error) = self.persist_chat_item(&hist) {
             crate::log_err(&self.data, &format!("执行器回复保存失败：{error}"));
             self.room_mention_failed(&asker, &runner, id, save_error.into());
             return;

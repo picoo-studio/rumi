@@ -267,16 +267,7 @@ impl Inner {
     }
 
     pub(super) fn deliver_ok(&mut self, tx: &Outbox, person: &str) {
-        let mut dm = Vec::new();
-        for (pair_key, log) in &self.dms {
-            let mut parts = pair_key.split('\0');
-            let a = super::util::person_hint(parts.next().unwrap_or(""));
-            let b = super::util::person_hint(parts.next().unwrap_or(""));
-            if a == person || b == person {
-                dm.extend(log.iter().cloned());
-            }
-        }
-        dm.sort_by_key(hist_ts);
+        let dm: Vec<Hist> = Vec::new();
         let mut room: Vec<_> = self.room.iter().cloned().collect();
         let mut jobs: Vec<_> = self.jobs.values().collect();
         jobs.sort_by_key(|job| job.seq);
@@ -301,11 +292,6 @@ impl Inner {
             };
             if job.scope == Scope::Room {
                 room.push(event);
-            } else if job.asker == person
-                || shown_runner(job) == person
-                || job.to.as_deref() == Some(person)
-            {
-                dm.push(event);
             }
         }
         let _ = deliver(
@@ -701,25 +687,6 @@ impl Inner {
                     context,
                 );
             }
-        }
-        let keys: Vec<String> = self
-            .dms
-            .keys()
-            .filter(|k| k.split('\0').any(|p| p == old))
-            .cloned()
-            .collect();
-        for key in keys {
-            let Some(taken) = self.dms.remove(&key) else {
-                continue;
-            };
-            let mut parts = key.split('\0');
-            let a = parts.next().unwrap_or("");
-            let b = parts.next().unwrap_or("");
-            let a = if a == old { new } else { a };
-            let b = if b == old { new } else { b };
-            let log = self.dms.entry(pair(a, b)).or_default();
-            log.extend(taken);
-            trim(log);
         }
         self.save();
     }

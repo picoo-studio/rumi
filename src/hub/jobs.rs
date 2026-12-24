@@ -1005,16 +1005,8 @@ impl Inner {
         let Some(msg) = stored_msg(&hist) else {
             return;
         };
-        if scope == Scope::Room {
-            self.push_room(hist);
-            self.fanout(&msg, None);
-        } else {
-            self.push_dm(&asker, &from, hist);
-            self.send_person(&asker, &msg);
-            if from != asker {
-                self.send_person(&from, &msg);
-            }
-        }
+        self.push_room(hist);
+        self.fanout(&msg, None);
     }
 
     /// 执行侧报上来的一轮统计：只记在 job 上，终态时用一次。
@@ -1335,13 +1327,7 @@ impl Inner {
 
     pub(super) fn find_line(&self, id: &str) -> Option<Hist> {
         let hit = |item: &&Hist| matches!(item, Hist::Msg { id: found, .. } if found == id);
-        self.room.iter().find(hit).cloned().or_else(|| {
-            self.dms
-                .values()
-                .flat_map(|log| log.iter())
-                .find(hit)
-                .cloned()
-        })
+        self.room.iter().find(hit).cloned()
     }
 
     pub(super) fn replay_line(
@@ -1811,14 +1797,8 @@ impl Inner {
                     tag: tag.clone(),
                     task_id: task_id.clone(),
                 };
-                if *scope == Scope::Room {
-                    self.push_room(hist);
-                    self.fanout(&line, None);
-                } else if let Some(peer) = to {
-                    self.push_dm(who, peer, hist);
-                    self.send_person(who, &line);
-                    self.send_person(peer, &line);
-                }
+                self.push_room(hist);
+                self.fanout(&line, None);
             }
         }
         flags.submission_id = submission_id;
@@ -2235,11 +2215,7 @@ impl Inner {
             tag: tag.clone(),
             task_id: task_id.clone(),
         };
-        if scope == Scope::Room {
-            self.push_room(hist);
-        } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
-            self.push_dm(&asker, other, hist);
-        }
+        self.push_room(hist);
     }
 
     pub(super) fn control_task(
@@ -4062,11 +4038,7 @@ impl Inner {
                 tag: tag.clone(),
                 task_id: task_id.clone(),
             };
-            if *scope == Scope::Room {
-                self.push_room(hist);
-            } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
-                self.push_dm(asker, other, hist);
-            }
+            self.push_room(hist);
         }
         self.relay_prog(&msg, watch);
     }

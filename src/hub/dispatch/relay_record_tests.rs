@@ -28,7 +28,6 @@ fn scratch_inner(tag: &str) -> Inner {
         editor: Some("smc".into()),
         editors: HashSet::new(),
         room: VecDeque::new(),
-        dms: HashMap::new(),
         contexts: HashMap::new(),
         legacy_review_receipts: HashMap::new(),
         jobs: HashMap::new(),
@@ -1473,7 +1472,6 @@ fn natural_design_worker_reply_is_an_ordinary_chat_followup() {
 
     assert_eq!(inner.jobs.len(), 1);
     assert_eq!(inner.followups[&job][0].text, text);
-    assert!(inner.dms.is_empty());
     assert_eq!(crate::agent::followup::drain(&job).len(), 1);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -4030,12 +4028,8 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     });
     snapshot["reviews"] = json!({ (id): receipt });
     std::fs::write(&history_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-    (
-        inner.room,
-        inner.dms,
-        inner.contexts,
-        inner.legacy_review_receipts,
-    ) = super::super::load_disk(&inner.data).unwrap();
+    (inner.room, inner.contexts, inner.legacy_review_receipts) =
+        super::super::load_disk(&inner.data).unwrap();
 
     let data = inner.data.clone();
     let hub = std::sync::Arc::new(tokio::sync::Mutex::new(inner));
@@ -4952,7 +4946,6 @@ fn tool_create_writes_no_relay_line_in_room() {
     let mut inner = scratch_inner("tool-create-room");
     let out = create(&mut inner, "只查这一处留白", None);
     assert!(inner.room.is_empty(), "工具建卡不该往房间历史写派发行");
-    assert!(inner.dms.is_empty(), "工具建卡不该写私信历史");
 
     let task_id = out["task_id"].as_str().expect("回执应带 task_id");
     let card = crate::ledger::task::load(&inner.data, task_id).expect("卡应可 show 到");
@@ -4976,17 +4969,6 @@ fn tool_create_writes_no_relay_line_in_room() {
         !job.submission_id.is_empty(),
         "submission_id 必须照旧生成，否则同一轮去重与合并定位退化"
     );
-}
-
-/// 私信建卡同样不落库，但卡照建。
-#[test]
-fn tool_create_writes_no_relay_line_in_dm() {
-    let mut inner = scratch_inner("tool-create-dm");
-    let out = create(&mut inner, "私信这一处", Some("rumi".into()));
-    assert!(inner.room.is_empty(), "私信建卡不该写房间历史");
-    assert!(inner.dms.is_empty(), "私信建卡不该写私信历史");
-    let task_id = out["task_id"].as_str().expect("回执应带 task_id");
-    assert!(crate::ledger::task::load(&inner.data, task_id).is_some());
 }
 
 #[test]

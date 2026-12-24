@@ -19,11 +19,10 @@ impl Inner {
     }
 
     pub(super) fn accept_chat(&mut self, item: Hist) -> std::io::Result<()> {
-        let Hist::Msg { id, from, to, .. } = &item else {
+        let Hist::Msg { id, .. } = &item else {
             return Err(std::io::Error::other("收件回执需要聊天消息"));
         };
-        let key = to.as_ref().map(|to| pair(from, to));
-        self.persist_chat_item(&item, key.as_deref())?;
+        self.persist_chat_item(&item)?;
         if id.starts_with("chat-v1-") {
             self.chat_receipts
                 .retain(|_, (at, _)| at.elapsed().as_secs() < 120);
@@ -33,25 +32,13 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn persist_chat_item(
-        &mut self,
-        item: &Hist,
-        key: Option<&str>,
-    ) -> std::io::Result<()> {
-        let log = match key {
-            Some(key) => self.dms.entry(key.to_owned()).or_default(),
-            None => &mut self.room,
-        };
-        let evicted = (log.len() >= HISTORY).then(|| log.pop_front()).flatten();
-        log.push_back(item.clone());
+    pub(super) fn persist_chat_item(&mut self, item: &Hist) -> std::io::Result<()> {
+        let evicted = (self.room.len() >= HISTORY).then(|| self.room.pop_front()).flatten();
+        self.room.push_back(item.clone());
         if let Err(error) = self.try_save() {
-            let log = match key {
-                Some(key) => self.dms.get_mut(key).expect("chat log just inserted"),
-                None => &mut self.room,
-            };
-            log.pop_back();
+            self.room.pop_back();
             if let Some(evicted) = evicted {
-                log.push_front(evicted);
+                self.room.push_front(evicted);
             }
             return Err(error);
         }
@@ -84,15 +71,6 @@ impl Inner {
         crate::agent::archive::keep(&self.data, &item);
         self.room.push_back(item);
         trim(&mut self.room);
-        self.save();
-    }
-
-    pub(super) fn push_dm(&mut self, a: &str, b: &str, item: Hist) {
-        crate::agent::archive::keep(&self.data, &item);
-        let key = pair(a, b);
-        let log = self.dms.entry(key).or_default();
-        log.push_back(item);
-        trim(log);
         self.save();
     }
 
@@ -131,24 +109,8 @@ impl Inner {
     }
 
     pub(super) fn try_save(&self) -> std::io::Result<()> {
-        let dms: Vec<DmLog> = self
-            .dms
-            .iter()
-            .filter_map(|(key, log)| {
-                if log.is_empty() {
-                    return None;
-                }
-                let mut parts = key.split('\0');
-                Some(DmLog {
-                    a: parts.next()?.to_string(),
-                    b: parts.next()?.to_string(),
-                    log: log.clone(),
-                })
-            })
-            .collect();
         let disk = Disk {
             room: self.room.clone(),
-            dms,
             contexts: self.contexts.clone(),
             legacy_review_receipts: self.legacy_review_receipts.clone(),
         };
@@ -162,20 +124,9 @@ impl Inner {
 
     /// Last 8 settled lines. Live status and mid-flight notes are not fed back.
 
-    pub(super) fn transcript(&self, scope: Scope, asker: &str, runner: &str) -> Vec<Line> {
-        let key = if scope == Scope::Room {
-            String::new()
-        } else {
-            pair(asker, runner)
-        };
-        let empty = VecDeque::new();
-        let log: &VecDeque<Hist> = if scope == Scope::Room {
-            &self.room
-        } else {
-            self.dms.get(&pair(asker, runner)).unwrap_or(&empty)
-        };
-        let _ = key;
-        log.iter()
+    pub(super) fn transcript(&self, _scope: Scope, _asker: &str, _runner: &str) -> Vec<Line> {
+        self.room
+            .iter()
             .rev()
             .filter_map(hist_line)
             .take(TRANSCRIPT_LINES)
@@ -206,8 +157,6 @@ pub(super) fn trim(log: &mut VecDeque<Hist>) {
 pub(super) struct Disk {
     #[serde(default)]
     pub(super) room: VecDeque<Hist>,
-    #[serde(default)]
-    pub(super) dms: Vec<DmLog>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) contexts: HashMap<String, Context>,
     // Preserve old receipts verbatim without replaying them as jobs.
@@ -215,18 +164,8 @@ pub(super) struct Disk {
     pub(super) legacy_review_receipts: LegacyReviewReceipts,
 }
 
-#[derive(Serialize, Deserialize)]
-
-pub(super) struct DmLog {
-    pub(super) a: String,
-    pub(super) b: String,
-    #[serde(default)]
-    pub(super) log: VecDeque<Hist>,
-}
-
 pub(super) type HistoryState = (
     VecDeque<Hist>,
-    HashMap<String, VecDeque<Hist>>,
     HashMap<String, Context>,
     LegacyReviewReceipts,
 );
@@ -242,11 +181,7 @@ pub(super) fn load_for_startup(
     let mut replay = crate::ledger::HistoryReplay::capture(dir);
     let disk = read_disk(dir)?;
     // The ledger replays raw progress, including entries trimmed from the welcome history.
-    replay.collect(
-        disk.room
-            .iter()
-            .chain(disk.dms.iter().flat_map(|dm| &dm.log)),
-    );
+    replay.collect(disk.room.iter());
     Ok((normalize_disk(dir, disk), replay))
 }
 
@@ -295,24 +230,8 @@ fn normalize_disk(dir: &Path, disk: Disk) -> HistoryState {
     let mut room = disk.room;
     room.retain(settled_hist);
     trim(&mut room);
-    let mut dms = HashMap::new();
-    for mut item in disk.dms {
-        item.a = super::util::person_hint(&item.a).to_string();
-        item.b = super::util::person_hint(&item.b).to_string();
-        if item.a.is_empty() || item.b.is_empty() || item.a == item.b {
-            continue;
-        }
-        item.log.retain(settled_hist);
-        trim(&mut item.log);
-        dms.entry(pair(&item.a, &item.b))
-            .or_insert_with(VecDeque::new)
-            .extend(item.log);
-    }
-    for log in dms.values_mut() {
-        trim(log);
-    }
-    repair_assignment_tags(dir, room.iter_mut().chain(dms.values_mut().flatten()));
-    (room, dms, disk.contexts, disk.legacy_review_receipts)
+    repair_assignment_tags(dir, room.iter_mut());
+    (room, disk.contexts, disk.legacy_review_receipts)
 }
 
 /// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。

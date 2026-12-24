@@ -69,7 +69,6 @@ pub(super) struct Inner {
     editor: Option<String>,
     editors: HashSet<String>,
     room: VecDeque<Hist>,
-    dms: HashMap<String, VecDeque<Hist>>,
     chat_epoch: String,
     chat_receipts: HashMap<String, (std::time::Instant, Option<Hist>)>,
     pending_room_mentions: HashMap<String, String>,
@@ -196,7 +195,7 @@ pub async fn start_hub(
 ) -> std::io::Result<Hub> {
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
-    let ((mut room, dms, contexts, legacy_review_receipts), replay) =
+    let ((mut room, contexts, legacy_review_receipts), replay) =
         history::load_for_startup(&data)?;
     if room.is_empty() && std::fs::metadata(data.join("hist.json")).map_or(true, |m| m.len() == 0) {
         room.extend(crate::agent::archive::read_room_chat_tail(&data, HISTORY));
@@ -230,7 +229,6 @@ pub async fn start_hub(
         editor: None,
         editors,
         room,
-        dms,
         contexts,
         legacy_review_receipts,
         jobs,
