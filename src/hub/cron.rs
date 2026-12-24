@@ -214,6 +214,9 @@ impl Inner {
         let mut changed = false;
         let mut ledger = None;
         for mut run in pending {
+            if self.cron_settling.contains(&run.run_id) {
+                continue;
+            }
             if !run.job_id.is_empty() {
                 if let Some(job) = self.jobs.get(&run.job_id) {
                     // 单轮时间预算：Inflight 超过预算就强制收尾本轮，不等执行端自然结束；
@@ -548,7 +551,6 @@ impl Inner {
             crate::log_err(&self.data, &format!("定时运行 {} 找不到待收口记录", job.id));
             return;
         };
-        let structured = crate::model_report_present(text);
         let (status, reason) = if phase == Phase::Error && text == STOPPED {
             (RunStatus::Stopped, text.to_string())
         } else if phase == Phase::Error && text.starts_with(QUEUE_SKIPPED) {
@@ -572,25 +574,104 @@ impl Inner {
             (RunStatus::Failed, text.to_string())
         } else if let Some(reason) = execution_report::guard_reason(text) {
             (RunStatus::Failed, reason)
-        } else if structured {
-            match progress::settle(&self.data, &run, text) {
-                Ok(result) => {
-                    if let Some(task_id) = result.task_id {
-                        run.task_id = task_id;
-                    }
-                    (result.status, result.reason)
+        } else if text.trim().is_empty() {
+            (RunStatus::Failed, format!("定时运行缺少明确结论：{text}"))
+        } else {
+            // 有可用模型网关：终稿自然话交给 Rig typed prompt 异步抽取。
+            // 没有配置：保持旧的无模型兜底——无观察门槛记 Checked，带门槛记缺结构化结论。
+            match crate::agent::llm::SessionCompletion::configured(&self.data) {
+                Ok(Some(_)) => {
+                    self.cron_settling.insert(run.run_id.clone());
+                    self.spawn_cron_settlement(&def, &run, text);
+                    return;
                 }
+                Ok(None) if run.input_version.is_empty() => (RunStatus::Checked, text.to_string()),
+                Ok(None) => (
+                    RunStatus::Failed,
+                    "带观察门槛的定时运行缺少结构化结论".into(),
+                ),
                 Err(error) => (RunStatus::Failed, error),
             }
-        } else if !run.input_version.is_empty() {
-            (
-                RunStatus::Failed,
-                "带观察门槛的定时运行缺少结构化结论".into(),
-            )
-        } else if !text.trim().is_empty() {
-            (RunStatus::Checked, text.to_string())
-        } else {
-            (RunStatus::Failed, format!("定时运行缺少明确结论：{text}"))
+        };
+        run.status = status;
+        run.reason = reason.trim().to_string();
+        run.ended_at = now_ms() as i64;
+        self.cron_record(&mut def, run);
+        self.cron_save(&def);
+        self.publish_crons();
+    }
+
+    /// 把终稿自然话交给 Rig typed prompt 抽取 CronConclusion；结果经 LocalJobEvent 回主循环。
+    fn spawn_cron_settlement(&self, def: &CronDef, run: &CronRun, text: &str) {
+        let data = self.data.clone();
+        let tx = self.local_job_tx.clone();
+        let cron_id = def.id.clone();
+        let run_id = run.run_id.clone();
+        let run = run.clone();
+        let text = text.to_string();
+        tokio::spawn(async move {
+            let extracted = async {
+                let session = crate::agent::llm::SessionCompletion::load(&data)?;
+                let conclusion =
+                    crate::agent::llm::extract_cron_conclusion(&session, &run, text.clone()).await?;
+                progress::settle_conclusion(&data, &run, &conclusion)
+            }
+            .await;
+            // 无观察门槛的旧语义：抽取失败时不把一条本来能算 checked 的普通终稿判成失败。
+            let result = match extracted {
+                Ok(settlement) => Ok(settlement),
+                Err(_) if run.input_version.is_empty() && !text.trim().is_empty() => {
+                    Ok(progress::Settlement {
+                        status: RunStatus::Checked,
+                        reason: text.trim().to_string(),
+                        task_id: None,
+                    })
+                }
+                Err(error) => Err(error),
+            };
+            let _ = tx.send(LocalJobEvent::CronSettled {
+                cron_id,
+                run_id,
+                result,
+            });
+        });
+    }
+
+    /// 异步抽取回执：重新读取定义与运行，套用 Settlement；task_id 仍以结构化回执为准。
+    pub(super) fn finish_cron_settlement(
+        &mut self,
+        cron_id: &str,
+        run_id: &str,
+        result: Result<progress::Settlement, String>,
+    ) {
+        self.cron_settling.remove(run_id);
+        let Some(mut def) = cron::load(&self.cron_log(), cron_id) else {
+            crate::log_err(
+                &self.data,
+                &format!("定时运行结论无法回写：定义 {cron_id} 不可读"),
+            );
+            return;
+        };
+        let Some(mut run) = def
+            .runs
+            .iter()
+            .find(|run| run.run_id == run_id && run.status == RunStatus::Started)
+            .cloned()
+        else {
+            crate::log_err(
+                &self.data,
+                &format!("定时运行结论找不到待收口记录：{cron_id}/{run_id}"),
+            );
+            return;
+        };
+        let (status, reason) = match result {
+            Ok(settlement) => {
+                if let Some(task_id) = settlement.task_id {
+                    run.task_id = task_id;
+                }
+                (settlement.status, settlement.reason)
+            }
+            Err(error) => (RunStatus::Failed, error),
         };
         run.status = status;
         run.reason = reason.trim().to_string();

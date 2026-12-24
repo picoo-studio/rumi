@@ -977,6 +977,13 @@ impl Inner {
             } => {
                 self.on_task_event(HUB_CHAT_HOST, &job_id, &action, &target, &result);
             }
+            LocalJobEvent::CronSettled {
+                cron_id,
+                run_id,
+                result,
+            } => {
+                self.finish_cron_settlement(&cron_id, &run_id, result);
+            }
             LocalJobEvent::Client(msg) => {
                 self.on_client(HUB_CHAT_HOST, msg);
             }

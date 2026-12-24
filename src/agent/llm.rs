@@ -151,8 +151,7 @@ impl Opts {
     }
 }
 
-/// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
-/// `--no-remote` was removed; passing it exits the process and closes stdout.
+/// Render one model turn into the task prompt shared by all entry points.
 pub fn prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) -> String {
     crate::prompts::task::llm_prompt_for(scope, asker, text, transcript)
 }
@@ -185,6 +184,33 @@ pub(crate) enum RoomMentionRoute {
     },
 }
 
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum CronConclusion {
+    Checked {
+        reason: String,
+        evidence: String,
+        next_step: Option<String>,
+    },
+    NoChange {
+        reason: String,
+        evidence: String,
+        next_step: Option<String>,
+    },
+    Progress {
+        reason: String,
+        evidence: String,
+        next_step: String,
+        task_id: Option<String>,
+        note: Option<String>,
+    },
+    Blocked {
+        reason: String,
+        evidence: String,
+        next_step: String,
+    },
+}
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RoomMentionDecision {
@@ -204,6 +230,27 @@ enum RoomMentionDecision {
         context: Option<String>,
         goal: Option<String>,
     },
+}
+
+pub(crate) async fn extract_cron_conclusion(
+    session: &SessionCompletion,
+    run: &crate::integrations::cron::CronRun,
+    text: String,
+) -> Result<CronConclusion, String> {
+    let instructions = crate::prompts::cron::CONCLUSION_PROMPT;
+    let trigger = if run.trigger == crate::integrations::cron::Trigger::Dry {
+        "dry"
+    } else {
+        "schedule"
+    };
+    let mut prompt = format!(
+        "定时运行触发器：{trigger}。\n请只从下面完整的本轮终稿抽取结论，不要代为执行或补造事实：\n\n{}",
+        text.trim()
+    );
+    if prompt.len() > 16_000 {
+        prompt = crate::clip_head(&prompt, 16_000);
+    }
+    session.extract_typed(instructions, prompt, &[], 1).await
 }
 
 pub(crate) async fn resolve_room_mention(
@@ -288,7 +335,7 @@ impl SessionCompletion {
     /// Typed one-shot decision through Rig's extractor. A missing/invalid
     /// submission consumes the single retry budget; raw model output is never
     /// echoed in the error.
-    async fn extract_typed<T>(
+    pub(crate) async fn extract_typed<T>(
         &self,
         instructions: &str,
         prompt: String,

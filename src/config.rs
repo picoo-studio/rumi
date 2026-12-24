@@ -166,7 +166,7 @@ pub(crate) struct Runtime {
     pub rule_notes_scope: Option<String>,
     pub shell_timeout_secs: Option<u64>,
     pub shell_timeout_max_secs: Option<u64>,
-    /// headless 命令（程序名或绝对路径）；环境变量 `RUMI_LLM_BIN` 优先。
+    /// 旧 headless 命令字段，仅保留读取兼容；唯一后端为 `llm.json` 的 Rig 模型网关。
     pub llm_bin: Option<String>,
 }
 

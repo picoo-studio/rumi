@@ -158,13 +158,13 @@
 - 上下游：被 `crate::prompts` 引用；边界详见 docs/MAINTENANCE.md。
 
 ### `src/prompts/cron.rs`
-- 职责：cron 巡检轮的固定提示词：REPORT 结论 JSON 契约（协议层）＋运行卡渲染与交付约束拼装（内核策略层，卡内容本身是数据由集成层传入）。
+- 职责：cron 巡检轮的固定提示词：结论与交付约束（内核策略层）＋运行卡渲染（卡内容本身是数据由集成层传入）；结构化结论由收口时的 Rig typed prompt 抽取。
 - 关键类型/函数/常量：
-  - `REPORT`（协议层）：结论先写自然话或模板要求的三段结构，末尾另起一行附完整闭合 JSON 对象 `{"kind":"checked|no_change|progress|blocked","reason","evidence","next_step"}`（字段限长：reason≤80／evidence≤120／next_step≤100 字，防止输出被截断；结算只取末尾 JSON，JSON 后不再写正文）；checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻；巡检/例行记账不算 progress；progress 和 blocked 必填 next_step。
+  - `REPORT`（策略层）：要求本轮用自然话写清结论、证据和下一步，不追加机器 JSON；kind 语义见 `CronConclusion`。`CONCLUSION_PROMPT` 是收口抽取器（Rig typed prompt）的指令：只从终稿抽取真实结论，不执行或补造动作。
   - `render_run`：渲染卡模板（标题/目标/正文/来源/类型/范围/禁区/已拍板/步骤，每步 check 渲染为「验收：…」）；固定口径「本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡」；dry-run 只做标 dry 的步骤、不改数据不建分支不开 PR。
-  - `append_report`：progress 必须且只能提交一项交付——`task_id`（本轮实际新建的卡）或 `note`（限 run.output_versions 登记的输出笔记）；Dry 触发禁 progress；建卡成功须在 JSON 顶层填 task_id。
+  - `append_report`：progress 必须且只能对应一项已由工具回执验证的交付——`task_id`（本轮实际新建的卡）或 `note`（限 run.output_versions 登记的输出笔记）；Dry 触发禁 progress；建卡成功须在自然话终稿里写出实际新卡号。
   - `watch_triggered_notice`：普通跟进环触发通知。
-- 上下游：use `integrations::cron::{CronDef,CronRun,Trigger}`；被 Hub cron 调度侧调用。分层：REPORT 属协议；render_run/append_report 的约束文案属内核策略；卡字段值属数据。
+- 上下游：use `integrations::cron::{CronDef,CronRun,Trigger}`；被 Hub cron 调度侧调用。分层：REPORT 与交付约束属内核策略；render_run 的卡字段值属数据。
 
 ### `src/prompts/duty.rs`
 - 职责：执行器职责（duty）的装配 helper：内嵌 rumi 默认职责、外部执行器 duty 透传、职责前置拼接与执行器名归一。duty 正文本身是数据层（运行期可调），本文件只是装配逻辑。

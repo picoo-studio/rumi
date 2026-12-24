@@ -56,9 +56,9 @@
 - 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）及外部适配器使用。
 
 ### `src/lib.rs`
-- 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希/模型回执解析等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
-- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`；`set_data`/`data_dir -> Option<&'static Path>`（必须已设置）/`data_dir_or_default -> PathBuf`（回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`parse_model_report<T>`（先剥 ```json 围栏整段解析，失败再试 `escape_control_in_strings`：只转义字符串字面量内裸控制字符；整段不是 JSON 时取自然话末尾的完整 JSON 对象（`trailing_json_body`，忽略尾随 ``` 围栏）重试，JSON 后还有别的正文则不认）；`model_report_present`（整段以 `{`/` 开头，或末尾有完整 JSON 对象）；`parse_truncated_model_report<T>`（输出被截断且截断点在字符串外时，由 `close_truncated_json` 补齐右括号/右方括号后再解析，字符串内截断不猜内容；自然话后面接截断 JSON 时先定位末尾对象）；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
-- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 `health.rs` 用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
+- 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
+- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`；`set_data`/`data_dir -> Option<&'static Path>`（必须已设置）/`data_dir_or_default -> PathBuf`（回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
+- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 notify、ledger/archive_clean、agent/tools/note、integrations/cron/progress 等用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
 
 ### `src/main.rs`
 - 职责：二进制入口，仅调 `rumi::cli_main`。

@@ -47,7 +47,21 @@ fn scratch_inner(tag: &str) -> Inner {
         machine: Vec::new(),
         last_prune_ms: 0,
         cron_deferred: HashMap::new(),
+        cron_settling: HashSet::new(),
     }
+}
+
+/// 测试里直接驱动定时收口：跳过模型抽取，用已构造的 typed 结论走与
+/// `LocalJobEvent::CronSettled` 相同的 `finish_cron_settlement` 路径。
+fn settle_cron_conclusion(
+    inner: &mut Inner,
+    cron_id: &str,
+    run: &crate::integrations::cron::CronRun,
+    conclusion: crate::agent::llm::CronConclusion,
+) {
+    let result =
+        crate::integrations::cron::progress::settle_conclusion(&inner.data, run, &conclusion);
+    inner.finish_cron_settlement(cron_id, &run.run_id, result);
 }
 
 fn room_ask(id: &str, text: &str) -> ClientMsg {
@@ -2743,15 +2757,17 @@ fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source
     cron::save(&log, &def).unwrap();
     inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
     let started = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
-    let job = inner.jobs.get_mut(&started.job_id).unwrap();
-    job.life = Life::Inflight;
-    job.host = "test-runner".into();
-    let result = json!({"kind":"no_change","reason":"待决未变","evidence":"待决仍为 pending"});
-    inner.finish_inflight(
-        "test-runner",
-        &started.job_id,
-        Phase::Done,
-        result.to_string());
+    inner.jobs.remove(&started.job_id);
+    settle_cron_conclusion(
+        &mut inner,
+        &def.id,
+        &started,
+        crate::agent::llm::CronConclusion::NoChange {
+            reason: "待决未变".into(),
+            evidence: "待决仍为 pending".into(),
+            next_step: None,
+        },
+    );
     assert_eq!(
         cron::load(&log, &def.id).unwrap().last().unwrap().status,
         RunStatus::NoChange
@@ -2813,16 +2829,12 @@ fn cron_follows_latest_task_and_resumes_after_closure() {
         inner.cron_tick(cron::load(&log, &def.id).unwrap().next_run);
         cron::load(&log, &def.id).unwrap().last().unwrap().clone()
     };
-    let finish = |inner: &mut Inner, run: &cron::CronRun, report: Value| {
+    let finish = |inner: &mut Inner,
+                  run: &cron::CronRun,
+                  conclusion: crate::agent::llm::CronConclusion| {
         assert_eq!(run.status, RunStatus::Started);
-        let job = inner.jobs.get_mut(&run.job_id).unwrap();
-        job.life = Life::Inflight;
-        job.host = "test-runner".into();
-        inner.finish_inflight(
-            "test-runner",
-            &run.job_id,
-            Phase::Done,
-            report.to_string());
+        inner.jobs.remove(&run.job_id);
+        settle_cron_conclusion(inner, &def.id, run, conclusion);
     };
     let create = |inner: &mut Inner, run: &cron::CronRun, id: &str, status| {
         task::save(
@@ -2847,13 +2859,20 @@ fn cron_follows_latest_task_and_resumes_after_closure() {
         finish(
             inner,
             run,
-            json!({
-                "kind":"progress", "task_id":id, "reason":"派单",
-                "evidence":"建卡回执", "next_step":"等待交付"
-            }),
+            crate::agent::llm::CronConclusion::Progress {
+                reason: "派单".into(),
+                evidence: "建卡回执".into(),
+                next_step: "等待交付".into(),
+                task_id: Some(id.into()),
+                note: None,
+            },
         );
     };
-    let checked = json!({"kind":"checked", "reason":"已检查", "evidence":"回读任务"});
+    let checked = crate::agent::llm::CronConclusion::Checked {
+        reason: "已检查".into(),
+        evidence: "回读任务".into(),
+        next_step: None,
+    };
     let first = tick(&mut inner);
     finish(&mut inner, &first, checked.clone());
     let dispatch = tick(&mut inner);
@@ -2866,10 +2885,11 @@ fn cron_follows_latest_task_and_resumes_after_closure() {
     finish(
         &mut inner,
         &observed,
-        json!({
-            "kind":"blocked", "reason":"前置未就绪", "evidence":"回读当前回执",
-            "next_step":"等待发起人决定"
-        }),
+        crate::agent::llm::CronConclusion::Blocked {
+            reason: "前置未就绪".into(),
+            evidence: "回读当前回执".into(),
+            next_step: "等待发起人决定".into(),
+        },
     );
     let skipped = tick(&mut inner);
     assert_eq!(skipped.status, RunStatus::NoChange);
@@ -2925,15 +2945,19 @@ fn cron_progress_requires_matching_write_receipt_and_output_change() {
         job.host = "test-runner".into();
         std::fs::write(notes.join("delivery.md"), contents).unwrap();
         inner.on_task_event("test-runner", &started.job_id, "管理笔记", target, "完成");
-        let result = json!({
-            "kind":"progress", "reason":"交付已更新", "evidence":"回读交付",
-            "next_step":"负责人验收", "note":"delivery.md"
-        });
-        inner.finish_inflight(
-            "test-runner",
-            &started.job_id,
-            Phase::Done,
-            result.to_string());
+        inner.jobs.remove(&started.job_id);
+        settle_cron_conclusion(
+            &mut inner,
+            &def.id,
+            &started,
+            crate::agent::llm::CronConclusion::Progress {
+                reason: "交付已更新".into(),
+                evidence: "回读交付".into(),
+                next_step: "负责人验收".into(),
+                task_id: None,
+                note: Some("delivery.md".into()),
+            },
+        );
         assert_eq!(
             cron::load(&log, &def.id).unwrap().last().unwrap().status,
             expected

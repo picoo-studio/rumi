@@ -98,6 +98,8 @@ pub(super) struct Inner {
     last_prune_ms: i64,
     /// 到点但没法拉起的定时任务：id → due，本进程内下个 tick 再试，不记 skipped。
     cron_deferred: HashMap<String, i64>,
+    /// 正在等 Rig typed prompt 抽取结论的定时运行 run_id；期间 cron_refresh 不按「执行已中断」收口。
+    cron_settling: HashSet<String>,
 }
 
 /// 同端口复用 HTTP 派发口的配置：`--http-port == --port` 时由 `spawn_http` 装入，
@@ -259,6 +261,7 @@ pub async fn start_hub(
         machine: cron::machine_names(),
         last_prune_ms,
         cron_deferred: HashMap::new(),
+        cron_settling: HashSet::new(),
     }));
     {
         let mut state = inner.lock().await;

@@ -1,10 +1,13 @@
 use crate::integrations::cron::{CronDef, CronRun, Trigger};
 
+pub(crate) const CONCLUSION_PROMPT: &str = r#"你是定时任务结果归档器。只根据给定终稿抽取本轮真实结论，不要执行、推断未发生的动作，也不要把建议写成已完成的事实。
+kind 语义：checked=核对完但业务没推进；no_change=无变化；progress=产生了可验证的业务交付；blocked=受阻。例行核对不算 progress。
+reason 必须是结论，evidence 必须是终稿中可核对的依据，next_step 只写下一步及负责人。progress 若终稿明确出现本轮创建的 task_id 或修改的已登记 note 才填写对应字段；二者不能同时出现。dry 运行绝不能提交 progress。
+不要返回 JSON 字符串或 markdown；直接提交结构化对象。"#;
+
 pub(crate) const REPORT: &str = r#"
-结论这样收口：可以先用自然话（或模板／口径要求的三段结构）把结论写清楚，最后另起一行给出唯一一个完整闭合的 JSON 对象：{"kind":"checked|no_change|progress|blocked","reason":"结论","evidence":"核对依据","next_step":"下一步及负责人"}。
-结算只读取末尾这个 JSON 对象（不要代码围栏， JSON 后面不要再写任何内容）；前面的自然话保留给读者。progress 和 blocked 必须有 next_step。
-字段保持精简：reason 不超过 80 字，evidence 不超过 120 字，next_step 不超过 100 字；不要粘贴大段工具输出或罗列原文。
-checked 是核对完但业务没推进，no_change 是无变化，blocked 是受阻。例行核对不算 progress。
+本轮结束时请用自然语言把结论、证据和下一步写清楚；不要追加机器 JSON。Hub 会在收口时单独抽取结构化结论。
+字段语义：checked 是核对完但业务没推进，no_change 是无变化，blocked 是受阻。例行核对不算 progress。
 "#;
 
 pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
@@ -81,7 +84,7 @@ pub(crate) fn append_report(text: &mut String, run: &CronRun) {
         text.push_str("- 试跑不允许 `progress`，不要提交 `task_id` 或 `note`。\n");
         return;
     }
-    text.push_str("- `progress` 必须且只能提交一项交付：`task_id`（本轮用 rumi_task.create 实际建立的后续业务卡）");
+    text.push_str("- progress 必须且只能对应一项已由工具回执验证的交付：task_id（本轮用 rumi_task.create 实际建立的后续业务卡）");
     if run.output_versions.is_empty() {
         text.push_str("。本轮没有可交付的输出笔记，不要为交付改写例行账本或提交 `note`。\n");
     } else {
@@ -95,8 +98,8 @@ pub(crate) fn append_report(text: &mut String, run: &CronRun) {
             names.join("、")
         ));
     }
-    text.push_str("建卡成功时，在 JSON 顶层填写 `\"kind\":\"progress\",\"task_id\":\"实际新卡号\"`，不要只在 reason 或 evidence 中写卡号。\n");
-    text.push_str("- 仅完成核对、未产生上述交付时，返回 `checked` 并把结论和证据留在 JSON；不要用例行账本凑交付。\n");
+    text.push_str("建卡成功时，在自然话终稿里明确写出实际新卡号；不要只写‘已建卡’。\n");
+    text.push_str("- 仅完成核对、未产生上述交付时，终稿写成 checked 语义；不要用例行账本凑交付。\n");
 }
 
 #[cfg(test)]

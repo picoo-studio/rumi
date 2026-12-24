@@ -103,6 +103,12 @@ pub(super) enum LocalJobEvent {
         target: String,
         result: String,
     },
+    /// 定时运行经 Rig typed prompt 抽取结论后的异步回执。
+    CronSettled {
+        cron_id: String,
+        run_id: String,
+        result: Result<crate::integrations::cron::progress::Settlement, String>,
+    },
     /// 本进程执行任务时回传的客户端消息，按 HUB_CHAT_HOST 入站处理。
     Client(ClientMsg),
 }

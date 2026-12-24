@@ -42,12 +42,12 @@
 - 上下游：无内部依赖（纯 std）；被 `src/hub/cron.rs`（作为 cron_expr 计算 next_run/补跑）、`src/integrations/cron/mod.rs` 声明、`src/ledger/archive_clean.rs`（借 tz_offset/civil_from_days 做日期换算）使用。
 
 ### `src/integrations/cron/progress.rs`
-- 职责：watch Cron 的输入观察与运行结论收口：校验 Watch 配置、对任务卡快照与笔记内容做版本指纹（sha256）判定是否需要复查，以及对模型回报的结构化结论做证据核验（推进必须有真实交付回执）。
+- 职责：watch Cron 的输入观察与运行结论收口：校验 Watch 配置、对任务卡快照与笔记内容做版本指纹（sha256）判定是否需要复查，以及对 Rig typed prompt 抽出的结构化结论做证据核验（推进必须有真实交付回执）。
 - 关键类型/函数/常量：
   - 观察侧：`append_report`（转调 `crate::prompts::cron::append_report`）；`note_name`（去 `.md` 后缀）；`validate`（至少一个输入；上限 256 个任务、128 篇输入/输出笔记，笔记名合法且不重复、任务号 `task::safe`）；`note_version`（笔记内容 sha256，拒绝符号链接等非普通文件）；`watched_tasks`（task_ids ∪ follow_latest_task 指向的最近一次 Progress 非 Dry 运行的卡）；`input_version`（任务快照字段 + 输入笔记指纹 + card 模板整体 sha256）；`should_review`（输入版本变了、或超过 recheck_minutes×60_000 ms 的全量巡检间隔才复查）；`output_versions`（业务输出笔记的当前指纹，可缺省 None）。
-  - 收口侧：`Kind`（Checked/NoChange/Progress/Blocked）；`Report`（deny_unknown_fields：kind/reason/evidence/next_step/task_id/note）；`Settlement`（status/reason/task_id）；`settle`（结论 ≤16_000 字节、reason/evidence ≤4000 字符非空、Progress/Blocked 必须给 next_step；Dry 试跑不许记 Progress；Progress+task_id 必须核验本轮 job 的成功建卡回执与新卡快照（created_ms ≥ fired_at、未删除），缺 task_id 时仅当本轮恰有唯一成功建卡才补全；Progress+note 必须核验笔记内容变化且存在本轮写入回执；其余组合拒绝）。
-  - 测试：fenced JSON 结论、缺 task_id 时的唯一建卡回执补全与各种拒绝路径。
-- 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle）；`settle` 先按 `parse_model_report` 解析（整段 JSON 或自然话末尾附的完整 JSON 对象），失败时用 `parse_truncated_model_report` 容忍仅缺收尾括号的截断（字符串内截断仍报格式无效）。
+  - 收口侧：`CronConclusion`（`agent::llm` 里的 Rig typed 结论：Checked/NoChange/Progress/Blocked，各带 reason/evidence/next_step，Progress 可带 task_id 或 note）；`Settlement`（status/reason/task_id）；`settle_conclusion`（reason/evidence ≤4000 字符非空、Progress/Blocked 必须给 next_step；Dry 试跑不许记 Progress；Progress+task_id 必须核验本轮 job 的成功建卡回执与新卡快照（created_ms ≥ fired_at、未删除），缺 task_id 时仅当本轮恰有唯一成功建卡才补全；Progress+note 必须核验笔记内容变化且存在本轮写入回执；task_id 与 note 同时出现即拒绝）。
+  - 测试：checked/no_change/blocked 各类结论、缺 task_id 时的唯一建卡回执补全、Dry 与双交付拒绝路径。
+- 上下游：依赖 `crate::agent::llm::CronConclusion`、`crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle_conclusion）；结论由 Hub 侧的 Rig typed prompt 抽取（`SessionCompletion::extract_typed::<CronConclusion>`）后交 `settle_conclusion`，本模块不再解析文本 JSON。
 
 ### `src/integrations/tailscale.rs`
 - 职责：Tailscale CLI 适配器：跑 `tailscale status --json` 做设备发现与目标解析，跑 `tailscale ssh` 做连通探测与远端命令执行；目标没开 Tailscale SSH、没有可校验的 host key 时自动回落普通 `ssh`（accept-new）。把 CLI 的原始 JSON/报错收敛成结构化快照与分类错误，外层不直接碰原始输出。调用方只见 `crate::reach`。
