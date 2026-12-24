@@ -23,7 +23,7 @@
   - 常量：`STARTUP_FAILED = "llm 未就绪，任务未发送："`；`EXECUTION_TOOLS_REQUIRED = "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力"`；`ACT_W = 32`（公开动作显示宽度）；帧缓冲上限 `8 * 1024 * 1024`；stderr tail 800/600 字节。
   - 展示卫生：`secretish`（sk-/ghp_/token= 等）、`safe_report_path`（≤96 字符、禁绝对路径/`..`/隐藏目录）、`safe_tool_name`（≤96 ASCII）、display label ≤24 字符、keyword ≤32 显示宽。
   - 引擎池：`pool`/`key_lock`，key = bin+full/chat+mcp 指纹（`bin_key`），voice 加仓库身份（`repo_policy::voice_engine_anchor`：同仓主 checkout 与全部 worktree 共用一个热进程，进程锚定主 checkout，会话目录由 `session.create` 的 `workingDirectory` 逐会话下发；非仓库目录回落原 cwd），command_args 再加 argv 哈希；`resolve_spawn_bin`PATH→缓存→登录 shell→常见安装目录逐级找 llm 可执行文件；`RUMI_LLM_BIN` 可覆盖。
-- 上下游：use `model_gateway`（ChatConfig/ModelError/gateway_error/config_from）、`rig_loop::OneShotGateway`、`rig_rmcp::MentionTools`、`rig_hook::{tool_action_name,tool_event_target}`、`tools::{task_read,handle_event,advertised_for}`、`archive::Rec`、`security::perm`、`prompts::{system,duty,task}`、`rumi_core::protocol`。调用方为 Hub 的 jobs/dispatch（run/resume/run_side/run_voice）与会话路由（SessionCompletion/resolve_room_mention）；`warm`预热引擎。
+- 上下游：use `model_gateway`（ChatConfig/gateway_timeout/config_from）、`rig_loop::OneShotGateway`、`rig_rmcp::MentionTools`、`rig_hook::{tool_action_name,tool_event_target}`、`tools::{task_read,handle_event,advertised_for}`、`archive::Rec`、`security::perm`、`prompts::{system,duty,task}`、`rumi_core::protocol`。调用方为 Hub 的 jobs/dispatch（run/resume/run_side/run_voice）与会话路由（SessionCompletion/resolve_room_mention）；`warm`预热引擎。
 
 ### `src/agent/model_gateway.rs`
 - 职责：只保留网关配置与产品诊断。定义 `ChatConfig`（llm.json + rumi.config.json runtime 节覆盖）、上下文/压缩/日志限额默认值和 `gateway_hint`。模型传输、provider 构造、请求/响应编解码、超时与错误分类全部由 `crates/rumi-runtime/src/model.rs` 交给 Rig 的 provider 客户端；主 crate 不再直接构造 `OpenAIConfig`。
@@ -31,10 +31,10 @@
   - `ChatConfig`：url/model/model_routing/key_file/enable_thinking/enable_rig_loop/context_window_tokens/reserve_tokens/keep_recent_tokens/compact_at_tokens/keep_head_tokens/history_trim_at_tokens/tool_result_head_chars/rule_notes_*/timeout_ms/turn_log_*_max_bytes/failure_public_ip_probe_url(遗留兼容字段)/shell_timeout_secs(+max)/card_goal_max_chars；`deny_unknown_fields`。
   - `ModelRouting`：仅 `session`/`background` 两 lane（`classifier_shadow` 已退役只作兼容占位）；`validate` 拒空白/控制字符。
   - 限额常量：`DEFAULT_GATEWAY_TIMEOUT_MS = 120_000`、上下文窗口/压缩/日志预算默认值仍在 `ChatConfig::default` 同源维护。
-  - `gateway_timeout`：timeout_ms 必须在 `100..=120_000`，turn log 限额必须 >0，返回 `ModelError::InvalidConfiguration`。
+  - `gateway_timeout`：timeout_ms 必须在 `100..=120_000`，turn log 限额必须 >0，非法配置返回错误文案。
   - `config_from(data)`：读 `data/llm.json`，不存在返回 None（走 headless）；`runtime_with_legacy` 用 rumi.config.json runtime 节覆盖旧字段。
   - `gateway_hint` + `bypass_cidr`：私网网关（10/8、172.16/12、192.168/16、100.64/10、loopback）5xx 时给出加代理 Bypass 的可执行修法；仍由 rig loop 的失败提示调用。
-- 上下游：被 `llm.rs`（config_from/gateway_timeout/gateway_error）、`rig_loop.rs`（ChatConfig/gateway_hint/OneShotGateway）、`rig_memory`（MemorySettings::from_config 与摘要调用）、`prompts::system`（rule_notes_opts）、`ledger::task`（card_goal_max_chars 同源）使用。本模块不再发任何 HTTP 请求。
+- 上下游：被 `llm.rs`（config_from/gateway_timeout）、`rig_loop.rs`（ChatConfig/gateway_hint/OneShotGateway）、`rig_memory`（MemorySettings::from_config 与摘要调用）、`prompts::system`（rule_notes_opts）、`ledger::task`（card_goal_max_chars 同源）使用。本模块不再发任何 HTTP 请求。
 
 ### `src/agent/rig_loop.rs`
 - 职责：Rig 执行循环的唯一入口。对模型层提供 Rig-native 短补全／类型化输出适配（`OneShotGateway`）与主执行 `run`：组装模型客户端、权限与 MCP 工具面、历史/checkpoint 上下文，流式驱动 agent 并处理压缩重试、未知工具纠正、交互线预算、cancel 与会话级 handoff/yield 收口。任务线不设硬轮次上限，另由 `repeat_guard` 做基于结构化数据（工具名＋规范化参数键／错误类别／重复次数）的重复失败保护，达阈值经既有 `Ev::Replace` 收口。

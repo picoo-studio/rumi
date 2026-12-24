@@ -10,11 +10,6 @@ use std::time::Duration;
 use reqwest::Url;
 use serde::Deserialize;
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum ModelError {
-    InvalidConfiguration(String),
-}
-
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ChatConfig {
@@ -330,16 +325,12 @@ pub(crate) fn config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
     Ok(Some(config))
 }
 
-pub(crate) fn gateway_timeout(config: &ChatConfig) -> Result<Duration, ModelError> {
+pub(crate) fn gateway_timeout(config: &ChatConfig) -> Result<Duration, String> {
     if !(100..=120_000).contains(&config.timeout_ms) {
-        return Err(ModelError::InvalidConfiguration(
-            "gateway timeout must be within 100–120000 ms".into(),
-        ));
+        return Err("gateway timeout must be within 100–120000 ms".into());
     }
     if config.turn_log_active_max_bytes == 0 || config.turn_log_archive_max_bytes == 0 {
-        return Err(ModelError::InvalidConfiguration(
-            "turn log cap must be greater than 0".into(),
-        ));
+        return Err("turn log cap must be greater than 0".into());
     }
     Ok(Duration::from_millis(config.timeout_ms))
 }

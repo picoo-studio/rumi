@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
-use crate::agent::model_gateway::{self, ChatConfig, ModelError};
+use crate::agent::model_gateway::{self, ChatConfig};
 use crate::agent::tools::task_read;
 use crate::process_util::{is_executable_file, shell_quote};
 use crate::security::log_redaction::gateway_log;
@@ -695,7 +695,8 @@ impl SessionCompletion {
         }
         // One-shot session calls always go through the Rig-native runtime now;
         // `enable_rig_loop` only governs the legacy agent-turn fallback.
-        let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
+        let timeout = model_gateway::gateway_timeout(&config)
+            .map_err(|reason| format!("LLM 配置无效：{reason}"))?;
         let gateway = super::rig_loop::OneShotGateway::load(Some(data), &config)?;
         Ok(Some(Self {
             config,
@@ -1790,11 +1791,6 @@ fn headless_voice_key(voice: &str, opts: &Opts, identity: &Path) -> String {
     }
 }
 
-pub(crate) fn gateway_error(error: ModelError) -> String {
-    match error {
-        ModelError::InvalidConfiguration(reason) => format!("LLM 配置无效：{reason}"),
-    }
-}
 
 fn normalize_reply(content: &str) -> String {
     let trimmed = content.trim();
