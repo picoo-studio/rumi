@@ -48,8 +48,7 @@ pub(crate) const SECTIONS: [(&str, Option<&str>); 3] = [PERMISSIONS, PREFER_HUB,
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
-pub(crate) const RUNTIME_FIELDS: [&str; 7] = [
-    "card_goal_max_chars",
+pub(crate) const RUNTIME_FIELDS: [&str; 6] = [
     "rule_notes_preamble_max_chars",
     "rule_notes_preamble_mode",
     "rule_notes_section_lead_max_chars",
@@ -149,7 +148,6 @@ pub(crate) fn section(dir: &Path, (name, legacy): (&str, Option<&str>)) -> Optio
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Runtime {
-    pub card_goal_max_chars: Option<u64>,
     pub rule_notes_preamble_max_chars: Option<u64>,
     pub rule_notes_preamble_mode: Option<String>,
     pub rule_notes_section_lead_max_chars: Option<u64>,
@@ -161,9 +159,6 @@ pub(crate) struct Runtime {
 impl Runtime {
     /// 把本节显式写了的字段盖到 `ChatConfig` 上；没写的保持 `llm.json` 或内建默认。
     pub(crate) fn apply(&self, config: &mut crate::agent::model_gateway::ChatConfig) {
-        if let Some(value) = self.card_goal_max_chars {
-            config.card_goal_max_chars = value;
-        }
         if let Some(value) = self.rule_notes_preamble_max_chars {
             config.rule_notes_preamble_max_chars = value;
         }
@@ -351,12 +346,12 @@ mod tests {
         let dir = temp_dir("sections");
         std::fs::write(
             config_path(&dir),
-            r#"{"prefer_hub":{"host":"127.0.0.1"},"runtime":{"card_goal_max_chars":6000}}"#,
+            r#"{"prefer_hub":{"host":"127.0.0.1"},"runtime":{"shell_timeout_secs":6000}}"#,
         )
         .expect("写配置");
         assert!(section(&dir, PREFER_HUB).is_some());
         assert_eq!(
-            runtime_with_legacy(&dir, None).and_then(|runtime| runtime.card_goal_max_chars),
+            runtime_with_legacy(&dir, None).and_then(|runtime| runtime.shell_timeout_secs),
             Some(6000)
         );
         let _ = std::fs::remove_dir_all(&dir);

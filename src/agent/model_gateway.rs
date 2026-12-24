@@ -63,11 +63,6 @@ pub(crate) struct ChatConfig {
     pub shell_timeout_secs: u64,
     #[serde(default = "default_shell_timeout_max_secs")]
     pub shell_timeout_max_secs: u64,
-    /// 遗留配置位：建卡尺寸软警告已随验收链路删除，账本不再读这个值。
-    /// 字段保留只为兼容 `rumi.config.json` 的 runtime 节与旧 `llm.json` 解析
-    /// （`config::Runtime::apply` 仍会写它），不再产生任何门禁或警告。
-    #[serde(default = "default_card_goal_max_chars")]
-    pub card_goal_max_chars: u64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -243,12 +238,6 @@ fn default_shell_timeout_max_secs() -> u64 {
     crate::agent::shell_timeout::DEFAULT_SHELL_TIMEOUT_MAX_SECS
 }
 
-/// 遗留默认值（原 `ledger::task::DEFAULT_CARD_GOAL_MAX_CHARS`）：尺寸门禁已删，
-/// 这里只为旧配置文件保留可解析的缺省值。
-fn default_card_goal_max_chars() -> u64 {
-    4000
-}
-
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
@@ -272,7 +261,6 @@ impl Default for ChatConfig {
             timeout_ms: default_gateway_timeout_ms(),
             shell_timeout_secs: default_shell_timeout_secs(),
             shell_timeout_max_secs: default_shell_timeout_max_secs(),
-            card_goal_max_chars: default_card_goal_max_chars(),
         }
     }
 }
@@ -314,28 +302,28 @@ mod tests {
         assert!(config_from(&data).unwrap().is_none());
         std::fs::write(
             data.join(crate::config::RUNTIME.1.unwrap()),
-            r#"{"model":"first","card_goal_max_chars":800,"shell_timeout_secs":42}"#,
+            r#"{"model":"first","shell_timeout_secs":800}"#,
         )
         .unwrap();
         assert_eq!(
-            config_from(&data).unwrap().unwrap().card_goal_max_chars,
+            config_from(&data).unwrap().unwrap().shell_timeout_secs,
             800
         );
 
         std::fs::write(
             data.join(crate::config::CONFIG_FILE),
-            r#"{"runtime":{"card_goal_max_chars":900}}"#,
+            r#"{"runtime":{"shell_timeout_secs":900}}"#,
         )
         .unwrap();
         std::fs::write(
             data.join(crate::config::RUNTIME.1.unwrap()),
-            r#"{"model":"second","card_goal_max_chars":700,"shell_timeout_secs":43}"#,
+            r#"{"model":"second","shell_timeout_secs":43}"#,
         )
         .unwrap();
         let config = config_from(&data).unwrap().unwrap();
         assert_eq!(config.model, "second");
-        assert_eq!(config.card_goal_max_chars, 900);
-        assert_eq!(config.shell_timeout_secs, 43);
+        assert_eq!(config.shell_timeout_secs, 900);
+        assert_eq!(config.timeout_ms, crate::agent::model_gateway::DEFAULT_GATEWAY_TIMEOUT_MS);
         std::fs::remove_dir_all(data).unwrap();
     }
 
