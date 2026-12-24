@@ -98,6 +98,10 @@ pub struct Hub {
     pub addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    /// Tests may run multiple hubs/tool-dispatch tests in one process; keep the
+    /// global dispatch slots stable until this Hub is shut down or dropped.
+    #[cfg(test)]
+    _dispatch_guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Hub {
@@ -272,6 +276,10 @@ pub async fn start_hub(
             }
         }
     });
+    #[cfg(test)]
+    let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock()
+        .lock()
+        .await;
     // 先开始接登录，再在阻塞线程做一次暂停任务投影，避免占满当前线程导致登录超时。
     let data = inner.lock().await.data.clone();
     tokio::task::spawn_blocking(move || {
@@ -313,6 +321,8 @@ pub async fn start_hub(
         addr,
         shutdown,
         task,
+        #[cfg(test)]
+        _dispatch_guard,
     })
 }
 
