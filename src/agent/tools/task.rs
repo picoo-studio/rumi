@@ -401,22 +401,6 @@ pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
 }
 
-#[cfg(test)]
-pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    match prepare_with_origin(data, args, task_ctx, None)? {
-        PreparedTask::Wait(id) => wait_task_sync(data, &id),
-        PreparedTask::Notice(value) => Ok(value),
-        PreparedTask::Mutate(req, reply) => {
-            let mut value = request_mutating(data, req)?;
-            if let Some(id) = reply.awaited_task_id(&value).map(str::to_owned) {
-                let observation = wait_task_sync(data, &id);
-                attach_observation(&mut value, &id, observation);
-            }
-            Ok(reply.finish(value))
-        }
-    }
-}
-
 async fn execute_async_with_origin(
     data: &Path,
     args: &Value,
@@ -965,17 +949,6 @@ fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<S
     Ok(task_id)
 }
 
-#[cfg(test)]
-fn wait_task_sync(data: &Path, id: &str) -> Result<Value, String> {
-    let data = data.to_path_buf();
-    let id = id.to_owned();
-    super::run_async_in_new_thread(
-        "wait 运行时创建失败",
-        "wait 线程异常退出",
-        move || async move { wait_task(&data, &id, WAIT).await },
-    )
-}
-
 fn attach_observation(value: &mut Value, id: &str, observation: Result<Value, String>) {
     value["observation"] = observation
         .unwrap_or_else(|error| json!({"phase": "wait_error", "task_id": id, "error": error}));
@@ -1129,21 +1102,6 @@ fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
-    match resolve_mutating_route(data) {
-        TaskRoute::InProcess => {
-            let hub = configured_hub().ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
-            request(hub, req)
-        }
-        TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
-        TaskRoute::PreferredHub { data, owner } => {
-            let req = req.with_default_owner(owner);
-            request_from_data(&data, req)
-        }
-    }
-}
-
 async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     match resolve_mutating_route(data) {
         TaskRoute::InProcess => {
@@ -1228,11 +1186,6 @@ fn request_from_hub_dispatch(req: TaskToolRequest) -> Result<Value, String> {
     dispatch(req)
 }
 
-#[cfg(test)]
-fn request_from_data(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
-    request(rpc_target(data, "rumi_task 不可用")?, req)
-}
-
 async fn request_from_data_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     request_inner(rpc_target(data, "rumi_task 不可用")?, req).await
 }
@@ -1244,15 +1197,6 @@ fn hub_dispatch_available() -> bool {
 /// 已连上外部 Hub：本机账本不是权威，任务解析与读侧都要交给 Hub。
 fn remote_hub_only() -> bool {
     configured_hub().is_some() && !hub_dispatch_available()
-}
-
-#[cfg(test)]
-fn request(hub: HubCandidate, req: TaskToolRequest) -> Result<Value, String> {
-    super::run_async_in_new_thread(
-        "rumi_task 运行时创建失败",
-        "rumi_task 线程异常退出",
-        move || request_inner(hub, req),
-    )
 }
 
 async fn request_inner(hub: HubCandidate, req: TaskToolRequest) -> Result<Value, String> {
@@ -1706,8 +1650,8 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
-    #[test]
-    fn create_prepare_keeps_hub_ownership_and_rejects_retired_fields() {
+    #[tokio::test]
+    async fn create_prepare_keeps_hub_ownership_and_rejects_retired_fields() {
         for (args, want) in [
             (r#"{"action":" CREATE ","handoff":true}"#, Some(true)),
             (r#"{"action":"create"}"#, Some(true)),
@@ -1747,7 +1691,7 @@ mod tests {
         assert!(matches!(prepare(&data, &create, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _)) if spec.executor.is_none()));
         create["dispatch"]["output"]["store_session"] = json!({});
-        assert!(execute(&data, &create, None).unwrap_err().contains("unknown field `store_session`"));
+        assert!(execute_async_with_origin(&data, &create, None, None).await.unwrap_err().contains("unknown field `store_session`"));
         let duplicate = json!({"phase": "duplicate", "task_id": "matching-card",
             "duplicate_of": "matching-card", "duplicate_hint": "先 show 该卡判断续跑"});
         let created = json!({"phase":"created","task_id":"new-card"});
@@ -1760,8 +1704,8 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
-    #[test]
-    fn create_entry_prints_reminder_and_normal_receipts() {
+    #[tokio::test]
+    async fn create_entry_prints_reminder_and_normal_receipts() {
         use crate::ledger::task::{save, TaskRecord, TaskSource, TaskStatus};
         let data = temp_data("create-entry-reminders");
         let complete = "改什么：给报表加导出按钮\n交付物：导出入口与提交\n怎么验收：实机点一次导出成功";
@@ -1816,7 +1760,7 @@ mod tests {
         let _reset_dispatch = ResetHubDispatch;
         let sent = Arc::new(Mutex::new(0usize));
         let counter = Arc::clone(&sent);
-        let _dispatch = hub_dispatch_test_lock().blocking_lock();
+        let _dispatch = hub_dispatch_test_lock().lock().await;
         install_hub_dispatch(Arc::new(move |request| {
             *counter.lock().unwrap() += 1;
             match request {
@@ -1830,8 +1774,8 @@ mod tests {
                 _ => Err("意外请求".into()),
             }
         }));
-        let reminder = execute(&data, &missing, None).unwrap();
-        let receipt = execute(&data, &normal, None).unwrap();
+        let reminder = execute_async_with_origin(&data, &missing, None, None).await.unwrap();
+        let receipt = execute_async_with_origin(&data, &normal, None, None).await.unwrap();
         let sent_count = *sent.lock().unwrap();
         clear_hub_dispatch();
         println!("[路径三 正常建卡] {}", serde_json::to_string(&receipt).unwrap());

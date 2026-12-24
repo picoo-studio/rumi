@@ -11,8 +11,6 @@ pub(crate) mod task;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-#[cfg(test)]
-use std::{future::Future, thread};
 
 use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
@@ -886,28 +884,6 @@ async fn invoke_builtin_async(
         Ok(value) => ToolReply::success(text_of(value)),
         Err(error) => ToolReply::failure(error),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn run_async_in_new_thread<F, Fut, T>(
-    runtime_create_failure: &'static str,
-    thread_join_failure: &'static str,
-    make_future: F,
-) -> Result<T, String>
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, String>> + Send + 'static,
-    T: Send + 'static,
-{
-    thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| format!("{runtime_create_failure}：{error}"))?
-            .block_on(make_future())
-    })
-    .join()
-    .map_err(|_| thread_join_failure.to_string())?
 }
 
 fn text_of(value: Value) -> String {
