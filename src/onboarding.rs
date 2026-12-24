@@ -173,14 +173,6 @@ pub(crate) fn auto_setup(data: &Path) -> Vec<String> {
             Err(error) => notes.push(format!("自动配置模型后端失败：{error}")),
         }
     }
-    match crate::cli::config::auto_import_mcp(data) {
-        Ok(Some(mut mcp_notes)) => {
-            changed = true;
-            notes.append(&mut mcp_notes);
-        }
-        Ok(None) => {}
-        Err(error) => notes.push(format!("自动导入 MCP 失败：{error}")),
-    }
     if !notes.is_empty() {
         if let Ok(mut pending) = PENDING_NOTES.lock() {
             pending.extend(notes.clone());

@@ -12,7 +12,6 @@ mod integrations;
 mod ledger;
 mod limits;
 mod links;
-mod mcp_detect;
 mod note_name;
 mod notify;
 mod onboarding;

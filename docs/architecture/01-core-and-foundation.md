@@ -237,11 +237,6 @@
   - `probe`：未配置 process.probe 则拒绝运行。
 - 上下游：依赖 `crate::process_util::is_executable_file`、`crate::security::perm::TASK_ENV`、`crate::agent::llm::kill_pid`；被父模块（test_runtime/local_process/set_process）与 hub 的 process 执行路径调用。
 
-### `src/mcp_detect.rs`
-- 职责：从本机常见 MCP 客户端（Copilot／Claude／Cursor／Gemini／VS Code／Codex 等）的配置里发现可用的 MCP server，供首次初始化写入 `{data}/mcp.json`；已有 `mcp.json` 时跳过（覆盖判断在 `cli/config.rs::auto_import_mcp`）。
-- 关键类型/函数/常量：`Detected{servers: BTreeMap<String, Value>, sources: Vec<PathBuf>, skipped: usize}`；`detect(home: &Path) -> Detected`扫描候选配置文件，只保留命令/URL 可用且参数指向的文件存在的 server，按名合并并记录来源与跳过数；`Kind`区分各客户端的配置布局与字段提取方式；`candidate_files` 枚举候选路径。
-- 上下游：只依赖 std 与 serde_json，不碰网络。调用方：`src/cli/config.rs::auto_import_mcp`，结果经 `crate::client::device::save_mcp_config` 落盘。
-
 ### `src/onboarding.rs`
 - 职责：首次配置与连接失败引导：缺配置/网关/MCP/模型后端时给出可照做的下一步，而不是一句底层报错；含本机 OpenAI 兼容网关探测、TUI 配置向导、连接错误解释与模型协议提示。引导链接指向 `docs/GETTING-STARTED.md` 的「快速开始」与「Rumi agent 回合后端」。
 - 关键类型/函数/常量：`QUICKSTART_URL`/`LLM_GUIDE_URL`；`COMMON_GATEWAY_PORTS`（3425 magpie / 11434 Ollama / 1234 LM Studio / 4000 LiteLLM / 8000、8080）；`DetectedGateway` 与 `detect_gateways`按端口探测本机网关并给默认模型；`auto_setup(data)`首次拉起前补齐配置并回传用户可读提示；`drain_pending_notes`/`take_init_changed`/`stop_stale_local_hub(data, port)`；`SetupWizard`/`WizardReply`、`setup_wizard(data)`与 `setup_guide(data)`；`explain_connect_error(data, error, loopback)`；`llm_protocol_hint(stderr)`识别不支持 `--headless --stdio` 的后端并给替代方案。
