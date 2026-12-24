@@ -320,11 +320,6 @@ impl SessionCompletion {
     }
 }
 
-pub async fn warm(_bin: PathBuf, _full: bool) -> Result<(), String> {
-    // Rig gateway is the only local model backend; there is no child process to warm.
-    Ok(())
-}
-
 async fn gateway_entry(
     mut opts: Opts,
     tx: mpsc::Sender<Ev>,
@@ -529,13 +524,9 @@ pub(crate) fn kill_pid(pid: Option<u32>) {
     }
 }
 
+/// Compatibility label only: the active backend is always the in-process Rig gateway.
 pub fn which_bin() -> PathBuf {
-    if let Some(bin) = std::env::var_os("RUMI_LLM_BIN") {
-        return PathBuf::from(bin);
-    }
-    crate::config::llm_bin(&crate::data_dir_or_default())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("llm"))
+    PathBuf::from(std::env::var_os("RUMI_LLM_BIN").unwrap_or_else(|| "llm".into()))
 }
 
 /// turn log 限额作用在写入端的同一个目录：以本轮落盘位置为准，

@@ -7,7 +7,6 @@
 - 职责：Rig 模型网关是唯一本地执行后端。`llm.rs` 只保留回合入口、网关回合调用、房间 @ 路由、会话模型单发和少量公共文本/进程辅助；旧的 headless 子进程、JSON-RPC 帧传输、引擎池、权限桥与 `external_tool.requested` 工具桥已整体删除。
 - 关键入口：
   - `run` / `run_side` / `run_voice` → `gateway_entry`：读取 `llm.json`，构造一次 `run_gateway_turn`；`run_side` 关闭工具。没有网关配置时直接返回明确错误，不再回落子进程。`resume` 保留入口但明确拒绝旧 headless 会话。
-  - `warm`：网关是进程内 Rust 调用，没有子进程可预热，直接成功。
   - `run_gateway_turn`：仍按会话/后台 lane 选模型路由；`enable_rig_loop` 开启时走 `rig_loop::run`，关闭时走 `OneShotGateway::complete_summary` 的 Rig 单发；`record_gateway_outcome` 写 result/error/timing 并执行 turn log 限额。
   - `SessionCompletion`：单发模型调用，固定走 `rig_loop::OneShotGateway`（Rig-native）；`extract_typed<T>` 走 Rig 原生 typed prompt，目标类型派生 `schemars::JsonSchema`。
   - `resolve_room_mention`：房间 @ 的结构化决定，经 `SessionCompletion::extract_typed::<RoomMentionDecision>` 交给 `rumi-runtime`。

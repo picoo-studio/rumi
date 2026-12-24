@@ -229,10 +229,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut voice_gen = 0u64;
     let bin = llm::which_bin();
     let cwd = llm::cwd();
-    let warm_bin = bin.clone();
-    tokio::spawn(async move {
-        let _ = llm::warm(warm_bin, true).await;
-    });
     let mut input_hist = InputHist::default();
     input_hist.items = load_persisted_history(&opts.data);
     let mut input_hist_saved_len = input_hist.items.len();

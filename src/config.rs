@@ -208,14 +208,6 @@ pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
     runtime_with_legacy(dir, None)
 }
 
-/// 配置里的 headless 命令（`runtime.llm_bin`）；环境变量 `RUMI_LLM_BIN` 优先于它。
-pub(crate) fn llm_bin(dir: &Path) -> Option<String> {
-    runtime(dir)
-        .and_then(|runtime| runtime.llm_bin)
-        .map(|bin| bin.trim().to_string())
-        .filter(|bin| !bin.is_empty())
-}
-
 pub(crate) fn runtime_with_legacy(dir: &Path, legacy_bytes: Option<&[u8]>) -> Option<Runtime> {
     let value = section(dir, RUNTIME)?;
     let runtime = match serde_json::from_value::<Runtime>(value.clone()) {
