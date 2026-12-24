@@ -2,7 +2,6 @@
 
 use super::*;
 
-pub(super) type LegacyReviewReceipts = HashMap<String, serde_json::Value>;
 pub(super) const TRANSCRIPT_LINES: usize = 8;
 
 impl Inner {
@@ -112,7 +111,6 @@ impl Inner {
         let disk = Disk {
             room: self.room.clone(),
             contexts: self.contexts.clone(),
-            legacy_review_receipts: self.legacy_review_receipts.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&disk).map_err(std::io::Error::other)?;
         std::fs::create_dir_all(&self.data)?;
@@ -150,16 +148,9 @@ pub(super) struct Disk {
     pub(super) room: VecDeque<Hist>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) contexts: HashMap<String, Context>,
-    // Preserve old receipts verbatim without replaying them as jobs.
-    #[serde(rename = "reviews", default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) legacy_review_receipts: LegacyReviewReceipts,
 }
 
-pub(super) type HistoryState = (
-    VecDeque<Hist>,
-    HashMap<String, Context>,
-    LegacyReviewReceipts,
-);
+pub(super) type HistoryState = (VecDeque<Hist>, HashMap<String, Context>);
 
 #[cfg(test)]
 pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
@@ -222,7 +213,7 @@ fn normalize_disk(dir: &Path, disk: Disk) -> HistoryState {
     room.retain(settled_hist);
     trim(&mut room);
     repair_assignment_tags(dir, room.iter_mut());
-    (room, disk.contexts, disk.legacy_review_receipts)
+    (room, disk.contexts)
 }
 
 /// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。

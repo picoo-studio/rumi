@@ -53,19 +53,6 @@ impl Inner {
                 *receipt = None;
             }
         }
-        let managed: HashSet<_> = crate::ledger::query(
-            &self.data,
-            &crate::ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        )
-        .into_iter()
-        .filter(|row| row.kind == "managed_task")
-        .map(|row| row.id)
-        .collect();
-        self.legacy_review_receipts
-            .retain(|id, _| managed.contains(id));
         self.clear_context("");
         self.drop_cleared_jobs(Scope::Room, "", "");
         if let Err(error) = archive_session_checkpoint(&self.data, "room") {

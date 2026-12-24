@@ -28,7 +28,6 @@ fn scratch_inner(tag: &str) -> Inner {
         editors: HashSet::new(),
         room: VecDeque::new(),
         contexts: HashMap::new(),
-        legacy_review_receipts: HashMap::new(),
         jobs: HashMap::new(),
         scheduling: true,
         task_publication_pending: std::cell::Cell::new(false),
@@ -3118,79 +3117,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
     assert_eq!(dispatched(&one), [tail]);
     assert!(inner.jobs[&blocked].life == Life::Queued);
     std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
-async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
-    let mut inner = scratch_inner("legacy-review-receipt");
-    let created = create(&mut inner, "回读样本", None);
-    let id = created["task_id"].as_str().unwrap();
-    let job = inner.jobs.get_mut(id).unwrap();
-    job.host = HUB_CHAT_HOST.into();
-    job.life = Life::Inflight;
-    let output = "样本常量为 42。";
-    inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into());
-    let before = crate::ledger::task::load(&inner.data, id).unwrap();
-    assert_eq!(before.delivery_result, output);
-    assert_eq!(before.status.as_str(), "done");
-
-    let history_path = inner.data.join("hist.json");
-    let mut snapshot: Value =
-        serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
-    let receipt = json!({
-        "asker": "smc", "runner": "workerone", "goal": "回读样本",
-        "phase": "done", "result": output, "review_id": "",
-    });
-    snapshot["reviews"] = json!({ (id): receipt });
-    std::fs::write(&history_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-    (inner.room, inner.contexts, inner.legacy_review_receipts) =
-        super::super::load_disk(&inner.data).unwrap();
-
-    let data = inner.data.clone();
-    let hub = std::sync::Arc::new(tokio::sync::Mutex::new(inner));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (server, _) = listener.accept().await.unwrap();
-    let conn = tokio::spawn(super::super::handle(server, hub.clone()));
-    rumi_core::wire::write_msg(
-        &mut client,
-        &ClientMsg::Join {
-            name: "smc".into(),
-            token: String::new(),
-            agent: false,
-            editor: false,
-            silent: false,
-            device: String::new(),
-            client_kind: Default::default(),
-            session: String::new(),
-        },
-    )
-    .await
-    .unwrap();
-    let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        rumi_core::wire::read_msg::<ServerMsg>(&mut client),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!matches!(reply, ServerMsg::Err { .. }));
-    {
-        let state = hub.lock().await;
-        assert!(state.jobs.is_empty(), "reconnect replayed an old review");
-        state.try_save().unwrap();
-    }
-    let saved: Value = serde_json::from_slice(&std::fs::read(history_path).unwrap()).unwrap();
-    assert_eq!(saved["reviews"], snapshot["reviews"]);
-    let after = crate::ledger::task::load(&data, id).unwrap();
-    assert_eq!(after.status, before.status);
-    assert_eq!(after.delivery_result, output);
-    assert_eq!(after.jobs, [id]);
-    drop(client);
-    conn.await.unwrap();
-    std::fs::remove_dir_all(&data).unwrap();
 }
 
 #[tokio::test]
