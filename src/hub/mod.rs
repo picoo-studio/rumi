@@ -132,6 +132,26 @@ fn spawn_session_keepalive(inner: &Arc<Mutex<Inner>>) {
     });
 }
 
+/// 本地工具同步入口在阻塞线程里等待 Hub 锁：先立即尝试，争用时指数
+/// 退避（100µs 起、封顶 2ms），尽快拿到锁而不是固定睡满 2ms。
+fn lock_hub<'a>(
+    local: &'a Arc<tokio::sync::Mutex<Inner>>,
+    label: &str,
+) -> Result<tokio::sync::MutexGuard<'a, Inner>, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut wait = std::time::Duration::from_micros(100);
+    loop {
+        if let Ok(hub) = local.try_lock() {
+            return Ok(hub);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("本机 Hub 正忙，{label}稍后重试"));
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(std::time::Duration::from_millis(2));
+    }
+}
+
 pub async fn start_hub(
     host: &str,
     port: u16,
@@ -263,62 +283,30 @@ pub async fn start_hub(
         let local = Arc::clone(&inner);
         crate::device_rpc::install_hub_dispatch(Arc::new(
             move |action, target, text, from| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                loop {
-                    if let Ok(mut hub) = local.try_lock() {
-                        return hub.devices_tool_local(action, target, text, from);
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err("本机 Hub 正忙，设备工具稍后重试".into());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
+                let mut hub = lock_hub(&local, "设备工具")?;
+                hub.devices_tool_local(action, target, text, from)
             },
         ));
     }
     {
         let local = Arc::clone(&inner);
         crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if let Ok(mut hub) = local.try_lock() {
-                    return hub.task_tool_local(request);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err("本机 Hub 正忙，任务工具稍后重试".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            let mut hub = lock_hub(&local, "任务工具")?;
+            hub.task_tool_local(request)
         }));
     }
     {
         let local = Arc::clone(&inner);
         crate::agent::tools::note::install_hub_dispatch(Arc::new(move |request| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if let Ok(mut hub) = local.try_lock() {
-                    return hub.note_tool_local(request);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err("本机 Hub 正忙，笔记工具稍后重试".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            let mut hub = lock_hub(&local, "笔记工具")?;
+            hub.note_tool_local(request)
         }));
     }
     {
         let local = Arc::clone(&inner);
         crate::agent::tools::cron::install_hub_dispatch(Arc::new(move |request| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if let Ok(mut hub) = local.try_lock() {
-                    return hub.cron_tool_local(request);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err("本机 Hub 正忙，定时工具稍后重试".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            let mut hub = lock_hub(&local, "定时工具")?;
+            hub.cron_tool_local(request)
         }));
     }
     Ok(Hub {
