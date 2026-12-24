@@ -2195,7 +2195,7 @@ impl Inner {
                     .and_then(|card| crate::ledger::task::load(&self.data, &card));
                 self.origin_route(record.as_ref()).unwrap_or(own)
             });
-        let Some((scope, asker, to)) = route.or_else(|| {
+        let Some((_scope, _asker, _to)) = route.or_else(|| {
             crate::ledger::query(
                 &self.data,
                 &crate::ledger::JobQuery {

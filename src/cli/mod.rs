@@ -11,7 +11,9 @@ use tokio::time::timeout;
 
 use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
-use rumi_core::protocol::{now_ms, valid_name};
+use rumi_core::protocol::valid_name;
+#[cfg(test)]
+use rumi_core::protocol::now_ms;
 
 mod channel;
 pub(crate) mod config;

@@ -464,7 +464,7 @@ fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tools::task_read::{DENIED, ensure_allowed};
+    use crate::agent::tools::task_read::ensure_allowed;
     use crate::security::perm::Policy;
     use std::path::PathBuf;
 

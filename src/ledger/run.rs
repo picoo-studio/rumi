@@ -315,7 +315,7 @@ fn find_root<'a>(
 
 pub(crate) fn task_list(
     rows: &[JobRecord],
-    person: Option<&str>,
+    _person: Option<&str>,
     includes: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};

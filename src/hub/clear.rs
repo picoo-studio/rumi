@@ -40,7 +40,6 @@ fn archive_session_checkpoint(data: &Path, history_key: &str) -> Result<Option<P
 impl Inner {
     /// 清空房间。不改 log/chat。
     pub(super) fn clear(&mut self, name: &str, to: Option<String>) -> String {
-        let who = self.person_of(name);
         let _ = to;
         self.room.clear();
         self.pending_room_mentions.clear();
