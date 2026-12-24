@@ -98,6 +98,7 @@ impl Process {
         Ok(argv)
     }
 
+    #[cfg(test)]
     pub(crate) async fn probe(&self, directory: &Path) -> Result<String, String> {
         let args = self
             .probe

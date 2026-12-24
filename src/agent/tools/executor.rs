@@ -141,6 +141,7 @@ rumi executor {"action":"update","id":"<ID>","version":["<程序>","--version"]}
 
 command 可填程序名或绝对路径（兼容旧启动参数），也可填 [程序, 参数...]（按 argv 原样传递，不经 shell，默认不注入 MCP）。程序仍须兼容 headless JSON-RPC。version 是任何后端都可登记的探活命令 argv，test 优先执行它并回传输出；传 [] 清除。未登记 version 时 test 仅检查命令文件，不启动程序或验证协议。"#;
 
+#[cfg(test)]
 pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     let input = input.trim();
     if input.starts_with('{') {
@@ -169,6 +170,7 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn owner_session(
     data: &Path,
     args: Value,

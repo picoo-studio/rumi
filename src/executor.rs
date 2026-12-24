@@ -17,6 +17,7 @@ use crate::presentation::links::{LinkResolver, LinkRule};
 pub(crate) use duty::{executor_prompt, prompt_for, sync_duties};
 pub(crate) use process::Process;
 
+#[cfg(test)]
 pub(crate) const HEADLESS_TRANSPORT_ARGS: [&str; 2] = ["--headless", "--stdio"];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -375,6 +376,7 @@ pub(crate) fn local_process(data: &Path, id: &str) -> Result<Option<(PathBuf, Pr
     Ok(Some((dir, process)))
 }
 
+#[cfg(test)]
 pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String> {
     let entry = configuration::checked_manifest(data, id)?;
     let id = entry.id.as_str();
@@ -761,6 +763,7 @@ fn validate_version(name: &str, argv: &[String]) -> Result<(), String> {
     validate_command(name, Path::new(bin))
 }
 
+#[cfg(test)]
 fn resolve_program(bin: &Path) -> Option<PathBuf> {
     if bin.is_absolute() {
         return crate::process_util::is_executable_file(bin).then(|| bin.to_path_buf());
