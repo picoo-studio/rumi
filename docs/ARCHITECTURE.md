@@ -89,7 +89,7 @@ src/（rumi 应用）
 
 ### 4.2 房间对话
 
-入会（`join.rs`：口令/名字校验、历史与快照回放）→ `Say`/`Dm`/`Ask` → `dispatch.rs` 语义路由（自由文本走模型决策，`prompts/system.rs` 的 ROOM_MENTION 决策 JSON：read/write/reply/task；**不用固定词句推断意图**）→ chat lane 复用在途会话 job（`running_session_job`）或 `launch_local_chat` → `agent/llm.rs::run` → rig 循环（`rig_loop.rs`，交互线 12 轮/180s 硬预算）→ 事件经 `jobs.rs::forward_local_chat`（403）限流回房间（`ServerMsg::Msg/Prog`）→ 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页（16KiB/页）。@mention 路由在 `dispatch/mention.rs`；上下文回放与滚动压缩在 `rig_memory.rs`（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；执行途中追问经 `followup.rs`/`rig_inbox.rs` 注入。后台 lane 终态不进 `hist.json`（`report_hidden`）。
+入会（`join.rs`：口令/名字校验、历史与快照回放）→ `Say`/`Dm`/`Ask` → `dispatch.rs` 语义路由（自由文本走模型决策，`prompts/system.rs` 的 ROOM_MENTION 决策 JSON：read/write/reply/task；**不用固定词句推断意图**）→ chat lane 复用在途会话 job（`running_session_job`）或 `launch_local_chat` → `agent/llm.rs::run` → rig 循环（`rig_loop.rs`，交互线 20 轮/300s 硬预算（超限转后台，收口回话走一次短推理））→ 事件经 `jobs.rs::forward_local_chat`（403）限流回房间（`ServerMsg::Msg/Prog`）→ 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页（16KiB/页）。@mention 路由在 `dispatch/mention.rs`；上下文回放与滚动压缩在 `rig_memory.rs`（首尾原文、中间摘要，检查点落 `memory/checkpoints`）；执行途中追问经 `followup.rs`/`rig_inbox.rs` 注入。后台 lane 终态不进 `hist.json`（`report_hidden`）。
 
 ### 4.3 cron
 

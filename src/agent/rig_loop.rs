@@ -34,14 +34,24 @@ const RIG_MAX_TURNS: usize = usize::MAX;
 /// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
 ///
 /// 交互线 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算，
-/// 任务线（后台）不受影响。超限时把剩余工作自动转后台继续；转不出去再给用户自然兜底。
-const SESSION_MAX_TURNS: usize = 12;
-const SESSION_MAX_SECS: u64 = 180;
+/// 任务线（后台）不受影响。超限时把剩余工作自动转后台继续；收口那句回话走一次短推理，
+/// 说本轮真有的进展；短推理给不出可用回话才回落固定文案。
+const SESSION_MAX_TURNS: usize = 20;
+const SESSION_MAX_SECS: u64 = 300;
 const SESSION_BUDGET_FALLBACK: &str =
     "这一轮先到这里；如果还要继续，可以说「转后台继续」，我把剩下的放到后台处理。";
+/// 收口短推理自己的时限：给得出就说进展，给不出就回落固定文案。
+const SESSION_BUDGET_SHORT_REPLY_SECS: u64 = 20;
+/// 收口回话不该出现的内部说法；命中即算不可用，回落固定文案。
+const SESSION_BUDGET_BANNED: [&str; 4] = ["rumi_task", "预算", "任务", "卡"];
+/// 收口短推理的系统提示：只要一句给用户的话，不要内部说法、不复述问题。
+const SESSION_BUDGET_SHORT_SYSTEM: &str =
+    "你在跟用户对话，这一轮时间到了，先回用户一句，剩下的接着做。只说你这一轮真的查到或做到的事\
+     和接下来要做什么，一到两句话的大白话；不复述用户的问题；\
+     不提任务、卡、编号、预算这类内部说法，不预告要多久。";
 
-/// 超限收口文案：有本轮进展就先说这一轮做到哪里，再说后续去向；不出现任务号与内部术语。
-/// 没进展时退回自然短句，不用固定句式。
+/// 超限收口的固定文案（短推理不可用时才用）：有本轮进展就先说这一轮做到哪里，
+/// 再说后续去向；不出现任务号与内部术语。没进展时退回自然短句，不用固定句式。
 fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
     let progress = progress
         .map(str::trim)
@@ -64,32 +74,85 @@ fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
     (Lane::for_turn(kind) == Lane::Session).then_some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
 }
 
-
-/// 转后台时对用户的回应：不暴露内部信息，也不复述用户问题。
+/// 短推理也给不出时的兑底回应：不暴露内部信息，也不复述用户问题。
 fn user_problem_ack(_opts: &Opts) -> String {
     "好，我看一下".into()
 }
 
+/// 收口短推理的输入：用户的问题、本轮真有的进展、剩下的交给谁。
+fn session_budget_short_messages(
+    prompt: &str,
+    progress: Option<&str>,
+    handed_off: bool,
+) -> serde_json::Value {
+    let question = crate::clip_head(prompt.trim(), 400);
+    let done = progress
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("这一轮还在看，没有能确认的结论");
+    let ending = if handed_off {
+        "剩下的已经接手继续做，有结果就送到这里。"
+    } else {
+        "剩下的还没做完，用户说一声就能接着做。"
+    };
+    json!([
+        {"role": "system", "content": SESSION_BUDGET_SHORT_SYSTEM},
+        {
+            "role": "user",
+            "content": format!(
+                "用户的问题：{question}\n这一轮已经做到的：{done}\n后续：{ending}"
+            ),
+        },
+    ])
+}
+
+/// 收口前的短推理：一次短模型调用，把本轮真有的进展说成一句给用户的话。
+/// 超时、失败、空话或带内部说法都算给不出来，返回 None 由调用方回落固定文案。
+async fn session_budget_short_reply(
+    config: &ChatConfig,
+    opts: &Opts,
+    progress: Option<&str>,
+    handed_off: bool,
+) -> Option<String> {
+    let messages = session_budget_short_messages(&opts.prompt, progress, handed_off);
+    let reply = tokio::time::timeout(
+        Duration::from_secs(SESSION_BUDGET_SHORT_REPLY_SECS),
+        super::model_gateway::chat_completion(config, messages),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = final_text(reply);
+    if text.is_empty() || SESSION_BUDGET_BANNED.iter().any(|word| text.contains(word)) {
+        return None;
+    }
+    Some(text)
+}
+
 async fn session_budget_reply(
     opts: &Opts,
+    config: &ChatConfig,
     allow_handoff: bool,
     tx: &mpsc::Sender<Ev>,
     progress: Option<String>,
 ) -> Result<String, String> {
-    // 转后台照做。收口不再讲进展和后台去向，改成带上用户问题的回应。
-    let _ = session_budget_takeover(opts, allow_handoff, progress).await;
-    let text = user_problem_ack(opts);
+    // 先转后台照做，再让一次短推理把这一轮的进展说给用户；给不出才回落固定文案。
+    let (handed_off, fallback) =
+        session_budget_takeover(opts, allow_handoff, progress.clone()).await;
+    let text = session_budget_short_reply(config, opts, progress.as_deref(), handed_off)
+        .await
+        .unwrap_or(fallback);
     let _ = tx.send(Ev::Replace(text.clone())).await;
     Ok(text)
 }
 
-/// 超限收口时自动把当前请求转成后台任务，让任务线接着跑。
+/// 超限收口时自动把当前请求转成后台任务，让任务线接着跑；返回（是否转出去, 兜底文案）。
 /// 缺来源会话、未授权或建卡失败时回落自然文案，不向用户暴露内部术语。
 async fn session_budget_takeover(
     opts: &Opts,
     allow_handoff: bool,
     progress: Option<String>,
-) -> String {
+) -> (bool, String) {
     if allow_handoff {
         if let Some(origin) = crate::agent::tools::session_task_origin(
             &opts.history_key,
@@ -105,7 +168,7 @@ async fn session_budget_takeover(
                 Ok(id) => {
                     // 进展原文里如果恰好出现这个任务号，就不引用它，只用兜底句。
                     let progress = progress.filter(|text| !text.contains(&id));
-                    return session_budget_message(progress.as_deref(), true);
+                    return (true, session_budget_message(progress.as_deref(), true));
                 }
                 Err(error) => {
                     crate::log_err_here(&format!("交互线超限自动转后台失败：{error}"));
@@ -113,7 +176,7 @@ async fn session_budget_takeover(
             }
         }
     }
-    session_budget_message(progress.as_deref(), false)
+    (false, session_budget_message(progress.as_deref(), false))
 }
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
@@ -471,6 +534,7 @@ pub(crate) async fn run(
                         Err(_) => {
                             return session_budget_reply(
                                 opts,
+                                config,
                                 handoff_allowed,
                                 tx,
                                 turn_progress.latest(),
@@ -499,8 +563,14 @@ pub(crate) async fn run(
             }
             Err(error) => {
                 if session_budget.is_some() && matches!(error, PromptError::MaxTurns { .. }) {
-                    return session_budget_reply(opts, handoff_allowed, tx, turn_progress.latest())
-                        .await;
+                    return session_budget_reply(
+                        opts,
+                        config,
+                        handoff_allowed,
+                        tx,
+                        turn_progress.latest(),
+                    )
+                    .await;
                 }
                 if let Some(text) = repeat_failure_receipt(&error, repeat_state.as_ref()) {
                     let _ = tx.send(Ev::Replace(text.clone())).await;
@@ -514,7 +584,15 @@ pub(crate) async fn run(
                     None => false,
                 };
                 if handed_off {
-                    let receipt = user_problem_ack(opts);
+                    // 卡已建好转出去了，回用户那句也走短推理，不甩固定句式。
+                    let receipt = session_budget_short_reply(
+                        config,
+                        opts,
+                        turn_progress.latest().as_deref(),
+                        true,
+                    )
+                    .await
+                    .unwrap_or_else(|| user_problem_ack(opts));
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
@@ -1259,6 +1337,19 @@ mod tests {
     }
 
     #[test]
+    fn session_budget_short_messages_carry_question_and_progress() {
+        let handed =
+            session_budget_short_messages("帮我看下超限那句回话", Some("查到了 rig_loop.rs"), true)
+                .to_string();
+        assert!(handed.contains("帮我看下超限那句回话"), "{handed}");
+        assert!(handed.contains("查到了 rig_loop.rs"), "{handed}");
+        assert!(handed.contains("已经接手继续做"), "{handed}");
+        let local = session_budget_short_messages("问一句", None, false).to_string();
+        assert!(local.contains("没有能确认的结论"), "{local}");
+        assert!(local.contains("用户说一声就能接着做"), "{local}");
+    }
+
+    #[test]
     fn session_budget_is_decided_by_lane_not_channel() {
         assert_eq!(
             session_turn_budget("chat"),
@@ -1274,10 +1365,8 @@ mod tests {
 
     #[tokio::test]
     async fn chat_kind_closes_at_session_turn_budget_with_natural_fallback() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-chat-budget-{}",
-            rumi_core::protocol::nid()
-        ));
+        let data =
+            std::env::temp_dir().join(format!("rumi-chat-budget-{}", rumi_core::protocol::nid()));
         std::fs::create_dir(&data).unwrap();
         let key = data.join("llm.key");
         std::fs::write(&key, "fixture-key").unwrap();
@@ -1291,10 +1380,18 @@ mod tests {
         let served = Arc::clone(&index);
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move || {
-                let round = served.fetch_add(1, Ordering::Relaxed);
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let served = Arc::clone(&served);
                 async move {
-                    let choice = if round < 13 {
+                    // 收口短推理走非流式 JSON；这里让它失败，验的是回落固定文案。
+                    if !String::from_utf8_lossy(&body).contains("\"stream\":true") {
+                        return axum::response::Response::builder()
+                            .status(500)
+                            .body(axum::body::Body::from("fixture short reply failure"))
+                            .unwrap();
+                    }
+                    let round = served.fetch_add(1, Ordering::Relaxed);
+                    let choice = if round < SESSION_MAX_TURNS {
                         tool_call("rumi_skill", json!({}))
                     } else {
                         answer("fixture should not reach this round")
@@ -1317,11 +1414,12 @@ mod tests {
         let (tx, mut events) = mpsc::channel(256);
         let (_stop, mut stop) = watch::channel(false);
         let outcome =
-            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
+            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
                 .await
                 .expect("chat budget replay timed out");
         server.abort();
 
+        // 只数流式轮次；收口短推理那次非流式请求不计在内。
         assert_eq!(index.load(Ordering::Relaxed), SESSION_MAX_TURNS);
         assert_eq!(outcome.as_deref(), Ok(SESSION_BUDGET_FALLBACK));
         assert!(!SESSION_BUDGET_FALLBACK.contains("rumi_task"));
@@ -1374,7 +1472,7 @@ mod tests {
         let (tx, mut events) = mpsc::channel(256);
         let (_stop, mut stop) = watch::channel(false);
         let outcome =
-            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
+            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
                 .await
                 .expect("chat budget progress replay timed out");
         server.abort();
@@ -1385,6 +1483,90 @@ mod tests {
         for banned in ["rumi_task", "预算", "卡", "任务"] {
             assert!(!reply.contains(banned), "{banned} in {reply}");
         }
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Ev::Replace(text) if text == reply)));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 超限收口走一次短推理：把用户问题和本轮进展交给模型，回用户一句人话。
+    #[tokio::test]
+    async fn chat_budget_closes_with_a_short_reasoned_reply() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-chat-budget-short-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let short_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&short_bodies);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    if !body.contains("\"stream\":true") {
+                        seen.lock().unwrap().push(body);
+                        let reply = json!({"choices":[{"index":0,"message":{"role":"assistant",
+                            "content":"已经查清轮次上限的位置，剩下的我接着做完。"}}]});
+                        return axum::response::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(reply.to_string()))
+                            .unwrap();
+                    }
+                    let choice = answer_with_tool(
+                        "已查清轮次上限在 rig_loop.rs 里",
+                        "rumi_skill",
+                        json!({"skill": "demo"}),
+                    );
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_reply(&choice)))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
+        opts.prompt = "keep going until the session budget closes the turn".into();
+        opts.allow_tools = true;
+        opts.source_role = "hub".into();
+        let (tx, mut events) = mpsc::channel(256);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
+                .await
+                .expect("chat budget short reply replay timed out");
+        server.abort();
+
+        let reply = outcome
+            .as_deref()
+            .expect("short reply should close the turn");
+        assert_eq!(reply, "已经查清轮次上限的位置，剩下的我接着做完。");
+        let bodies = short_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("已查清轮次上限在 rig_loop.rs 里"),
+            "{}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("keep going until the session budget closes the turn"),
+            "{}",
+            bodies[0]
+        );
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events
             .iter()
@@ -1411,10 +1593,17 @@ mod tests {
         let served = Arc::clone(&index);
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move || {
-                let round = served.fetch_add(1, Ordering::Relaxed);
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let served = Arc::clone(&served);
                 async move {
-                    let choice = if round < 13 {
+                    if !String::from_utf8_lossy(&body).contains("\"stream\":true") {
+                        return axum::response::Response::builder()
+                            .status(500)
+                            .body(axum::body::Body::from("fixture short reply failure"))
+                            .unwrap();
+                    }
+                    let round = served.fetch_add(1, Ordering::Relaxed);
+                    let choice = if round < SESSION_MAX_TURNS {
                         tool_call("rumi_skill", json!({}))
                     } else {
                         answer("fixture should not reach this round")
@@ -1432,13 +1621,12 @@ mod tests {
         let prompt = "把这件事从头到尾查清楚并修好";
         let captured = Arc::new(std::sync::Mutex::new(None));
         let seen = Arc::clone(&captured);
-        let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock()
+            .lock()
+            .await;
         crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
             if let crate::agent::tools::task::TaskToolRequest::Create {
-                text,
-                from,
-                origin,
-                ..
+                text, from, origin, ..
             } = &request
             {
                 *seen.lock().unwrap() = Some((
@@ -1465,7 +1653,7 @@ mod tests {
         let (tx, mut events) = mpsc::channel(256);
         let (_stop, mut stop) = watch::channel(false);
         let outcome =
-            tokio::time::timeout(Duration::from_secs(15), run(&opts, &tx, &mut stop, &config))
+            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
                 .await
                 .expect("chat budget handoff replay timed out");
         crate::agent::tools::task::clear_hub_dispatch();
