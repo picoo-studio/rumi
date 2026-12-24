@@ -92,10 +92,6 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        // 琢磨已退役：旧 Hub 若仍推这些帧，直接忽略。
-        ServerMsg::MullResult { .. }
-        | ServerMsg::LoopIntents { .. }
-        | ServerMsg::LoopIntentReviewed { .. } => {}
         ServerMsg::TaskMerged {
             scope,
             asker,

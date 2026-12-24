@@ -816,33 +816,6 @@ impl Inner {
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
             }
-            // 琢磨已退役：保留线上变体兼容旧客户端，一律拒绝，不重放历史。
-            ClientMsg::Mull { id, .. } => {
-                self.send_to(
-                    name,
-                    &ServerMsg::MullResult {
-                        id,
-                        result: Err("琢磨已退役".into()),
-                    },
-                );
-            }
-            ClientMsg::LoopIntents => {
-                self.send_to(
-                    name,
-                    &ServerMsg::LoopIntents {
-                        result: Err("琢磨已退役".into()),
-                    },
-                );
-            }
-            ClientMsg::ReviewLoopIntent { id, .. } => {
-                self.send_to(
-                    name,
-                    &ServerMsg::LoopIntentReviewed {
-                        id,
-                        result: Err("琢磨已退役".into()),
-                    },
-                );
-            }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.packed_task_subscribers.remove(name);

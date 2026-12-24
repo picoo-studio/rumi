@@ -956,57 +956,6 @@ fn active_chat(inner: &mut Inner) -> String {
 }
 
 #[test]
-fn retired_mulling_requests_are_rejected_without_replay() {
-    let mut hub = scratch_inner("retired-mull");
-    let owner = Outbox::new();
-    hub.clients.insert("smc".into(), owner.clone());
-    let latest = |outbox: &Outbox| {
-        let queue = outbox.inner.lock().unwrap();
-        serde_json::from_slice::<ServerMsg>(&queue.q.back().unwrap().frame[4..]).unwrap()
-    };
-    hub.on_client(
-        "smc",
-        ClientMsg::Mull {
-            id: "request".into(),
-            prompt_template: String::new(),
-            pair: Box::new([
-                rumi_core::protocol::MullTerm {
-                    label: "甲".into(),
-                    source: String::new(),
-                    excerpt: String::new(),
-                    kind: rumi_core::protocol::MullKind::Keyword,
-                },
-                rumi_core::protocol::MullTerm {
-                    label: "乙".into(),
-                    source: String::new(),
-                    excerpt: String::new(),
-                    kind: rumi_core::protocol::MullKind::Keyword,
-                },
-            ]),
-        },
-    );
-    assert!(matches!(
-        latest(&owner),
-        ServerMsg::MullResult { id, result: Err(error) } if id == "request" && error.contains("退役")
-    ));
-    hub.on_client("smc", ClientMsg::LoopIntents);
-    assert!(matches!(
-        latest(&owner),
-        ServerMsg::LoopIntents { result: Err(error) } if error.contains("退役")
-    ));
-    hub.on_client(
-        "smc",
-        ClientMsg::ReviewLoopIntent { id: "proposal".into(), approve: true },
-    );
-    assert!(matches!(
-        latest(&owner),
-        ServerMsg::LoopIntentReviewed { id, result: Err(error) } if id == "proposal" && error.contains("退役")
-    ));
-    assert!(hub.jobs.is_empty());
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[test]
 fn stacked_chat_stacks_silently_without_reassigning_the_job() {
     let mut inner = scratch_inner("stacked-chat-receipt");
     let job = active_chat(&mut inner);

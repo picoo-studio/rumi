@@ -314,78 +314,6 @@ pub struct ExecutorCard {
     pub duty: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MullTerm {
-    pub label: String,
-    pub source: String,
-    pub excerpt: String,
-    #[serde(default, skip_serializing_if = "MullKind::is_keyword")]
-    pub kind: MullKind,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MullKind {
-    #[default]
-    Keyword,
-    Conversation,
-    Note,
-    Task,
-    Executor,
-    Reflection,
-}
-
-impl MullKind {
-    fn is_keyword(&self) -> bool {
-        *self == Self::Keyword
-    }
-
-    pub fn is_object(self) -> bool {
-        matches!(
-            self,
-            Self::Conversation | Self::Note | Self::Task | Self::Executor
-        )
-    }
-}
-
-/// 琢磨产物的可回读依据类别：账本卡、笔记、git 提交。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MullEvidenceKind {
-    Task,
-    Note,
-    Git,
-}
-
-/// 一条可回读依据。reference 是稳定标识（卡号／笔记名／提交 sha），excerpt 由 Hub
-/// 检索时读取填充，不取模型自述，保证「可回读」按真实落盘内容核对。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MullEvidence {
-    pub kind: MullEvidenceKind,
-    pub reference: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub excerpt: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MullLink {
-    pub label: String,
-    pub insight: String,
-    /// 强制检索型：产物挂接的可回读依据。为空表示无依据，须按推断对待，不得当作已核实。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<MullEvidence>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoopIntent {
-    pub id: String,
-    pub title: String,
-    pub trigger: String,
-    pub goal: String,
-    pub source_id: String,
-    pub evidence: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -427,18 +355,6 @@ pub enum ClientMsg {
     RoomResult {
         id: String,
         offset: u64,
-    },
-    LoopIntents,
-    ReviewLoopIntent {
-        id: String,
-        approve: bool,
-    },
-    #[serde(rename = "ruminate")]
-    Mull {
-        id: String,
-        #[serde(default)]
-        prompt_template: String,
-        pair: Box<[MullTerm; 2]>,
     },
     /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
     Note {
@@ -957,18 +873,6 @@ pub enum ServerMsg {
         result: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
-    },
-    LoopIntents {
-        result: Result<Vec<LoopIntent>, String>,
-    },
-    LoopIntentReviewed {
-        id: String,
-        result: Result<Vec<LoopIntent>, String>,
-    },
-    #[serde(rename = "rumination_result")]
-    MullResult {
-        id: String,
-        result: Result<MullLink, String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
     DeletedTasks {
@@ -2103,62 +2007,6 @@ mod tests {
         );
         assert_eq!(legacy_tag(&format!("任务 {CARD} 有结果")), TAG_DISPATCH);
         assert_eq!(legacy_tag("已并入 1a24baaeb90-38"), TAG_DISPATCH);
-    }
-
-    #[test]
-    fn mull_round_trips_the_existing_wire_messages() {
-        let request = serde_json::json!({
-            "t": "ruminate",
-            "id": "request",
-            "prompt_template": "{{词A}} × {{词B}}",
-            "pair": [
-                {"label": "甲", "source": "词云", "excerpt": ""},
-                {"label": "乙", "source": "笔记", "excerpt": "正文", "kind": "note"}
-            ],
-        });
-        let message: ClientMsg = serde_json::from_value(request.clone()).unwrap();
-        assert!(matches!(
-            &message,
-            ClientMsg::Mull { pair, .. } if pair[0].kind == MullKind::Keyword
-                && pair[1].kind == MullKind::Note
-        ));
-        assert_eq!(serde_json::to_value(message).unwrap(), request);
-
-        let reply = serde_json::json!({
-            "t": "rumination_result",
-            "id": "request",
-            "result": {"Ok": {"label": "联结", "insight": "结果"}},
-        });
-        let message: ServerMsg = serde_json::from_value(reply.clone()).unwrap();
-        assert!(matches!(
-            &message,
-            ServerMsg::MullResult { result: Ok(link), .. } if link.label == "联结"
-        ));
-        assert_eq!(serde_json::to_value(message).unwrap(), reply);
-
-        // 当前 TUI 反思流与失败回执的冻结形状。
-        let reflection = serde_json::json!({
-            "t": "ruminate",
-            "id": "request",
-            "prompt_template": "给 {{词B}} 换个名字",
-            "pair": [
-                {"label": "反思", "source": "常驻词", "excerpt": "", "kind": "reflection"},
-                {"label": "意图：建立回归", "source": "对话提取的 Loop 意图", "excerpt": "触发：缺陷；目标：回归", "kind": "conversation"}
-            ]
-        });
-        let message: ClientMsg = serde_json::from_value(reflection.clone()).unwrap();
-        assert_eq!(serde_json::to_value(message).unwrap(), reflection);
-        let failed = serde_json::json!({
-            "t": "rumination_result",
-            "id": "request",
-            "result": {"Err": "模型未返回有效联结"},
-        });
-        let message: ServerMsg = serde_json::from_value(failed.clone()).unwrap();
-        assert!(matches!(
-            &message,
-            ServerMsg::MullResult { result: Err(reason), .. } if reason == "模型未返回有效联结"
-        ));
-        assert_eq!(serde_json::to_value(message).unwrap(), failed);
     }
 
     #[test]
