@@ -2006,7 +2006,14 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
             let conclusion = task.conclusion.trim();
             push_section_toc(&mut rows, &mut toc, "结论", ui, &mut serial);
             if conclusion.is_empty() {
-                push_text(&mut rows, "暂无单独写出的结论", dim_style(ui), width);
+                let note = if task.steps.iter().any(|step| {
+                    matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
+                }) {
+                    "本轮尚未结案，仍有失败或跳过的步骤"
+                } else {
+                    "暂无单独写出的结论"
+                };
+                push_text(&mut rows, note, dim_style(ui), width);
             } else {
                 push_markdown(ui, &mut rows, conclusion, width);
             }
