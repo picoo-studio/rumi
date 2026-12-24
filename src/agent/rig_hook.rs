@@ -688,12 +688,12 @@ fn one_line_tool_name(name: &str) -> String {
 }
 
 fn normalized_tool_name(name: &str) -> String {
-    let trimmed = one_line_tool_name(name);
-    trimmed
+    let leaf = name
+        .trim()
         .rsplit(['/', '.'])
         .next()
-        .unwrap_or(trimmed.as_str())
-        .to_ascii_lowercase()
+        .unwrap_or("");
+    leaf.to_ascii_lowercase()
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
