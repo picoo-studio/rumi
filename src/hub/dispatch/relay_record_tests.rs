@@ -136,8 +136,7 @@ fn room_mention_picker_lists_only_logical_executor_names() {
 
 #[tokio::test]
 async fn room_mention_routes_once_without_duplicate_dispatch() {
-    verify_room_mention_transport(false).await;
-    verify_room_mention_transport(true).await;
+    verify_room_mention_transport().await;
 }
 
 #[test]
@@ -180,18 +179,17 @@ fn a_group_address_routes_once_through_rumi_without_implicitly_dispatching() {
 #[tokio::test]
 async fn room_mention_rejects_unusable_model_before_mcp_discovery() {
     let usable_url = "http://127.0.0.1:1/v1/chat/completions";
-    for (url, rig, expected) in [
-        (None, false, "Hub 未配置会话模型网关"),
-        (Some("http://127.0.0.1:1/v1"), true, "llm.url 必须指向"),
-        (Some("invalid-url"), false, "llm.url 无效"),
-        (Some(usable_url), true, "Hub 未配置可读的模型密钥"),
-        (Some(usable_url), false, "Hub 未配置可读的模型密钥"),
+    for (url, expected) in [
+        (None, "Hub 未配置会话模型网关"),
+        (Some("http://127.0.0.1:1/v1"), "llm.url 必须指向"),
+        (Some("invalid-url"), "llm.url 无效"),
+        (Some(usable_url), "Hub 未配置可读的模型密钥"),
     ] {
-        verify_room_mention_model_preflight(url, rig, expected).await;
+        verify_room_mention_model_preflight(url, expected).await;
     }
 }
 
-async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool, expected: &str) {
+async fn verify_room_mention_model_preflight(model_url: Option<&str>, expected: &str) {
     let mut hub = scratch_inner("unusable-mention-model");
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.local_job_tx = tx;
@@ -208,8 +206,7 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
             hub.data.join("llm.json"),
             json!({
                 "url": model_url,
-                "key_file": hub.data.join("missing.key"),
-                "enable_rig_loop": rig
+                "key_file": hub.data.join("missing.key")
             })
             .to_string(),
         )
@@ -243,7 +240,7 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
-async fn verify_room_mention_transport(rig: bool) {
+async fn verify_room_mention_transport() {
     let table_result = || {
         json!({
             "page": 4, "total": 32, "records": [
@@ -252,7 +249,7 @@ async fn verify_room_mention_transport(rig: bool) {
             ],
         })
     };
-    let mut hub = scratch_inner(if rig { "rig-mention" } else { "http-mention" });
+    let mut hub = scratch_inner("rig-mention");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     hub.local_job_tx = tx;
     let sender = Outbox::new();
@@ -266,12 +263,9 @@ async fn verify_room_mention_transport(rig: bool) {
     );
     let key = hub.data.join("test.key");
     std::fs::write(&key, "mock-key").unwrap();
-    if !rig {
-        std::fs::write(hub.data.join("rumi.key"), r#"{"llm":"hub-scoped-key"}"#).unwrap();
-    }
     std::fs::write(
         hub.data.join("llm.json"),
-        json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"session":"session-model"}}).to_string(),
+        json!({"url":url,"key_file":key,"model_routing":{"session":"session-model"}}).to_string(),
     )
     .unwrap();
     // reviewer 以会话 MCP 名身份被点名：配置服务器与放行权限，使 read_tools 有内容。
@@ -290,8 +284,7 @@ async fn verify_room_mention_transport(rig: bool) {
     let app = axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
-            let expected = if rig { "Bearer mock-key" } else { "Bearer hub-scoped-key" };
-            assert_eq!(headers[axum::http::header::AUTHORIZATION], expected);
+            assert_eq!(headers[axum::http::header::AUTHORIZATION], "Bearer mock-key");
             let requests = requests.clone();
             async move {
                 let (reply, response) = tokio::sync::oneshot::channel::<String>();

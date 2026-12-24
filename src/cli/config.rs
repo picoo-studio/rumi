@@ -313,19 +313,11 @@ pub(crate) fn set_gateway(
     let mut doc = read_json_object(&path)?.unwrap_or_default();
     doc.insert("url".into(), Value::String(url.to_string()));
     doc.insert("model".into(), Value::String(model.to_string()));
-    let rig_loop_added = !doc.contains_key("enable_rig_loop");
-    if rig_loop_added {
-        // 直连 HTTP 模式不调用工具，模型可能把工具调用当文本输出；默认走 Rig 循环。
-        doc.insert("enable_rig_loop".into(), Value::Bool(true));
-    }
     write_private(&path, &pretty(&Value::Object(doc)), false)?;
     let mut notes = vec![format!(
         "已写 {}（url={url}，model={model}）",
         path.display()
     )];
-    if rig_loop_added {
-        notes.push("已默认开启 enable_rig_loop（通过网关调用工具）".into());
-    }
     let key_path_buf = key_path(data);
     if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
         let mut key_doc = read_json_object(&key_path_buf)?.unwrap_or_default();
@@ -496,7 +488,6 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("llm.json")).unwrap()).unwrap();
         assert_eq!(llm["url"], "http://gw/v1/chat/completions");
         assert_eq!(llm["model"], "model-x");
-        assert_eq!(llm["enable_rig_loop"], true);
         let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).unwrap()).unwrap();
         assert_eq!(keys["llm"], "sk-test");
         assert_eq!(keys["hub_token"], "keep");

@@ -7,7 +7,7 @@
 - 职责：Rig 模型网关是唯一本地执行后端。`llm.rs` 只保留回合入口、网关回合调用、房间 @ 路由、会话模型单发和少量公共文本/进程辅助；旧的 headless 子进程、JSON-RPC 帧传输、引擎池、权限桥与 `external_tool.requested` 工具桥已整体删除。
 - 关键入口：
   - `run` / `run_side` / `run_voice` → `gateway_entry`：读取 `llm.json`，构造一次 `run_gateway_turn`；`run_side` 关闭工具。没有网关配置时直接返回明确错误，不再回落子进程。`resume` 保留入口但明确拒绝旧 headless 会话。
-  - `run_gateway_turn`：仍按会话/后台 lane 选模型路由；`enable_rig_loop` 开启时走 `rig_loop::run`，关闭时走 `OneShotGateway::complete_summary` 的 Rig 单发；`record_gateway_outcome` 写 result/error/timing 并执行 turn log 限额。
+  - `run_gateway_turn`：仍按会话/后台 lane 选模型路由；所有 agent 回合固定走 `rig_loop::run`（Rig AgentRunner；旧 `enable_rig_loop: false` 仅解析兼容，不再有直连分支）；`record_gateway_outcome` 写 result/error/timing 并执行 turn log 限额。
   - `SessionCompletion`：单发模型调用，固定走 `rig_loop::OneShotGateway`（Rig-native）；`extract_typed<T>` 走 Rig 原生 typed prompt，目标类型派生 `schemars::JsonSchema`。
   - `resolve_room_mention`：房间 @ 的结构化决定，经 `SessionCompletion::extract_typed::<RoomMentionDecision>` 交给 `rumi-runtime`。
   - `extract_cron_conclusion`：定时运行终稿的自然话经 `SessionCompletion::extract_typed::<CronConclusion>` 抽取为结构化结论，由 Hub 收口（`progress::settle_conclusion`），模型不再追加末尾 JSON。
@@ -17,7 +17,7 @@
 ### `src/agent/model_gateway.rs`
 - 职责：只保留网关配置与产品诊断。定义 `ChatConfig`（llm.json + rumi.config.json runtime 节覆盖）、上下文/压缩/日志限额默认值和 `gateway_hint`。模型传输、provider 构造、请求/响应编解码、超时与错误分类全部由 `crates/rumi-runtime/src/model.rs` 交给 Rig 的 provider 客户端；主 crate 不再直接构造 `OpenAIConfig`。
 - 关键类型/函数/常量：
-  - `ChatConfig`：url/model/model_routing/key_file/enable_thinking/enable_rig_loop/context_window_tokens/reserve_tokens/keep_recent_tokens/compact_at_tokens/keep_head_tokens/history_trim_at_tokens/tool_result_head_chars/rule_notes_*/timeout_ms/turn_log_*_max_bytes/failure_public_ip_probe_url(遗留兼容字段)/shell_timeout_secs(+max)/card_goal_max_chars；`deny_unknown_fields`。
+  - `ChatConfig`：url/model/model_routing/key_file/enable_thinking/_legacy_enable_rig_loop/context_window_tokens/reserve_tokens/keep_recent_tokens/compact_at_tokens/keep_head_tokens/history_trim_at_tokens/tool_result_head_chars/rule_notes_*/timeout_ms/turn_log_*_max_bytes/failure_public_ip_probe_url(遗留兼容字段)/shell_timeout_secs(+max)/card_goal_max_chars；`deny_unknown_fields`。
   - `ModelRouting`：仅 `session`/`background` 两 lane（`classifier_shadow` 已退役只作兼容占位）；`validate` 拒空白/控制字符。
   - 限额常量：`DEFAULT_GATEWAY_TIMEOUT_MS = 120_000`、上下文窗口/压缩/日志预算默认值仍在 `ChatConfig::default` 同源维护。
   - `gateway_timeout`：timeout_ms 必须在 `100..=120_000`，turn log 限额必须 >0，非法配置返回错误文案。

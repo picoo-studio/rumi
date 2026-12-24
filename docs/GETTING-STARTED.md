@@ -356,7 +356,7 @@ chmod 600 ~/.rumi/rumi.key
 
 ### 3.4 Rumi agent 回合后端
 
-最省事：直接启动 `rumi`，TUI 会自动探测本机常用网关端口（3425 magpie、11434 Ollama、1234 LM Studio、4000 LiteLLM、8000、8080）并写入 `llm.json`（首次生成默认 `enable_rig_loop: true`，让模型能正常调用工具）；探测不到时在 TUI 输入框配置 OpenAI 兼容网关。也可以在命令行运行 `rumi config llm` 引导配置；非交互可用 `rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]` 或 `rumi config llm --detect`。本机网关不需要密钥时写入占位密钥 `local`。
+最省事：直接启动 `rumi`，TUI 会自动探测本机常用网关端口（3425 magpie、11434 Ollama、1234 LM Studio、4000 LiteLLM、8000、8080）并写入 `llm.json`（所有 agent 回合统一走 Rig AgentRunner，可正常调用工具）；探测不到时在 TUI 输入框配置 OpenAI 兼容网关。也可以在命令行运行 `rumi config llm` 引导配置；非交互可用 `rumi config llm --gateway <URL> --model <MODEL> [--key <KEY>]` 或 `rumi config llm --detect`。本机网关不需要密钥时写入占位密钥 `local`。
 
 | 后端 | 默认选择条件 | 职责 |
 |---|---|---|

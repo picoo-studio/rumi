@@ -18,8 +18,10 @@ pub(crate) struct ChatConfig {
     pub key_file: String,
     /// Optional llm.json override; thinking is disabled by default.
     pub enable_thinking: bool,
-    #[serde(default)]
-    pub enable_rig_loop: bool,
+    /// 旧版直连（无工具）开关；解析兼容但不再生效，所有 agent turn 都走 Rig loop。
+    #[allow(dead_code)]
+    #[serde(default, rename = "enable_rig_loop")]
+    pub(crate) _legacy_enable_rig_loop: bool,
     /// Model context window in tokens. Conservative default 128K.
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u64,
@@ -202,7 +204,7 @@ impl Default for ChatConfig {
             model_routing: ModelRouting::default(),
             key_file: "~/.rumi/llm.key".into(),
             enable_thinking: false,
-            enable_rig_loop: false,
+            _legacy_enable_rig_loop: false,
             context_window_tokens: default_context_window_tokens(),
             reserve_tokens: default_reserve_tokens(),
             keep_recent_tokens: default_keep_recent_tokens(),

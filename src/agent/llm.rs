@@ -281,8 +281,6 @@ impl SessionCompletion {
         if let Some(model) = config.model_routing.session.take() {
             config.model = model;
         }
-        // One-shot session calls always go through the Rig-native runtime now;
-        // `enable_rig_loop` only governs the legacy agent-turn fallback.
         let timeout = model_gateway::gateway_timeout(&config)
             .map_err(|reason| format!("LLM 配置无效：{reason}"))?;
         let gateway = super::rig_loop::OneShotGateway::load(Some(data), &config)?;
@@ -400,21 +398,6 @@ pub async fn run_voice(
     gateway_entry(opts, tx, cancel, None, false).await
 }
 
-fn normalize_reply(content: &str) -> String {
-    let trimmed = content.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(text) = ["answer", "content", "text", "response", "result"]
-            .iter()
-            .find_map(|key| value.get(*key).and_then(Value::as_str))
-        {
-            let text = text.trim();
-            if !text.is_empty() {
-                return text.to_string();
-            }
-        }
-    }
-    trimmed.to_string()
-}
 
 async fn run_gateway_turn(
     opts: &Opts,
@@ -451,34 +434,10 @@ async fn run_gateway_turn(
             &json!({"lane": lane, "model": config.model}).to_string(),
         );
     }
-    if config.enable_rig_loop {
-        let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
-        let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
-        record_gateway_outcome(opts, &result, started, Some("rig"));
-        return result;
-    }
-    // Legacy direct mode stays tool-less, but no longer owns an HTTP transport:
-    // it is a single Rig completion through the same runtime crate as every other
-    // one-shot call. Normal agent turns use the Rig loop above.
-    let _ = tx.send(Ev::Status("正在请求模型".into())).await;
-    let result = async {
-        let gateway = super::rig_loop::OneShotGateway::load(crate::data_dir(), &config)?;
-        let system = crate::prompts::system::system_prompt(&config, opts);
-        let raw = gateway
-            .complete_summary(&config, &system, rig_core::message::Message::user(opts.prompt.clone()))
-            .await?;
-        let answer = normalize_reply(&raw);
-        if answer.trim().is_empty() {
-            Err("LLM 网关返回空回复".to_string())
-        } else {
-            Ok(answer)
-        }
-    }
-    .await;
-    record_gateway_outcome(opts, &result, started, Some("rig-direct"));
-    let answer = result?;
-    let _ = tx.send(Ev::Replace(answer.clone())).await;
-    Ok(answer)
+    let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
+    let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
+    record_gateway_outcome(opts, &result, started, Some("rig"));
+    result
 }
 
 fn record_gateway_outcome(
