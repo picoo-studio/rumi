@@ -64,10 +64,10 @@ pub struct DeferredFollowUpInput {
     #[serde(default)]
     pub result_hint: String,
     pub interval_sec: u64,
-    /// 省略时沿用同一 `work_id` 原来设置的截止时间；首次登记省略即不设截止。
+    /// 省略或传 0 时沿用同一 `work_id` 原来设置的截止时间；首次登记省略/0 即不设截止。
     #[serde(default)]
     pub deadline_sec: Option<u64>,
-    /// 省略时沿用同一 `work_id` 原来设置的上限；首次登记省略即不设次数上限。
+    /// 省略或传 0 时沿用同一 `work_id` 原来设置的上限；首次登记省略/0 即不设次数上限。
     #[serde(default)]
     pub max_checks: Option<u32>,
     #[serde(default)]
@@ -135,8 +135,11 @@ impl DeferredFollowUpInput {
         let prior_same = prior.filter(|old| old.work_id == work_id);
         let interval_ms = self.interval_sec.saturating_mul(1000);
         let next_check_at_ms = now.saturating_add(interval_ms);
-        let deadline_ms = match (self.deadline_sec, prior_same.and_then(|old| old.deadline_ms)) {
-            (Some(0), _) => None,
+        let prior_deadline = prior_same.and_then(|old| old.deadline_ms);
+        let deadline_ms = match (self.deadline_sec, prior_deadline) {
+            // 模型续约时常把未改动的数字字段补成 0；已有截止不能被这样悄悄抹掉。
+            (Some(0), Some(prior)) => Some(prior),
+            (Some(0), None) => None,
             (Some(secs), _) if secs > MAX_DEADLINE_SECS => {
                 return Err(format!(
                     "deferred.deadline_sec 过大（上限 {MAX_DEADLINE_SECS} 秒）"
@@ -145,10 +148,12 @@ impl DeferredFollowUpInput {
             (Some(secs), _) => Some(now.saturating_add(secs.saturating_mul(1000))),
             (None, prior) => prior,
         };
-        let max_checks = self
-            .max_checks
-            .or_else(|| prior_same.map(|old| old.max_checks))
-            .unwrap_or(0);
+        let prior_max = prior_same.map_or(0, |old| old.max_checks);
+        let max_checks = match self.max_checks {
+            Some(0) if prior_max > 0 => prior_max,
+            Some(value) => value,
+            None => prior_max,
+        };
         if max_checks > MAX_CHECKS {
             return Err(format!("deferred.max_checks 过大（上限 {MAX_CHECKS}）"));
         }
@@ -360,11 +365,19 @@ mod tests {
         assert_eq!(again.max_checks, 5);
         assert!(again.deadline_ms.is_some());
         assert!(again.next_check_at_ms >= now_ms() + 89_000);
+        let mut zeroes = input("SES-1");
+        zeroes.interval_sec = 120;
+        zeroes.deadline_sec = Some(0);
+        zeroes.max_checks = Some(0);
+        let kept = set_deferred(&dir, "card-1", Some(zeroes)).unwrap().deferred.unwrap();
+        assert_eq!(kept.max_checks, 5, "续约传 0 不能抹掉既有次数上限");
+        assert_eq!(kept.deadline_ms, again.deadline_ms, "续约传 0 不能抹掉既有截止");
+        assert_eq!(kept.attempts, 2);
         let projected = crate::ledger::task::detail(&dir, "alice", "card-1").expect("可见卡投影");
         let view = projected.deferred.expect("详情投影应带自动复查");
         assert_eq!(view.attempts, 2);
         assert_eq!(view.max_checks, 5);
-        assert_eq!(view.interval_ms, 90_000);
+        assert_eq!(view.interval_ms, 120_000);
         assert_eq!(view.done_when, "会话空闲且最终回复给出可核结果");
 
         let cleared = set_deferred(&dir, "card-1", None).unwrap();

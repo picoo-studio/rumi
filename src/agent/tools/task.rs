@@ -344,8 +344,8 @@ impl Task {
                         "done_when":{"type":"string","description":"什么状态算完成；不能只说稍后再看"},
                         "result_hint":{"type":"string","description":"完成后从哪里取最终结果/产物"},
                         "interval_sec":{"type":"integer","minimum":1,"description":"多久后安排下一次复查（秒）"},
-                        "deadline_sec":{"type":"integer","minimum":0,"description":"最晚等待秒数；0 表示清除截止，省略沿用同一 work_id 原值"},
-                        "max_checks":{"type":"integer","minimum":0,"maximum":1000,"description":"最多复查次数；0 表示不设上限，省略沿用同一 work_id 原值"},
+                        "deadline_sec":{"type":"integer","minimum":0,"description":"最晚等待秒数；省略或传 0 沿用同一 work_id 原有截止，首次登记 0 表示不设"},
+                        "max_checks":{"type":"integer","minimum":0,"maximum":1000,"description":"最多复查次数；省略或传 0 沿用同一 work_id 原有上限，首次登记 0 表示不设；要取消已有上限先 clear_deferred 再重登记"},
                         "on_blocked":{"type":"string","description":"遇到阻塞时怎么回来：需要的授权/默认动作/交给谁"}
                     }
                 },
