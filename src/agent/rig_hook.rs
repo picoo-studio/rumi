@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,11 @@ pub(super) const HANDOFF_STOP: &str = "rumi-session-handoff";
 
 /// 工具事件目标摘要上限（低于 ledger 的 96 字符校验上限）。
 const TOOL_TARGET_MAX_CHARS: usize = 80;
+/// 长工具调用的进度心跳：超过 15 秒仍无结果就先报一次，之后最多每 60 秒一条；
+/// 后台每 5 秒看一次在飞工具，不额外占模型回合。
+pub(super) const TOOL_PROGRESS_FIRST_SECS: u64 = 15;
+pub(super) const TOOL_PROGRESS_REPEAT_SECS: u64 = 60;
+const TOOL_PROGRESS_TICK_SECS: u64 = 5;
 
 struct Pending {
     started: Instant,
@@ -130,10 +136,25 @@ pub(super) struct ObservabilityHook {
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
     session_progress: bool,
     progress: Option<Arc<TurnProgress>>,
-    pending: Mutex<HashMap<u64, Pending>>,
-    inflight_tools: Mutex<HashMap<u64, String>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
+    inflight_tools: Arc<Mutex<HashMap<u64, String>>>,
     /// 流式思考进度节流：最近一次往会话吐「正在思考中」的时刻。
-    reasoning_emit: Mutex<Option<Instant>>,
+    reasoning_emit: Arc<Mutex<Option<Instant>>>,
+    /// 本轮已结束的工具数，用于心跳里的「已完成 N 项」事实。
+    completed_tools: Arc<AtomicUsize>,
+    /// 最近一次发长工具进度心跳的时刻。
+    last_tool_progress: Arc<Mutex<Option<Instant>>>,
+}
+
+/// 后台心跳任务的生命周期守卫：离开当前回合作用域就取消，不跨回合泄漏。
+pub(super) struct ToolHeartbeatGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for ToolHeartbeatGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl ObservabilityHook {
@@ -148,10 +169,93 @@ impl ObservabilityHook {
             handoff,
             session_progress,
             progress,
-            pending: Mutex::new(HashMap::new()),
-            inflight_tools: Mutex::new(HashMap::new()),
-            reasoning_emit: Mutex::new(None),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            inflight_tools: Arc::new(Mutex::new(HashMap::new())),
+            reasoning_emit: Arc::new(Mutex::new(None)),
+            completed_tools: Arc::new(AtomicUsize::new(0)),
+            last_tool_progress: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 给后台心跳任务一份共享同一组在飞工具状态的句柄。句柄持有期间任务才存在。
+    pub(super) fn spawn_heartbeat(&self) -> ToolHeartbeatGuard {
+        let hook = Self {
+            tx: self.tx.clone(),
+            handoff: self.handoff.clone(),
+            session_progress: self.session_progress,
+            progress: self.progress.clone(),
+            pending: Arc::clone(&self.pending),
+            inflight_tools: Arc::clone(&self.inflight_tools),
+            reasoning_emit: Arc::clone(&self.reasoning_emit),
+            completed_tools: Arc::clone(&self.completed_tools),
+            last_tool_progress: Arc::clone(&self.last_tool_progress),
+        };
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(TOOL_PROGRESS_TICK_SECS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Some(text) = hook.tool_progress_text_at(
+                    Instant::now(),
+                    Duration::from_secs(TOOL_PROGRESS_FIRST_SECS),
+                    Duration::from_secs(TOOL_PROGRESS_REPEAT_SECS),
+                ) {
+                    let _ = hook.tx.try_send(Ev::Milestone(text));
+                }
+            }
+        });
+        ToolHeartbeatGuard(Some(handle))
+    }
+
+    /// 长工具调用的事实型进度：只说工具显示名、已等多久、同批并发与本轮完成数，
+    /// 不读工具参数或输出，不新增模型调用。没有超过 first 的在飞工具时返回 None。
+    fn tool_progress_text_at(
+        &self,
+        now: Instant,
+        first: Duration,
+        repeat: Duration,
+    ) -> Option<String> {
+        let active: Vec<(String, Duration)> = {
+            let pending = self.pending.lock().unwrap();
+            let inflight = self.inflight_tools.lock().unwrap();
+            let mut rows: Vec<(String, Duration)> = inflight
+                .iter()
+                .filter_map(|(id, name)| {
+                    let pending = pending.get(id)?;
+                    let PendingKind::Tool { .. } = &pending.kind else {
+                        return None;
+                    };
+                    Some((
+                        name.clone(),
+                        now.saturating_duration_since(pending.started),
+                    ))
+                })
+                .collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            rows
+        };
+        let (name, age) = active.first()?;
+        if *age < first {
+            return None;
+        }
+        {
+            let mut last = self.last_tool_progress.lock().unwrap();
+            if last.is_some_and(|previous| now.saturating_duration_since(previous) < repeat) {
+                return None;
+            }
+            *last = Some(now);
+        }
+        let seconds = age.as_secs().max(1);
+        let mut text = format!("仍在{}，已等 {seconds} 秒", tool_display_name(name));
+        if active.len() > 1 {
+            text.push_str(&format!("；同批 {} 项在跑", active.len()));
+        }
+        let completed = self.completed_tools.load(Ordering::Relaxed);
+        if completed > 0 {
+            text.push_str(&format!("，本轮已完成 {completed} 项"));
+        }
+        Some(clip_chars(&text, 160))
     }
 
     async fn emit(&self, ev: Ev) {
@@ -202,17 +306,21 @@ impl AgentHook for ObservabilityHook {
                 self.emit(Ev::Execution(ExecutionState::Running)).await;
             }
             EffectKind::ToolCall { name, .. } => {
-                self.pending.lock().unwrap().insert(
-                    event.id.as_u64(),
-                    Pending {
-                        started: Instant::now(),
-                        kind: PendingKind::Tool { turn: event.turn },
-                    },
-                );
-                self.inflight_tools
-                    .lock()
-                    .unwrap()
-                    .insert(event.id.as_u64(), name.clone());
+                {
+                    let mut pending = self.pending.lock().unwrap();
+                    let mut inflight = self.inflight_tools.lock().unwrap();
+                    if inflight.is_empty() {
+                        *self.last_tool_progress.lock().unwrap() = None;
+                    }
+                    pending.insert(
+                        event.id.as_u64(),
+                        Pending {
+                            started: Instant::now(),
+                            kind: PendingKind::Tool { turn: event.turn },
+                        },
+                    );
+                    inflight.insert(event.id.as_u64(), name.clone());
+                }
                 self.emit(Ev::Status(format!("正在{}", tool_display_name(&name))))
                     .await;
                 self.emit(Ev::Execution(ExecutionState::ToolWait {
@@ -240,6 +348,7 @@ impl AgentHook for ObservabilityHook {
                     .lock()
                     .unwrap()
                     .remove(&event.id.as_u64());
+                self.completed_tools.fetch_add(1, Ordering::Relaxed);
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
                 let parsed_args = serde_json::from_str::<Value>(args);
@@ -846,6 +955,99 @@ mod tests {
         );
         assert!(session_progress([&AssistantContent::text("token=fixture-secret"), &tool]).is_none());
         assert!(session_progress([&AssistantContent::text("界".repeat(161)), &tool]).is_none());
+    }
+
+    #[test]
+    fn long_tool_progress_reports_factual_elapsed_and_throttles() {
+        let (tx, _rx) = mpsc::channel(8);
+        let hook = ObservabilityHook::new(tx, None, false, None);
+        let started = Instant::now();
+        {
+            let mut pending = hook.pending.lock().unwrap();
+            pending.insert(
+                1,
+                Pending {
+                    started,
+                    kind: PendingKind::Tool { turn: 1 },
+                },
+            );
+            pending.insert(
+                2,
+                Pending {
+                    started,
+                    kind: PendingKind::Completion { turn: 1 },
+                },
+            );
+        }
+        hook.inflight_tools
+            .lock()
+            .unwrap()
+            .insert(1, "mcp_aide_get_session".into());
+        let first = Duration::from_secs(15);
+        let repeat = Duration::from_secs(60);
+        assert!(hook
+            .tool_progress_text_at(started + Duration::from_secs(5), first, repeat)
+            .is_none());
+        let line = hook
+            .tool_progress_text_at(started + Duration::from_secs(45), first, repeat)
+            .expect("超过阈值应有一条心跳");
+        assert!(line.contains("仍在调用工具 mcp_aide_get_session"), "{line}");
+        assert!(line.contains("已等 45 秒"), "{line}");
+        assert!(!line.contains("同批"), "{line}");
+        assert!(!line.contains("已完成"), "{line}");
+        assert!(
+            hook.tool_progress_text_at(started + Duration::from_secs(50), first, repeat)
+                .is_none(),
+            "重复间隔内不刷屏"
+        );
+        hook.inflight_tools
+            .lock()
+            .unwrap()
+            .insert(3, "shell".into());
+        hook.pending.lock().unwrap().insert(
+            3,
+            Pending {
+                started: started + Duration::from_secs(20),
+                kind: PendingKind::Tool { turn: 2 },
+            },
+        );
+        hook.completed_tools.store(2, Ordering::Relaxed);
+        let later = hook
+            .tool_progress_text_at(started + Duration::from_secs(110), first, repeat)
+            .expect("过重复间隔后再次心跳");
+        assert!(later.contains("已等 110 秒"), "{later}");
+        assert!(later.contains("同批 2 项在跑"), "{later}");
+        assert!(later.contains("本轮已完成 2 项"), "{later}");
+        assert!(!later.contains("token="), "进度不带参数或输出：{later}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_task_sends_milestone_while_tool_stays_in_flight() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let hook = ObservabilityHook::new(tx, None, false, None);
+        hook.pending.lock().unwrap().insert(
+            1,
+            Pending {
+                started: Instant::now() - Duration::from_secs(20),
+                kind: PendingKind::Tool { turn: 1 },
+            },
+        );
+        hook.inflight_tools
+            .lock()
+            .unwrap()
+            .insert(1, "shell".into());
+        let _guard = hook.spawn_heartbeat();
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .expect("心跳任务应发出一条进度")
+            .expect("事件通道未关闭");
+        match event {
+            Ev::Milestone(text) => {
+                assert!(text.contains("仍在执行命令（shell）"), "{text}");
+                assert!(text.contains("已等"), "{text}");
+            }
+            other => panic!("心跳应走进度事件而不是工具回执：{other:?}"),
+        }
     }
 
     #[test]

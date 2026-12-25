@@ -668,6 +668,14 @@ pub(crate) async fn run(
                 super::rig_hook::HandoffBatch::default(),
             ))
         });
+        let observability = crate::agent::rig_hook::ObservabilityHook::new(
+            tx.clone(),
+            handoff_batch.clone(),
+            session_progress,
+            Some(Arc::clone(&turn_progress)),
+        );
+        // 长工具调用期间由后台节拍补事实进度；守卫随本轮 run 结束自动取消。
+        let _tool_heartbeat = observability.spawn_heartbeat();
         let builder = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
@@ -677,12 +685,7 @@ pub(crate) async fn run(
                 tx.clone(),
                 handoff_batch.clone(),
             ))
-            .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
-                tx.clone(),
-                handoff_batch.clone(),
-                session_progress,
-                Some(Arc::clone(&turn_progress)),
-            ))
+            .add_hook(observability)
             .add_hook(crate::agent::rig_hook::ContextBudgetHook::new(
                 settings.compact_at_tokens,
                 settings.keep_recent_tokens,
@@ -776,6 +779,8 @@ pub(crate) async fn run(
                 result = drive => result,
             }
         };
+        // run 已结束，先停心跳，避免收口短推理/失败整理期间还报旧的「仍在执行」。
+        drop(_tool_heartbeat);
         match result {
             Ok(response) => {
                 let answer = final_text(response.output());
