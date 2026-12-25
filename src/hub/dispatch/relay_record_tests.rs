@@ -4831,3 +4831,69 @@ fn lost_deferred_check_job_waits_for_next_check_instead_of_requeueing_goal() {
     );
     let _ = std::fs::remove_dir_all(&inner.data);
 }
+
+#[test]
+fn deferred_card_stays_open_until_cleared_then_done_auto_finalizes() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-clear-finish");
+    let created = create(&mut inner, "自动复查完成后清掉并自动收口", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.source.from = "smc".into();
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("finish-work", 30, Some(3))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    // 模型本轮收工但有异步复查未清：卡保持未完成，等待下一次到期检查。
+    inner.finish_inflight("rumi", &id, Phase::Done, "本轮先停在这里，外部结果还没回来。".into());
+    let waiting = task::load(&inner.data, &id).unwrap();
+    assert!(waiting.deferred.is_some());
+    assert_ne!(waiting.status, TaskStatus::Done, "有 deferred 时不能自动结案");
+
+    // 拿到结果并清掉复查后再交付 done：自动收口仍走现有唯一结案路径。
+    let created = create(&mut inner, "拿到结果后清掉复查并自动收口", None);
+    let done_id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &done_id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.source.from = "smc".into();
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&done_id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: done_id.clone(),
+            deferred: Some(deferred_input("finish-work-2", 30, Some(3))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: done_id.clone(),
+            deferred: None,
+            from: "smc".into(),
+        })
+        .unwrap();
+    assert!(task::load(&inner.data, &done_id).unwrap().deferred.is_none());
+    inner.finish_inflight(
+        "rumi",
+        &done_id,
+        Phase::Done,
+        "外部结果已取回并核对，交付完成。".into(),
+    );
+    let done = task::load(&inner.data, &done_id).unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(done.deferred.is_none());
+    let log = std::fs::read_to_string(inner.data.join("log/task").join(format!("{done_id}.log"))).unwrap();
+    assert!(log.contains("finalize:done"), "{log}");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
