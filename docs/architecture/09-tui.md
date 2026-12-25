@@ -163,8 +163,8 @@
 - 上下游：依赖 rumi-core 协议、`crate::client::device`（HubCandidate/Device）、`crate::limits`、theme、各子模块 State；被本组所有模块及整个 tui 引用，是事实上的中枢数据结构。
 
 ### `src/client/tui/status.rs`
-- 职责：底栏提示行：按页别与状态（toast、排队条目、连接中/未连上、补全/图片持有、删除二次确认）拼快捷键提示；后台任务徽标与红色「异常」共用同一渲染路径，另出黄色加粗「待拍板 N」。
-- 关键类型/函数/常量：`selected_toggle_label`（␣ 键语义：暂停/继续/启动/不可用，委托 `task_view::toggle_action`）；`hint_with_hits`（核心分支：toast 提示；补全/图片/常规键位；任务页导航与 ␣ 暂停继续；未起名 /name）；`decision_style`（黄色＋加粗，待拍板专用）；`classify_background_task`（异常信号优先，其次 `await_owner` 归 `Decision`，最后 `Doing`）；`background_task_counts` 返回（在做、待拍板、异常）；`append_task_counts` 按 `StatusBadgeKind` 输出可在任务页点击的徽标；`shortcuts`（按列宽贪心拼接「键 描述 · …」，dd 删除确认时第二个 d 高亮）。旧 `pending_tasks`（房间卡待确认迭代器）与「待决 N」g 快捷键已随确认机制移除。测试钉住房间提示文案与待拍板徽标样式/命中。
+- 职责：底栏提示行：按页别与状态（toast、排队条目、连接中/未连上、补全/图片持有、删除二次确认）拼快捷键提示；后台任务徽标与红色「异常」共用同一渲染路径，另出金色加粗的「待拍板 N」「受阻 N」「未办完 N」；「待拍板」只统计真正等提出人决定的卡。
+- 关键类型/函数/常量：`selected_toggle_label`（␣ 键语义：暂停/继续/启动/不可用，委托 `task_view::toggle_action`）；`hint_with_hits`（核心分支：toast 提示；补全/图片/常规键位；任务页导航与 ␣ 暂停继续；未起名 /name）；`decision_style`（金色＋加粗，待拍板、受阻、未办完共用）；`classify_background_task`（排除聊天与已结案卡后，`await_owner` 优先归 `Decision`；其次异常信号归 `Anomaly`；再是执行器声明 `blocked` 归 `Blocked`、有失败/跳过步骤归 `Unfinished`；其余 doing 归 `Doing`）；`background_task_counts` 返回 `BackgroundTaskCounts`（在做、待拍板、受阻、未办完、异常）；`append_task_counts` 按 `StatusBadgeKind` 输出可在任务页点击的徽标；`shortcuts`（按列宽贪心拼接「键 描述 · …」，dd 删除确认时第二个 d 高亮）。旧 `pending_tasks`（房间卡待确认迭代器）与「待决 N」g 快捷键已随确认机制移除。测试钉住房间提示文案、正式待拍板优先于异常关键词、受阻/未办完独立计数与徽标样式/命中。
 - 上下游：依赖 `paint::{align_right,fit}`、`tasks`/`task_view`（页别与动作）、`hits`（补全）；被 `frame::footer` 调用。
 
 ### `src/client/tui/jobs_run.rs`
@@ -182,7 +182,7 @@
 - 关键类型/函数/常量：`Shell{area,body,footer}`与 `open`（`[Min(0),Length(1)]` 切 footer，套 `paint::detail_inner`）、`paint`（折行→`row_of` 行号映射→补 `DETAIL_BOTTOM_PAD`=5 行留白（mod.rs）→reveal 行保证露出→写 selectable_lines/transcript_origin→选择高亮→滚动条，返回 `Painted`）；`Painted{body,start,row_of,content_length,max_scroll}`；`empty`（空态清选择）、`section_header`（加粗 mist）、`footer_controls`（` [名字]` 控件依次排、放不下整条丢、命中区进 `tasks.hits`）、`rule`（分隔线宽度由调用方定）、`scroll_key`（PgUp/PgDn 步长=视口-2 至少 1，Home/End 直达）。
 - 绘制：`draw`（顶部留 1 空行、左侧留 4 列；正文宽 = inner.width - 5（4 列间隔 + 1 列滚动条），滚动条贴面板最右列，高度同 inner）。
 - 选择与复制（当前实现，选区存在 `State::selection_anchor/selection_end`，与对话区 `UiState::selection_*` 各自独立、互不跨越）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
-- 任务面与待拍板：`build_active_tasks_view` 把任务分为待拍板（`Decision`，标题「待拍板任务」）、异常（「异常任务」）与在做（「在途任务」）三段，抬头计数的金色待拍板与红色异常沿用 `status::decision_style` / 异常样式；任务卡正文的「当前等待你拍板确认」等金色分支同样复用 `status::decision_style`。
+- 任务面与待拍板：`build_active_tasks_view` 按同一分类把任务分为待拍板（`Decision`，只含 `await_owner` 的卡，标题「待拍板任务」）、受阻（`Blocked`，「受阻任务」）、未办完（`Unfinished`，「未办完任务」）、异常（`Anomaly`，「异常任务」）与在做（`Doing`，「在途任务」）分组，抬头计数的金色待拍板/受阻/未办完与红色异常沿用 `status::decision_style` / 异常样式；任务卡正文的「当前等待你拍板确认」等金色分支同样复用 `status::decision_style`。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
 ### `src/client/tui/detail_doc.rs`

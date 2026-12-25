@@ -275,7 +275,12 @@ pub(super) struct LinkHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StatusBadgeKind {
     Doing,
+    /// 真正等提出人拍板：卡上有结构化的 owner_decision（投影为 await_owner）。
     Decision,
+    /// 执行器声明受阻，尚未结案。
+    Blocked,
+    /// 未结案但已有失败或跳过的步骤。
+    Unfinished,
     Anomaly,
 }
 

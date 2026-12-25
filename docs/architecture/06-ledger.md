@@ -140,9 +140,9 @@
   - **步骤展示**：`display_steps`无计划步骤且未折写时回落事件窗口；`LIST_STEP_SUMMARY_CHARS: usize = 240`、`LIST_STEP_TITLE_CHARS: usize = 120`；`list_steps`列表/推送用截断版。
   - **记录列表**：`merge_sources`递归收集 merged_from；`list`/`project_list`全部未删除记录＋依赖投影；`list_open`过滤 closed_off/is_closed；`projected`/`projected_if`单卡按 `load_current`（盘上时间戳）回读，外部进程落终态后同进程 show 立刻可见，只读不回灌缓存。
   - **依赖投影**：`project_dependency`/`queued_dependency_projection`：仅 Todo 且有依赖时叠加——前置未 done 一律保持 Todo，result 写明「等待依赖 {id}（{状态}）」；旧 Blocked→Paused＋`dependency_blocked` 细分已随三态收敛移除。`legacy_row_status`无记录旧行经 `TaskStatus::from_phase` 归一到三态显示。
-  - **任务板视图**：`view`/`view_one`/`paused_recovery_views`/`dependencies_visible`/`view_with_deleted`（软删卡按记录补进变更动作查找）；`view_deleted`最近删除列表；`task_from_record`记录→线协议 `Task`（result 截 2000 字、title 截 200 字、`delivery_preview` 有交付即带预览截 4000 字）。
-  - **核心组装** `view_in_repo_recs`：记录按 id 建键；job 行经归属索引换任务 id 后 `fresh_record` 刷新；有记录的卡自成控制边界（parent 清空、kind=managed_task）；cleared 只隐藏无记录旧对话；`ledger::task_list` 建链后剔除 deleted/merged；逐卡覆盖快照字段（状态直接取 `rec.status`/`display_status`，job_id 取最新 job 行），依赖等待再叠加（前置未 done 停 todo 写明等待）；无记录的 queued/inflight 普通派发补 `[WIP]` 行（title 截 600 字）；按 updated_ms 倒序、同时间 id 升序排序。
-  - **内嵌测试**：派单快照不被过期 job 行推翻、列表/单卡读快照不按 job 行重算折写、列表截断旧事件文本（120/240）、单卡投影只建目标卡且取最新 job、旧 Paused 快照读成 todo 且忽略 error 行、跨卡 job 不影响本卡状态。
+  - **任务板视图**：`view`/`view_one`/`paused_recovery_views`/`dependencies_visible`/`view_with_deleted`（软删卡按记录补进变更动作查找）；`view_deleted`最近删除列表；`task_from_record`记录→线协议 `Task`（result 截 2000 字、title 截 200 字、`delivery_preview` 有交付即带预览截 4000 字，`await_owner`/`blocked` 由 `owner_decision` 与受阻回执派生）。
+  - **核心组装** `view_in_repo_recs`：记录按 id 建键；job 行经归属索引换任务 id 后 `fresh_record` 刷新；有记录的卡自成控制边界（parent 清空、kind=managed_task）；cleared 只隐藏无记录旧对话；`ledger::task_list` 建链后剔除 deleted/merged；逐卡覆盖快照字段（状态直接取 `rec.status`/`display_status`，job_id 取最新 job 行，`await_owner` 与 `blocked` 同样跟随快照），依赖等待再叠加（前置未 done 停 todo 写明等待）；无记录的 queued/inflight 普通派发补 `[WIP]` 行（title 截 600 字）；按 updated_ms 倒序、同时间 id 升序排序。
+  - **内嵌测试**：派单快照不被过期 job 行推翻、列表/单卡读快照不按 job 行重算折写、列表截断旧事件文本（120/240）、列表与推送投影从快照带上 `blocked` 且结案后清除、单卡投影只建目标卡且取最新 job、旧 Paused 快照读成 todo 且忽略 error 行、跨卡 job 不影响本卡状态。
 - 上下游：依赖 `super::*`（store 的 snapshots/matching/all/load_current/owner、record、dependency）、`crate::ledger`（query/task_list/root/context/cache/control）、`rumi_core::protocol::{Task, Scope, STOPPED}`。被 `task_ops.rs`、`agent/tools/task_read*`、`client/tui/tasks.rs`、`hub`（列表推送/恢复）调用。
 
 ### `src/ledger/task/record.rs`

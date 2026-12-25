@@ -1736,11 +1736,15 @@ fn build_active_tasks_view(
 ) -> DetailView {
     let mut anomalies: Vec<&Task> = Vec::new();
     let mut pending: Vec<&Task> = Vec::new();
+    let mut blocked_tasks: Vec<&Task> = Vec::new();
+    let mut unfinished_tasks: Vec<&Task> = Vec::new();
     let mut doing: Vec<&Task> = Vec::new();
     for task in &ui.task_records {
         match super::status::classify_background_task(task) {
             Some(super::StatusBadgeKind::Anomaly) => anomalies.push(task),
             Some(super::StatusBadgeKind::Decision) => pending.push(task),
+            Some(super::StatusBadgeKind::Blocked) => blocked_tasks.push(task),
+            Some(super::StatusBadgeKind::Unfinished) => unfinished_tasks.push(task),
             Some(super::StatusBadgeKind::Doing) => doing.push(task),
             None => {}
         }
@@ -1749,6 +1753,8 @@ fn build_active_tasks_view(
     let title = match focus {
         super::StatusBadgeKind::Anomaly => "异常任务".to_string(),
         super::StatusBadgeKind::Decision => "待拍板任务".to_string(),
+        super::StatusBadgeKind::Blocked => "受阻任务".to_string(),
+        super::StatusBadgeKind::Unfinished => "未办完任务".to_string(),
         super::StatusBadgeKind::Doing => "在途任务".to_string(),
     };
 
@@ -1767,6 +1773,12 @@ fn build_active_tasks_view(
     }
     if !pending.is_empty() {
         push_summary(format!("待拍板 {}", pending.len()), super::status::decision_style(ui));
+    }
+    if !blocked_tasks.is_empty() {
+        push_summary(format!("受阻 {}", blocked_tasks.len()), super::status::decision_style(ui));
+    }
+    if !unfinished_tasks.is_empty() {
+        push_summary(format!("未办完 {}", unfinished_tasks.len()), super::status::decision_style(ui));
     }
     if !anomalies.is_empty() {
         push_summary(
@@ -1863,10 +1875,17 @@ fn build_active_tasks_view(
         }
     };
 
-    if pending.is_empty() && anomalies.is_empty() && doing.is_empty() {
+    if pending.is_empty()
+        && blocked_tasks.is_empty()
+        && unfinished_tasks.is_empty()
+        && anomalies.is_empty()
+        && doing.is_empty()
+    {
         let empty = match focus {
             super::StatusBadgeKind::Anomaly => "当前没有异常任务。",
             super::StatusBadgeKind::Decision => "当前没有待拍板任务。",
+            super::StatusBadgeKind::Blocked => "当前没有受阻任务。",
+            super::StatusBadgeKind::Unfinished => "当前没有未办完任务。",
             super::StatusBadgeKind::Doing => "当前没有在途任务。",
         };
         push_text(&mut rows, empty, dim_style(ui), width);
@@ -1874,6 +1893,14 @@ fn build_active_tasks_view(
         if !pending.is_empty() {
             push_section(&mut rows, "待拍板", ui);
             push_list(&mut rows, &pending, "待拍板");
+        }
+        if !blocked_tasks.is_empty() {
+            push_section(&mut rows, "受阻", ui);
+            push_list(&mut rows, &blocked_tasks, "受阻");
+        }
+        if !unfinished_tasks.is_empty() {
+            push_section(&mut rows, "未办完", ui);
+            push_list(&mut rows, &unfinished_tasks, "未办完");
         }
         if !anomalies.is_empty() {
             push_section(&mut rows, "异常", ui);
@@ -4106,7 +4133,7 @@ mod tests {
                 context_bytes: None,
                 title: "核对异常卡".into(),
                 status: "todo".into(),
-                await_owner: true,
+                await_owner: false,
                 blocked: false,
                 result: "执行端失联".into(),
                 delivery_result: String::new(),
@@ -4194,6 +4221,91 @@ mod tests {
         assert!(text.contains("待拍板"), "{text}");
         assert!(text.contains("等你定导出方案"), "{text}");
         assert!(text.contains("等你拍板"), "{text}");
+    }
+
+    /// 任务清单把真正等拍板的卡、受阻卡、未办完卡分开计数和分组，后两者不再挂「等你拍板」。
+    #[test]
+    fn active_tasks_list_separates_waiting_decisions_from_blocked_and_unfinished() {
+        let mut ui = super::super::state::bare("tester");
+        let awaited: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-await-1",
+            "job_id": "job-await-1",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等你定是否继续",
+            "status": "todo",
+            "await_owner": true,
+            "result": "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑",
+            "source": "slash",
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("待拍板卡");
+        let blocked: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-blocked-1",
+            "job_id": "job-blocked-1",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "补生产凭据",
+            "status": "doing",
+            "blocked": true,
+            "conclusion": "还没办成：缺少生产接口凭据",
+            "result": "受阻",
+            "source": "slash",
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("受阻卡");
+        let unfinished: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-unfinished-1",
+            "job_id": "job-unfinished-1",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "修复失败测试",
+            "status": "doing",
+            "result": "仍有失败步骤",
+            "source": "slash",
+            "steps": [{"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}],
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("未办完卡");
+        ui.task_records = vec![awaited, blocked, unfinished];
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Decision);
+        let view = build_view(&ui, 100);
+        assert_eq!(view.title, "待拍板任务");
+        let summary = view
+            .summary
+            .as_ref()
+            .expect("summary")
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(summary.contains("待拍板 1"), "{summary}");
+        assert!(summary.contains("受阻 1"), "{summary}");
+        assert!(summary.contains("未办完 1"), "{summary}");
+        assert!(!summary.contains("异常"), "{summary}");
+        let text: String = view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("等你定是否继续"), "{text}");
+        assert!(text.contains("补生产凭据"), "{text}");
+        assert!(text.contains("修复失败测试"), "{text}");
+        assert_eq!(text.matches("等你拍板").count(), 1, "只有正式待拍板行标等你拍板：{text}");
+        assert!(text.contains("还没办成"), "{text}");
+        assert!(text.contains("还没办完"), "{text}");
+
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Blocked);
+        assert_eq!(build_view(&ui, 100).title, "受阻任务");
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Unfinished);
+        assert_eq!(build_view(&ui, 100).title, "未办完任务");
     }
 
     #[test]

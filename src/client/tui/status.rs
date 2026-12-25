@@ -80,7 +80,7 @@ pub(super) fn hint_with_hits(
     (line, badges)
 }
 
-/// 待拍板标识样式：与「异常」同一套徽标渲染路径，颜色用黄色并加粗。
+/// 待处理类标识样式：待拍板、受阻、未办完共用一条渲染路径，颜色用黄色并加粗。
 pub(super) fn decision_style(ui: &UiState) -> Style {
     Style::default()
         .fg(ui.palette.gold)
@@ -88,6 +88,8 @@ pub(super) fn decision_style(ui: &UiState) -> Style {
 }
 
 /// 分类单个后台任务：供底栏计数与右侧「在途任务清单」共用同一口径。
+/// 只有卡上带结构化 owner_decision（投影为 await_owner）才算「待拍板」；
+/// 受阻与有失败/跳过步骤的卡另归「受阻」「未办完」，异常关键词不再吞掉明确待拍板。
 pub(super) fn classify_background_task(
     task: &rumi_core::protocol::Task,
 ) -> Option<StatusBadgeKind> {
@@ -97,23 +99,31 @@ pub(super) fn classify_background_task(
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return None;
     }
+    if task.await_owner {
+        return Some(StatusBadgeKind::Decision);
+    }
     let is_anomaly = task.status == "error"
         || task.status == "failed"
         || task.result.contains("执行端失联")
         || task.result.contains("进程已不在")
         || task.result.contains("客户端断线")
         || task.result.contains("未自动排队");
+    if is_anomaly {
+        return Some(StatusBadgeKind::Anomaly);
+    }
+    if task.blocked {
+        return Some(StatusBadgeKind::Blocked);
+    }
     let unfinished = task.steps.iter().any(|step| {
         matches!(
             step.status,
             rumi_core::protocol::StepStatus::Failed | rumi_core::protocol::StepStatus::Skipped
         )
     });
-    if is_anomaly {
-        Some(StatusBadgeKind::Anomaly)
-    } else if task.await_owner || task.blocked || unfinished {
-        Some(StatusBadgeKind::Decision)
-    } else if crate::ledger::task::TaskStatus::from_name(&task.status)
+    if unfinished {
+        return Some(StatusBadgeKind::Unfinished);
+    }
+    if crate::ledger::task::TaskStatus::from_name(&task.status)
         == Some(crate::ledger::task::TaskStatus::Doing)
     {
         Some(StatusBadgeKind::Doing)
@@ -122,21 +132,29 @@ pub(super) fn classify_background_task(
     }
 }
 
-/// 统计后台任务：返回 (在做 N, 待拍板 M, 异常 K)。
-/// 在做只按账本状态 doing 计数；todo（含已停止回到待办的卡）与待回执不算在做。
-pub(super) fn background_task_counts(ui: &UiState) -> (usize, usize, usize) {
-    let mut doing = 0usize;
-    let mut decision = 0usize;
-    let mut anomaly = 0usize;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BackgroundTaskCounts {
+    pub(super) doing: usize,
+    pub(super) decision: usize,
+    pub(super) blocked: usize,
+    pub(super) unfinished: usize,
+    pub(super) anomaly: usize,
+}
+
+/// 统计后台任务：在做只按账本状态 doing 计数；todo（含已停止回到待办的卡）与待回执不算在做。
+pub(super) fn background_task_counts(ui: &UiState) -> BackgroundTaskCounts {
+    let mut counts = BackgroundTaskCounts::default();
     for task in &ui.task_records {
         match classify_background_task(task) {
-            Some(StatusBadgeKind::Doing) => doing += 1,
-            Some(StatusBadgeKind::Decision) => decision += 1,
-            Some(StatusBadgeKind::Anomaly) => anomaly += 1,
+            Some(StatusBadgeKind::Doing) => counts.doing += 1,
+            Some(StatusBadgeKind::Decision) => counts.decision += 1,
+            Some(StatusBadgeKind::Blocked) => counts.blocked += 1,
+            Some(StatusBadgeKind::Unfinished) => counts.unfinished += 1,
+            Some(StatusBadgeKind::Anomaly) => counts.anomaly += 1,
             None => {}
         }
     }
-    (doing, decision, anomaly)
+    counts
 }
 
 fn append_task_counts(
@@ -144,8 +162,13 @@ fn append_task_counts(
     cols: usize,
     line: &mut Line<'static>,
 ) -> Vec<(u16, u16, StatusBadgeKind)> {
-    let (doing, decision, anomaly) = background_task_counts(ui);
-    if doing == 0 && decision == 0 && anomaly == 0 {
+    let counts = background_task_counts(ui);
+    if counts.doing == 0
+        && counts.decision == 0
+        && counts.blocked == 0
+        && counts.unfinished == 0
+        && counts.anomaly == 0
+    {
         return Vec::new();
     }
     let mut badges = Vec::new();
@@ -171,23 +194,37 @@ fn append_task_counts(
         used += dot + w;
         need_dot = true;
     };
-    if doing > 0 {
+    if counts.doing > 0 {
         push_badge(
-            format!("在做 {doing}"),
+            format!("在做 {}", counts.doing),
             Style::default().fg(ui.palette.summary),
             StatusBadgeKind::Doing,
         );
     }
-    if decision > 0 {
+    if counts.decision > 0 {
         push_badge(
-            format!("待拍板 {decision}"),
+            format!("待拍板 {}", counts.decision),
             decision_style(ui),
             StatusBadgeKind::Decision,
         );
     }
-    if anomaly > 0 {
+    if counts.blocked > 0 {
         push_badge(
-            format!("异常 {anomaly}"),
+            format!("受阻 {}", counts.blocked),
+            decision_style(ui),
+            StatusBadgeKind::Blocked,
+        );
+    }
+    if counts.unfinished > 0 {
+        push_badge(
+            format!("未办完 {}", counts.unfinished),
+            decision_style(ui),
+            StatusBadgeKind::Unfinished,
+        );
+    }
+    if counts.anomaly > 0 {
+        push_badge(
+            format!("异常 {}", counts.anomaly),
             Style::default()
                 .fg(ui.palette.err)
                 .add_modifier(Modifier::BOLD),
@@ -313,10 +350,18 @@ mod tests {
             make("t-stop", "slash", "todo", false, "已停止"),
             make("t-run1", "slash", "inflight", false, ""),
             make("t-run2", "slash", "queued", false, ""),
-            make("t-err1", "slash", "todo", true, "执行端失联；未自动排队"),
+            make("t-err1", "slash", "todo", false, "执行端失联；未自动排队"),
         ];
         // t-run1 是执行中的卡，算在做；t-run2（queued→todo）、t-stop（todo 已停止）都不算在做。
-        assert_eq!(background_task_counts(&ui), (1, 0, 1));
+        // t-err1 只是带失联原因、没有 owner_decision，归异常，不算待拍板。
+        assert_eq!(
+            background_task_counts(&ui),
+            BackgroundTaskCounts {
+                doing: 1,
+                anomaly: 1,
+                ..Default::default()
+            }
+        );
         let (line, hits) = hint_with_hits(&ui, 80);
         let rendered = line.to_string();
         assert!(rendered.contains("在做 1"), "{rendered}");
@@ -329,7 +374,7 @@ mod tests {
 
 
     #[test]
-    fn blocked_background_task_counts_as_waiting_for_decision() {
+    fn blocked_background_task_is_not_a_waiting_decision() {
         let blocked: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
             "id": "t-blocked",
             "job_id": "t-blocked",
@@ -346,11 +391,11 @@ mod tests {
             "updated_ms": 1_796_562_012_000u64,
         }))
         .expect("卡");
-        assert_eq!(classify_background_task(&blocked), Some(StatusBadgeKind::Decision));
+        assert_eq!(classify_background_task(&blocked), Some(StatusBadgeKind::Blocked));
     }
 
     #[test]
-    fn unfinished_failed_step_card_counts_as_waiting_for_decision() {
+    fn unfinished_failed_step_card_is_not_a_waiting_decision() {
         let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
             "id": "t-failed-step",
             "job_id": "t-failed-step",
@@ -366,7 +411,93 @@ mod tests {
             "updated_ms": 1_796_562_012_000u64,
         }))
         .expect("卡");
+        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Unfinished));
+    }
+
+    /// 正式待拍板（owner_decision → await_owner）优先于失联/未自动排队等异常关键词，
+    /// 即使结果里带这些词、或有失败步骤，也只归「待拍板」。
+    #[test]
+    fn explicit_owner_decision_wins_over_anomaly_and_unfinished_signals() {
+        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t-lost-wait",
+            "job_id": "t-lost-wait",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等你决定是否继续",
+            "status": "todo",
+            "await_owner": true,
+            "blocked": true,
+            "result": "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑",
+            "source": "slash",
+            "steps": [{"n": 1, "title": "续跑", "status": "failed", "summary": "失联"}],
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+        }))
+        .expect("卡");
         assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Decision));
+        let mut ui = super::super::state::bare("mac");
+        ui.task_records = vec![task];
+        let counts = background_task_counts(&ui);
+        assert_eq!(
+            counts,
+            BackgroundTaskCounts {
+                decision: 1,
+                ..Default::default()
+            },
+            "真正等提出人决定的卡不进异常、受阻或未办完"
+        );
+    }
+
+    /// 受阻与未办完各有自己的徽标，不再冒充待拍板。
+    #[test]
+    fn blocked_and_unfinished_have_their_own_badges() {
+        let mut ui = super::super::state::bare("mac");
+        let blocked: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t-blocked",
+            "job_id": "t-blocked",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "等待生产凭据",
+            "status": "doing",
+            "blocked": true,
+            "result": "受阻",
+            "source": "slash",
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("受阻卡");
+        let unfinished: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t-failed-step",
+            "job_id": "t-failed-step",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "测试未通过",
+            "status": "doing",
+            "result": "仍有失败步骤",
+            "source": "slash",
+            "steps": [{"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}],
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("未办完卡");
+        ui.task_records = vec![blocked, unfinished];
+        let counts = background_task_counts(&ui);
+        assert_eq!(counts.decision, 0);
+        assert_eq!(counts.blocked, 1);
+        assert_eq!(counts.unfinished, 1);
+        assert_eq!(counts.anomaly, 0);
+        let (line, hits) = hint_with_hits(&ui, 120);
+        let rendered = line.to_string();
+        assert!(rendered.contains("受阻 1"), "{rendered}");
+        assert!(rendered.contains("未办完 1"), "{rendered}");
+        assert!(!rendered.contains("待拍板"), "{rendered}");
+        assert_eq!(
+            hits.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(),
+            vec![StatusBadgeKind::Blocked, StatusBadgeKind::Unfinished]
+        );
     }
 
     #[test]
@@ -389,7 +520,13 @@ mod tests {
         .expect("卡");
         ui.task_records = vec![pending];
         assert_eq!(classify_background_task(&ui.task_records[0]), Some(StatusBadgeKind::Decision));
-        assert_eq!(background_task_counts(&ui), (0, 1, 0));
+        assert_eq!(
+            background_task_counts(&ui),
+            BackgroundTaskCounts {
+                decision: 1,
+                ..Default::default()
+            }
+        );
         let (line, hits) = hint_with_hits(&ui, 80);
         let rendered = line.to_string();
         assert!(rendered.contains("待拍板 1"), "{rendered}");
@@ -446,6 +583,12 @@ mod tests {
             task("queued", "queued", "排队：等待调度派发"),
             task("running", "doing", ""),
         ];
-        assert_eq!(background_task_counts(&ui), (1, 0, 0));
+        assert_eq!(
+            background_task_counts(&ui),
+            BackgroundTaskCounts {
+                doing: 1,
+                ..Default::default()
+            }
+        );
     }
 }

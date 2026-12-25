@@ -436,6 +436,82 @@ mod tests {
         assert_eq!(task.steps[0].summary.chars().count(), 240);
     }
 
+    /// 列表/推送投影要从快照带上 blocked，不能只给详情页的 task_from_record 算。
+    #[test]
+    fn list_projection_carries_blocked_flag_from_snapshot() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-card-blocked-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::nid()
+        ));
+        let mut card = TaskRecord {
+            id: "blocked-card".into(),
+            title: "补生产凭据".into(),
+            goal: "完成交付".into(),
+            scope: "room".into(),
+            dispatch_id: "job-blocked".into(),
+            source: TaskSource {
+                from: "owner".into(),
+                ..Default::default()
+            },
+            status: TaskStatus::Doing,
+            ..Default::default()
+        };
+        card.self_check = Some(DeliverySelfCheck {
+            blocked: Some(rumi_core::protocol::NoChangeNote {
+                reason: "缺少生产凭据".into(),
+                evidence: "已检查配置".into(),
+            }),
+            ..Default::default()
+        });
+        save(&data, &card).unwrap();
+        ledger::persist_meta(
+            &data,
+            "job-blocked",
+            "owner",
+            "runner",
+            "inflight",
+            "完成交付",
+            "",
+            1,
+            "",
+            "task",
+            "room",
+            "",
+        );
+        let rows = ledger::query(
+            &data,
+            &ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let board = view(&data, &rows, "owner");
+        let listed = board
+            .iter()
+            .find(|task| task.id == "blocked-card")
+            .expect("列表投影应包含受阻卡");
+        assert!(listed.blocked, "列表投影要带出快照的 blocked 声明");
+        let selected = std::collections::HashMap::from([(card.id.as_str(), &card)]);
+        let packed = view_in_repo(&data, &rows, None, Some(&selected), |_| true);
+        let [via_packed] = packed.as_slice() else {
+            panic!("expected one packed card, built {}", packed.len());
+        };
+        assert!(via_packed.blocked, "推送用的单卡投影也要带出 blocked");
+        card.status = TaskStatus::Done;
+        save(&data, &card).unwrap();
+        let board = view(&data, &rows, "owner");
+        assert!(
+            !board
+                .iter()
+                .find(|task| task.id == "blocked-card")
+                .expect("已结案卡仍在列表")
+                .blocked,
+            "结案后不再展示受阻"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn single_card_projection_keeps_its_latest_job_without_building_other_cards() {
         let data =
@@ -867,6 +943,8 @@ fn view_in_repo_recs(
             task.external_links = rec.external_links.clone();
             task.execution_device = rec.execution_device.clone();
             task.await_owner = rec.owner_decision.is_some();
+            task.blocked =
+                rec.status != TaskStatus::Done && delivery_declares_blocked(rec);
             if projected_records.is_none() {
                 task.context_bytes =
                     Some(if cleared_legacy && !recs[&task.id].pending.is_empty() {
