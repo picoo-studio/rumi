@@ -283,6 +283,10 @@ pub struct TaskRecord {
     pub original_request: String,
     pub requirement_updates: Vec<RequirementUpdate>,
     pub pending: Vec<PendingContinuation>,
+    /// 通用异步复查信息：等待外部结果时挂在同一张卡上，由 Hub 到点续跑；
+    /// 不新增任务状态，完成/停止/删除即清除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<DeferredFollowUp>,
     #[serde(flatten)]
     pub(crate) historical_fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -399,6 +403,8 @@ impl TaskRecord {
             "receipt": self.receipt_ref(),
             "execution_delivered": self.has_delivery().then_some(&self.delivery_job),
             "self_check": self.self_check,
+            // 通用异步复查：存在即表示这张卡在等待外部结果，下一次何时复查；无则 null。
+            "deferred": self.deferred,
             // 待提出人拍板（结案或继续）的结构化标记；无则 null。
             "owner_decision": self.owner_decision,
             // 交付状态枚举（只读筛选口径）：none=未派单 / awaiting=已派单待回执 / delivered=已有回执。

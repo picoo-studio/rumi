@@ -23,6 +23,8 @@ mod dependency;
 pub(crate) use dependency::*;
 mod events;
 pub use events::*;
+mod deferred;
+pub use deferred::*;
 mod finalize;
 pub use finalize::*;
 mod lifecycle;

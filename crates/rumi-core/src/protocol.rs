@@ -430,6 +430,18 @@ pub enum ClientMsg {
         #[serde(default)]
         from: Option<String>,
     },
+    /// 登记/清除任务卡上的通用异步复查信息（远程 runner、静默控制工具走这里）。
+    TaskDefer {
+        id: String,
+        /// `deferred` 的线协议形状与工具入参一致；`clear=true` 时省略表示清除。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred: Option<serde_json::Value>,
+        #[serde(default)]
+        clear: bool,
+        /// 只给静默连接（`rumi task`）用：以谁的身份操作。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// 给任务卡挂一条外部链接（笔记关联走这里）。路由到所连 Hub 的账本，
     /// 与 TaskControl/TaskReassign 一致；跨机时卡在本进程本地盘上没有，不能本地写。
     TaskLink {

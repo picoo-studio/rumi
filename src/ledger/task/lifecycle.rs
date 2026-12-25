@@ -163,10 +163,11 @@ pub fn delivery_declares_blocked(rec: &TaskRecord) -> bool {
 /// 自动收尾触发前置：没有失败或跳过的步骤、回执没有声明受阻，且 TODO 全了结
 /// 或回执提供了理由和依据的无改动声明。失败/跳过/受阻不等于已经完成，必须由提出人确认或先补做。
 pub fn finalize_ready(rec: &TaskRecord) -> bool {
-    !rec
-        .steps
-        .iter()
-        .any(|step| matches!(step.status, StepStatus::Failed | StepStatus::Skipped))
+    rec.deferred.is_none()
+        && !rec
+            .steps
+            .iter()
+            .any(|step| matches!(step.status, StepStatus::Failed | StepStatus::Skipped))
         && !delivery_declares_blocked(rec)
         && (todos_all_checked(rec) || delivery_declares_no_change(rec))
 }

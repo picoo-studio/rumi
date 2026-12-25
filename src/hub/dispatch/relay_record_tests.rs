@@ -4563,3 +4563,189 @@ fn cron_save_pins_active_decisions_and_round_job_carries_them() {
     assert!(paused.paused_reason.contains("已替代旧版"), "{}", paused.paused_reason);
     let _ = std::fs::remove_dir_all(&inner.data);
 }
+
+
+fn deferred_input(work: &str, interval_sec: u64, max_checks: Option<u32>) -> crate::ledger::task::DeferredFollowUpInput {
+    crate::ledger::task::DeferredFollowUpInput {
+        work_id: work.into(),
+        check_tool: "mcp_demo_get".into(),
+        check_args: json!({"work": work}),
+        done_when: "外部工作结束并返回可核结果".into(),
+        result_hint: "取最终结果与产物".into(),
+        interval_sec,
+        deadline_sec: None,
+        max_checks,
+        on_blocked: "需要授权时回来问提出人".into(),
+    }
+}
+
+#[test]
+fn deferred_due_wakes_the_same_task_card_without_adding_a_state() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-due-wake");
+    let created = create(&mut inner, "跟进外部异步结果并验收", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push("previous-attempt".into());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    let cards_before = task::list(&inner.data).len();
+
+    let receipt = inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("work-1", 30, Some(3))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    assert_eq!(receipt["phase"], json!("deferred"));
+    assert_eq!(receipt["task_id"], json!(id));
+    assert_eq!(receipt["status"], json!("doing"));
+    let saved = task::load(&inner.data, &id).unwrap();
+    let deferred = saved.deferred.clone().expect("deferred saved");
+    assert_eq!(deferred.attempts, 0);
+    assert_eq!(deferred.max_checks, 3);
+    assert!(!task::finalize_ready(&saved), "等待外部结果时不能自动收口");
+
+    // 还没到点：不唤醒、不改变次数。
+    assert!(!inner.activate_deferred(now_ms()));
+    let mut saved = task::load(&inner.data, &id).unwrap();
+    let mut due = saved.deferred.clone().unwrap();
+    due.next_check_at_ms = now_ms().saturating_sub(1);
+    saved.deferred = Some(due);
+    task::save(&inner.data, &saved).unwrap();
+
+    assert!(inner.activate_deferred(now_ms()), "due deferred should queue same-card continuation");
+    assert_eq!(task::list(&inner.data).len(), cards_before, "不新建第二张卡");
+    let job = inner
+        .jobs
+        .values()
+        .find(|job| !interactive(&inner.data, job) && job.text.contains("【到期复查｜异步委派】"))
+        .expect("due check job");
+    assert!(job.task && job.managed);
+    assert!(job.text.contains("mcp_demo_get"));
+    assert!(job.text.contains("外部工作结束并返回可核结果"));
+    assert!(job.text.contains("work-1"));
+    let after = task::load(&inner.data, &id).unwrap();
+    assert_ne!(after.status, TaskStatus::Done, "复查续跑仍沿用现有三态，不新增等待状态");
+    let after_deferred = after.deferred.clone().unwrap();
+    assert_eq!(after_deferred.attempts, 1);
+    assert!(after_deferred.next_check_at_ms > now_ms());
+    // 同一时刻再调度：已有活的 job 且下次时间未到，不重复派工。
+    assert!(!inner.activate_deferred(now_ms()));
+    assert_eq!(
+        inner
+            .jobs
+            .values()
+            .filter(|job| job.text.contains("【到期复查｜异步委派】"))
+            .count(),
+        1
+    );
+
+    let cleared = inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: None,
+            from: "smc".into(),
+        })
+        .unwrap();
+    assert_eq!(cleared["phase"], json!("deferred_cleared"));
+    assert!(task::load(&inner.data, &id).unwrap().deferred.is_none());
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+#[test]
+fn deferred_max_checks_triggers_final_round_and_clears_wait() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-max-checks");
+    let created = create(&mut inner, "最多复查一次的异步跟进", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push("previous-attempt".into());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("work-final", 10, Some(1))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    let mut saved = task::load(&inner.data, &id).unwrap();
+    let mut due = saved.deferred.clone().unwrap();
+    due.next_check_at_ms = now_ms().saturating_sub(1);
+    saved.deferred = Some(due);
+    task::save(&inner.data, &saved).unwrap();
+    assert!(inner.activate_deferred(now_ms()));
+    let job = inner
+        .jobs
+        .values()
+        .find(|job| job.text.contains("【到期复查｜异步委派】"))
+        .expect("final check job");
+    assert!(job.text.contains("这是最后一次复查"));
+    let after = task::load(&inner.data, &id).unwrap();
+    assert!(after.deferred.is_none(), "达到上限后不再安排下一轮");
+    assert_ne!(after.status, TaskStatus::Done, "未收口仍是未完成，不伪装完成");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+#[test]
+fn task_defer_wire_request_round_trips_generic_deferred() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-wire");
+    let created = create(&mut inner, "远程执行器登记异步复查", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.source.from = "smc".into();
+    rec.runner = "rumi".into();
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    let deferred = json!({
+        "work_id": "wire-work",
+        "check_tool": "mcp_demo_get",
+        "check_args": {"id": "wire-work"},
+        "done_when": "状态变为 done",
+        "result_hint": "取最终结果",
+        "interval_sec": 20,
+        "max_checks": 2,
+        "on_blocked": "需要授权时回来"
+    });
+    assert!(inner.handle_workspace_request(
+        "smc",
+        Some("smc"),
+        ClientMsg::TaskDefer {
+            id: id.clone(),
+            deferred: Some(deferred),
+            clear: false,
+            from: None,
+        },
+    ));
+    let saved = task::load(&inner.data, &id).unwrap();
+    let stored = saved.deferred.expect("wire defer saved");
+    assert_eq!(stored.work_id, "wire-work");
+    assert_eq!(stored.max_checks, 2);
+    assert_eq!(saved.status, TaskStatus::Doing);
+    assert!(inner.handle_workspace_request(
+        "smc",
+        Some("smc"),
+        ClientMsg::TaskDefer {
+            id: id.clone(),
+            deferred: None,
+            clear: true,
+            from: None,
+        },
+    ));
+    assert!(task::load(&inner.data, &id).unwrap().deferred.is_none());
+    let _ = std::fs::remove_dir_all(&inner.data);
+}

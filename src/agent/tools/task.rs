@@ -74,6 +74,12 @@ pub(crate) enum TaskToolRequest {
         depends_on: Option<Vec<String>>,
         from: String,
     },
+    /// 登记/更新/清除任务卡上的通用异步复查信息。
+    Defer {
+        task_id: String,
+        deferred: Option<crate::ledger::task::DeferredFollowUpInput>,
+        from: String,
+    },
     Control {
         task_id: String,
         action: TaskAction,
@@ -117,6 +123,7 @@ pub(crate) enum Action {
     Resume,
     Start,
     Continue,
+    Defer,
 }
 
 /// action 的单一入口：名字、描述标签与参数提示只在这张表里定义。
@@ -146,6 +153,7 @@ const ACTION_CATALOG: &[ActionSpec] = &[
     ActionSpec { action: Action::Resume, name: "resume", label: "恢复", usage: "task_id" },
     ActionSpec { action: Action::Start, name: "start", label: "启动", usage: "task_id" },
     ActionSpec { action: Action::Continue, name: "continue", label: "补要求", usage: "task_id+要补的要求（在跑就投递、没在跑先并入再重启，不新建卡）" },
+    ActionSpec { action: Action::Defer, name: "defer", label: "复查", usage: "task_id+deferred（登记；clear_deferred 清除）" },
 ];
 
 impl Action {
@@ -271,6 +279,11 @@ pub(crate) struct TaskArgs {
     /// list 是否连软删卡（deleted=true）一起列出。
     #[serde(default)]
     pub(crate) include_deleted: Option<bool>,
+    /// 通用异步复查描述；仅 action=defer 使用。
+    #[serde(default)]
+    pub(crate) deferred: Option<crate::ledger::task::DeferredFollowUpInput>,
+    #[serde(default)]
+    pub(crate) clear_deferred: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -320,6 +333,23 @@ impl Task {
                             "properties":{"reference":{"type":"string","description":prompt::OUTPUT_REFERENCE},"subject":{"type":"string"}}}
                     }
                 },
+                "deferred":{
+                    "type":"object","additionalProperties":false,
+                    "required":["work_id","check_tool","done_when","interval_sec"],
+                    "description":"仅 defer；外部异步工作的复查协议。到点后调度器续跑同一张任务卡执行检查，任务仍沿用三态，不新增状态。",
+                    "properties":{
+                        "work_id":{"type":"string","description":"外部工作标识（如会话号/作业号），同一 work_id 续登记会保留已检查次数"},
+                        "check_tool":{"type":"string","description":"复查时调用的已授权工具名，例如 mcp_aide_get_session"},
+                        "check_args":{"type":"object","description":"传给 check_tool 的参数对象","additionalProperties":true},
+                        "done_when":{"type":"string","description":"什么状态算完成；不能只说稍后再看"},
+                        "result_hint":{"type":"string","description":"完成后从哪里取最终结果/产物"},
+                        "interval_sec":{"type":"integer","minimum":1,"description":"多久后安排下一次复查（秒）"},
+                        "deadline_sec":{"type":"integer","minimum":0,"description":"最晚等待秒数；0 表示清除截止，省略沿用同一 work_id 原值"},
+                        "max_checks":{"type":"integer","minimum":0,"maximum":1000,"description":"最多复查次数；0 表示不设上限，省略沿用同一 work_id 原值"},
+                        "on_blocked":{"type":"string","description":"遇到阻塞时怎么回来：需要的授权/默认动作/交给谁"}
+                    }
+                },
+                "clear_deferred":{"type":"boolean","description":"仅 defer；完成、受阻或转人工时清除本卡复查信息，不能和 deferred 同传"},
                 "detail":show_detail_schema(),
                 "offset":{"type":"integer","minimum":0,"description":prompt::OFFSET}
             }
@@ -626,6 +656,31 @@ fn prepare_with_origin(
                     priority: args.priority,
                     resources: args.resources,
                     depends_on: args.depends_on,
+                    from,
+                },
+                TaskReply::Forward,
+            ))
+        }
+        Action::Defer => {
+            let task_id = resolve_task_for_action(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            let deferred = match (args.clear_deferred, args.deferred.clone()) {
+                (true, Some(_)) => {
+                    return Err("defer 的 clear_deferred 不能和 deferred 同传".into());
+                }
+                (true, None) => None,
+                (false, Some(input)) => {
+                    crate::ledger::task::validate_deferred_input(&input)?;
+                    Some(input)
+                }
+                (false, None) => {
+                    return Err("defer 需要 deferred 对象，或传 clear_deferred=true".into());
+                }
+            };
+            Ok(PreparedTask::Mutate(
+                TaskToolRequest::Defer {
+                    task_id,
+                    deferred,
                     from,
                 },
                 TaskReply::Forward,
@@ -1205,6 +1260,7 @@ impl TaskToolRequest {
             | TaskToolRequest::Continue { from, .. }
             | TaskToolRequest::Reassign { from, .. }
             | TaskToolRequest::Update { from, .. }
+            | TaskToolRequest::Defer { from, .. }
             | TaskToolRequest::Control { from, .. }
             | TaskToolRequest::Link { from, .. } => {
                 if from.trim().is_empty() {
@@ -1368,6 +1424,33 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
         } => {
             let id = task_id.clone();
             send_then_wait!(client, ClientMsg::TaskUpdate { id, priority, resources, depends_on, from: Some(from) }, task_id, "update", "更新调度写出失败")
+        }
+        TaskToolRequest::Defer {
+            task_id,
+            deferred,
+            from,
+        } => {
+            let id = task_id.clone();
+            let deferred = match deferred {
+                Some(value) => Some(
+                    serde_json::to_value(value)
+                        .map_err(|error| format!("复查信息序列化失败：{error}"))?,
+                ),
+                None => None,
+            };
+            let clear = deferred.is_none();
+            send_then_wait!(
+                client,
+                ClientMsg::TaskDefer {
+                    id,
+                    deferred,
+                    clear,
+                    from: Some(from)
+                },
+                task_id,
+                "defer",
+                "复查信息写出失败"
+            )
         }
         TaskToolRequest::Control {
             task_id,
@@ -2042,6 +2125,77 @@ mod tests {
                 _ => panic!("update 应走 Update 请求"),
             },
             _ => panic!("update 应走 Mutate 通道"),
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn defer_prepare_validates_the_generic_protocol_and_clear_switch() {
+        let data = temp_data("defer-prepare");
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord {
+                id: "async-card".into(),
+                status: crate::ledger::task::TaskStatus::Doing,
+                source: crate::ledger::task::TaskSource {
+                    from: "tester".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, schema) = Task::schema_for(Some(&data));
+        assert!(schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "defer"));
+        assert!(schema["properties"]["deferred"]["properties"]["check_tool"].is_object());
+        assert!(schema["properties"]["clear_deferred"].is_object());
+
+        let input = json!({
+            "work_id":"work-1",
+            "check_tool":"mcp_demo_get",
+            "check_args":{"id":"1"},
+            "done_when":"状态变为 done",
+            "result_hint":"取结果与产物",
+            "interval_sec":30,
+            "deadline_sec":600,
+            "max_checks":5,
+            "on_blocked":"需要授权时回来问"
+        });
+        let prepared = prepare(
+            &data,
+            &json!({"action":"defer","task_id":"async-card","deferred":input}),
+            None,
+        )
+        .unwrap();
+        match prepared {
+            PreparedTask::Mutate(TaskToolRequest::Defer { task_id, deferred: Some(d), from }, _) => {
+                assert_eq!(task_id, "async-card");
+                assert_eq!(from, "tester");
+                assert_eq!(d.work_id, "work-1");
+                assert_eq!(d.check_tool, "mcp_demo_get");
+                assert_eq!(d.interval_sec, 30);
+            }
+            _ => panic!("defer 应进入 Defer 请求"),
+        }
+        let cleared = prepare(
+            &data,
+            &json!({"action":"defer","task_id":"async-card","clear_deferred":true}),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(cleared, PreparedTask::Mutate(TaskToolRequest::Defer { deferred: None, .. }, _)));
+        for args in [
+            json!({"action":"defer","task_id":"async-card"}),
+            json!({"action":"defer","task_id":"async-card","clear_deferred":true,"deferred":input}),
+            json!({"action":"defer","task_id":"async-card","deferred":{
+                "work_id":"work-1","check_tool":"rm -rf","check_args":{},"done_when":"x","interval_sec":30
+            }}),
+        ] {
+            assert!(prepare(&data, &args, None).is_err(), "{args}");
         }
         std::fs::remove_dir_all(&data).unwrap();
     }

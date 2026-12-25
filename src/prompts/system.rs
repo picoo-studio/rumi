@@ -26,7 +26,7 @@ const HEAD_REPLY: &str = "## 回复口径\n";
 pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
 /// 会话线的中途出口：会话进行中才发现要动手，当轮就交出去，不等轮次／时间上限。
 /// 首轮的去向由 `agent::session_route` 先定；这一句管进对话循环之后半路才发现的事。
-pub(crate) const SESSION_EXIT: &str = "## 会话中途出口\n会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。";
+pub(crate) const SESSION_EXIT: &str = "## 会话中途出口\n会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。外部异步工作要等结果的，在卡上用 rumi_task action=defer 登记复查。";
 /// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
 /// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
 /// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。

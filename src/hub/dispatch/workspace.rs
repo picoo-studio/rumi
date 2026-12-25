@@ -147,6 +147,25 @@ impl Inner {
                     "note": "任务调度信息已更新"
                 }))
             }
+            crate::agent::tools::task::TaskToolRequest::Defer {
+                task_id,
+                deferred,
+                from,
+            } => {
+                let cleared = deferred.is_none();
+                let rec = self.defer_task(&from, &task_id, deferred)?;
+                Ok(serde_json::json!({
+                    "task_id": rec.id,
+                    "phase": if cleared { "deferred_cleared" } else { "deferred" },
+                    "status": rec.status.as_str(),
+                    "deferred": rec.deferred,
+                    "note": if cleared {
+                        "已清除异步复查信息"
+                    } else {
+                        "已登记异步复查；到期由调度续跑同一张卡，不占着执行位等"
+                    }
+                }))
+            }
             crate::agent::tools::task::TaskToolRequest::Control {
                 task_id,
                 action,
@@ -162,6 +181,39 @@ impl Inner {
                 }))
             }
         }
+    }
+
+    pub(in crate::hub) fn defer_task(
+        &mut self,
+        who: &str,
+        id: &str,
+        deferred: Option<crate::ledger::task::DeferredFollowUpInput>,
+    ) -> Result<crate::ledger::task::TaskRecord, String> {
+        let canonical = crate::task_ops::resolve_task_id(&self.data, id).ok_or("任务不存在")?;
+        let record = crate::ledger::task::load(&self.data, &canonical)
+            .ok_or("任务记录不存在")?;
+        if !record.source.from.trim().is_empty()
+            && !crate::ledger::control::same_requester_identity(&record.source.from, who)
+            && !self.acts_for_owner(who, &record.source.from)
+        {
+            return Err(format!(
+                "只能由原任务提出人或代主人执行的 rumi 登记复查（当前「{who}」，提出人「{}」）",
+                record.source.from
+            ));
+        }
+        let cleared = deferred.is_none();
+        let rec = crate::ledger::task::set_deferred(&self.data, &canonical, deferred)?;
+        crate::ledger::task::append_log(
+            &self.data,
+            &canonical,
+            if cleared { "defer:clear" } else { "defer:set" },
+            None,
+            "",
+            who,
+        );
+        self.schedule();
+        self.publish_tasks();
+        Ok(rec)
     }
 
     fn task_read_local(
@@ -345,6 +397,43 @@ impl Inner {
                 .map(|()| {
                     silent.then(|| sys_reply(format!("任务 {id} 调度信息已更新")))
                 }),
+            ClientMsg::TaskDefer {
+                id,
+                deferred,
+                clear,
+                from,
+            } => {
+                let parsed = if clear {
+                    if deferred.is_some() {
+                        Err("TaskDefer 的 clear 不能和 deferred 同传".to_string())
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    match deferred {
+                        Some(value) => serde_json::from_value::<
+                            crate::ledger::task::DeferredFollowUpInput,
+                        >(value)
+                        .map(Some)
+                        .map_err(|error| format!("复查信息无效：{error}")),
+                        None => Err("TaskDefer 缺少 deferred".into()),
+                    }
+                };
+                request_actor(connected, from.as_deref())
+                    .and_then(|who| {
+                        let input = parsed?;
+                        self.defer_task(who, &id, input)
+                    })
+                    .map(|rec| {
+                        silent.then(|| {
+                            sys_reply(if rec.deferred.is_some() {
+                                format!("任务 {id} 已登记异步复查")
+                            } else {
+                                format!("任务 {id} 的异步复查已清除")
+                            })
+                        })
+                    })
+            }
             ClientMsg::JobCancel { id, from } => request_actor(connected, from.as_deref())
                 // 静默调用方的确认只回到那条连接，不进对话，不算对话里已有停止确认。
                 .and_then(|who| self.cancel_job(who, &id, !silent))

@@ -33,6 +33,7 @@ pub fn settle_done(rec: &mut TaskRecord, note: &str) {
     rec.finalize_failures = 0;
     rec.owner_decision = None;
     rec.pending.clear();
+    rec.deferred = None;
     rec.pause_req = false;
     append_result(rec, note);
 }

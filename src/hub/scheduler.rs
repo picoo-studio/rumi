@@ -368,6 +368,98 @@ impl Inner {
         }
     }
 
+    /// 到期续跑挂有通用异步复查信息（`TaskRecord.deferred`）的同一张卡。
+    ///
+    /// 等待期间不占执行槽、不驻留 job；到点或超过次数/截止时把同一张任务卡作为
+    /// 续跑任务重新入队，任务仍只走原有 todo/doing/done 与来源回包链路。
+    pub(super) fn activate_deferred(&mut self, now: u64) -> bool {
+        use crate::ledger::task::TaskStatus;
+        let snapshots = crate::ledger::task::matching(&self.data, |record| {
+            !record.deleted
+                && record.status != TaskStatus::Done
+                && record.deferred.is_some()
+        });
+        let mut changed = false;
+        for snapshot in snapshots {
+            let Some(record) = crate::ledger::task::load(&self.data, &snapshot.id) else {
+                continue;
+            };
+            let Some(deferred) = record.deferred.clone() else {
+                continue;
+            };
+            if record.pause_req || record.status == TaskStatus::Done {
+                continue;
+            }
+            let deadline_reached = deferred.deadline_reached(now);
+            if !deadline_reached && now < deferred.next_check_at_ms {
+                continue;
+            }
+            if self.jobs.values().any(|job| {
+                !interactive(&self.data, job)
+                    && crate::ledger::task::owner(&self.data, &job.id).as_deref()
+                        == Some(record.id.as_str())
+            }) {
+                continue;
+            }
+            let asker = if record.source.from.trim().is_empty() {
+                rumi_core::protocol::DEFAULT_SOURCE.to_string()
+            } else {
+                record.source.from.clone()
+            };
+            let runner = pinned_runner_parts(
+                &record.runner,
+                &record.execution_device,
+                rumi_core::protocol::is_rumi(&record.runner),
+            );
+            if self.runner_host(&runner).is_none()
+                && !(rumi_core::protocol::is_device_agent_target(&runner)
+                    && self.resolve_runner(Some(&runner)).is_ok())
+            {
+                continue;
+            }
+            let next_attempt = deferred.attempts.saturating_add(1);
+            let final_round = deadline_reached || deferred.max_checks_reached(next_attempt);
+            let text = crate::ledger::task::check_prompt(&record, &deferred, final_round);
+            let parent = record.jobs.last().cloned().unwrap_or_default();
+            let mut flags = AskFlags::task(None);
+            flags.parent = parent;
+            flags.task = true;
+            flags.managed = true;
+            flags.goal = Some(record.goal.clone());
+            flags.priority = record.priority;
+            flags.resources = record.resources.clone();
+            flags.depends_on = record.depends_on.clone();
+            flags.edit = self.edit_granted(&asker, &runner);
+            if self
+                .assign(&runner, Scope::Room, &asker, text, flags)
+                .is_none()
+            {
+                continue;
+            }
+            if let Some(mut current) = crate::ledger::task::load(&self.data, &record.id) {
+                if let Some(mut current_deferred) = current.deferred.clone() {
+                    if final_round {
+                        current.deferred = None;
+                    } else {
+                        current_deferred.attempts = next_attempt;
+                        current_deferred.next_check_at_ms = now.saturating_add(current_deferred.interval_ms);
+                        current.deferred = Some(current_deferred);
+                    }
+                    current.updated_ms = now;
+                    if let Err(error) = crate::ledger::task::save(&self.data, &current) {
+                        crate::log_err(
+                            &self.data,
+                            &format!("异步复查推进失败 {}：{error}", record.id),
+                        );
+                    } else {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// 待开始的卡自动进排队：口径是「所有待开始任务都可以进入排队」。
     ///
     /// 这里只负责把卡变成一条真实的 job。依赖未完成、席位不足都由
@@ -378,6 +470,7 @@ impl Inner {
             !record.deleted
                 && record.status == TaskStatus::Todo
                 && !record.pause_req
+                && record.deferred.is_none()
         });
         if planned.is_empty() {
             return;
@@ -897,6 +990,7 @@ impl Inner {
         let reconciled = self.reconcile_running_task_liveness(None, now_ms());
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
+        let deferred = self.activate_deferred(now_ms());
         self.queue_planned_tasks();
         let mut queue_write_failed = false;
         let mut ordered = self.queued_dispatch_order();
@@ -953,6 +1047,7 @@ impl Inner {
             || changed
             || reconciled
             || traced
+            || deferred
         {
             self.publish_tasks();
         }

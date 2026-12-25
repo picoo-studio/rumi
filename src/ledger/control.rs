@@ -99,6 +99,7 @@ fn clear_terminated_result(rec: &mut TaskRecord) {
     rec.result.clear();
     rec.conclusion.clear();
     rec.self_check = None;
+    rec.deferred = None;
 }
 
 /// 记一次控制动作：状态与原因落盘 + 过程记录。
@@ -131,6 +132,7 @@ pub fn record(
             TaskAction::Stop => {
                 rec.pause_req = false;
                 rec.pending.clear();
+                rec.deferred = None;
                 // 停止即退出在途：清掉派单与回执标记，不再留在「已派单待回执」。
                 clear_inflight_marks(rec);
                 if rec.owner_decision.is_some() {
@@ -158,6 +160,7 @@ pub fn record(
                 rec.pause_req = false;
                 rec.deleted = true;
                 rec.pending.clear();
+                rec.deferred = None;
             }
         }
         rec.updated_ms = rumi_core::protocol::now_ms();

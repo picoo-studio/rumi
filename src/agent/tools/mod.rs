@@ -995,7 +995,7 @@ mod tool_description_budget_tests {
         ("rumi_task", 255, 283), ("rumi_note", 614, 630),
         ("rumi_cron", 202, 208),
     ];
-    const TOTAL_BUDGET: usize = 1087;
+    const TOTAL_BUDGET: usize = 1094;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![

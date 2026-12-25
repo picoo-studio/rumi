@@ -58,7 +58,10 @@ pub(super) async fn run_ticks(hub: Weak<Mutex<Inner>>) {
     loop {
         every.tick().await;
         let Some(hub) = hub.upgrade() else { return };
-        hub.lock().await.cron_tick(now_ms() as i64);
+        let mut hub = hub.lock().await;
+        hub.cron_tick(now_ms() as i64);
+        // 到期复查同一张任务卡：复用同一调度器，不另起定时定义或通知链路。
+        hub.schedule();
     }
 }
 

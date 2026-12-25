@@ -138,6 +138,7 @@ fn context_fields(rec: &TaskRecord, limit: usize) -> serde_json::Value {
         "original_request": rec.original_request,
         "requirement_updates": context_requirement_updates(rec),
         "pending": rec.pending,
+        "deferred": rec.deferred,
         "scope": rec.scope_note,
         "no_go": rec.no_go,
         "resources": rec.resources,
