@@ -60,6 +60,7 @@ src/（rumi 应用）
 | `hist.json` | 房间可见聊天历史；写经临时文件替换；对模型上下文只读不重写 | hub/history.rs、agent/rig_memory.rs |
 | `log/chat` | 聊天归档 TSV：`ts\tscope\tfrom\t转义text`，追加写 | agent/archive.rs |
 | `log/jobs` | **执行历史**（不是活跃索引）TSV：派发快照与进度/终态行 | agent/archive.rs、hub/jobs.rs |
+| `log/origin-delivery.json` | 来源会话终态回传的持久待送达表：待送达终态（含幂等键）与最近已送达幂等键；送进来源连接才销账 | hub/origin_delivery.rs、hub/jobs.rs、hub/join.rs |
 | `log/task/`（含 `event/`、`job/`） | **任务卡快照与过程记录**（当前状态权威）：`<id>.json`；工具事件、事件侧车、job→task 归属索引；归档动作追加 `.filing.jsonl` | ledger/task/ |
 | `log/plan/` | 旧执行端计划上报快照 `<job>.json`；只单向兼容映射为任务步骤，不回写 | ledger/plan.rs、ledger/cache.rs |
 | `log/t/`、`log/index`、`log/out/` | 轮次全文归档与索引、长输出落盘；日志不自动回收，由 `scripts/log-retention.sh` 按需保养 | agent/archive.rs |

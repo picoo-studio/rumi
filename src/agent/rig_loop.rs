@@ -46,7 +46,7 @@ const RIG_TOOL_CONCURRENCY: usize = 4;
 const SESSION_MAX_TURNS: usize = 20;
 const SESSION_MAX_SECS: u64 = 300;
 const SESSION_BUDGET_FALLBACK: &str =
-    "这一轮还没有能确认的结果，我先停在这里；可以让我继续查，或把范围再说具体一点。";
+    "这一轮目前没查到能确认的结果，卡在还没拿到够下结论的事实；可以让我接着从这一步查，或把范围再说具体一点。";
 /// 收口短推理自己的时限：给得出就说进展，给不出就如实回落。
 const SESSION_BUDGET_SHORT_REPLY_SECS: u64 = 20;
 /// 收口回话不该出现的内部说法；命中即算不可用，回落固定文案。
@@ -63,25 +63,51 @@ const SESSION_HANDOFF_SHORT_SYSTEM: &str =
 /// 接手回执短推理自己的时限：拿不到一句自然回话就用带用户请求摘要的回落句。
 const SESSION_HANDOFF_SHORT_SECS: u64 = 8;
 
-/// 超限收口的固定文案（短推理不可用时才用）：有本轮进展就先说这一轮做到哪里，
-/// 再说后续去向；不出现任务号与内部术语。没进展时退回自然短句，不用固定句式。
-fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
-    let Some(progress) = progress
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| text.trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.')))
-    else {
-        return if handed_off {
-            "这一轮先到这里，剩下的事已经接过去了，完成后把结果交到这里。".into()
-        } else {
-            SESSION_BUDGET_FALLBACK.into()
-        };
-    };
-    if handed_off {
-        format!("{progress}。剩下的已经接手继续处理，完成后把结果交到这里。")
-    } else {
-        format!("{progress}。这一轮先停在这里，剩下的可以让我继续。")
+/// 把用户原话压成可复述的短摘要（回落句用），去掉句尾标点。
+fn prompt_brief(prompt: &str) -> String {
+    let brief = prompt
+        .trim()
+        .trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.' | '！' | '!' | '？' | '?'));
+    crate::clip_head(brief, 48)
+}
+
+fn trim_progress(progress: &str) -> &str {
+    progress
+        .trim()
+        .trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.'))
+}
+
+/// 交出去之后的回落句（短推理给不出时用）：带上用户这件事的摘要与本轮进展，
+/// 不说「已经接手继续处理」这种零信息固定句；真的一点信息都没有时直说目前没查到。
+fn handoff_short_fallback(brief: &str, progress: Option<&str>) -> String {
+    let brief = prompt_brief(brief);
+    let progress = progress.map(trim_progress).filter(|text| !text.is_empty());
+    match (brief.is_empty(), progress) {
+        (false, Some(progress)) => format!(
+            "这一轮做到「{progress}」；「{brief}」已经接过去了，完成后把结果送到这里。"
+        ),
+        (false, None) => format!("「{brief}」这件事已经接过去了，完成后把结果送到这里。"),
+        (true, Some(progress)) => format!(
+            "这一轮做到「{progress}」；剩下的已经接过去了，完成后把结果送到这里。"
+        ),
+        (true, None) => {
+            "目前没查到能确认的结果，卡在还没拿到够下结论的事实；这件事已经接过去了，完成后把结果送到这里。"
+                .into()
+        }
     }
+}
+
+/// 超限收口的固定文案（短推理不可用时才用）：有本轮进展就先说这一轮做到哪里，
+/// 再说后续去向；不出现任务号与内部术语。没进展时直说没查到、卡在哪，
+/// 转出去了就带上用户这件事的摘要，不再全员同一句。
+fn session_budget_message(progress: Option<&str>, handed_off: bool, brief: &str) -> String {
+    if handed_off {
+        return handoff_short_fallback(brief, progress);
+    }
+    let Some(progress) = progress.map(trim_progress).filter(|text| !text.is_empty()) else {
+        return SESSION_BUDGET_FALLBACK.into();
+    };
+    format!("{progress}。这一轮先停在这里，剩下的可以让我继续。")
 }
 
 /// 单轮预算只由交互线本身决定，不按具体渠道写死。
@@ -96,7 +122,7 @@ fn session_budget_short_messages(prompt: &str, progress: Option<&str>, handed_of
     let done = progress
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .unwrap_or("这一轮还在看，没有能确认的结论");
+        .unwrap_or("目前没查到能确认的结果，卡在还没拿到够下结论的事实");
     let ending = if handed_off {
         "剩下的已经接手继续做，有结果就送到这里。"
     } else {
@@ -158,7 +184,7 @@ async fn session_budget_takeover(
                     let progress = progress.filter(|text| !text.contains(&id));
                     return (
                         true,
-                        session_budget_message(progress.as_deref(), true),
+                        session_budget_message(progress.as_deref(), true, &opts.prompt),
                     );
                 }
                 Err(error) => {
@@ -167,7 +193,7 @@ async fn session_budget_takeover(
             }
         }
     }
-    (false, session_budget_message(progress.as_deref(), false))
+    (false, session_budget_message(progress.as_deref(), false, &opts.prompt))
 }
 
 async fn session_budget_reply(
@@ -195,7 +221,7 @@ fn handoff_receipt_fallback(
     match done {
         super::session_route::Handoff::Created(_) => {
             if brief.is_empty() {
-                done.reply().to_string()
+                handoff_short_fallback(&opts.prompt, None)
             } else {
                 format!("「{brief}」我接过去继续做，做完把结果送到这里。")
             }
@@ -211,7 +237,7 @@ fn handoff_receipt_fallback(
             } else if !brief.is_empty() {
                 format!("「{brief}」我接着原来的继续做完，结果送到这里。")
             } else {
-                done.reply().to_string()
+                handoff_short_fallback(&opts.prompt, None)
             }
         }
     }
@@ -809,15 +835,17 @@ pub(crate) async fn run(
                     None => false,
                 };
                 if handed_off {
-                    // 卡已建好转出去了，回用户那句也走短推理，不甩固定句式。
+                    // 卡已建好转出去了，回用户那句也走短推理；回落句带上用户这件事与本轮进展，
+                    // 不用「已经接手继续处理」这种零信息固定句。
+                    let progress = turn_progress.latest();
                     let receipt = session_budget_short_reply(
                         config,
                         opts,
-                        turn_progress.latest().as_deref(),
+                        progress.as_deref(),
                         true,
                     )
                     .await
-                    .unwrap_or_else(|| "已经接手继续处理，完成后把结果交到这里。".into());
+                    .unwrap_or_else(|| handoff_short_fallback(&opts.prompt, progress.as_deref()));
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
@@ -1441,21 +1469,39 @@ mod tests {
 
     #[test]
     fn session_budget_message_carries_actual_progress_and_no_internal_terms() {
-        let first = session_budget_message(Some("查清了轮次上限在 rig_loop.rs"), false);
-        let second = session_budget_message(Some("跑通了相关单测"), true);
+        let first = session_budget_message(Some("查清了轮次上限在 rig_loop.rs"), false, "帮我看下超限那句回话");
+        let second = session_budget_message(Some("跑通了相关单测"), true, "把导出改成 CSV");
         assert_ne!(first, second);
         assert!(first.contains("查清了轮次上限在 rig_loop.rs"), "{first}");
         assert!(second.contains("跑通了相关单测"), "{second}");
-        assert!(second.contains("已经接手继续处理"), "{second}");
-        for text in [&first, &second, &session_budget_message(None, false), &session_budget_message(None, true)] {
-            for banned in ["rumi_task", "预算", "卡", "任务", "{id}", "后台"] {
+        assert!(second.contains("把导出改成 CSV"), "{second}");
+        for text in [
+            &first,
+            &second,
+            &session_budget_message(None, false, "帮我看下超限那句回话"),
+            &session_budget_message(None, true, "把导出改成 CSV"),
+        ] {
+            for banned in ["rumi_task", "预算", "任务", "{id}", "后台"] {
                 assert!(!text.contains(banned), "{banned} in {text}");
             }
+            // 「卡在」是真人话，不算内部术语；剩下的「卡」才算。
+            assert!(!text.replace("卡在", "").contains('卡'), "{text}");
         }
-        // 没转出去：如实说明停在这里；转出去了：明确说已接手，不让用户再催。
-        assert_eq!(session_budget_message(None, false), SESSION_BUDGET_FALLBACK);
-        assert!(session_budget_message(None, true).contains("已经接过去了"));
-        let local = session_budget_message(Some("定位到两个相关文件。"), false);
+        // 没转出去又没进展：直说没查到、卡在哪；转出去了：带上用户这件事的摘要。
+        assert_eq!(
+            session_budget_message(None, false, "帮我看下超限那句回话"),
+            SESSION_BUDGET_FALLBACK
+        );
+        assert!(SESSION_BUDGET_FALLBACK.contains("没查到"), "{SESSION_BUDGET_FALLBACK}");
+        assert!(SESSION_BUDGET_FALLBACK.contains("卡在"), "{SESSION_BUDGET_FALLBACK}");
+        let handed = session_budget_message(None, true, "把导出改成 CSV");
+        assert!(handed.contains("把导出改成 CSV"), "{handed}");
+        assert!(handed.contains("已经接过去了"), "{handed}");
+        // 没有用户原话与进展时也不说「已经接手继续处理」这类零信息固定句。
+        let bare = session_budget_message(None, true, "");
+        assert!(!bare.contains("已经接手继续处理"), "{bare}");
+        assert!(bare.contains("没查到") && bare.contains("卡在"), "{bare}");
+        let local = session_budget_message(Some("定位到两个相关文件。"), false, "帮我看下日志");
         assert!(local.contains("定位到两个相关文件"), "{local}");
         assert!(!local.contains("。.") && !local.contains("。。"), "{local}");
     }
@@ -1469,7 +1515,8 @@ mod tests {
         let handed = session_budget_short_messages("把这批文档校准完", Some("改完了三篇"), true);
         assert!(handed.contains("已经接手继续做"), "{handed}");
         let local = session_budget_short_messages("问一句", None, false);
-        assert!(local.contains("没有能确认的结论"), "{local}");
+        assert!(local.contains("目前没查到能确认的结果"), "{local}");
+        assert!(local.contains("卡在"), "{local}");
         assert!(local.contains("等用户决定是否继续"), "{local}");
     }
 
@@ -1489,7 +1536,11 @@ mod tests {
         let continued = super::super::session_route::Handoff::Continued("card-2".into());
         let text = super::handoff_receipt_fallback(&opts, &continued, &open);
         assert!(text.contains("校准通道与集成笔记"), "{text}");
-        assert_ne!(text, super::super::session_route::HANDOFF_CONTINUED_REPLY);
+        assert!(!text.contains("这件事接着原来的做"), "{text}");
+        // 没有用户原话也没有卡标题时，回落句也要带出没查到、卡在哪，而不是一句固定套话。
+        let blank = session_route_opts("");
+        let bare = super::handoff_receipt_fallback(&blank, &continued, &[]);
+        assert!(bare.contains("没查到") && bare.contains("卡在"), "{bare}");
     }
 
     #[test]
@@ -1564,7 +1615,11 @@ mod tests {
 
         // 只数流式轮次；收口短推理那次非流式请求不计在内。
         assert_eq!(index.load(Ordering::Relaxed), SESSION_MAX_TURNS);
-        let expected = session_budget_message(Some("已管理定时 list"), false);
+        let expected = session_budget_message(
+            Some("已管理定时 list"),
+            false,
+            "keep going until the session budget closes the turn",
+        );
         assert_eq!(outcome.as_deref(), Ok(expected.as_str()));
         assert!(!SESSION_BUDGET_FALLBACK.contains("rumi_task"));
         assert!(!SESSION_BUDGET_FALLBACK.contains("预算"));
@@ -1808,7 +1863,10 @@ mod tests {
         assert!(!reply.contains("card-auto-1"), "{reply}");
         assert!(!reply.contains("预算") && !reply.contains("rumi_task"), "{reply}");
         assert!(!reply.contains("任务") && !reply.contains("卡") && !reply.contains("后台"), "{reply}");
-        assert_eq!(reply, session_budget_message(Some("已管理定时 list"), false));
+        assert_eq!(
+            reply,
+            session_budget_message(Some("已管理定时 list"), false, "把这件事从头到尾查清楚并修好")
+        );
         let captured = captured.lock().unwrap().clone();
         assert!(captured.is_none(), "预算耗尽不应自动建卡：{captured:?}");
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();

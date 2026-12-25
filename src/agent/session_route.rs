@@ -4,7 +4,7 @@
 //! `reply` 问句、咨询、确认，照常回话；`inline` 只读查证、清点、核对，当轮就地办完；
 //! `handoff` 要改代码、一轮做不完或会话线权限不够，当轮建卡交出去。
 //! 分类过程不外露：判成 reply/inline 照旧进对话循环（只在开场末尾补一句去向），
-//! 判成 handoff 不进循环，直接按当前会话轮建卡（已有在办卡就续办到那张）；回给用户的一句由 rig_loop 按用户这句话短推理生成，下面的固定句只作回落。
+//! 判成 handoff 不进循环，直接按当前会话轮建卡（已有在办卡就续办到那张）；回给用户的一句由 rig_loop 按用户这句话短推理生成，回落句也带上用户这件事的摘要与本轮进展，不再有全员同一句的固定兜底。
 //! 分类超时、失败或解析不出来都按 inline 走原路，路由本身不挡回话。
 //!
 //! 中途出口另有两处：会话轮里模型自己建卡／续办成功即当轮停止（`rig_hook::HANDOFF_STOP`，
@@ -30,11 +30,6 @@ pub(crate) const RECENT_TURN_MAX_CHARS: usize = 240;
 /// 喂给分类的在办卡张数上限（够认出续办即可）。
 pub(crate) const OPEN_CARDS: usize = 20;
 pub(crate) const OPEN_CARD_TITLE_MAX_CHARS: usize = 60;
-
-/// 判成建卡交出去（新建）后回给用户的一句：不出现内部说法（任务、卡号、预算）。
-pub(crate) const HANDOFF_CREATED_REPLY: &str = "这件事我接过去做了，做完把结果送到这里。";
-/// 判成续办到在办卡后回给用户的一句。
-pub(crate) const HANDOFF_CONTINUED_REPLY: &str = "这件事接着原来的做，做完把结果送到这里。";
 
 const ROUTE_SYSTEM: &str = "给一轮对话判首轮去向，只回一个 JSON，不写别的：{\"route\":\"reply|inline|handoff\"}。\n\
 reply：问句、咨询、确认，不用动手就能答。\n\
@@ -75,16 +70,6 @@ pub(crate) struct OpenCard {
 pub(crate) enum Handoff {
     Created(String),
     Continued(String),
-}
-
-impl Handoff {
-    /// 动态接手回执生成失败或没有用户原话时的固定回落句。
-    pub(crate) fn reply(&self) -> &'static str {
-        match self {
-            Self::Created(_) => HANDOFF_CREATED_REPLY,
-            Self::Continued(_) => HANDOFF_CONTINUED_REPLY,
-        }
-    }
 }
 
 /// 在办卡快照：没有数据目录（单测等）时给空表。
@@ -287,7 +272,7 @@ mod tests {
     fn parse_route_rejects_anything_that_is_not_a_route() {
         for reply in [
             "",
-            "好，我看一下",
+            "好的，知道了",
             "{\"route\":\"task\"}",
             "{\"route\":1}",
             "{\"route\":\"reply\"",
@@ -334,12 +319,30 @@ mod tests {
     }
 
     #[test]
-    fn handoff_replies_carry_no_internal_terms() {
-        for text in [HANDOFF_CREATED_REPLY, HANDOFF_CONTINUED_REPLY] {
-            for banned in ["rumi_task", "预算", "任务", "卡", "路由", "分类"] {
-                assert!(!text.contains(banned), "{banned} in {text}");
+    fn zero_information_fallbacks_are_gone() {
+        // 零信息兜底回话（固定「好，我来看一眼」那类与只交代转后台的回落句）不得再出现在源码里。
+        let banned = [
+            concat!("好，我看", "一下"),
+            concat!("已经接手继续处理", "，完成后把结果交到这里。"),
+            concat!("这件事我接过去做了", "，做完把结果送到这里。"),
+            concat!("这件事接着原来的做", "，做完把结果送到这里。"),
+        ];
+        for source in [
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent/session_route.rs"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent/rig_loop.rs"),
+        ] {
+            let text = std::fs::read_to_string(source).expect("读源码");
+            for phrase in banned {
+                assert!(!text.contains(phrase), "{source} 还留着零信息兜底：{phrase}");
             }
         }
+        let rig_loop =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent/rig_loop.rs"))
+                .expect("读 rig_loop.rs");
+        assert!(
+            rig_loop.contains("没查到") && rig_loop.contains("卡在"),
+            "回落句要直说没查到、卡在哪"
+        );
     }
 
     #[tokio::test]
@@ -411,7 +414,6 @@ mod tests {
             .expect("建卡应成功");
         crate::agent::tools::task::clear_hub_dispatch();
         assert_eq!(done, Handoff::Created("card-new".into()));
-        assert_eq!(done.reply(), HANDOFF_CREATED_REPLY);
         assert_eq!(*seen.lock().unwrap(), vec!["create".to_string()]);
     }
 }

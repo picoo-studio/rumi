@@ -157,13 +157,19 @@
   - 测试：`corrupt_history_moves_aside_without_overwriting_previous_copy`（损坏历史逐次移开不覆盖旧副本）。
 - 上下游：依赖 `crate::agent::archive`（keep/read_room_chat_tail）、`crate::ledger::HistoryReplay`、`super::util::person_hint`。调用方：`mod.rs` 启动 `load_for_startup`；send_to/fanout/push_room 等被整个 hub 模块广泛使用；`jobs.rs`/`dispatch.rs` 的聊天收口经 accept_chat/persist_chat_item。
 
+### `src/hub/origin_delivery.rs`
+
+- 职责：来源会话终态回传的持久待送达记录与幂等投递。终态（`Phase::Done` / `Phase::Error`）先按幂等键记进 `log/origin-delivery.json`；来源会话在线时随扇出送达并销账，不在线（或送失败）就留在待送达表，等该人重连（`join.rs` 的 `greet`）或 Hub 重启后继续送。
+- 关键类型/函数/常量：`STORE = "log/origin-delivery.json"`，`PENDING_KEEP` / `DELIVERED_KEEP`（两表有界）；`OriginReport`（一条待送达终态，`to_msg` 重建成 `ServerMsg::Prog`）；`report_key`（幂等键：来源会话 + 卡号（无卡用 job id）+ 终态 phase + 正文摘要，FNV-1a 稳定摘要）；`record_pending` / `pending_for` / `settle`（落表去重、按人取未送达、按补送结果销账并记最近已送达键）；`Inner::record_origin_terminal`（`publish` 终态后调用：来源在线就当场销账，不在线就落待送达）；`Inner::flush_origin_reports`（`greet` 在 `deliver_ok` 之后调用：按 ts 从旧到新补送，送进连接 Outbox 才销账）。
+- 上下游：依赖 `crate::ledger::task::owner`、`crate::ledger::phase_name`、`super::outbox::deliver`、`presence.rs` 的 `live`。调用方：`jobs.rs`（`publish` 终态）、`join.rs`（`greet` 重连补送）。
+
 ### `src/hub/join.rs`
 
 - 职责：入会、席位身份与改名/合并。名字键是派发地址：同人第二设备/会话挂 `/name/device[/session]` 分支键，同键重连走 takeover 换 socket；silent 派发连接不占身份。断线清理保证不留幽灵 inflight。
 - 关键类型/函数/常量（按功能块）：
   - 入会分流：`join`（token 校验→silent 分支→名字校验（1–24、无空格/`/`、不许叫 rumi）→同 (person,device,session) 席位存在则 takeover→名字键被占则 join_extra→否则 join_primary）；`seat_key`；`current_seat_key`（按 generation 找现键）；`next_gen`（wrapping_add 后 max(1)）。
   - 三种落座：`join_primary`（名字即键）；`join_extra`（键 `/{name}/{device}` 或 `/{name}/{device}/{session}`，名字键留给首席位）；`takeover`（同键换 socket：先 `requeue_runner_host`（runner 对）或 `cancel_host` 取消旧 inflight，再 greet，不发「进入」）。
-  - 身份与欢迎：`claim_editor`（多设备共享执行池：各人 edit 端都能领本设备任务；`self.editor` 只在无人持有时更新）；`greet`（agent 席位触发 `reconcile_running_task_liveness`，deliver_ok + presence fanout + publish_tasks + schedule）；`deliver_ok`（`ServerMsg::Ok` 带 chat_epoch、按 ts 排序的本人 DM、房间历史 + 在跑 job 的 Prog 快照、devices/backends，`packed_tasks:true`）；`join_silent`（键 `~{nid}`，无 chat_epoch、无 presence、`packed_tasks:false`，房间历史留空——工具连接不需要）。
+  - 身份与欢迎：`claim_editor`（多设备共享执行池：各人 edit 端都能领本设备任务；`self.editor` 只在无人持有时更新）；`greet`（agent 席位触发 `reconcile_running_task_liveness`，deliver_ok + flush_origin_reports 补送断线期间留下的来源终态 + presence fanout + publish_tasks + schedule）；`deliver_ok`（`ServerMsg::Ok` 带 chat_epoch、按 ts 排序的本人 DM、房间历史 + 在跑 job 的 Prog 快照、devices/backends，`packed_tasks:true`）；`join_silent`（键 `~{nid}`，无 chat_epoch、无 presence、`packed_tasks:false`，房间历史留空——工具连接不需要）。
   - 离场：`leave`；`drop_peer`（runner 对先 requeue；清理订阅集合；本人其余席位仍是 agent 则只 `cancel_host` 否则 `cancel_runner`；editor 身份无人接续则置空；presence fanout）。
   - 改名与合并：`rename`（占用校验；双方都有设备标签时走合并）；`can_merge_people`（双方席位都带非空 device 才可合并）；`merge_people`（逐席位搬 socket 换新键（冲突用 `merged-{gen}`），迁移订阅/draining、job 的 runner/host/asker/to/watch 与设备 target 重写、rekey_dms、save_queue，广播「已合并」）；`rekey_seat`；`rekey_dms`（contexts 与 dms 的 pair 键重排合并）；`rename_device_target`（三段 target 的 owner/agent 换名）。
 - 上下游：依赖 `crate::client::device::{normalize_device, normalize_session}`、`crate::client::runner::SESSION`（经 presence）、`rumi_core::protocol::device_agent_parts/target`、`editors::save_editors`、`clear::{cancel_host, cancel_runner}`、`runner_seats::requeue_runner_host`。调用方：`mod.rs`（连接首消息 join）、`mod.rs`（断线 leave）、`dispatch.rs`（Rename）；person_of/keys_of 等被 presence/dispatch 广泛使用。

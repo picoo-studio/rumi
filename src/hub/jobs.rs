@@ -3775,6 +3775,8 @@ impl Inner {
             self.push_room(hist);
         }
         self.relay_prog(&msg, watch);
+        // 终态回来源会话：幂等落待送达表，来源在线当场销账，不在线等重连补送。
+        self.record_origin_terminal(&msg);
     }
 
     /// 这条回报要不要挡在聊天历史之外。job 还在表里就按来源判；已经落幕的 job 由调用方

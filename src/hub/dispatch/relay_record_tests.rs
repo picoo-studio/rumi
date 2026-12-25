@@ -8,6 +8,11 @@ fn scratch_inner(tag: &str) -> Inner {
     let dir = std::env::temp_dir().join(format!("rumi-relay-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("建临时目录");
+    scratch_inner_at(dir)
+}
+
+/// 同一个数据目录再造一个 hub（模拟重启后从磁盘接着读）。
+fn scratch_inner_at(dir: std::path::PathBuf) -> Inner {
     let (local_job_tx, _local_job_rx) = tokio::sync::mpsc::unbounded_channel();
     Inner {
         chat_epoch: "test-epoch".into(),
@@ -4950,4 +4955,158 @@ fn deferred_card_stays_open_until_cleared_then_done_auto_finalizes() {
     let log = std::fs::read_to_string(inner.data.join("log/task").join(format!("{done_id}.log"))).unwrap();
     assert!(log.contains("finalize:done"), "{log}");
     let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 连上来的客户端 outbox 里现在有哪些帧（测试用）。
+fn frames_of(out: &Outbox) -> Vec<rumi_core::protocol::ServerMsg> {
+    out.inner
+        .lock()
+        .unwrap()
+        .q
+        .iter()
+        .map(|item| serde_json::from_slice(&item.frame[4..]).unwrap())
+        .collect()
+}
+
+/// 来源连接断开时终态留在持久待送达表；重连后只补送一帧并销账，
+/// 同一终态再触发或再重连都不重复投递。
+#[tokio::test]
+async fn origin_terminal_kept_while_disconnected_and_redelivered_once() {
+    let mut inner = scratch_inner("origin-terminal-disconnect");
+    inner.scheduling = false;
+    let sender = Outbox::new();
+    inner.clients.insert("smc".into(), sender.clone());
+    inner.on_client("smc", room_ask("chat-origin-1", "@rumi 帮我看下导出的字段"));
+    let job_id = inner
+        .jobs
+        .values()
+        .find(|job| job.submission_id == "chat-origin-1")
+        .expect("对话应已起一轮")
+        .id
+        .clone();
+    // 来源连接断开（用户关了终端），后台这一轮随后才收口。
+    inner.drop_peer("smc", None);
+    assert!(inner.clients.is_empty());
+    inner.finish_inflight(
+        HUB_CHAT_HOST,
+        &job_id,
+        Phase::Done,
+        "查清了：字段在导出第二列。".into(),
+    );
+    let pending = super::super::origin_delivery::pending_for(&inner.data, "smc");
+    assert_eq!(pending.len(), 1, "断线期间的终态应留在持久待送达表");
+    assert_eq!(pending[0].job_id, job_id);
+    assert_eq!(pending[0].phase, Phase::Done);
+    // 同一终态再触发：幂等键去重，不落第二份。
+    let msg = pending[0].to_msg();
+    inner.record_origin_terminal(&msg);
+    assert_eq!(super::super::origin_delivery::pending_count(&inner.data), 1);
+
+    // 重连：deliver_ok 发完房间历史后补送这一帧终态，只补一次，送达即销账。
+    let tx = Outbox::new();
+    inner
+        .join_primary(
+            &tx,
+            "smc",
+            "",
+            "",
+            rumi_core::protocol::ClientKind::Desktop,
+            false,
+            false,
+        )
+        .unwrap();
+    let restored: Vec<_> = frames_of(&tx)
+        .into_iter()
+        .filter(|frame| {
+            matches!(
+                frame,
+                rumi_core::protocol::ServerMsg::Prog { job_id: id, phase: Phase::Done, .. }
+                    if id == &job_id
+            )
+        })
+        .collect();
+    assert_eq!(restored.len(), 1, "补送的终态只应有一帧");
+    assert_eq!(
+        super::super::origin_delivery::pending_count(&inner.data),
+        0,
+        "送达后应销账"
+    );
+
+    // 已销账的同一终态再触发、再重连：都不再送第二遍。
+    inner.record_origin_terminal(&msg);
+    assert_eq!(super::super::origin_delivery::pending_count(&inner.data), 0);
+    let again = Outbox::new();
+    inner
+        .join_primary(
+            &again,
+            "smc",
+            "",
+            "",
+            rumi_core::protocol::ClientKind::Desktop,
+            false,
+            false,
+        )
+        .unwrap();
+    let duplicate: Vec<_> = frames_of(&again)
+        .into_iter()
+        .filter(|frame| {
+            matches!(
+                frame,
+                rumi_core::protocol::ServerMsg::Prog { job_id: id, phase: Phase::Done, .. }
+                    if id == &job_id
+            )
+        })
+        .collect();
+    assert!(duplicate.is_empty(), "重复投递应被幂等去重");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+/// 待送达记录在磁盘上：Hub 重启后重连照旧补送；幂等键按来源会话/卡，
+/// 同一张卡同一句终态换个 job id 再触发也只留一份。
+#[test]
+fn origin_terminal_survives_restart_and_dedupes_by_card() {
+    let mut first = scratch_inner("origin-terminal-restart");
+    let data = first.data.clone();
+    let terminal = |job_id: &str| rumi_core::protocol::ServerMsg::Prog {
+        job_id: job_id.into(),
+        scope: rumi_core::protocol::Scope::Room,
+        asker: "smc".into(),
+        runner: RUMI.into(),
+        phase: Phase::Done,
+        text: "卡上的结论：已改完并验证。".into(),
+        ts: 100,
+        details: None,
+        tag: rumi_core::protocol::TAG_RESULT.into(),
+        task_id: "card-9".into(),
+    };
+    first.record_origin_terminal(&terminal("job-a"));
+    first.record_origin_terminal(&terminal("job-b"));
+    let pending = super::super::origin_delivery::pending_for(&data, "smc");
+    assert_eq!(pending.len(), 1, "同一来源会话/卡的同一句终态应幂等去重");
+    assert_eq!(pending[0].card_id, "card-9");
+    drop(first);
+
+    let mut restarted = scratch_inner_at(data.clone());
+    let tx = Outbox::new();
+    restarted
+        .join_primary(
+            &tx,
+            "smc",
+            "",
+            "",
+            rumi_core::protocol::ClientKind::Desktop,
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        frames_of(&tx).iter().any(|frame| matches!(
+            frame,
+            rumi_core::protocol::ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. }
+                if job_id == "job-a" && text.contains("已改完并验证") && task_id == "card-9"
+        )),
+        "重启后重连应补送断线期间留下的终态"
+    );
+    assert_eq!(super::super::origin_delivery::pending_count(&data), 0);
+    std::fs::remove_dir_all(&data).unwrap();
 }

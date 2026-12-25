@@ -249,6 +249,8 @@ impl Inner {
             self.reconcile_running_task_liveness(Some(&device), now_ms());
         }
         self.deliver_ok(tx, person);
+        // 房间历史发完再补送断线期间留下的来源会话终态（持久待送达表）。
+        self.flush_origin_reports(tx, key, person);
         self.fanout(&self.presence(), None);
         self.publish_tasks();
         self.schedule();
