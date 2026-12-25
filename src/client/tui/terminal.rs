@@ -1,6 +1,6 @@
 //! terminal responsibility extracted from the event loop.
 //!
-//! External URL labels use OSC 8; rumi never launches their browser handler.
+//! External URL labels use OSC 8; plain clicks also open http(s) via the system browser.
 //! VS Code (1.72+) and iTerm2 (3.1+) open them with Cmd+click on macOS.
 //! VS Code uses Alt+click instead when editor.multiCursorModifier is ctrlCmd.
 //! RUMI_NO_MOUSE=1 leaves all mouse events with the emulator (keyboard controls remain).

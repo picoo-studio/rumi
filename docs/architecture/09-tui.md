@@ -1,8 +1,8 @@
 # 09 · TUI 客户端
 
-本册覆盖 `src/client/tui/` 全部 30 个文件：主循环与输入、聊天转录、笔记/任务/cron 详情与阅读视图、绘制管线、命令分发与重连。TUI 只渲染与发命令，本地不做任务状态机。
+本册覆盖 `src/client/tui/` 全部 31 个文件：主循环与输入、聊天转录、笔记/任务/cron 详情与阅读视图、绘制管线、命令分发与重连。TUI 只渲染与发命令，本地不做任务状态机。
 
-> 现状口径：`StepStatus::NoChange` 在任务页与详情行视同已了结步骤参与分组/筛选，渲染标记「≠」（control.rs）/摘要「 · 无需改动」（step_summary.rs），与 Skipped 同列。历史遗留、现行代码不读写：旧验收/确认作答链路（`TaskAnswer`/`TaskConfirmation`/词条抽屉/待决选项）已移除；`term_links.rs` 为外部链接模块。
+> 现状口径：`StepStatus::NoChange` 在任务页与详情行视同已了结步骤参与分组/筛选，渲染标记「≠」（control.rs）/摘要「 · 无需改动」（step_summary.rs），与 Skipped 同列。历史遗留、现行代码不读写：旧验收/确认作答链路（`TaskAnswer`/`TaskConfirmation`/词条抽屉/待决选项）已移除。
 
 ### `src/client/tui/transcript.rs`
 
@@ -22,6 +22,12 @@
   - **加载行**：`working_line`、`readable_line`、`quiet_progress`（去轮次/工具英文名）、`with_zhengzai`。常量 **`READABLE_WIDTH = 48`**。
   - **测试**：夹具常量 `CARD/TITLE/TEXT/TS`，覆盖私信回放、`/hub` 渲染、本轮详情折叠、cron/追问/自派单折叠、执行器动作确认点击只发 confirmation_id、缺失卡/笔记标记、待拍板通知的黄色标识与缓存刷新、已删卡链接保留可读标题且不出现裸卡号等。
 - **上下游**：依赖 `super::paint`（fit/pad_spans/push_side/span_width/wrap_spans/PROMPT）、`super::progress::TaskIndex`、`super::activity`、`super::task_view`、`super::attachments`、`super::terminal`、`super::markdown`、`super::notes::link_cells`、`super::{visible,Bubble,Kind,UiState}`；`crate::client::theme::Palette`、`crate::presentation::links::{task_id_at,DictLink,LinkKind}`、`crate::ledger::phase_name`、`crate::task_ops`/`crate::data_dir`、`crate::agent::llm::one_line`、`rumi_core::protocol`。被 `frame.rs`（`transcript::layout`，158 行）驱动；缓存挂 `UiState.transcript_cache`（state.rs 152），展开态 `UiState.notice_open`、行内链接开关 `UiState.note_links`；热区经 frame/input 换算成屏幕命中。
+
+### `src/client/tui/term_links.rs`
+
+- **职责**：把 TUI 里点击的外部链接交给系统默认浏览器。只接受 `http`/`https` 且无账号信息、无控制字符的网址；拒绝 `file:`/`javascript:`/`data:`/`mailto:`、缺主机、带用户名密码和无法解析的输入，不经过 shell。
+- **关键函数**：`validated_url`（校验并返回 trim 后的原文）、`open_in_browser` → `open_in_browser_with`（可注入启动器供测试）、`open_system_link_platform`（macOS `open`、Linux/Unix `xdg-open`、Windows `rundll32 url.dll,FileProtocolHandler`）、`spawn_detached`（stdin/stdout/stderr 均为空，返回启动错误）。
+- **上下游**：被 `input::follow_link` 的 `LinkKind::Url` 调用；失败原因直接进入 `ui.toast`，成功提示“已打开 <地址>”。
 
 ### `src/client/tui/notes.rs`
 
