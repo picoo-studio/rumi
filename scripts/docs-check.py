@@ -41,6 +41,20 @@ FORBIDDEN = [
     (re.compile(r"source=cron|到点建一张|每次运行建一张|调度成普通任务卡|调度普通任务卡"), "已下线的 cron 建卡口径"),
 ]
 
+# 已下线口径：12-24／25 大清理移除的能力与子命令，不许再以现行能力写进文档。
+# 说明性文字（明确写「已移除／已下线／不再」的行）放行，照 FORBIDDEN 的做法逐行判。
+RETIRED_NOTE_RE = re.compile(r"已移除|已下线|已废弃|已退役|不再|移除")
+RETIRED = [
+    (re.compile(r"rumi_skill"), "已下线的 rumi_skill 工具"),
+    (re.compile(r"rumi_reach"), "已下线的 rumi_reach 工具"),
+    (re.compile(r"rumi_executor"), "已下线的 rumi_executor 工具"),
+    (re.compile(r"rumi_dsbot|DS-Bot"), "已下线的 rumi_dsbot 工具"),
+    (re.compile(r"rumi\s+worktree"), "已下线的 rumi worktree 子命令"),
+    (re.compile(r"rumi\s+service"), "已下线的 rumi service 子命令"),
+    (re.compile(r"rumi\s+channel"), "已下线的 rumi channel 子命令"),
+    (re.compile(r"rumi\s+executor"), "已下线的 rumi executor 子命令"),
+]
+
 # Central invariants the architecture docs rely on. Renaming one of these is a
 # cue to revisit the prose that explains it.
 KEY_SYMBOLS = [
@@ -141,6 +155,13 @@ def check_forbidden(rel: str, text: str, errors: list[str]):
             if pattern.search(line):
                 errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
                 break
+        else:
+            if RETIRED_NOTE_RE.search(line):
+                continue
+            for pattern, label in RETIRED:
+                if pattern.search(line):
+                    errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
+                    break
 
 
 def rust_sources():

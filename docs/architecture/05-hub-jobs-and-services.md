@@ -1,13 +1,13 @@
 # 05 · Hub 执行收口（jobs）与服务面
 
-本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面全部 12 个文件：入会/在场/历史回放/cron 到点判定/清理裁剪/外部执行器接入/房间结果分页。
+本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面 9 个文件（入会/在场/历史回放/cron 到点判定/清理裁剪/编辑者名单/执行汇报/设备/房间结果分页）。外部执行器接入（进程/Python 适配器、动作目录与转发通道）已随外部执行器移除。
 
 > 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
 
 > 现状口径：三态＋TODO 直接收尾（`maybe_finalize`→`settle_done`），失联三态去向、写侧收口与升卡入口按现行代码。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已移除。
 ### `src/hub/jobs.rs`
 
-- 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与直接收尾（finalize；TODO 全了结或回执声明无事可做即 `settle_done`）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
+- 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机可执行端 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与直接收尾（finalize；TODO 全了结或回执声明无事可做即 `settle_done`）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
 
 #### 关键类型/函数/常量（按功能块）
 
@@ -23,18 +23,18 @@
 | `REQUEUE_LOST_NOTE` / `CONCLUDED_LOST_NOTE` / `LOST_STAYED_NOTE` | 文案 | 失联三种去向的说明 |
 | `DELETED_TASKS_LIMIT` | `20` | 「最近删除」一屏条数 |
 
-**局部数值（实测）**：发布合并循环空转 `75ms`（task_publication.rs）；`dispatch_input_excerpt` 截断 `8_000` 字；本机 LLM 事件通道容量 `32`、外部执行器网络转发通道 `64`；去重窗口 `RECENT_MS = 60_000`；`failure_reason` 首行截 `200`；执行者 duty 摘要截 `600`（`job_request`）；改派回执 runner 截 `96`、error 截 `256`（`reassign_task`）。同卡合并上限 **1 次**（`merge_similar_task`：`requirement_updates` 非空即 `Split`）。旧复核证据/错误摘录截 `300`（review_results）已随验收链路移除。
+**局部数值（实测）**：发布合并循环空转 `75ms`（task_publication.rs）；`dispatch_input_excerpt` 截断 `8_000` 字；本机 LLM 事件通道容量 `32`；去重窗口 `RECENT_MS = 60_000`；`failure_reason` 首行截 `200`；执行者 duty 摘要截 `600`（`job_request`）；改派回执 runner 截 `96`、error 截 `256`（`reassign_task`）。同卡合并上限 **1 次**（`merge_similar_task`：`requirement_updates` 非空即 `Split`）。旧复核证据/错误摘录截 `300`（review_results）已随验收链路移除。
 
 **类型**：`MergeOutcome`（同主题合并四种结局：Failed/NotMerged/Merged/Split）、`StartIndependentOutcome`（Created/Reused）、`TaskJobView`/`TaskPublication`（已下沉 task_publication.rs，任务列表快照）、`LaunchResult`（Handled/Blocked/QueueWriteFailed）。逐项复核 ReviewResult 已随验收链路移除。`Job`/`Life`/`Inner`/`AskFlags` 等经 `use super::*`来自 hub 模块。
 
 **job 启动与入队**
 - `start_independent`：独立派发入口。校验 dispatch 坐标（`validate_dispatch_spec`；建卡不再要求验收清单与交付坐标，目标＋可选 TODO 即可）→ 资源/依赖/执行者校验 → 先建 `submission_id` → `duplicate_submission`（60s 窗口同文同图同契约去重）→ chat 命中在途卡号则 `attach_chat_followup` → 非 chat 走 `merge_similar_task`（唯一同主题卡才并；已并过 1 次则 Split 另建卡）→ `assign_checked` 入队；带 dispatch 的 create 用首个 job id 作 dispatch_id；静默客户端发 `created_task_receipt`。
-- `assign` / `assign_checked`：核心入队。runner 归一（device/agent 三段名、RUMI）；`require_task_executor` 校验；纯 chat 复用 `running_session_job` 在途轮；`runner_host` 定位主机，外部执行器先做 `Backend::Process.argv` 预检；构造 `Job{life: Queued, seq, dispatch_id, …}` 插入 `self.jobs`；非交互 job `save_queue` 持久化（失败回滚）；`archive_card("queued", …)` 建卡，失败即撤 job；`schedule` 触发调度（cron/defer 除外）。旧「待回执复核的卡拒绝续派」已随验收链路移除。
+- `assign` / `assign_checked`：核心入队。runner 归一（device/agent 三段名、RUMI）；`ensure_task_executor` 校验（执行器须在册且在线或 Hub 本机）；纯 chat 复用 `running_session_job` 在途轮；`runner_host` 定位主机；构造 `Job{life: Queued, seq, dispatch_id, …}` 插入 `self.jobs`；非交互 job `save_queue` 持久化（失败回滚）；`archive_card("queued", …)` 建卡，失败即撤 job；`schedule` 触发调度（cron/defer 除外）。旧「待回执复核的卡拒绝续派」已随验收链路移除。
 
-**执行位置选择（本机/headless/外部执行器/runner）**
+**执行位置选择（本机对话/本机执行/远端 runner）**
 - `launch`→ `launch_eligible`：`eligible` 不过返回 Blocked；`job_request`组装 `ServerMsg::Job`（voice、transcript、任务状态 JSON、`dispatch_input_excerpt` 注入 input_body、执行器名册（duty 取在线执行器卡）、房间上下文）；不携带 duty/rules_scope/mcp_config（执行端本地读）；置 `Life::Inflight` 并写 `execution_device`（本机取 `local_execution_device`，远端取 seat.device）；非交互先 `save_queue` 出队（失败回滚为 Queued，返回 QueueWriteFailed）。分派：
-  1. `request == None` 或 `job.chat` → `launch_local_chat`：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(235) 限流转 `LocalJobEvent`）。duty 缺省取 RUMI；`job.mention`（点名对话）改注入被点名执行器的 duty+usage，并在主人身份且执行器有登记动作时挂 `executor_action_prepare` 回调（`rumi_executor` prepare_action 经 `LocalJobEvent::ExecutorActionPrepare` 交回 Hub）。
-  2. `host == HUB_CHAT_HOST` 非 chat → `launch_local_job`：`uses_external_executor`（非 rumi 且无本地 turn manifest）为真走 `external_backend`（`executor::local_process` → Process，否则 `python_adapter` → Python）交 `super::external_executor::run`；否则本机 headless 执行 `crate::client::execution::run_from_server_job`。
+  1. `request == None` 或 `job.chat` → `launch_local_chat`：Hub 本机 LLM 会话（`crate::agent::llm::run`，Opts.kind = "chat"，session_mcp 按授权挂载，`archive::open_turn` 开归档，事件经 `forward_local_chat`(235) 限流转 `LocalJobEvent`）。duty 缺省取 RUMI；`job.mention`（点名对话）改注入被点名执行器的 duty+usage，点名的 duty 与 usage 取自在线执行器卡；外部动作确认链路已随外部执行器移除。
+  2. `host == HUB_CHAT_HOST` 非 chat → `launch_local_job`：本机执行 `crate::client::execution::run_from_server_job`（`with_local_heartbeat` 每 30s 心跳，网络帧经 `LocalJobEvent::Client` 回 Hub）。跨机命令由执行端用 `shell ssh` 自行处理，Hub 不再有外部进程/Python 适配器分支。
   3. 其他 host → `send_to(&host, &request)` 发给远端 runner 客户端。
 - 取消：`send_job_cancel`本机走 `local_job_cancels` watch 通道，远端发 `ServerMsg::Cancel`。
 
@@ -52,7 +52,7 @@
 
 **收尾（finalize：Hub 直接结案）**
 - 触发 `maybe_finalize`：job 终态经 `emit_terminal_as`→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（lifecycle.rs：TODO 全了结 **或** 回执结构化声明无事可做）。满足即 `settle_done`（ledger/task/finalize.rs）把卡置 done（清未了结 TODO、清待拍板标记、写 result），静默在 doing 的卡仍可继续、改派或追加要求。不另起收尾推理、不补差续派。
-- done 落盘后的 worktree 自回收：`maybe_finalize` 在 `task::save` 成功后调用 `repo_policy::reclaim_done_worktree`；干净则删 `.worktrees/<id>` 与 `task/<id>`，有未提交改动或删除失败只记 `log/service/error.log`，不阻塞结案、不发房间消息、不进巡检或回执正文。提出人 stop 结案（`control::record`，见 `owner_decision` 置 Done）同样触发。
+- worktree 自动化已移除：结案不再自动删 `.worktrees/<id>` 或 `task/<id>` 分支，也没有 worktree 准备/登记/回收链路；`repo_policy` 现在只剩 `agents_md`、`shared_cargo_target` 与构建缓存清理（`prune_build_caches`/`prune_stale_build_artifacts`）。提出人 stop 结案（`control::record`，见 `owner_decision` 置 Done）同样不动工作区。
 - 待提出人拍板：执行端失联且自动重试未恢复时卡落 Todo 并置可机读标记 `owner_decision{reason,gaps,default:"close",raised_ms}`（`jobs.rs::settle_lost_task`）；提出人 stop＝结案（`ledger/control.rs` 经 `close_by_owner` 走同一 `settle_done`）、start/resume/改派/追加要求＝继续（清标记）。
 - 历史遗留、现行代码不读写：旧独立收尾裁判轮次（`complete_once`/`finish_finalize`/`parse_verdict`/`apply_verdict`/`redispatch_for_gaps`/`FORCE_CLOSE_AFTER`）与 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已整体移除（详见 06-ledger finalize.rs/lifecycle.rs 分册）。
 
@@ -112,7 +112,7 @@
   - 纯规则层：`machine_names`（取 `RUMI_MACHINE` 环境变量、`scutil --get ComputerName`、`hostname`、`hostname -s`，供本机设备名回落）；`Decision{Idle,Fire,Skip}`；`busy`；`decide`（不碰磁盘：解析表达式/时区、算 next、区分 Schedule/Catchup、按 `OnMiss::Skip`/`OnOverlap::Skip`/watch 决定跳过）；`run_status`（卡状态→运行状态：Done→Ok、Todo+pause_req→Stopped、Todo→Failed、Doing→None、已删→Stopped）。
   - tick 主循环：`run_ticks`（`Weak<Mutex<Inner>>` 定时升级）；`Inner::cron_tick`（先 `run_data_prune`，逐定义 refresh→机器核对→迁移旧 AwaitConfirm→decide→先落 `last_due` 再 Fire/Skip，派不出去回滚 `last_due` 并记 `cron_deferred` 下轮强制补跑）；`cron_refresh`（重启后收口 Started 运行：先判单轮时间预算——`Life::Inflight` 且已执行时长超过 `round_budget_ms` 时发取消、摘 job 并强制收尾 Failed，reason 写明超时与已到进度，busy 随之归零，下一轮照常到点触发；job 仍在内存但 `Life::Inflight` 超 `RUNNER_HEARTBEAT_LEASE_MS` 无心跳/进度/受理痕迹的按僵尸轮收口 Failed（reason 带结构化前缀 `CRON_ZOMBIE_REAPED`，并移除僵尸 job 与本地取消标记，后续轮次不再被 `on_overlap: skip` 永久挡掉；活轮靠 30s 心跳续租不受影响）；job 已不在内存则查 `log/cron` 运行账，retired 记 `SELF_HEAL_RETIRED`，否则记 Failed「执行已中断…不会自动重跑」；无 job 兼容旧任务卡查 ledger）；`cron_machine_mismatch`（机器不符到点落 Failed 运行并按 on_fail 通知/自动暂停，不静默跳过）。
   - 触发与收口：`cron_fire`（watch 输入核对 `progress::input_version`/`should_review`，无变化记 NoChange；不看任务线忙不忙，槽位满/执行器不在时返回 false 延后补跑；`prompts::cron::render_run` 渲染文本，`AskFlags::task` + `flags.cron=true` + `submission_id="cron:{id}:{run_id}"` 经 `assign` 入队，落盘失败回滚移除 job）；`settle_cron_job`（按终帧收口：STOPPED→Stopped、QUEUE_SKIPPED→Skipped、`CRON_WORKTREE_PREP_FAILED` 前缀且上一轮 job 仍 Started→Skipped 不计 fail_streak（上一轮已结束仍 Failed）、guard→Failed、空终稿→Failed；非空 Done 终稿把自然话交给 `spawn_cron_settlement`，经 `SessionCompletion::extract_typed::<CronConclusion>` 异步抽取后以 `LocalJobEvent::CronSettled` 回主循环，`finish_cron_settlement` 重读定义与运行并套用 `progress::settle_conclusion`；无观察门槛的旧语义在抽取失败时回落 Checked）；`cron_record`（追加运行账 + 失败或受阻（`RunStatus::stalled`）的通知/自动暂停广播）。
-  - 管理与工具入口：`cron_control`（Pause/Resume/Delete/Run/Dry，运行中不许删）；`may_manage_cron`（创建人本人、工作区主人、代主人执行的 rumi）；`cron_create_check`（创建期静态干跑校验：`edit::validate_def`/`validate_steps`、`ensure_task_executor`（在线设备上报或 Hub 本机）、`assignee_rejection`，本进程拉起的外部执行器后端可解析且 process 按派发同款 argv 校验渲染正文；只读不派发，不过不落盘）；`cron_put`（校验表达式/时区/watch，新建先过 `cron_create_check` 再落盘，更新保留原创建人与 runs/last_due/fail_streak、沿用原校验）；`cron_tool_local`（`rumi_cron` 工具 Put/Patch/Control 共用同一鉴权与落盘）；`cron_actor`（显式 from 优先否则工作区主人，缺则拒）。
+  - 管理与工具入口：`cron_control`（Pause/Resume/Delete/Run/Dry，运行中不许删）；`may_manage_cron`（创建人本人、工作区主人、代主人执行的 rumi）；`cron_create_check`（创建期静态干跑校验：`edit::validate_def`/`validate_steps`、`ensure_task_executor`（在线设备上报或 Hub 本机）、`assignee_rejection`；只读不派发，不过不落盘）；`cron_put`（校验表达式/时区/watch，新建先过 `cron_create_check` 再落盘，更新保留原创建人与 runs/last_due/fail_streak、沿用原校验）；`cron_tool_local`（`rumi_cron` 工具 Put/Patch/Control 共用同一鉴权与落盘）；`cron_actor`（显式 from 优先否则工作区主人，缺则拒）。
   - 投影：`send_crons`/`publish_crons`（推给 `cron_subscribers`）；`item`（定义→`CronItem` 协议行）；`verb`。
 - 上下游：依赖 `crate::integrations::cron`（expr/progress/edit、CronDef/CronRun/OnMiss/OnOverlap/RunStatus/Trigger）、`crate::ledger::task`（TaskStatus、`CRON_SUBMISSION="cron:"`）、`crate::prompts::cron`、`rumi_core::protocol::CronAction`、`super::prune`、`super::execution_report`。调用方：`mod.rs` spawn `run_ticks`；`dispatch/workspace.rs`（CronControl/CronSave）；`jobs.rs` 收口；`mod.rs` 工具入口。
 
@@ -130,7 +130,7 @@
 - 职责：`/clear` 的清理责任：清空房间或指定私聊的内存历史与上下文、归档对应 rig checkpoint、丢弃非托管在跑 job；不改 `log/chat` 归档。另承担断线时按 host/runner 取消在途 job 的两个入口。
 - 关键类型/函数/常量：
   - `checkpoint_archive_dir`（`memory/checkpoints-archive`）；`archive_session_checkpoint`（把活跃 checkpoint rename 进归档目录，文件名 `{ts}-{key}.json`，冲突后缀最多试 `0..1024`）。
-  - `clear_dm_history`（删 dms/contexts、`drop_cleared_jobs`、归档 checkpoint、置空相关 chat_receipts）；`Inner::clear`（带 to 清指定私聊；不带 to 清房间 + 发起人与 RUMI 的私聊 + pending mentions/executor actions + Room 回执，`legacy_review_receipts` 只保留 managed_task 卡，广播 `Cleared`）。
+  - `clear_dm_history`（删 dms/contexts、`drop_cleared_jobs`、归档 checkpoint、置空相关 chat_receipts）；`Inner::clear`（带 to 清指定私聊；不带 to 清房间 + 发起人与 RUMI 的私聊 + pending mentions + Room 回执，`legacy_review_receipts` 只保留 managed_task 卡，广播 `Cleared`）。
   - `clear_context`；`drop_cleared_jobs`（Room 清空时把非 managed 的 pending 卡 `persist_meta` 标 "cleared"；移除匹配的非托管 job 记 "cleared" 并 `promote` 补位）。
   - `cancel_host`（只取消该 socket 上的 Inflight，按 seq 排序 `end_disconnected`）；`cancel_runner`（按 runner 名取消；排队工作保持持久）。
 - 上下游：依赖 `crate::agent::rig_memory`（checkpoint_path/dir、history_key、sanitize_key）、`crate::ledger`（query/pending_tasks/persist_meta）、`super::*`。调用方：`dispatch.rs`（ClientMsg::Clear）；`join.rs`（takeover 与 drop_peer 调 cancel_host/cancel_runner）。
@@ -185,4 +185,4 @@
 - 关键类型/函数/常量：
   - `INLINE_BYTES: usize = 24*1024`；`PREVIEW_CHARS: usize = 600`；`DIR = "log/room-results"`；分页用 `crate::result_page::PAGE_BYTES = 16*1024`（result_page.rs），读窗口 `PAGE_BYTES + 4`容忍跨页 UTF-8 截断。
   - `for_chat`/`for_query`（label+"\n"+body 合并计长，超限才落盘）；`for_chat_parts`（预览取 600 字符加 `…`，提示「完整回复已保存（N 字节）。在终端运行 `rumi result {id}` 读取全文」）；`save_parts`（`nid` 为文件名，create_new + Unix `0o600`，写完 sync_all，失败删半成品）；`read`（ID 须为两段 ≤16 位 hex 以 `-` 连接）；`read_file`（offset 越界报错，UTF-8 尾部截断容错，`text_page` 产 `ResultPage` 并把 next_offset 换算回绝对偏移）。
-- 上下游：依赖 `crate::result_page::{invalid_offset, text_page, PAGE_BYTES}`、`rumi_core::protocol::{nid, ResultPage}`。调用方：`dispatch/mention.rs`（执行器动作回执与聊天答复）、`jobs.rs`（房间终稿）、`dispatch/workspace.rs`（ResultRead 分页）。
+- 上下游：依赖 `crate::result_page::{invalid_offset, text_page, PAGE_BYTES}`、`rumi_core::protocol::{nid, ResultPage}`。调用方：`dispatch/mention.rs`（聊天答复与查询回执）、`jobs.rs`（房间终稿）、`dispatch/workspace.rs`（ResultRead 分页）。

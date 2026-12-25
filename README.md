@@ -1,6 +1,6 @@
 # Rumi
 
-**单人编排工作台（rumi）**：Hub 维护权威任务账本，负责派单、记账、收尾与判停；实际工作由可插拔执行器完成。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
+**单人编排工作台（rumi）**：Hub 维护权威任务账本，负责派单、记账、收尾与判停；实际工作由执行器完成。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
 
 ## 为什么叫 Rumi
 
@@ -16,21 +16,19 @@ Rumi 看重的不是「生成一次」，而是回看同一件事、按真实回
 
 Rumi 有六种产品原语：
 
-- **对话**：房间／私信里的聊天与编排；会话负责沟通和建卡，执行交给任务卡。
+- **对话**：房间里的聊天与编排；会话负责沟通和建卡，执行交给任务卡。
 - **任务卡**：一切活的单位：目标 + TODO，三态 `todo` / `doing` / `done`。执行结束只代表这一轮跑完，卡停在 `doing` 等收尾条件（TODO 全了结，或回执结构化声明无事可做）；满足后 Hub 直接结案。执行端失联且自动重试未恢复时卡落待提出人拍板：`stop` 结案，`start`／`resume`／改派／追加要求继续。
 - **笔记**：`~/.rumi/notes/` 的 Markdown，五前缀——`Rule-` 硬规矩（全文注入）、`A-` 长期口径（注入摘要作索引）、`R-` 参考资料、`P-` 项目、`Archive-` 归档（后三类不进开场注入）。
-- **定时任务**：`rumi_cron` 或 `rumi channel cron` 管理，Hub 到点调度；先过观察门槛，再派执行。
-- **执行器**：本机执行器（`rumi` / `rumi --edit`）、runner（`rumi runner`）与外部执行器（按适配器契约接入）；执行器由设备持有并上报，Hub 只保留在线投影与路由。
-- **通知**：任务状态事件走 `notify` 配置的 webhook；`rumi notify test`／`status` 可测可查。
+- **定时任务**：`rumi_cron` 管理，Hub 到点调度；先过观察门槛，再派执行。
+- **执行器**：按设备登记的具名执行器；`local: true` 的清单由 Hub 在本机运行 Rig 回合，其余由同设备 runner（`rumi runner`）或 TUI 承接。跨机命令走 `shell ssh`；执行器身份与职责存放在 `~/.rumi/executors/<id>/`。
+- **工作台工具**：内置只有 `rumi_task`（查改任务账本）、`rumi_note`（读写笔记）、`rumi_cron`（管定时任务）；读文件、改文件、跑命令分别靠 Rig 的 `read`／`write`／`edit`／`shell` 工具，MCP 走 `~/.rumi/mcp.json`。
 
 ## 一张图
 
 ```
-[外部调用方] ──CLI／send／HTTP──> [Hub (rumi serve)：任务账本、派单、收尾、记账、判停]
-                                      ↕ 统一任务握手
-                             [可插拔执行器]
-                              ├── Rumi TUI / Rumi runner
-                              └── 外部执行器（适配器契约）
+[CLI／send／TUI] ──TCP──> [Hub (rumi serve)：任务账本、派单、收尾、记账、判停]
+                              ↕ 统一任务握手
+                     [执行器：Hub 本机 local／runner／TUI]
 ```
 
 ## 5 分钟跑起来
@@ -42,20 +40,20 @@ Rumi 有六种产品原语：
 | 部件／概念 | 一句话 |
 |---|---|
 | Hub（`rumi serve`） | 单点权威：路由、任务账本、队列调度、cron、权限门控 |
-| 桌面端（`rumi --edit`） | 可编辑的 Rumi TUI，同时可作为执行器接单 |
+| 桌面端（`rumi --edit`） | 可编辑的 Rumi TUI，同时可作为执行端接单 |
 | Runner（`rumi runner`） | 无界面执行端，同机多端只一个持有执行权 |
-| 可插拔执行器 | 本机／runner／外部执行器共用同一套任务握手 |
+| 执行器 | 设备登记的执行身份（`executors/<id>/executor.json` + 职责正文），Hub 只保留在线投影与路由 |
 | 任务卡 Task | 目标 + TODO；三态 `todo` / `doing` / `done`，执行结束 ≠ 结案 |
-| 两条 lane | 会话 lane（chat／foreground）负责沟通和编排，默认不给 `read`／`search`／`shell`／MCP；执行要建卡派给任务 lane。默认名单与授权写法见[配置与权限](docs/GETTING-STARTED.md) |
+| 两条 lane | 会话 lane（chat／foreground）负责沟通和编排，缺省只放行 `rumi_task`／`rumi_cron`（未配 `permissions` 时的安全默认）；要读文件、跑命令、写笔记需显式授权 `read`／`write`／`edit`／`shell`／`rumi_note` 或 MCP，执行要建卡派给任务 lane。默认名单与授权写法见[配置与权限](docs/GETTING-STARTED.md) |
 | 笔记五前缀 | `Rule-`／`A-`／`R-`／`P-`／`Archive-` |
-| 工作台工具 | `rumi_task` 查改任务账本、`rumi_note` 读写笔记、`rumi_skill` 读技能手册、`rumi_cron` 管定时任务、`rumi_reach` 派远程命令、`rumi_executor` 查执行器身份 |
+| 工作台工具 | `rumi_task` 查改任务账本、`rumi_note` 读写笔记、`rumi_cron` 管定时任务 |
 | `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 
 ## 接下来读哪里
 
 | 你想做什么 | 去哪 |
 |---|---|
-| 把配置配对（`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime`） | [快速开始](docs/GETTING-STARTED.md) |
+| 把配置配对（`permissions`／`rumi.key`／LLM／`prefer_hub`／`runtime`） | [快速开始](docs/GETTING-STARTED.md) |
 | 跑不起来、报错对不上 | [快速开始与 FAQ](docs/GETTING-STARTED.md) |
 | 弄清 `~/.rumi` 里都是什么、哪个能删、怎么查当前占用 | [维护手册](docs/MAINTENANCE.md) |
 | 看整体架构、模块边界与不变量 | [架构文档](docs/ARCHITECTURE.md) |

@@ -1,12 +1,12 @@
-# 10 · 集成层（cron 定义与 tailscale）
+# 10 · 集成层（cron 定义）
 
-本册覆盖 `src/integrations/` 全部 6 个文件：cron 定义/表达式/编辑/进度与 tailscale 探测。cron 定义留在集成层，到点交 Hub 排入独立 cron 执行槽运行，不创建任务卡。
-集成层只放「外部世界的接入与数据」：cron 子模块负责定时任务定义、表达式解析、建改校验与 watch 运行判定，全部只加工数据，不调度、不派发——到点由 Hub（`src/hub/cron.rs`、`src/hub/scheduler.rs`）取定义，排入独立 cron 执行槽运行并记入 `log/cron`，不创建任务卡。tailscale 子模块是 Tailscale CLI 的适配器，负责设备发现（Peer 快照）、目标解析与 SSH 连通探测，供 Hub 隧道与 TUI 设备页使用。`mod.rs` 仅做模块声明，两个子模块互不依赖。
+本册覆盖 `src/integrations/` 全部 5 个文件：cron 定义/表达式/编辑/进度。cron 定义留在集成层，到点交 Hub 排入独立 cron 执行槽运行，不创建任务卡。
+集成层只放「外部世界的接入与数据」：cron 子模块负责定时任务定义、表达式解析、建改校验与 watch 运行判定，全部只加工数据，不调度、不派发——到点由 Hub（`src/hub/cron.rs`、`src/hub/scheduler.rs`）取定义，排入独立 cron 执行槽运行并记入 `log/cron`，不创建任务卡。`mod.rs` 只声明 `cron` 子模块；tailscale 适配与隧道探测已随隧道与设备同步子命令移除。
 
 ### `src/integrations/mod.rs`
-- 职责：集成层入口，仅声明 `pub(crate) mod cron;` 与 `pub(crate) mod tailscale;` 两个子模块，无任何逻辑。
+- 职责：集成层入口，仅声明 `pub(crate) mod cron;`，无任何逻辑。
 - 关键类型/函数/常量：无（纯模块声明）。
-- 上下游：被 `src/lib.rs` 挂载；下游是 `cron/` 与 `tailscale.rs`。
+- 上下游：被 `src/lib.rs` 挂载；下游是 `cron/`。
 
 ### `src/integrations/cron/mod.rs`
 - 职责：定时任务定义与运行记录的数据层。定义存 `log/cron/<id>.json`（写 `.{id}.json.tmp` 再 rename 原子落盘），运行记录追加 `log/cron/runs/<id>.jsonl`；字段全带 serde 默认，旧文件缺字段也能读。本模块只管数据，不调度。
@@ -17,10 +17,10 @@
   - `CronDef`：id/name/schedule/tz（默认 `"Asia/Shanghai"`）/runner/card/on_miss/on_overlap/on_fail/time_budget_minutes（单轮时间预算分钟数，0 = 按节拍自动取 70%）/enabled/dry_run/next_run（ms 缓存）/last_due（跨重启去重）/fail_streak/paused_reason/`legacy_self_heal`（保留旧标记防旧门控定义变无门控）/watch/runs；任务线忙不再是字段：cron 占独立 cron 槽，到点即派（旧 `defer_when_busy` 退役，磁盘上带这个键的旧定义照旧可读、写出时丢掉）。
   - 方法：`from_input`（拒收带 self_heal 的新输入）、`retired`、`round_budget_ms`（单轮时间预算：显式分钟数优先，否则按本轮节拍 70%）、`human_duration` / `timeout_reason`（收尾结论文案，写明单轮超时与已到进度）、`last`、`record`（按终态维护 fail_streak 与自动暂停：stalled 累加并到 pause_after 暂停，其余 observed 清零；同 run_id 覆盖否则追加；淘汰超出 RECENT_RUNS 的旧摘要但不淘汰未结束的 Started 运行）。
   - 落盘函数：`safe_id`（非空、≤128 字符、仅 ASCII 字母数字/`-`/`_`）；`dir(log)`（返回 `log/cron`）；`save`（tmp+rename）；`load`（retired 定义强制停用并写 paused_reason）；`load_all`（按 id 排序、坏文件跳过）；`append_run`（追加 `log/cron/runs/<id>.jsonl`）；`load_runs`/`read_runs`（同 run_id 后写为准、保持首次出现顺序）。
-- 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）（人工通道）、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明。
+- 上下游：依赖 serde/serde_json 与标准库；被 `src/hub/cron.rs`（调度）、`src/hub/scheduler.rs`、`src/agent/tools/cron.rs`（rumi_cron 工具）、`src/prompts/cron.rs` 使用；子模块 edit/expr/progress 在此声明。
 
 ### `src/integrations/cron/edit.rs`
-- 职责：定时定义的建改与读侧投影。人工通道（`rumi channel cron`）与对话工具（`rumi_cron`）共用同一套合并/校验逻辑，不开第二套；只加工定义数据，不派发、不写盘（落盘由调用方交给 Hub）。
+- 职责：定时定义的建改与读侧投影。对话工具（`rumi_cron`）与 Hub 本机入口共用同一套合并/校验逻辑，不开第二套；只加工定义数据，不派发、不写盘（落盘由调用方交给 Hub）。`rumi channel cron` 人工入口已移除。
 - 关键类型/函数/常量：
   - 入口与校验：`require_id`；`parse_def`（from_input + validate_def）；`validate_def`（pub(crate)，供 Hub 创建期静态干跑校验复用；card.title/card.goal 要么全空走 name，要么都不能空，防空卡）。
   - 读侧投影：`list`（返回 id/name/enabled/next_run/schedule 摘要）；`show`（定义 + 全量 runs）；`with_update_receipt`（回执补 changed 现值与「只影响下一次运行」的 scope 语义）。

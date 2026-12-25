@@ -39,23 +39,23 @@ find ~/.rumi/log -maxdepth 2 -type f -exec du -h {} + | sort -hr | head -20
 | `skills/` | 技能发现已移除，本版本不再读取（用户或外部工具链投放的旧目录） | 不增长 | 可删 |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
 | `runtime/*.json` | 心跳 | 按进程存活清理 | 交给清理器 |
-| `runtime/cargo-target/<hash>/` | `src/repo_policy.rs`（任务 worktree 共享编译目录，按主仓 git common dir 哈希） | cargo 只增不删；**有自动清理**：每次 update 编译前 `prune_build_caches` 删除 7 天未写入的 `deps/build/.fingerprint/incremental` 产物条目 | 可删（纯编译缓存，cargo 按需重建） |
+| `runtime/cargo-target/<hash>/` | `src/repo_policy.rs`（按主仓 git common dir 哈希的共享编译目录；worktree 自动化已移除，目录仍按同一哈希复用） | cargo 只增不删；**有自动清理**：每次 update 编译前 `prune_build_caches` 删除 7 天未写入的 `deps/build/.fingerprint/incremental` 产物条目 | 可删（纯编译缓存，cargo 按需重建） |
 | `log/backups/` | 配置迁移与损坏历史的恢复副本 | 按来源与批次写入，当前不自动删除 | 核对恢复需求后手动清理 |
 | `backup/`、`notes.bak.*` 等旧副本 | 历史备份或人工快照 | 不归当前备份写入或清理机制管理 | 先确认来源，不按文件名批量清理 |
 
 **维护边界**：诊断文件按各自的轮转规则处理；任务、队列、聊天回放等持久数据不能按日志目录整体清理。恢复副本与人工快照按各自来源核对后再处理。
 
-任务 worktree 不作为人工维护步骤：卡落成 done 时 Hub 自动回收，无未提交改动即删除 `.worktrees/<id>` 与本地 `task/<id>` 分支；有未提交改动或删除失败只保留现场并记 `log/service/error.log`，不阻塞结案。`rumi worktree prune` 仅保留为运维盘点/清理入口。
+worktree 自动化已移除：任务卡结案不再自动回收 `.worktrees/<id>` 或本地 `task/<id>` 分支，也没有 `rumi worktree` 子命令；遗留的 worktree 与分支由人工按需清理。
 
 **日志总量上限**：`runtime.log_total_max_bytes`（缺省 200 MiB，`0` 视为无效回落缺省；旧清理器（已移除） 的 `enforce_log_total_cap`）管 `log/` 总字节数，Hub 启动与每日清理各跑一次。超限时按上表「可删」类从低代价到高代价、类内最旧优先回收：`log/out` → `log/t-archive` → `log/archive` → `log/t`（只收文件名毫秒时间戳前缀早于一天的整轮文件，不碰 `t/event/`）→ `log/plan`；仍超再把 `log/index` 截尾保留 1 MiB（UTF-8/整行对齐，读侧只读尾巴，兼容不变）。表中标「需保留」的数据（chat/jobs/task/cron/queue/room-results/backups 等）永不按总量回收；可删类收尽仍超上限只记错误日志，不强行清持久数据。
 
-编译缓存分两处：主仓 `target/` 与 `runtime/cargo-target/<hash>/`（任务 worktree 共享）。dev profile 对依赖关闭 debuginfo、工作区保留行表（见 `Cargo.toml`），产物体积与编译耗时显著下降；release 另加 `strip = "symbols"`，发布二进制去掉符号表（调试走 dev）。update 编译前自动清理两处缓存中 7 天未写入的产物条目（`repo_policy::prune_build_caches`），缺失产物由 cargo 按需重建，无需手工维护；旧布局的裸 `runtime/cargo-target/debug/` 已废弃，可直接删除。
+编译缓存分两处：主仓 `target/` 与 `runtime/cargo-target/<hash>/`（按主仓 git common dir 哈希复用；worktree 自动化已移除）。dev profile 对依赖关闭 debuginfo、工作区保留行表（见 `Cargo.toml`），产物体积与编译耗时显著下降；release 另加 `strip = "symbols"`，发布二进制去掉符号表（调试走 dev）。update 编译前自动清理两处缓存中 7 天未写入的产物条目（`repo_policy::prune_build_caches`），缺失产物由 cargo 按需重建，无需手工维护。
 
 Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的提示字节数；`input_tokens` 和 `cache_read_tokens` 来自后端用量事件，未报告时为 `null`。新日志不再写入按正文估算的 `prompt_tokens` 和 `prompt_token_sections`，旧日志不改写。
 
 执行器会话的工具事件可携带结构化展示字段 `data.display`：`label` 是进度动作名（≤24 字符，仅限 ASCII 字母数字标点、常用汉字与空格，须通过工具事件回执校验），`keyword` 是目标词，`path` 是相对文件路径。内核原样渲染进度并把 `label` 写入工具回执，不再从命令文本推断产品语义（Chrome/osascript、sql+todos 特判已移除）；未提供 `display` 时沿用通用工具词表兜底；已知非证据动作（修改、派发、调用等）仍排除。
 
-适配器契约的权威样例在 `src/agent/fixtures/adapter-contract.json`：工具事件与渲染期望、`session_options` 合并期望、actions 的 prepare/commit stdin/stdout 形状。内核测试直接消费该文件；rumi-executor-python 等适配器仓库应同步此文件互跑，契约变更先改样例再改两侧实现。
+外部执行器（进程/Python 适配器、动作目录、链接规则）已移除：`src/agent/fixtures/adapter-contract.json` 已不被内核测试消费，只作为旧契约样例留在仓库；工具事件 `display` 字段的契约口径与测试仍在 `src/agent/`。
 
 历史遗留、现行代码不读写：琢磨（mulling）已退役。`rumi-core` 仍保留 `ruminate`/`rumination_result` 等线上变体与解析往返测试，仅作旧客户端兼容；Hub 收到 `ClientMsg::Mull` 一律回「琢磨已退役」，不再检索或生成产物。
 
@@ -83,29 +83,13 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 新副本统一写入 `log/backups/<来源>/<批次>/`，保留原文件名；Unix 上备份目录为 `0700`、文件为 `0600`。暂不自动过期。已有 `backups/`、`.bak`、人工快照、`Archive-*` 笔记和 `log/archive/` 不自动迁移。
 
-数据目录的顶层分类为 `log/`、`executors/`、`notes/`、`rooms/`、`runtime/`；主配置和密钥仍在根层。MCP stderr 写到 `log/mcp/`，共享构建缓存、通知待发队列和集成脚本归到 `runtime/`。已有 `notify/outbox/` 在新队列不存在时继续使用，升级不自动搬动旧目录。Figma、Android 等工具可把本地资产放到 `executors/<id>/`；只有安装了可执行适配器并登记清单才可独立派单。
+数据目录的顶层分类为 `log/`、`executors/`、`notes/`、`rooms/`、`runtime/`；主配置和密钥仍在根层。MCP stderr 写到 `log/mcp/`，共享构建缓存、通知待发队列和集成脚本归到 `runtime/`。已有 `notify/outbox/` 在新队列不存在时继续使用，升级不自动搬动旧目录。`executors/<id>/` 放执行器清单（`executor.json`）与职责正文；外部可执行适配器已移除，`local: true` 的清单让 Hub 在本机跑 Rig 回合，其余任务由在线设备上的 runner/TUI 承接。
 
 执行器清单与职责统一从 `executors/<id>/` 读取和写入。升级前若有只存在旧目录的执行器，按原 ID 登记 `executor.json` 并保存职责正文；Rumi 不会自动迁移或删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
 
-`executor.json` 可选 `link_rules` 数组，用于把 Markdown 链接目标、裸引用和整段行内代码转换成可点链接。例如：
+`executor.json` 的 `link_rules`（外部链接规则）与 `actions`（外部动作目录）字段已废弃且不再读取：链接只做内置解析，外部动作的授权/预览/确认链路随外部执行器移除。旧清单里留着这两个字段不报错，但不会生效。
 
-```json
-{
-  "link_rules": [
-    {"match": "regex", "pattern": "REQ_(\\d+)", "url_template": "https://tracker.example.test/req/$1"}
-  ]
-}
-```
-
-`match` 为 `regex` 或 `prefix`。正则模板用 `$1` 等引用捕获组，前缀模板用 `$1` 引用前缀之后的内容（裸引用到空白为止）；`$0` 是完整匹配。显式 Markdown 目标和行内代码须整段命中，裸引用在词边界匹配。产物 schema 白名单固定为 `http`、`https`、`rumi-note`、`rumi-task`、`rumi-cron`：模板必须以其中之一的固定 scheme 开头（`http`/`https` 还须写成 `scheme://` 形式），展开后仍要通过同一白名单与 URL 校验（须有非空 host、不得带用户名或口令、不得含空白或控制字符）；白名单之外的 schema 一律不产出链接。规则是数据，不会求值或运行命令；外部协议由操作系统中已安装的处理器打开。
-
-Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便于阅读旧文档），不随执行器操作热更新。有效执行器规则优先于内置链接；同一清单中数组后项优先，跨清单以 `executor.json` 的修改时间为声明顺序，同时间以 ID 字典序靠后者优先。无效声明写入服务错误日志。
-
-外部动作在执行器清单的 `actions` 登记：键是动作名，值包含面向模型的 `description` 和固定绝对路径的 `command` argv。命令通过 stdin 接收 `prepare` / `commit` JSON；适配器实现目标解析、业务规则和外部操作，Hub 只负责精确授权、私有预览、用户确认与一次性提交。仅当 `permissions.session.allow` 精确放行 `executor_action/<执行器>/<动作>` 时，工作区主人才能在房间里用 `@执行器` 提议该动作；普通对话不提供动作工具。业务识别、ID 规则及消息内容都属于适配器，不在 Rust 中固化。
-
-适配器从 stdin 读取 `{"phase":"prepare","arguments":{...}}`，只做预检，不产生写入，返回 `{"preview":{...},"draft":{...}}`。Hub 仅向发起人展示预览，绑定执行器、发起人和草稿；用户点击「确认执行」（终端没有鼠标时可回复该次确认码）后，Hub 重新检查授权并只调用一次 `{"phase":"commit","draft":{...},"confirmation_id":"UUID"}`。适配器须复验外部账号和目标，尽可能以 `confirmation_id` 作为幂等键，并返回真实 JSON 回执。确认五分钟内有效，清屏或重启后失效；状态不明不自动重发，不建任务卡。
-
-`executor.json` 可选 `usage` 字符串，和 `process` 同级，用简短自然语言描述适用场景、走什么入口、哪些事不做。例如 DWS：
+`executor.json` 可选 `usage` 字符串，用简短自然语言描述适用场景、走什么入口、哪些事不做。例如 DWS：
 
 ```json
 {
@@ -113,19 +97,19 @@ Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便
 }
 ```
 
-把这段字段合并进现有清单，不替换 `process`。房间点名时，Hub 把 `usage` 交给模型理解意图；`rumi_executor` 的 `list` / `get` 也返回它（最多 1,000 字）。它不是指令，不注册操作、不改写 argv、不授予权限。不要写凭据、命令参数或私有数据。
+把这段字段合并进现有清单即可。房间点名时，Hub 把 `usage` 交给模型理解意图（裁到 1,000 字）；它不是指令，不注册操作、不改写 argv、不授予权限。不要写凭据、命令参数或私有数据。旧的 `rumi_executor` 工具已移除，不再有对应的 list/get 入口。
 
 会话 MCP 只从 Hub 本机的 `mcp.json` 加载，并在 `permissions.session.allow` 授予 `mcp/<名称>/<tool>` 精确项或 `mcp/<名称>/**` 整组通配。`mcp-configs.json` 按人快照已移除，不会自动把设备上的命令、环境变量或凭据搬到 Hub。任务执行端一律使用执行设备自己的 `mcp.json`（Hub 本机任务即 Hub 的 `mcp.json`），Hub 不再随 Job 下发 MCP 配置。执行器清单与 MCP server 能力由设备持有并在入会时上报，不跨设备同步。
 
 ### 任务运行方式
 
-管理员用 `rumi executor --help` 查看本机维护命令；配置运行方式需 `rumi_executor` 和 `rumi_executor/configure`，该授权不授予模型。切换前先清空在途任务；配置改动只影响之后启动的任务。`configure` 保留原身份、职责和归档状态，切换时清除旧后端字段；仅更换 Python 适配器时可省略 `env_files` 保留路径映射。不要把凭据放进命令参数。
+执行器清单里不再有运行方式（后端）配置：`rumi executor` 子命令与 `rumi_executor` 工具均已移除，配置改动只影响之后启动的任务；切换执行位置由任务的 `dispatch` 契约决定，任务状态归任务卡、实际运行位置归 Hub。不要把凭据放进命令参数。
 
-`executor test` 优先执行清单顶层可选的 `version` argv（如 `["/usr/local/bin/copilot","--version"]`），任何后端都可登记，真正运行程序并回传 `check: version`、`executed: true` 与程序输出，作为探活依据；用 `executor {"action":"update","id":"<ID>","version":[...]}` 登记，传 `[]` 清除，`configure` 切换后端时保留。未登记 version 时，只有在 `check: probe` 且 `executed: true` 时才真正执行了管理员登记的 `process.probe`。headless/Python/本机回合只检查运行配置，不证明进程已启动、已登录或协议可用；headless 的 `transport_argv` 显示显式数组或旧格式的传输参数。外部执行端另查在线席位。旧 `process` 任务只接受已登记的操作名，参数按 argv 传递，不经 shell；需要理解自然语言的任务使用外部 Python 适配器或已有执行端。任务文本写成「操作名 参数…」时按空白切分为位置参数，替换 `operations` 模板里的 `{0}`、`{1}`；模板没有占位符却带参数、或用到的槽位多于实参，都直接拒绝，不做模糊匹配。模板里写 `{@}` 表示吃掉该位置之后的全部参数，用于 `["{@}"]` 这类整条指令透传，一个模板最多一处。参数中不允许出现 `--yes`：process 通道不能自行确认，确认由 Rumi 完成。
+`executor test` 与清单里可选的 `version` argv 字段随外部执行器一并移除：探活与实际执行由设备上的 runner/TUI 承接，清单不再登记可执行程序。
 
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 
-`tunnel-connect` 的 SSH 隧道状态写入 `runtime/hub-tunnel/`；旧根层 `hub-tunnel/` 的控制套接字仍受支持。`tunnel-status` 用 `stopped` 表示无状态、`starting` 表示正在连接、`stale` 表示有目录但没有控制路径；控制路径存在时，须通过 SSH 检查才报告 `running`。重连可回收新位置的残留状态，不自动移除控制路径或旧目录。
+`rumi device tunnel-connect`/`tunnel-status` 与 SSH 隧道状态目录已随隧道适配移除；旧 `hub-tunnel/` 目录不再读写，可人工清理。
 
 - `config-migrate/`：从命令回执定位批次。停用相关进程后，将原文件按名复制回数据目录并保留私有权限；只移开本次新建、迁移前不存在的合并文件，否则新配置仍优先生效。不要用旧批次覆盖之后的有效修改。
 - `history-corrupt/`：从错误日志定位批次。副本可能不是合法 JSON，只用于取证或离线修复；不要直接覆盖可用的 `hist.json`。备份失败时 Hub 拒绝启动并保留原文件。

@@ -1,11 +1,11 @@
 # 08 · 客户端传输与执行端
 
-本组覆盖 `src/client/` 下除 TUI 外的 13 个文件：客户端模块入口与登录名（mod）、无头执行端 runner 及其共享执行引擎 execution、登录握手 handshake、Hub 地址候选链与口令选择（device/hub_config）、设备标签与设备侧配置（device）、两条静默派发通道（CLI `rumi send` 与本机 HTTP/Webhook）、执行产物回执 artifact_receipt，以及 @ 提及解析、运行日志、终端链接 URI、主题配色四个共享小模块。它们共同构成「Hub 之外的另一半」：runner 以 `agent=true` 入会领 `ServerMsg::Job`，用 execution 驱动 LLM/外部执行器，把进度（Prog）、工具事件（TaskEvent）、全文分片（turn_chunk）经 TCP 回传 Hub；send/http 则用 `rumi_core::client::Client` 的静默连接派发任务并盯回执。所有连接超时、退避、心跳常量都在本组实测列出。
+本组覆盖 `src/client/` 下除 TUI 外的 10 个文件：客户端模块入口与登录名（mod）、无头执行端 runner 及其共享执行引擎 execution、登录握手 handshake、Hub 地址候选链与口令选择（device/hub_config）、设备标签与设备侧配置（device）、静默派发通道（`rumi send`）、@ 提及解析（mention）、运行日志（run_log）、主题配色（theme）。它们共同构成「Hub 之外的另一半」：runner 以 `agent=true` 入会领 `ServerMsg::Job`，用 execution 驱动 LLM，把进度（Prog）与工具事件（TaskEvent）经 TCP 回传 Hub；send 则用 `rumi_core::client::Client` 的静默连接派发任务并盯回执。所有连接超时、退避、心跳常量都在本组实测列出。HTTP/Webhook 静默入口、artifact_receipt 与 term_uri 已移除。
 
 ### `src/client/mod.rs`
-- 职责：client 模块根，声明 12 个子模块（artifact_receipt、device、execution、handshake、http、mention、run_log、runner、send、term_uri、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
-- 关键类型/函数/常量：`saved_name`（读名字文件并经 `rumi_core::protocol::valid_name` 校验）；`name_file`（优先 `RUMI_CONFIG_DIR/name`，否则 `XDG_CONFIG_HOME`（缺省 `~/.config`）`/rumi/name`）；`save_name`（建目录后写入，失败静默）；`ClientOpts`：host/port/token/`host_explicit`（显式 `--host` 时不读写 prefer-hub.json）/name/allow_tools/accept_dm/edit/data。
-- 上下游：依赖 `rumi_core::protocol::valid_name`；被 `src/cli/mod.rs`（构造 ClientOpts、调 runner/send/term_uri 入口）、`runner.rs`、`tui/` 使用。
+- 职责：client 模块根，声明 9 个子模块（device、execution、handshake、mention、run_log、runner、send、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
+- 关键类型/函数/常量：`saved_name`（读名字文件并经 `rumi_core::protocol::valid_name` 校验）；`name_file`（优先 `RUMI_CONFIG_DIR/name`，否则 `XDG_CONFIG_HOME`（缺省 `~/.config`）`/rumi/name`）；`save_name`（建目录后写入，失败静默）；`ClientOpts`：host/port/token/`host_explicit`（显式 `--host` 时不读写 prefer-hub.json）/name/allow_tools/edit/data。
+- 上下游：依赖 `rumi_core::protocol::valid_name`；被 `src/cli/mod.rs`（构造 ClientOpts、调 runner/send 入口）、`runner.rs`、`tui/` 使用。
 
 ### `src/client/device.rs`
 - 职责：多设备在场的设备标签与座位语义（模块文档：name+device+session 决定一个座位，重连替换旧 socket；空 session 沿用旧规则；静默入会不进在场）；同时承载设备侧本地状态：运行版本快照、Rumi 进程扫描、linked-devices.json（设备/职责/MCP 服务器映射）与 mcp.json 配置管理，并 re-export hub_config 的全部接口。
@@ -28,14 +28,14 @@
 - 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
 
 ### `src/client/execution.rs`
-- 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备工作目录（任务 worktree）、执行上下文（卡快照拼 prompt、外部执行器命令）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。
+- 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备执行上下文（执行器身份与 duty/rules_scope、卡快照拼 prompt）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。worktree 准备与外部命令执行器分支已移除，工作目录直接取调用方传入的 cwd。
 - 关键类型/函数/常量（按功能块）：
-  - `JobReq`：job_id/runner/scope/asker/to/text/images/transcript/edit/rumi/reissue/voice/chat/task/foreground/cron/queued_ms＋私有 context_state/continue_request/execution_device/execution_role；duty/rules_scope 在 `prepare_execution_context` 用本机数据目录的 `executor_prompt` 现算。`from_server`：从 transcript 抽出首条 `ledger::context::STATE_FROM`（卡快照）与 `task_ops::CONTINUE_FROM`（续跑请求），首条为准、后续标记不覆盖；`is_command_task`（task 且非 chat/foreground/cron）；`local_command`（→ `crate::executor::execution_command`）；`has_retired_adapter`（卡快照 dispatch.executor 非 null 即拒绝）；`context_task_id`。
-  - 入口：`run_from_server_job`（Hub 本地执行位用，execution_role="hub"）；`run_plain`/`run_rumi`（cron+edit 先 `repo_policy::prepare_task_worktree`，cron 准备失败带 `CRON_WORKTREE_PREP_FAILED` 前缀回报，hub 据上一轮是否仍在跑判 Skipped/Failed）；`run_manual_continue`（"llm" 走 `llm::resume`，`task_ops::THREAD_KIND` 在任务线新开一轮）；`run_rumi_turn`。旧自动复审拒绝常量 `LEGACY_REVIEW_RETIRED` 已随验收链路移除。
-  - 路由与权限：`resolve_rumi_tool_access`（foreground/chat 随席位；任务需 edit 或 task，edit 但席位不可编辑则报错）；`chat_route`（chat→true，task/有卡快照→false）；`light_chat`（恒 false）；`attach_session`（任务走 `task_thread::key`，交互走 `rig_memory::history_key`，后台一 job 一线 `background_key`）；`job_task_id`（续跑请求→卡快照→`ledger::task::owner`）。
-  - 驱动与上报：`packed`（Opts 缺省）；`drive`（事件通道容量 32：Execution→Prog Pulse、TurnStats→ClientMsg::TurnStats、ToolEvent→TaskEvent＋artifact.observe、Trace 只进 RunLog、Delta/Replace 更新草稿、Status→Thinking、Milestone→Note；voice 非空走 `llm::run_voice`，side 走 `run_side`，否则 `llm::run`）；`finish`/`finish_with_diag`（Prog Done/Error）；`prog`/`prog_with_diag`。
-  - 上下文：`prepare_execution_context`（本地命令执行器改 bin/command_only/omit_rumi_mcp，并 `prepare_local_task_worktree`，缺卡号拒绝启动）；`prepare_task_context`（`ledger::context::assemble` 拼卡快照进 prompt）；`start_artifact_receipt`（chat/foreground/cron/无 job_id 不建）/`send_artifact_receipt`（仅执行成功时发）；`turn_rec_with_relay`（`archive::open_turn_with_relay`）；`job_in_clear`/`dm_other`（/clear 取消匹配）。
-- 上下游：依赖 `crate::agent::llm`（Ev/Opts/run*）、`crate::agent::archive`、`crate::task_ops`、`crate::ledger::{context,task}`、`crate::executor`、`crate::repo_policy`、`rumi_core::protocol`、同目录 artifact_receipt/mention/run_log；被 `runner.rs`、`tui/`、`src/hub/jobs.rs`（run_from_server_job）调用。
+  - `JobReq`：job_id/runner/scope/asker/text/images/transcript/edit/rumi/reissue/voice/chat/task/foreground/cron/queued_ms＋私有 context_state/execution_device/execution_role；duty/rules_scope 在 `prepare_execution_context` 用本机数据目录的 `executor_prompt` 现算。`from_server`：从 transcript 抽出首条 `ledger::context::STATE_FROM`（卡快照）与 `task_ops::CONTINUE_FROM`（续跑请求），首条为准、后续标记不覆盖；`task_context`/`context_task_id` 取卡快照上下文与卡号。
+  - 入口：`run_from_server_job`（Hub 本地执行位用，execution_role="hub"）；`run_plain`/`run_rumi`（直接用调用方传入的 cwd，不再准备 worktree）；`run_manual_continue`（"llm" 走 `llm::resume`，`task_ops::THREAD_KIND` 在任务线新开一轮）；`run_rumi_turn`。
+  - 路由与权限：`resolve_rumi_tool_access`（foreground/chat 随席位；任务需 edit 或 task，edit 但席位不可编辑则报错）；`chat_route`、`light_chat`；`attach_session`（任务走 `task_thread::key`，交互走 `rig_memory::history_key`，后台一 job 一线 `background_key`）；`job_task_id`（续跑请求→卡快照→`ledger::task::owner`）；`job_in_clear`。
+  - 驱动与上报：`packed`（Opts 缺省）；`drive`（事件通道容量 32：Execution→Prog、ToolEvent→TaskEvent、Trace 只进 RunLog、Delta/Replace 更新草稿、Status→Thinking、Milestone→Note；voice 非空走 `llm::run_voice`，否则 `llm::run`）；`finish`（Prog Done/Error）；`prog`。
+  - 上下文：`prepare_execution_context`（`executor::job_identity` 定执行器身份，`executor::executor_prompt` 取 duty/rules_scope，失败只记日志）；`prepare_task_context`（`ledger::context::assemble` 拼卡快照进 prompt）；`turn_rec_with_relay`。
+- 上下游：依赖 `crate::agent::llm`（Ev/Opts/run*）、`crate::agent::archive`、`crate::task_ops`、`crate::ledger::{context,task}`、`crate::executor`、`rumi_core::protocol`、同目录 mention/run_log；被 `runner.rs`、`tui/`、`src/hub/jobs.rs`（run_from_server_job）调用。
 
 ### `src/client/handshake.rs`
 - 职责：入会握手共用件：带超时的帧写入与 Join→Ok 确认，并把登录失败分成「值得换候选」与「明确被拒」两档，供 runner 与 TUI 重连共用。
@@ -59,17 +59,17 @@
   - 实例与登录：`instance_lock`（`{data}/runner.lock` try_lock 独占）；`login`（--name 或 saved_name，禁 rumi 别名）。
   - 全文分片：`TurnChunkDisk{seq,source,done,chunk}`→ `TaskEvent{action:"turn_chunk", target:JSON{seq,source,done}, result:chunk}`；落盘 `{data}/log/t/relay/{job_id}.jsonl`；`split_chunks`（按 8192 字节切且保 UTF-8 边界）；`append_turn_chunk`/`read_turn_chunks`（重连后先重放旧分片再续新 seq）。
   - 生命周期：`run`（device_state Registration("runner")、configure task/note 工具、SIGTERM/Ctrl-C watch）；`reconnect_delay`（`200ms << min(failures-1,5)`＝200ms→6.4s 封顶）；`reconnect`（连上 ≥8s 则失败计数清零）；`wait_stop`。
-  - 执行：`Running{jobs: HashMap<String,(watch::Sender<bool>,JobReq)>, tasks: JoinSet}`（Drop 取消全部）；`initial_job_dir`（rumi+edit 非 review 非退役适配器：本地命令任务用 base 目录，否则按卡号 `prepare_task_worktree`）；`Running::start`（按 job_id 去重、execution_role="runner"，spawn 分片转发任务＋run_rumi/run_plain，结束补 done 分片）。
-  - 连接：`connection_once`：TCP 连接（CONNECT_TIMEOUT=10s）→ `tune_socket` → Join（agent=true、ClientKind::Desktop、session=headless-runner、device=stable_device）→ 上报 `Executors`（本机执行器摘要 + 本地 `mcp.json` 的启用 server 名）、DeviceStatus（版本快照＋deployment）→ 出站 mpsc(64)＋device_state::report；每 30s（interval）发 `Devices List` 探针（等 DeviceReply，超 CONNECT_TIMEOUT 判保活失败）并给每个在跑 job 发 `job_heartbeat` TaskEvent；处理 Job（DM 未开 accept_dm 直接 finish 拒绝）、Cancel、Followup（`agent::followup::push`）、Cleared（job_in_clear 取消）、DevicePing→Pong、Name 改名；坏帧 `skippable_frame` 丢弃继续；断开时取消全部 job、关写端围栏旧 job id、5s 内 drain 任务。
+  - 执行：`Running{jobs: HashMap<String,(watch::Sender<bool>,JobReq)>, tasks: JoinSet}`（Drop 取消全部）；`initial_job_dir` 直接回调用方给的 base 目录（worktree 自动化已移除）；`Running::start`（按 job_id 去重、execution_role="runner"，spawn 分片转发任务＋run_rumi/run_plain，结束补 done 分片）。
+  - 连接：`connection_once`：TCP 连接（CONNECT_TIMEOUT=10s）→ `tune_socket` → Join（agent=true、ClientKind::Desktop、session=headless-runner、device=stable_device）→ 上报 `Executors`（本机执行器摘要 + 本地 `mcp.json` 的启用 server 名）、DeviceStatus（版本快照＋deployment）→ 出站 mpsc(64)＋device_state::report；每 30s（interval）发 `Devices List` 探针（等 DeviceReply，超 CONNECT_TIMEOUT 判保活失败）并给每个在跑 job 发 `job_heartbeat` TaskEvent；处理 Job、Cancel、Followup（`agent::followup::push`）、Cleared（job_in_clear 取消）、DevicePing→Pong、Name 改名；坏帧 `skippable_frame` 丢弃继续；断开时取消全部 job、关写端围栏旧 job id、5s 内 drain 任务。
   - `service`：launchd plist（Label `org.rumi.runner`）或 systemd unit（Restart=on-failure、RestartSec=3）。
-- 上下游：依赖 execution/handshake/run_log/device、`crate::agent::{llm,followup,tools}`、`crate::device_state`、`crate::repo_policy`、`rumi_core::{protocol,wire,tcp}`；入口在 `src/cli/mod.rs`；`initial_job_dir` 被 execution 测试引用。
+- 上下游：依赖 execution/handshake/run_log/device、`crate::agent::{llm,followup,tools}`、`crate::device_state`、`rumi_core::{protocol,wire,tcp}`；入口在 `src/cli/mod.rs`。
 
 ### `src/client/send.rs`
 - 职责：`rumi send` 静默派发：不进 peers、不写进入/离开，房间只留一行系统通知，任务全文进 Job；随后盯自己那条通知与对应 Prog 直到 Done/Failed/超时，退出码 0/1/2。
 - 关键类型/函数/常量：
   - `LOGIN_WAIT = 10s`；`WaitEnd{Done,Failed,TimedOut}`→ `exit_code`。
   - `parse_send_args`：缺省 from=`DEFAULT_SOURCE`（"External"）、host=127.0.0.1、port=8787、timeout=600s；支持 --from/--to/--device/--dm/--host/--port/--token/--data/--no-wait/--timeout；--dm 与 --device 互斥；--to 只认执行器名（含 `/` 拒绝）；已退役旗标 --type/--phenomenon/--rule/--targeted-test/--file/--goal/--target/--output 一律报错指向 `rumi task`。
-  - `pick_runner`：未显式指定时仅候选唯一才自动选。`Watch`/`Step`；`watch_msg`：先按 `received_prefix(from)` 认系统通知置 acked，再按 asker/`matches_runner_target`/列匹配绑定首个 job_id；Phase Done/Accepted/Handoff→Done，Error/Blocked→Failed；`same_column`（Dm 须 to 相等，否则 Room）。
+  - `pick_runner`：未显式指定时仅候选唯一才自动选。`Watch`/`Step`；`watch_msg`：先按 `received_prefix(from)` 认系统通知置 acked，再按 asker/`matches_runner_target`/列匹配绑定首个 job_id；Phase Done/Accepted/Handoff→Done，Error/Blocked→Failed。
   - `execute`：`cli::ensure_hub`（可拉起本机 hub）→ `Client::connect_silent` → `hello`（10s 内等 Ok 取 agents）→ --device 时目标合成 `device_agent_target("*", device, runner||RUMI)` → `assign_task_with` → 等待循环；--no-wait 在 acked 后即退出 0。
 - 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol`（matches_runner_target/received_prefix/valid_source/DEFAULT_SOURCE 等）、`crate::cli`；入口 `src/cli/mod.rs`（`std::process::exit(entry(args))`）。
 

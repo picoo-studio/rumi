@@ -6,7 +6,7 @@
 ### `crates/rumi-core/src/lib.rs`
 - 职责：crate 根，声明 `client`/`protocol`/`tcp`/`wire` 四个 pub 模块；文档注释固定帧格式契约（4 字节 LE 长度 + 单个 JSON，`t` 标记）与手机端入会约定（`agent=false`、`editor=false`、`client_kind=phone`，LLM 与工作区编辑留在桌面 `rumi --edit` 进程）。
 - 关键类型/函数/常量：无自有定义，仅 `pub mod client; pub mod protocol; pub mod tcp; pub mod wire;`。
-- 上下游：被 `rumi` 应用（`src/` 各处以 `rumi_core::protocol::*`、`rumi_core::client::Client` 引用）及外部执行器适配器依赖；自身依赖四个子模块。
+- 上下游：被 `rumi` 应用（`src/` 各处以 `rumi_core::protocol::*`、`rumi_core::client::Client` 引用）依赖；自身依赖四个子模块。外部执行器适配器已移除。
 
 ### `crates/rumi-core/src/protocol.rs`
 - 职责：全部线上消息、任务/历史/定时任务数据结构、协议常量与地址/身份判据的唯一权威定义；另含 PNG 图片校验、任务快照 gzip+base64 压缩、时间戳/id 生成。
@@ -22,14 +22,14 @@
     - `QUEUE_SKIPPED: &str = "排队超时已跳过"`（hub 据此落 paused 而非 error）
     - `CRON_WORKTREE_PREP_FAILED: &str = "定时运行 worktree 准备失败"`（cron 执行端准备失败前缀；hub 据上一轮是否仍在跑判 Skipped/Failed）
     - `SESSION_CALL_BUDGET: u32 = 2`（会话 lane 每轮工具调用预算，超线只观测不中断）
-    - 历史行 tag 常量：`TAG_EXECUTOR="executor"`、`TAG_EXECUTOR_SESSION="executor_session"`、`TAG_EXECUTOR_ACTION_CONFIRM="session_write_confirm:"`、`TAG_SESSION_UPDATE="session_update"`、`TAG_SESSION_PROGRESS="session_progress"`、`TAG_TASK_STATUS="task_status"`、`TAG_DISPATCH="dispatch"`、`TAG_ASSIGN="assign"`、`TAG_RELAY="relay"`、`TAG_RESULT="result"`、`TAG_FOLLOWUP="followup"`（旧 `TASK_VERIFY_RECEIPT="task_verify:"` 已随验收链路删除）
+    - 历史行 tag 常量：`TAG_EXECUTOR="executor"`、`TAG_EXECUTOR_SESSION="executor_session"`、`TAG_SESSION_UPDATE="session_update"`、`TAG_SESSION_PROGRESS="session_progress"`、`TAG_TASK_STATUS="task_status"`、`TAG_DISPATCH="dispatch"`、`TAG_ASSIGN="assign"`、`TAG_RELAY="relay"`、`TAG_RESULT="result"`、`TAG_RESULT_WAKE="result-wake"`、`TAG_STOP_ACKED="stop-acked"`、`TAG_FOLLOWUP="followup"`（`TAG_EXECUTOR_ACTION_CONFIRM` 已随执行器动作确认移除）。
     - `DEFAULT_SOURCE: &str = "External"`（`rumi send` 缺省 --from）
     - `NOTICE_CHARS: usize = 80`（房间派发通知截断字符数）
     - `YIELD_ID_PREFIX: &str = "yield:"`（Followup id 前缀＝转写权给任务）
     - `STOPPED: &str = "已停止"`（/stop 的取消口径）
-  - `ClientMsg`（`#[serde(tag="t",rename_all="snake_case")]`）主要变体族：入会/在场（`Join`、`Rename`、`Executors`（设备上报执行器摘要与 MCP server 名）、`DeviceStatus`）；聊天（`Say`、`Dm`、`Ask`（带图）、`Talk`、`Retry`、`Assign`（静默派发））；任务卡（`Tasks`/`TasksPacked`/`TaskDetail`/`Task`/`TaskCreate`/`TaskMerge`/`TaskControl`/`TaskReassign`/`TaskUpdate`/`TaskLink`（挂外部链接，笔记关联走这里）/`JobCancel`/`DeletedTasks`/`PromoteTask`（旧协议，hub 拒绝））；执行器动作确认（`ExecutorActionConfirm`，wire tag 仍是 `session_write_confirm`；历史遗留、现行代码不读写：旧 `TaskAnswer`/`TaskAnswerWithdraw`/`TaskVerify` 已删除）；执行上报（`Prog`、`TurnStats`、`Plan`、`TaskEvent`、`RunnerDrain`）；设备（`Devices`、`DevicePong`）；工作区（`Grant`、`Rumi`、`Clear`、`Compact`/`CompactResult`）；笔记 `Note`；任务读 `TaskRead`/`TaskToolRead`；琢磨 `Mull`（wire tag `ruminate`）/`LoopIntents`/`ReviewLoopIntent`；定时 `Crons`/`CronControl`/`CronSave`/`CronRead`/`CronPatch`；分页 `RoomResult`。
-  - `ServerMsg`主要变体族：登录/在场（`Ok`（含 room/dm 历史、devices、backends、active_jobs、packed_tasks）、`Err`、`Presence`、`Name`）；聊天与执行（`Msg`/`Sys`/`Prog`/`Job`（含 mcp_config、duty、rules_scope、chat/task/foreground/cron lane 标记）/`Cleared`/`Followup`/`Cancel`/`ChatRejected`）；任务快照与回执（`Tasks`/`TasksPacked`/`TaskDetail`/`DeletedTasks`/`TaskMerged`/`Plan`/`PlanRejected`；旧 `TaskAnswerReceipt`/`TaskAnswerWithdrawReceipt` 已随验收链路删除）；设备（`DevicePing`/`DeviceReply`/`DeviceUpdate`/`RunnerDrainAck`）；`NoteResult`、`TaskReadResult`/`TaskToolReadResult`、`MullResult`/`LoopIntents`/`LoopIntentReviewed`（历史遗留、现行代码不读写，仅线上兼容，Hub 一律回退役错误）、`Compact`/`Compacted`、`Crons`/`CronReadResult`/`CronPatchResult`、`RoomResult`。
-  - `Phase`：Thinking/Streaming/Replace/Note/Pulse（legacy）/Done/Error/Accepted/Blocked/Handoff/Continue，`#[serde(other)] Other` 保证未知阶段不断线；`Scope`：Room/Dm；`ClientKind`：Desktop/Phone/Unknown（`#[serde(other)]` 默认）。
+  - `ClientMsg`（`#[serde(tag="t",rename_all="snake_case")]`）全部变体：入会/在场（`Join`、`Rename`、`Executors`（设备上报执行器摘要与 MCP server 名）、`DeviceStatus`、`Devices`、`DevicePong`）；聊天（`Say`、`Ask`（带图）、`Assign`（静默派发）、`Prog`、`TaskEvent`）；任务卡与工作区（`Tasks`/`TasksPacked`/`TaskDetail`/`TaskCreate`/`TaskControl`/`TaskReassign`/`TaskUpdate`/`TaskLink`/`JobCancel`/`TaskRead`/`TaskToolRead`/`RoomResult`/`Note`/`Clear`）；定时（`Crons`/`CronControl`/`CronSave`/`CronRead`/`CronPatch`）。已移除的旧变体（`Dm`/`Talk`/`Retry`/`Task`/`TaskMerge`/`DeletedTasks`/`PromoteTask`/`ExecutorActionConfirm`/`TurnStats`/`Plan`/`RunnerDrain`/`Grant`/`Rumi`/`Compact`/`CompactResult` 等）不再接受。
+  - `ServerMsg` 变体：登录/在场（`Ok`（含 room 历史、devices、backends、active_jobs、packed_tasks）、`Err`、`Presence`、`Name`）；聊天与执行（`Msg`/`Sys`/`Prog`/`Job`（含 mcp_config、duty、rules_scope、chat/task/foreground/cron lane 标记）/`Cleared`/`Followup`/`Cancel`/`ChatRejected`）；任务快照与回执（`Tasks`/`TasksPacked`/`TaskDetail`/`RoomResult`/`NoteResult`/`TaskReadResult`/`TaskToolReadResult`）；设备（`DevicePing`/`DeviceReply`/`DeviceUpdate`）；`Crons`/`CronReadResult`/`CronPatchResult`、`Compact`/`Compacted`。已移除的旧变体（`DeletedTasks`/`TaskMerged`/`Plan`/`PlanRejected`/`RunnerDrainAck`/`TaskAnswerReceipt`/`TaskAnswerWithdrawReceipt` 等）不再发送。
+  - `Phase`：Thinking/Streaming/Replace/Note/Pulse/Done/Error/Accepted/Blocked/Handoff/Continue，`#[serde(other)] Other` 保证未知阶段不断线；`Scope`：只剩 `Room`（私聊范围已随 Dm 移除）；`ClientKind`：Desktop/Phone/Unknown（`#[serde(other)]` 默认）。
   - 任务结构：`Task`（含 jobs、priority、resources、depends_on、queue_order、todos、steps、goal/scope_note/no_go、external_links、cron）；`Todo`/`TodoStatus`、`TaskStep`/`StepStatus`、`PlanMeta`、`TaskDispatchSpec`/`TaskInputBaseline`/`TaskOutputLocation`/`TaskReceiptRef`。旧验收字段（acceptance/acceptance_result/confirmation）与 `TaskQuestion`/`TaskConfirmation`/`TaskAnswer` 已随任务卡机制极简化移除。
   - **NoChange 与回执自验**：`TodoStatus`/`StepStatus` 新增 `NoChange`（serde `no_change`）一等状态，区分「没做」与「做了、判断不需改动」；`Todo`/`TaskStep` 新增 `no_change: Option<NoChangeNote>`（`#[serde(default, skip_serializing_if)]`），`NoChangeNote{reason,evidence}` 须两者 trim 后非空（`is_substantiated`）方为有效登记，否则收尾判断判 gap。任务回执新增结构化自验字段（见 06-ledger record.rs `DeliverySelfCheck`/`parse_self_check`，RUMI_SELFCHECK 标记）。**续轮（gap 修复）**：`DeliverySelfCheck` 增 `todos: Vec<Todo>` 写回字段（命令式执行器无计划上报工具时经回执写回账本，见 06-ledger rules.rs `apply_receipt_todos`）；`Todo` 的 `id`/`title` 改 `#[serde(default)]` 可缺省（回执按 n/title 匹配已有步骤，计划上报仍由 `validate_plan_items` 校验非空），使提示词约定的最小回执格式 `{n,status,summary,no_change}` 可解析。
   - 池与执行：`TaskPool`（`deserialize_pool_slots` 兼容旧 hub 两槽补第三槽）、`TaskPoolDevice`/`TaskPoolSlot`、`ExecutionState`（Running/ToolWait）、`LiveTurn`、`TurnStats`（`over_line`＝tool_calls>2；`suffix` 生成 `⏱ Ns · N calls[ · 超线]`）、`TurnDetails`。
@@ -37,7 +37,7 @@
   - 历史：`Hist`（TaskMerged/Sys/Msg/Prog，Prog 带可选 `turn: TurnStats`、tool_actions、card_status）；`legacy_tag`/`legacy_task_id`/`strip_relay_prefix`/`followup_receipt` 只按固定回执句兼容旧记录。
   - 地址/身份：`device_agent_target`（`owner/device/agent`，空白与 `/%@` 按 %XX 转义）、`is_device_agent_target`/`device_agent_parts`、`same_agent`（仅显示归属）、`same_requester_identity`（控制权限，认 rumi 别名）、`matches_runner_target`（仅目标 owner 可用 `*` 通配，设备名忽略 `.local` 后缀与大小写）。
   - 名字/图片：`valid_name`（1–24 字符、无空白无 `/`、保留 rumi/llm）、`valid_runner`、`valid_source`（允许空格）；`Image`/`validate_images`/`valid_png_chunks`（逐 chunk 校验 CRC32，不解压像素）。
-  - 其它：`DeploymentState`（needs_restart/summary，sha 前缀比对）、`Device`、`CronItem`/`CronRunItem`/`CronAction`（Pause/Resume/Run/Dry/Delete）、`MullTerm`/`MullKind`/`MullEvidence`/`MullLink`/`LoopIntent`（历史遗留、现行代码不读写，仅线上兼容）、`now_ms`/`nid`（`{ms:x}-{seq:x}`）/`hhmm`/`hhmmss`/`stamp`（经内嵌 `libc_tm` FFI 调 `localtime_r`）、`replayed_text`/`is_quote_line`/`unquoted`。
+  - 其它：`DeploymentState`（needs_restart/summary，sha 前缀比对）、`Device`、`CronItem`/`CronRunItem`/`CronAction`（Pause/Resume/Run/Dry/Delete）、`now_ms`/`nid`（`{ms:x}-{seq:x}`）/`hhmm`/`hhmmss`/`stamp`（经内嵌 `libc_tm` FFI 调 `localtime_r`）、`replayed_text`/`is_quote_line`/`unquoted`。旧后台联想类型（`MullTerm`/`MullKind`/`MullEvidence`/`MullLink`/`LoopIntent`）已随 mull 移除。
 - 上下游：依赖 serde/serde_json、base64、flate2、crc32fast；被 `wire.rs`（MAX_FRAME）、`client.rs`（消息类型）、`src/limits.rs`（BACKGROUND_SLOTS、device_agent_target）、`src/result_page.rs`（ResultPage）、`src/lib.rs`（stamp）及 hub/client/ledger/agent 全线使用。
 
 ### `crates/rumi-core/src/wire.rs`
@@ -137,19 +137,13 @@
 - 上下游：依赖 `device_state`（HEAD/脏度/版本采集）、`repo_policy`（prune_build_caches/absolute_common_dir）、`crate::cli`（data_dir/reload_hub_force/HubMeta/restart_outdated_runners）、`crate::client::device`（update_repo_candidate/primary_repo_and_common_dir/collect_runtime_processes）；被 CLI update/reload 命令与 TUI 调用。
 
 ### `src/repo_policy.rs`
-- 职责：仓库任务的 Git 工作区策略：任务分支/worktree 的建立与预检、登记与交付物定位、共享编译目录与过期产物清理、在 worktree 内 rebase+push 落地（land）、卡 done 收尾时的 worktree 自动回收、以及只清「登记且终态干净已推」的运维 worktree prune；并提供仓库根 `AGENTS.md` 读取（供派单提示词注入）。
+- 职责：仓库与编译目录相关的 Git 辅助：仓库根 `AGENTS.md` 读取（供派单提示词注入）、共享编译目录定位与过期产物清理、本机进程存活探测。worktree 自动化（任务 worktree 准备/登记/落地/回收）已移除。
 - 关键类型/函数/常量：
-  - 仓库根 `AGENTS.md`：`worktree_root(cwd)`用 `git rev-parse --show-toplevel` 取根（不回落到 exe 所在仓库）；`agents_md(cwd)`读根目录 `AGENTS.md` 正文，不在仓库里、缺文件或空白则 None——派单提示词只在仓库卡注入（`prompts::task::agents_section`）。
-  - `task_branch`= `task/<task_id>`；**`task_worktree_path`= `<repo_root>/.worktrees/<task_id>`**（id 只允许字母数字-`_`）；旧布局 `../<name>-worktrees/<task>`仅用于 prune 认旧登记。
-  - `preflight`：仓库卡必须在 linked worktree 的 `task/<id>` 分支上执行；`prepare_task_worktree`要求主仓在 main（主仓只 pull+build），fetch --prune 后从 `origin/task/<id>`（存在时）或 `origin/main` 建 worktree，新分支 `push -u origin`；`prepare_local_task_worktree`允许已在 worktree 内直接复用。
-  - **共享编译目录 `cargo_target_dir`= `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir)>`**；`llm_cargo_target`仅在 linked worktree 且 `task/` 分支时启用（`CARGO_TARGET_DIR` 环境变量优先），`shared_cargo_target`不要求分支，主仓与全部任务 worktree 共用同一哈希目录。`engine_cargo_target`供 voice 引擎进程启动时用：进程按仓库复用、环境变量首次启动钉死，故同仓全部 linked worktree（不限 `task/` 分支）都解析到共享目录。`voice_engine_anchor`返回（进程启动目录，池键身份）：仓库内锚定主 checkout（`git worktree list` 首条，bare 回落原目录），池键用规范化 common dir。
-  - **`prune_build_caches`：`MAX_AGE = 7*24*60*60 秒（7 天）`**，对本地 target（env 或 `repo/target`）与共享目录各跑 `prune_stale_build_artifacts`：只动 `debug|release` 下 `deps/build/.fingerprint/incremental` 四类子目录，按条目内最新写入时间判过期（`newest_write`，符号链接不跟随），返回释放字节数；最终二进制不碰。
-  - `WorktreeGuard`：`<git-common-dir>/rumi-worktree-lock` 目录锁，**等待上限 60s、重试间隔 250ms**，撞锁重试、非撞锁立即失败。取锁即在锁内登记 `holder.json`（持锁 PID，登记失败即释放报错）；撞锁时每 5s 探活一次（`ps`/`tasklist`，查不到按活处理）：持锁进程已死的残留锁立即接管（重启/被杀不再卡死任务），活锁绝不自动移除；无元数据的遗留锁按目录年龄兜底（30s 宽限，防误删正在登记的活锁）。
-  - 登记 `register_worktree`：`<git-common-dir>/rumi-worktrees/<task>.json` 存 `ManagedWorktree{task,repo,path,data}`（全 canonicalize），归属冲突保留目录报错。
-  - 交付物读侧：`registered_worktree_output`（内部 `registered_worktree_output_from`）严格校验登记归属+preflight+canonicalize 后路径不逃逸，任一校验不过返回 None；旧 `registered_worktree_output_lenient` 宽松回落已移除。
-  - **done 自动回收 `reclaim_done_worktree`**：由 `hub/jobs.rs::maybe_finalize` 与 `ledger/control.rs::record`（stop 结案）在卡落成 done 后调用。按登记反查仓库与 worktree，校验归属+preflight；`status --porcelain --untracked-files=all` 非空则保留目录与分支，只记一条内部日志；干净则非阻塞取 worktree 锁后 `git worktree remove`、删登记、`git branch -D task/<id>`。任何失败只记 `log/service/error.log`，不阻塞 done 落盘、不发房间消息、不进巡检或回执正文。
-  - `land`：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
-- 上下游：依赖 `crate::cli::data_dir`、`crate::sha256_hex`、`crate::log_err`、外部 git/lsof；被 hub 派发（建 worktree）、hub 收尾与 ledger control（done 自动回收）、执行端（preflight/llm_cargo_target）、交付读侧（registered_worktree_output）、`update.rs`（prune_build_caches）与 CLI worktree 命令调用。
+  - 仓库根 `AGENTS.md`：`absolute_common_dir(repo)` 用 `git rev-parse --git-common-dir` 取绝对公共目录；`agents_md(cwd)` 读仓库根 `AGENTS.md` 正文，不在仓库里、缺文件或空白则 None——派单提示词只在仓库卡注入（`prompts::task::agents_section`）。
+  - **共享编译目录 `shared_cargo_target(repo)` = `$HOME/.rumi/runtime/cargo-target/<sha256_hex(absolute_common_dir)>`**：主仓与全部任务 worktree 共用同一哈希目录。
+  - **`prune_build_caches(repo)`：`MAX_AGE = 7*24*60*60 秒（7 天）`**，对本地 target（env 或 `repo/target`）与共享目录各跑 `prune_stale_build_artifacts`：只动 `debug|release` 下 `deps/build/.fingerprint/incremental` 四类子目录，按条目内最新写入时间判过期（符号链接不跟随），返回释放字节数；最终二进制不碰。
+  - `process_alive(pid)`：本机进程存活探测，查不到按活处理。
+- 上下游：依赖 `crate::sha256_hex`、外部 git/ps；被 `device_state.rs`/`update.rs`（prune_build_caches/absolute_common_dir）与 `prompts::task`（agents_md）调用。任务 worktree 的准备、登记、`rumi worktree land` 与 done 自动回收都不再做，任务卡结案不删 worktree 或分支。
 
 ### `src/task_ops.rs`
 - 职责：任务卡读侧投影与共享请求编码：`rumi_task` 工具、hub 派发与 TUI 共用的看板/进度视图、外部链接登记、卡面显式命令解析与「手动继续」请求编解码；不连 hub、不打印、不解析自然语言意图。

@@ -1,6 +1,6 @@
 # 09 · TUI 客户端
 
-本册覆盖 `src/client/tui/` 全部 31 个文件：主循环与输入、聊天转录、笔记/任务/cron 详情与阅读视图、终端链接、绘制管线、命令分发与重连。TUI 只渲染与发命令，本地不做任务状态机。
+本册覆盖 `src/client/tui/` 全部 29 个文件：主循环与输入、聊天转录、笔记/任务/cron 详情与阅读视图、绘制管线、命令分发与重连。TUI 只渲染与发命令，本地不做任务状态机。
 
 > 现状口径：`StepStatus::NoChange` 在任务页与详情行视同已了结步骤参与分组/筛选，渲染标记「≠」（control.rs）/摘要「 · 无需改动」（step_summary.rs），与 Skipped 同列。历史遗留、现行代码不读写：旧验收/确认作答链路（`TaskAnswer`/`TaskConfirmation`/词条抽屉/待决选项）已移除；`term_links.rs` 为外部链接模块。
 
@@ -77,15 +77,15 @@
 - 上下游：依赖 crossterm/ratatui/tokio，`rumi_core::protocol/wire`，`crate::{agent::llm, cli::ensure_hub, client::{execution, mention, run_log, theme, device, term_uri}, ledger, limits, update, device_state}`。入口被 `src/cli/mod.rs` 调用（返回值决定是否重启进程）；作为模块根向所有 tui 子模块提供 UiState/Note 等共享类型（state.rs 定义）。
 
 ### `src/client/tui/hub.rs`
-- 职责：实现 `/hub` 命令：无参列出当前连接、候选链 fallback 与 Tailscale 发现节点（可达性读上一轮后台探测缓存）；带参登记一次切换目标，真正切换由主循环执行。切换只换地址与口令、目标链仍交给 `spawn_boot`，失败留在原 hub 不静默降级；成功后按配置优先级写回 prefer-hub.json 并清掉旧 hub 的全部本地缓存。
+- 职责：实现 `/hub` 命令：无参列出当前连接与候选链 fallback（可达性读上一轮后台探测缓存）；带参登记一次切换目标，真正切换由主循环执行。切换只换地址与口令、目标链仍交给 `spawn_boot`，失败留在原 hub 不静默降级；成功后按配置优先级写回 prefer-hub.json 并清掉旧 hub 的全部本地缓存。
 - 关键类型/函数/常量：
   - 常量：`USAGE`（用法文案）、`NO_CURRENT_HUB`、`PEEK_TIMEOUT = Duration::from_millis(400)`（单跳 TCP connect 超时，注释口径 300–500ms）。
   - 切换登记：`HubSwitch { chain }`与 `label`；`command`（`/hub` 入口：无参 report+start_peek，带参校验后写 `ui.hub_switch`）；`parse_target`（host / host:port / `[v6]:port` / 裸 IPv6 四种写法，非法即报用法）、`parse_port`；`candidate_for`（端口缺省沿用链上同主机或 `DEFAULT_HUB_PORT`，口令按链上已知→本机 hub.token→当前口令的顺序解析）。
   - 可达性口径：`Reach` 三档枚举 Online/Offline/TokenUnverified（「在线/离线/口令未验」，端口通不等于鉴权通过）；`chain_reach`、`paren`（没探过只写口令有无，不编第四档）、`has_token`。
-  - 懒探测：`HubPeek { running, reach, nodes }`（仅内存缓存，不碰 prefer-hub.json）；`start_peek`（同时只起一个 `hub-peek` 后台线程，tailscale 快照＋逐跳 TCP connect）；`RunFlag`（Drop 时复位 running，panic 也能再探）；`peek_targets`（链上每跳＋仅发现的在线节点按地址去重，发现节点探 `DEFAULT_HUB_PORT`）；`probe_port`（只 connect 不握手不发 token）。
-  - 报告与收尾：`report`（三段 Markdown：当前 Hub／已配置 fallback／Tailscale 发现，附探测口径与用法）；`candidate_status`、`connected_candidate`、`chain_refers_to`（主机名/MagicDNS/IP 命中即算链上已有）、`discovered_line`（每行带「未验证」）、`short`（降级原因只留首行 120 字符）；`after_switch`（显式 `--host` 或合并配置 prefer_hub 节优先时不写文件并点名改哪处）；`clear_cache`（气泡、任务/cron/笔记页、设备、执行端、选区、进度全清，候选链不清）；`say`（落一条系统气泡）。
-  - 测试：三段分组、口令未验、DNS 名回退、tailscale 降级、超时判离线、200 节点渲染 <50ms 预算、目标去重、参数解析、口令复用、写回口径、清缓存、无参只回执等 16 个用例。
-- 上下游：依赖 `crate::client::device`（HubCandidate、DEFAULT_HUB_PORT、hub_candidates、local_hub_token、save/load_preferred_hub、valid_hub_host）、`crate::integrations::tailscale`（peer_nodes、PeerNode）、`crate::config`（PREFER_HUB、CONFIG_FILE）、`crate::data_dir`；`mod.rs` 以 `use hub::*` 并入主循环（登记后的切换与 `after_switch`/`clear_cache` 由连接流程调用），`commands.rs` 派发 `/hub` 到 `command`。
+  - 懒探测：`HubPeek { running, reach }`（仅内存缓存，不碰 prefer-hub.json）；`start_peek`（同时只起一个后台线程，逐跳 TCP connect）；`RunFlag`（Drop 时复位 running，panic 也能再探）；`peek_targets`（链上每跳按地址去重）；`probe_port`（只 connect 不握手不发 token）。
+  - 报告与收尾：`report`（两段 Markdown：当前 Hub／已配置 fallback，附探测口径与用法）；`candidate_status`、`connected_candidate`、`chain_refers_to`（主机名/IP 命中即算链上已有）、`short`（降级原因只留首行 120 字符）；`after_switch`（显式 `--host` 或合并配置 prefer_hub 节优先时不写文件并点名改哪处）；`clear_cache`（气泡、任务/cron/笔记页、设备、执行端、选区、进度全清，候选链不清）；`say`（落一条系统气泡）。
+  - 测试：两段分组、口令未验、DNS 名回退、超时判离线、目标去重、参数解析、口令复用、写回口径、清缓存、无参只回执等用例。Tailscale 发现与节点渲染已随 tailscale 适配移除。
+- 上下游：依赖 `crate::client::device`（HubCandidate、DEFAULT_HUB_PORT、hub_candidates、local_hub_token、save/load_preferred_hub、valid_hub_host）、`crate::config`（PREFER_HUB、CONFIG_FILE）、`crate::data_dir`；`mod.rs` 以 `use hub::*` 并入主循环（登记后的切换与 `after_switch`/`clear_cache` 由连接流程调用），`commands.rs` 派发 `/hub` 到 `command`。
 
 ### `src/client/tui/activity.rs`
 - 职责：追踪「一次用户提交」的生命周期（等待收件→已收件→关联执行 job→终态收口），据此决定输入框上方活动行显示什么、哪些过程气泡该露出；并把 Hub 下发的 TaskPool 渲染成执行池占用图（旧 hub 单行槽位、新 hub 按设备身份分格，另有版本号下方竖排的设备行）。
@@ -110,17 +110,17 @@
 ### `src/client/tui/net_apply.rs`
 - 职责：网络消息落地总入口：把每条 `ServerMsg`（及重放的 `Hist`）转成 TUI 状态——气泡增改、任务/cron 页同步、执行池更新、提交对账、改名/在线名单/清屏等。核心口径：同 id 消息幂等更新同一颗气泡；终态气泡「归档」到活动气泡之前（park_above_live）；历史与实时走同一条 apply 路径，旧记录缺 tag 时按协议级 legacy 前缀回退归类。
 - 关键类型/函数/常量：
-  - 请求与清屏：`tasks_request`（按能力选 TasksPacked/Tasks）；`apply_cleared`/`bubble_in_clear`（Room 全清、Dm 只清对应对端）。
+  - 请求与清屏：`tasks_request`（按能力选 TasksPacked/Tasks）；`apply_cleared`/`bubble_in_clear`（清空当前会话气泡）。
   - 兼容与去重：`soft_tag`（旧记录无 tag 走 `protocol::legacy_tag/legacy_task_id`）；`seen_hist`（按 id/文本+ts/相位+turn 统计判重，自己待发的消息不算已见）。
   - 主分派 `apply_server`：MullResult/LoopIntents/LoopIntentReviewed 仅忽略（历史遗留、现行代码不读写：琢磨已退役）；TaskMerged/Sys → 系统气泡；Tasks/TasksPacked（解压失败只 toast）→ task_pool＋tasks.sync＋sync_submission；DeletedTasks/TaskDetail/Crons → 任务与定时页；Ok → 登录快照（名字、epoch、peers/agents/devices/backends、房间与 DM 历史回放）；Err/ChatRejected → toast＋恢复待发输入；Presence/Name（改名同步旧气泡 from 并 save_name）；Msg → 自己消息对账 pending_send＋acknowledged，同 id 重投只改原气泡（补 tag/task_id），人名非法来源归执行器通知；Prog → settle_submission 后按相位更新：Streaming 追加、Replace 整体替换、Done/Error 收口归档，「断线取消」/STOPPED 前缀的 Error 把已有正文的气泡转 Done 保留正文，Thinking/Note 只更新工作状态；DeviceUpdate/Plan/Job/Compact 等执行端专属消息在此忽略。
   - 工作状态文案：`work_status`（「当前：」主行＋步骤结果轨迹最多 6 条＋「接下来：」最多 3 条、每条截 96 字符）；`is_step_result_line`（`名 · 完成/失败/过/未确认` 形态）；`normalize_step_progress_text`（走 `ledger::step_summary::progress_text`）。
-  - 落地辅助：`park_above_live`（插到活动气泡之前，`transcript::insert_at_before_live`）；`apply_hist`（四种 Hist 转对应 ServerMsg，Prog 的 turn 统计剥离旧后缀并组 TurnDetails）；`dm_peer`；`visible`（Room 或带执行器会话 tag 的 Dm 才可见）。本文件无模块级常量。
+  - 落地辅助：`park_above_live`（插到活动气泡之前，`transcript::insert_at_before_live`）；`apply_hist`（四种 Hist——Sys/Msg/Prog/TaskMerged 转对应 ServerMsg）；`visible`。本文件无模块级常量。
 - 上下游：依赖 `super::*`（UiState、Bubble、Kind、transcript、commands 的 restore_pending_send/save_name 等）、`rumi_core::protocol`（ServerMsg、Hist、Phase、Scope、unpack_tasks、legacy_tag、TurnDetails、STOPPED、TAG_EXECUTOR）、`super::activity`、`crate::ledger::step_summary`、`crate::agent::tools::task::set_owner`；`mod.rs` 以 `use net_apply::*` 并入主循环（网络读线程与重连回放调 apply_server/apply_hist）。
 
 ### `src/client/tui/commands.rs`
-- 职责：从事件循环抽出的斜杠命令分发与聊天发送入口：解析 `/name /hub /stop /clear /reconnect /restart /reload /quit`，管理待确认发送帧（pending_send）的登记、退回与重连重放，以及 Esc/Ctrl-C/命令三种来源的停止请求。
-- 关键类型/函数/常量：`enum Command`（10 个命令）与注册表 `COMMANDS: &[CommandEntry]`（含中文别名 `名称`、`q`）；`Command::parse`；`StopSource{Esc,CtrlC,Command}`、`StopTarget{Job,Task}`、`StopResult`；`request_stop`（优先停活动提交→选中可停任务→本地 inflight）、`send_pending_stop`；核心入口 `handle_cmd`（未知命令且未起名时当作 `/name`；退役命令走 `hub::retired_command`；自由文本经 `mentions::agent_route` 语义路由）；`restore_draft`、`restore_pending_send`、`restore_pending_sends`；`replay_pending_sends`（重放条件：同 chat_epoch 前缀 `chat-v1-<epoch>-`、同 owner、30 秒内且过 `outbound::replay_check`）；`send_chat`→`queue_chat`（先 `payload.check`）→`track_chat`；`set_name`（禁用 `rumi` 系统名）；`hand_error`（点击错误标记丢给 rumi）、`send_ask`、`chat_message`（`ClientMsg::Say{ask:true}`）。测试覆盖同 Hub 重放、拒收退回、防篡改回执。
-- 上下游：依赖 `outbound`（拼装校验）、`mentions`（路由）、`activity`（提交跟踪）、`tasks`/`task_view`（可停目标）、`hub`（/hub 命令与退役命令）、`notes`（笔记引用）rumi-core 协议；被 TUI 事件循环（mod.rs 键盘/鼠标处理）与 `net_apply`（拒收/重连）调用。
+- 职责：从事件循环抽出的斜杠命令分发与聊天发送入口：解析 `/name /hub /stop /tools /clear /reconnect /restart /reload /update /quit`，管理待确认发送帧（pending_send）的登记、退回与重连重放，以及 Esc/Ctrl-C/命令三种来源的停止请求。
+- 关键类型/函数/常量：`enum Command`（10 个命令）与注册表 `COMMANDS: &[CommandEntry]`（含中文别名 `名称`、`q`）；`Command::parse`；`StopSource{Esc,CtrlC,Command}`、`StopTarget{Job,Task}`、`StopResult`；`request_stop`（优先停活动提交→选中可停任务→本地 inflight）、`send_pending_stop`；核心入口 `handle_cmd`（未知命令且未起名时当作 `/name`；未注册的斜杠词只回提示，不发起操作；自由文本经 `mentions::agent_route` 语义路由）；`restore_draft`、`restore_pending_send`、`restore_pending_sends`；`replay_pending_sends`（重放条件：同 chat_epoch 前缀 `chat-v1-<epoch>-`、同 owner、30 秒内且过 `outbound::replay_check`）；`send_chat`→`queue_chat`（先 `payload.check`）→`track_chat`；`set_name`（禁用 `rumi` 系统名）；`hand_error`（点击错误标记丢给 rumi）、`send_ask`、`chat_message`（`ClientMsg::Say{ask:true}`）。测试覆盖同 Hub 重放、拒收退回、防篡改回执。
+- 上下游：依赖 `outbound`（拼装校验）、`mentions`（路由）、`activity`（提交跟踪）、`tasks`/`task_view`（可停目标）、`hub`（/hub 命令）、`notes`（笔记引用）rumi-core 协议；被 TUI 事件循环（mod.rs 键盘/鼠标处理）与 `net_apply`（拒收/重连）调用。
 
 ### `src/client/tui/dictionary.rs`
 - 职责：TUI 侧词条库与笔记篇名索引：从 `notes/R-<词条>.md`（frontmatter `entry: true`）与旧表格 `R-dictionary.md` 双来源建典（篇优先），另建全量 `.md` 篇名索引供 `#` 补全与笔记整名链接；按目录签名缓存、秒级节流。
@@ -175,7 +175,7 @@
 ### `src/client/tui/reconnect.rs`
 - 职责：连接生命周期：按 hub 候选链拨号与握手（Join→Executors）、指数退避重连调度（超过上限收口不再重连）、连接读写循环 net_loop（坏帧可跳过、DevicePing 即回 Pong）。
 - 关键类型/函数/常量：`type Conn`（读写半连接＋欢迎 ServerMsg）；`spawn_boot`；`reset_fail_streak`（连上 ≥`RECONNECT_STABLE`=8s（定义于 mod.rs）才清零失败数）、`backoff_ms`（200ms×2^(fails-1)，shift 封顶 5 即最大 6400ms）、`reconnect_toast`（fails≤`RECONNECT_MAX`=6（mod.rs）才继续）、`gave_up_toast`；`schedule_reconnect`（代际 AtomicU64 防旧重连任务抢连；放弃时 `restore_pending_sends`）；`dial_chain`（逐候选试，仅瞬态失败推进下一跳，hub 明确拒绝立即终止；每轮从链首起，主 hub 恢复自然回切）、`chain_error`（单候选保留旧文案，多候选串每跳原因）、`dial`（ensure_hub→TCP→tune_socket→join_reply→`Executors` 上报本机执行器摘要与 MCP server 名）；`net_loop`（pin 住 read future 保证取消安全，biased select 优先出站）、`read_why`（io 错误中文化）。
-- 上下游：依赖 `crate::client::device`（HubCandidate/stable_device/prepare_mcp_config）、`crate::client::handshake`（JoinFail/join_reply）、rumi-core tcp/帧编解码、`commands::restore_pending_sends`；被事件循环（Boot/Down 事件、/reconnect）调用，产出 `Note::Boot/Srv/Down`。
+- 上下游：依赖 `crate::client::device`（HubCandidate/stable_device）、`crate::client::handshake`（JoinFail/join_reply）、rumi-core tcp/帧编解码、`commands::restore_pending_sends`；被事件循环（Boot/Down 事件、/reconnect）调用，产出 `Note::Boot/Srv/Down`。
 
 ### `src/client/tui/detail.rs`
 - 职责：Cron/Notes/Tasks 三页共用的详情页外壳：Clear＋不滚动头部＋滚动正文＋底部留白＋可选 1 行 footer；统一折行、滚动条长度口径（正文总行数含留白）、点击命中行换算与翻页键。
