@@ -4749,3 +4749,85 @@ fn task_defer_wire_request_round_trips_generic_deferred() {
     assert!(task::load(&inner.data, &id).unwrap().deferred.is_none());
     let _ = std::fs::remove_dir_all(&inner.data);
 }
+
+#[test]
+fn waiting_deferred_card_is_not_requeued_as_lost_original_goal() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-not-lost");
+    let created = create(&mut inner, "等待外部结果，不能被失联回收重派", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("waiting-work", 900, Some(4))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    let before = task::load(&inner.data, &id).unwrap();
+    inner.reconcile_running_task_liveness(None, now_ms());
+    let after = task::load(&inner.data, &id).unwrap();
+    assert!(after.deferred.is_some(), "等待中的卡不能被当成失联单清掉复查");
+    assert_eq!(after.status, TaskStatus::Doing);
+    assert_eq!(after.jobs, before.jobs);
+    assert!(inner.jobs.is_empty(), "等待中的卡不能重派原目标 job");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+#[test]
+fn lost_deferred_check_job_waits_for_next_check_instead_of_requeueing_goal() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-check-lost");
+    let created = create(&mut inner, "复查执行端失联也不重派原目标", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push("previous-attempt".into());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("lost-check", 900, Some(4))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    let mut saved = task::load(&inner.data, &id).unwrap();
+    let mut due = saved.deferred.clone().unwrap();
+    due.next_check_at_ms = now_ms().saturating_sub(1);
+    saved.deferred = Some(due);
+    task::save(&inner.data, &saved).unwrap();
+    assert!(inner.activate_deferred(now_ms()));
+    let check_id = inner
+        .jobs
+        .values()
+        .find(|job| job.text.contains("【到期复查｜异步委派】"))
+        .expect("check job")
+        .id
+        .clone();
+    let check = inner.jobs.get_mut(&check_id).unwrap();
+    check.life = Life::Inflight;
+    check.accepted_ms = 1;
+    check.heartbeat_ms = 1;
+    // 模拟复查 job 执行端长时间无心跳失联。
+    inner.reconcile_running_task_liveness(None, now_ms() + 24 * 60 * 60 * 1000);
+    assert!(!inner.jobs.contains_key(&check_id), "失联的复查 job 应被收走");
+    let after = task::load(&inner.data, &id).unwrap();
+    let deferred = after.deferred.expect("保留等待信息等待下次到期");
+    assert_ne!(after.status, TaskStatus::Done, "复查中断不等同于任务已收尾");
+    assert!(deferred.next_check_at_ms > now_ms());
+    assert!(
+        inner.jobs.is_empty(),
+        "不能因复查 job 失联就按原目标重派一张普通续跑 job"
+    );
+    let _ = std::fs::remove_dir_all(&inner.data);
+}

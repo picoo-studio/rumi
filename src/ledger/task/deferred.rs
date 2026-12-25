@@ -157,6 +157,12 @@ impl DeferredFollowUpInput {
         if max_checks > MAX_CHECKS {
             return Err(format!("deferred.max_checks 过大（上限 {MAX_CHECKS}）"));
         }
+        if deadline_ms.is_none() && max_checks == 0 {
+            return Err(
+                "deferred 首次登记或更新后至少要保留一项边界：deadline_sec 或 max_checks"
+                    .into(),
+            );
+        }
         Ok(DeferredFollowUp {
             work_id,
             check_tool,
@@ -400,6 +406,16 @@ mod tests {
         assert!(bad(|v| v.interval_sec = 0).is_err());
         assert!(bad(|v| v.deadline_sec = Some(u64::MAX)).is_err());
         assert!(bad(|v| v.max_checks = Some(1001)).is_err());
+        assert!(bad(|v| {
+            v.deadline_sec = None;
+            v.max_checks = None;
+        })
+        .is_err());
+        assert!(bad(|v| {
+            v.deadline_sec = Some(0);
+            v.max_checks = Some(0);
+        })
+        .is_err());
         assert!(validate_deferred_input(&input("SES-1")).is_ok());
     }
 

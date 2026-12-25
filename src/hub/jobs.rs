@@ -374,6 +374,7 @@ impl Inner {
             // 已交付待收尾的卡不算失联：执行已收口，结论在回执里，不盖失联说明。
             if record.has_delivery()
                 || !record.pending.is_empty()
+                || record.deferred.is_some()
                 || self.task_inflight_alive(&record.id, device)
             {
                 continue;
@@ -419,6 +420,11 @@ impl Inner {
         if rec.pause_req {
             // 手动暂停：卡片文案是用户暂停时留的那句，不要盖成「执行端失联」。
             return (false, false, rec.result.clone());
+        }
+        if rec.deferred.is_some() {
+            // 等待外部结果时没有活跃 job 是正常态。不能按普通 Doing 卡失联处理去重派
+            // 原目标，否则会和到期的复查任务并发；保留卡上的下次复查时间即可。
+            return (false, false, "自动复查等待中，保留原卡等待下次复查".to_string());
         }
         if !matches!(rec.status, TaskStatus::Todo | TaskStatus::Doing) {
             return (false, false, EXECUTION_LOST_NOTE.to_string());

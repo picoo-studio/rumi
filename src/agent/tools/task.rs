@@ -336,7 +336,7 @@ impl Task {
                 "deferred":{
                     "type":"object","additionalProperties":false,
                     "required":["work_id","check_tool","done_when","interval_sec"],
-                    "description":"仅 defer；外部异步工作的复查协议。到点后调度器续跑同一张任务卡执行检查，任务仍沿用三态，不新增状态。",
+                    "description":"仅 defer；外部异步工作的复查协议。到点后调度器续跑同一张任务卡执行检查，任务仍沿用三态，不新增状态。deadline_sec 与 max_checks 至少设置一项（首次登记建议按事情本身给上限）。",
                     "properties":{
                         "work_id":{"type":"string","description":"外部工作标识（如会话号/作业号），同一 work_id 续登记会保留已检查次数"},
                         "check_tool":{"type":"string","description":"复查时调用的已授权工具名，例如 mcp_aide_get_session"},
@@ -344,8 +344,8 @@ impl Task {
                         "done_when":{"type":"string","description":"什么状态算完成；不能只说稍后再看"},
                         "result_hint":{"type":"string","description":"完成后从哪里取最终结果/产物"},
                         "interval_sec":{"type":"integer","minimum":1,"description":"多久后安排下一次复查（秒）"},
-                        "deadline_sec":{"type":"integer","minimum":0,"description":"最晚等待秒数；省略或传 0 沿用同一 work_id 原有截止，首次登记 0 表示不设"},
-                        "max_checks":{"type":"integer","minimum":0,"maximum":1000,"description":"最多复查次数；省略或传 0 沿用同一 work_id 原有上限，首次登记 0 表示不设；要取消已有上限先 clear_deferred 再重登记"},
+                        "deadline_sec":{"type":"integer","minimum":0,"description":"最晚等待秒数；省略或传 0 沿用同一 work_id 原有截止"},
+                        "max_checks":{"type":"integer","minimum":0,"maximum":1000,"description":"最多复查次数；省略或传 0 沿用同一 work_id 原有上限"},
                         "on_blocked":{"type":"string","description":"遇到阻塞时怎么回来：需要的授权/默认动作/交给谁"}
                     }
                 },
@@ -2193,6 +2193,9 @@ mod tests {
             json!({"action":"defer","task_id":"async-card","clear_deferred":true,"deferred":input}),
             json!({"action":"defer","task_id":"async-card","deferred":{
                 "work_id":"work-1","check_tool":"rm -rf","check_args":{},"done_when":"x","interval_sec":30
+            }}),
+            json!({"action":"defer","task_id":"async-card","deferred":{
+                "work_id":"work-1","check_tool":"mcp_demo_get","check_args":{},"done_when":"x","interval_sec":30
             }}),
         ] {
             assert!(prepare(&data, &args, None).is_err(), "{args}");
