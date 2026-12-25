@@ -115,7 +115,7 @@ fn executor_prompt_keeps_the_latest_eight_messages_in_order() {
     );
 }
 
-const CONCLUSION_LINE: &str = "另起一行输出给人看的短结论：RUMI_CONCLUSION {\"text\":\"一两句说明这件事的结果，不写路径、哈希、进程号和执行过程\"}。完整交付仍写在回执正文里。";
+const CONCLUSION_LINE: &str = "另起一行输出给用户看的结果：RUMI_CONCLUSION {\"text\":\"一两句说清办成了什么，或还有什么没办成、卡在哪里；不用任务卡、轮次、收尾、回执等内部词，不写路径、哈希、进程号和执行过程\"}。完整交付仍写在回执正文里。";
 
 /// 仓库卡无论目标文本怎么写，正文都固定带上这条；不靠每张卡临时拼。
 const AGENTS_READ_RULE: &str = "动手前先读仓库根目录 `AGENTS.md`（模块归属、状态权威「只写一本账」、「话术不是协议」、验证命令、docs 准入），读不到就在回执里说明。";
@@ -398,7 +398,7 @@ fn long_agents_md_is_truncated_with_a_marker_without_squeezing_existing_points()
     assert!(prompt.contains("请直接读仓库根 AGENTS.md"));
     let section_start = prompt.find("仓库根 AGENTS.md（原文）：").unwrap();
     let section_end = prompt[section_start..]
-        .find("\n另起一行输出给人看的短结论")
+        .find("\n另起一行输出给用户看的结果")
         .map(|offset| section_start + offset)
         .unwrap();
     let section = &prompt[section_start..section_end];

@@ -398,13 +398,13 @@ pub(crate) fn blocked_conclusion(card: &crate::ledger::task::TaskRecord) -> Stri
     };
     let reason = note.reason.trim();
     if reason.is_empty() {
-        return "受阻（未说明原因）".to_string();
+        return "还没办成，原因还不清楚。".to_string();
     }
     let reason = crate::clip_head(reason, 160);
     if note.is_substantiated() {
-        format!("受阻：{reason}")
+        format!("还没办成：{reason}")
     } else {
-        format!("受阻：{reason}（依据待补）")
+        format!("还没办成：{reason}（说明还不完整）")
     }
 }
 
@@ -426,7 +426,7 @@ pub(crate) fn public_task_conclusion(card: &crate::ledger::task::TaskRecord) -> 
             )
         })
     {
-        return "本轮尚未结案，仍有失败或跳过的步骤。".to_string();
+        return "这件事还没办完：有一步没做成。".to_string();
     }
     String::new()
 }
@@ -436,9 +436,9 @@ pub(crate) fn task_chat_conclusion(card: &crate::ledger::task::TaskRecord) -> St
     let mut conclusion = public_task_conclusion(card);
     if conclusion.is_empty() {
         conclusion = if card.status == crate::ledger::task::TaskStatus::Done {
-            "已收尾，卡上没有单独写出的结论。".to_string()
+            "这件事已经结束，但没有明确的结果。".to_string()
         } else {
-            "本轮尚未结案，卡上没有单独写出的结论。".to_string()
+            "这件事还没办完，目前没有明确结果。".to_string()
         };
     }
     format!("{conclusion}\n{}", task_card_link(card))

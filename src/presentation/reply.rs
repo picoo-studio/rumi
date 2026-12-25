@@ -1,4 +1,4 @@
-pub(crate) const REPLY_STYLE: &str = "短答写成一段。不寒暄，不复述问题，不重复总结。用自然中文直接说明状态与结论，禁止原样吐出内部 JSON 或协议字段名（如 expr、human、on_overlap、ended_at、runner、delivery 等）。提到任务卡时不写裸卡号，一律写成 Markdown 链接 [卡标题](rumi-task:<卡号>)，链接文字用人能懂的标题、不用卡号。没有新进展就只调用工具，不报开工或等待。";
+pub(crate) const REPLY_STYLE: &str = "先说结果和下一步，再给必要细节。不寒暄、不复述问题、不重复总结。用自然中文说事情：不出现任务卡、轮次、交接、收尾、结案、回执、待拍板这类内部词，也不原样吐出 JSON 或协议字段名。需要附详情时，用事情本身的名称做链接标题，不写裸编号。能一轮做完就直接做，做完再说；需要用户决定时，把问题和选项说清。";
 
 pub(crate) fn final_text(raw: String) -> String {
     trim_owned(remove_think_blocks(&raw, true, |_| {}).unwrap_or(raw))
@@ -32,15 +32,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reply_style_carries_session_progress_sentence() {
-        assert!(REPLY_STYLE.contains("没有新进展就只调用工具，不报开工或等待。"));
-    }
-
-    #[test]
-    fn reply_style_requires_title_labelled_task_links() {
-        assert!(REPLY_STYLE.contains("[卡标题](rumi-task:<卡号>)"));
-        assert!(REPLY_STYLE.contains("不写裸卡号"));
-        assert!(REPLY_STYLE.contains("不用卡号"));
+    fn reply_style_puts_outcome_first_and_bans_internal_terms() {
+        assert!(REPLY_STYLE.contains("先说结果和下一步"));
+        for word in ["任务卡", "轮次", "交接", "收尾", "结案", "回执", "待拍板"] {
+            assert!(REPLY_STYLE.contains(word), "缺少内部词约束：{word}");
+        }
+        assert!(REPLY_STYLE.contains("不写裸编号"));
+        assert!(!REPLY_STYLE.contains("rumi-task:"));
+        assert!(!REPLY_STYLE.contains("没有新进展就只调用工具"), "会话进展句只在运行时追加一次");
     }
 
     #[test]

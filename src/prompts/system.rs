@@ -23,7 +23,7 @@ pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证建卡交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
+pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
 /// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
 /// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
 /// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。
@@ -44,10 +44,10 @@ pub(crate) fn room_mention_prompt() -> String {
     format!("{ROOM_MENTION}\n{PROCESS_EVIDENCE}\n\n仅当 kind 是 reply 时，text 字段内遵循以下回复口径；外层仍是 JSON：\n{REPLY_STYLE}")
 }
 
-const SESSION_FOLLOWUP: &str = "## 会话追问\n先接当前这句话在问的对象；普通应答、选方向、只记下问题不等于授权开工。";
+const SESSION_FOLLOWUP: &str = "## 会话追问\n先接当前这句话在问的对象。问询、讨论、选方向、只记下问题或普通应答都不是授权开工；明确要办某件事才进入执行。";
 
-pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n缺关键事实且会改变结论时先自查（笔记、账本、既有文档或实现）；确实查不到才问，并写清查过哪些、缺哪项。";
-pub(crate) const DECISION_DEFAULT_RULE: &str = "## 默认即执行\n能给出默认口径就按该默认做完，并在回复里写明用了哪个默认。只有不可逆、范围不清、或缺的事实只有用户知道时，才停下来问。";
+pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n缺关键事实且会改变结论时先自查（笔记、已有记录、文档或实现）；确实查不到才问，并写清查过哪些、缺哪项。";
+pub(crate) const DECISION_DEFAULT_RULE: &str = "## 已授权后按默认办\n用户明确要办的事，细节能按默认口径做完就自己定，并在回复里写明用了哪个默认。只有不可逆、范围不清，或缺的事实只有用户知道时，才停下来问。";
 
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     let _ = data; // 盘上 duty 不再盖住内嵌口径；改人格改仓库 duty.md 后重编。
@@ -227,7 +227,7 @@ mod tests {
             assert!(prompt.ends_with(REPLY_STYLE) && prompt.contains(PROCESS_EVIDENCE));
             assert_eq!(prompt.contains(SESSION_FOLLOWUP), runner == "rumi");
             assert!(prompt.contains(SELF_CHECK_RULE) && prompt.contains("查过哪些") && prompt.contains("缺哪项"));
-            assert!(prompt.contains(DECISION_DEFAULT_RULE) && prompt.contains("默认即执行"));
+            assert!(prompt.contains(DECISION_DEFAULT_RULE) && prompt.contains("已授权后按默认办"));
             assert!(!prompt.contains("可自查的事不许推回给人"));
         }
         opts.kind = "chat";
@@ -246,7 +246,7 @@ mod tests {
         assert!(!prompt.contains("查进展：") && !prompt.contains("任务用 rumi_task"), "重复句应已删除：{prompt}");
         assert!(!prompt.contains("## 会话进展"), "会话进展不再带独立标题：{prompt}");
         assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
-        assert!(REPLY_STYLE.contains("没有新进展就只调用工具，不报开工或等待。"));
+        assert!(!REPLY_STYLE.contains("没有新进展就只调用工具"));
         opts.allow_tools = false;
         assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
         opts.allow_tools = true;
@@ -257,11 +257,12 @@ mod tests {
     }
 
     #[test]
-    fn embedded_rumi_duty_is_the_product_level_workbench() {
+    fn embedded_rumi_duty_is_the_user_assistant() {
         let duty = crate::prompts::duty::EMBEDDED_RUMI_DUTY;
-        assert!(duty.contains("编排工作台"), "{duty}");
-        assert!(duty.contains("笔记管理"), "{duty}");
-        assert!(duty.contains("定时任务") && duty.contains("后台任务"), "{duty}");
+        assert!(duty.contains("个人助理"), "{duty}");
+        assert!(duty.contains("把事办成") && duty.contains("教过的口径"), "{duty}");
+        assert!(duty.contains("背后做的事") && duty.contains("不是对用户的话题"), "{duty}");
+        assert!(!duty.contains("编排工作台"), "{duty}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
 
-pub(crate) const SESSION_PROGRESS: &str = "\n\n没有新进展就只调用工具，不报开工或等待。";
+pub(crate) const SESSION_PROGRESS: &str = "\n\n本轮能直接做完就先调用工具做完，再一次性说结果；不报「在看」「稍等」这类没有进展的话。确实要转后台或等用户决定，再用一句话说清接下来会怎样。";
 
 pub(crate) fn task_result_history_line(task_id: &str, title: &str, text: &str) -> String {
     let first = text
@@ -61,7 +61,7 @@ mod tests {
 
     #[test]
     fn session_progress_is_a_bare_sentence_without_heading() {
-        assert_eq!(SESSION_PROGRESS, "\n\n没有新进展就只调用工具，不报开工或等待。");
+        assert_eq!(SESSION_PROGRESS, "\n\n本轮能直接做完就先调用工具做完，再一次性说结果；不报「在看」「稍等」这类没有进展的话。确实要转后台或等用户决定，再用一句话说清接下来会怎样。");
         assert!(!SESSION_PROGRESS.contains("## "));
     }
 }

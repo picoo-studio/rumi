@@ -905,8 +905,9 @@ mod no_change_protocol_tests {
         assert!(!todos_all_checked(&finished));
         assert!(!finalize_ready(&finished));
         let report = crate::ledger::task::task_chat_conclusion(&finished);
-        assert!(report.contains("仍有失败或跳过的步骤"), "{report}");
-        assert!(crate::ledger::task::public_task_conclusion(&finished).contains("仍有失败或跳过的步骤"));
+        assert!(report.contains("这件事还没办完：有一步没做成"), "{report}");
+        assert!(crate::ledger::task::public_task_conclusion(&finished).contains("这件事还没办完：有一步没做成"));
+        assert!(!report.contains("任务卡") && !report.contains("结案"), "{report}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -988,11 +989,12 @@ mod no_change_protocol_tests {
             ..Default::default()
         });
         let report = crate::ledger::task::task_chat_conclusion(&card);
-        assert!(report.contains("受阻：缺少生产接口凭据"), "{report}");
+        assert!(report.contains("还没办成：缺少生产接口凭据"), "{report}");
         assert!(!report.contains("已收尾") && !report.contains("已全部完成"), "{report}");
+        assert!(!report.contains("任务卡") && !report.contains("结案"), "{report}");
         assert_eq!(
             crate::ledger::task::blocked_conclusion(&card),
-            "受阻：缺少生产接口凭据，无法完成验证"
+            "还没办成：缺少生产接口凭据，无法完成验证"
         );
     }
 
@@ -1025,7 +1027,7 @@ mod no_change_protocol_tests {
         assert!(delivery_declares_blocked(&finished));
         assert!(!finalize_ready(&finished));
         let report = crate::ledger::task::blocked_conclusion(&finished);
-        assert!(report.contains("受阻：卡住了") && report.contains("依据待补"), "{report}");
+        assert!(report.contains("还没办成：卡住了") && report.contains("说明还不完整"), "{report}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

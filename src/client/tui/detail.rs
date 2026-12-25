@@ -1983,7 +1983,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let has_delivery = !task.delivery_result.trim().is_empty();
     let has_result = !task.result.trim().is_empty();
     // 2. 首屏主内容按状态倒排：已完成/失败先给结论，进行中先给一两行当前进展。
-    // 给人看的是结论；同一篇交付不显示两遍；完整回执不占满首屏。
+    // 给人看的是结论；同一篇交付不显示两遍；详细经过不占满首屏。
     if is_terminal || has_delivery || has_result {
         if task.await_owner {
             push_text(
@@ -2009,7 +2009,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 let note = if task.steps.iter().any(|step| {
                     matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
                 }) {
-                    "本轮尚未结案，仍有失败或跳过的步骤"
+                    "这件事还没办完：有一步没做成。"
                 } else {
                     "暂无单独写出的结论"
                 };
@@ -2040,8 +2040,8 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                     &mut rows,
                     &mut toc,
                     ui.detail.receipt_open,
-                    format!("完整回执（{} 字）", full.chars().count()),
-                    "完整回执",
+                    format!("详细经过（{} 字）", full.chars().count()),
+                    "详细经过",
                     ActionKind::ToggleReceipt,
                     ui,
                 );
@@ -2856,9 +2856,9 @@ fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
                 });
             (
             if !task.await_owner && blocked {
-                "受阻".to_string()
+                "还没办成".to_string()
             } else if !task.await_owner && unfinished {
-                "未结案".to_string()
+                "还没办完".to_string()
             } else {
                 public_state_label(status, task.await_owner).to_string()
             },
@@ -4261,7 +4261,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.title.as_str())
                 .collect::<Vec<_>>(),
-            ["01 结论", "完整回执", "02 任务说明", "执行过程", "工程字段"]
+            ["01 结论", "详细经过", "02 任务说明", "执行过程", "工程字段"]
         );
         let text: String = view
             .body
@@ -4368,8 +4368,8 @@ mod tests {
             }))
             .expect("task")
         };
-        assert_eq!(task_state(&ui, &make("doing", true, "pending")).0, "受阻");
-        assert_eq!(task_state(&ui, &make("doing", false, "failed")).0, "未结案");
+        assert_eq!(task_state(&ui, &make("doing", true, "pending")).0, "还没办成");
+        assert_eq!(task_state(&ui, &make("doing", false, "failed")).0, "还没办完");
         assert_eq!(task_state(&ui, &make("done", true, "skipped")).0, "做完了");
     }
 
