@@ -536,12 +536,94 @@ pub(crate) fn apply_commit_receipt_from_result(rec: &mut TaskRecord, result: &st
     }
 }
 
+/// 结构化标记后面的间隔：空白、半角/全角冒号、代码围栏与 `json` 语言标签。
+/// 只跳过间隔，不在间隔里推断语义。
+fn skip_marker_gap(mut text: &str) -> &str {
+    loop {
+        let trimmed = text
+            .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '：' | '`'));
+        let tagged = if let Some(rest) = trimmed.strip_prefix("json") {
+            if rest.starts_with([' ', '\n', '\t', '\r', '`', '{', '[']) {
+                rest
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        let next = tagged
+            .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '：' | '`'));
+        if next.len() == text.len() {
+            return next;
+        }
+        text = next;
+    }
+}
+
+/// 按括号配对截一段 JSON：忽略字符串字面量与转义，允许跨行。
+/// 围栏代码块、跨行打印、JSON 后跟一句中文说明都能截出完整负载。
+fn balanced_slice(src: &str, open: char, close: char) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in src.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+            continue;
+        }
+        if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&src[..index + ch.len_utf8()]);
+            }
+        }
+    }
+    None
+}
+
+/// 标记负载：同一份回执里最后一处 `marker` 起算能拿到的结构化对象，从后往前试。
+/// 只认显式标记；容忍围栏、冒号、跨行 JSON、JSON 后的补充说明，以及只写
+/// `todos: [...]` 的写法（包成 `{"todos": ...}`）。仍不做自然语言推断。
+fn marker_payloads(text: &str, marker: &str) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let hits: Vec<usize> = text.match_indices(marker).map(|(idx, _)| idx).collect();
+    for idx in hits.into_iter().rev() {
+        let rest = skip_marker_gap(&text[idx + marker.len()..]);
+        let value = if rest.starts_with('{') {
+            balanced_slice(rest, '{', '}')
+                .and_then(|slice| serde_json::from_str::<serde_json::Value>(slice).ok())
+        } else if let Some(after) = rest.strip_prefix("todos") {
+            balanced_slice(skip_marker_gap(after), '[', ']')
+                .and_then(|slice| serde_json::from_str::<serde_json::Value>(slice).ok())
+                .map(|todos| serde_json::json!({ "todos": todos }))
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            out.push(value);
+        }
+    }
+    out
+}
+
 fn parse_self_check(result: &str) -> Option<DeliverySelfCheck> {
-    let marker = result
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix("RUMI_SELFCHECK "))?;
-    let mut check: DeliverySelfCheck = serde_json::from_str(marker).ok()?;
+    let mut check: DeliverySelfCheck = marker_payloads(result, "RUMI_SELFCHECK")
+        .into_iter()
+        .find_map(|value| serde_json::from_value::<DeliverySelfCheck>(value).ok())?;
     check.diff_note = check.diff_note.trim().to_string();
     check.commit = check.commit.trim().to_string();
     check.command = check.command.trim().to_string();
@@ -565,15 +647,35 @@ fn parse_self_check(result: &str) -> Option<DeliverySelfCheck> {
     Some(check)
 }
 
-/// 解析执行器单独写出的结论行：RUMI_CONCLUSION {"text":"..."}。只认这一行结构化标记。
+/// 解析执行器单独写出的结论：RUMI_CONCLUSION {"text":"..."}。只认这条结构化标记；
+/// 标记后直接跟一段文字（`RUMI_CONCLUSION: ...`）时取同一行那段文字。
 pub(crate) fn parse_conclusion(result: &str) -> Option<String> {
-    let marker = result
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix("RUMI_CONCLUSION "))?;
-    let value: serde_json::Value = serde_json::from_str(marker).ok()?;
-    let text = value.get("text")?.as_str()?.trim().to_string();
-    (!text.is_empty()).then_some(text)
+    for value in marker_payloads(result, "RUMI_CONCLUSION") {
+        if let Some(text) = value.get("text").and_then(|text| text.as_str()) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    let hits: Vec<usize> = result
+        .match_indices("RUMI_CONCLUSION")
+        .map(|(idx, _)| idx)
+        .collect();
+    for idx in hits.into_iter().rev() {
+        let rest = skip_marker_gap(&result[idx + "RUMI_CONCLUSION".len()..]);
+        let line = rest
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('`')
+            .trim();
+        if !line.is_empty() && !line.starts_with('{') {
+            return Some(line.to_string());
+        }
+    }
+    None
 }
 
 pub(crate) fn apply_conclusion_from_result(rec: &mut TaskRecord, result: &str) {

@@ -954,6 +954,9 @@ pub enum TodoStatus {
     InProgress,
     #[serde(alias = "done")]
     Completed,
+    /// 执行器把受阻写成 `blocked` 时按未了结处理：整段回执不因未知枚举作废，
+    /// 该步仍算未了结，卡不会自动结案。
+    #[serde(alias = "blocked")]
     Failed,
     Skipped,
     /// 做了核对、判断不需要改：一等状态，区别于「没做」(pending) 与「跳过」(skipped)。

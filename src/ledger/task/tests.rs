@@ -1662,3 +1662,128 @@ fn legacy_blocked_status_migrates_to_todo_and_stays_readable() {
     assert_eq!(TaskStatus::all().len(), 3);
     assert!(TaskStatus::all().iter().all(|status| status.as_str() != "blocked"));
 }
+
+
+/// 结构化回执的写法容忍度：真实回执里的围栏、跨行 JSON、冒号与 JSON 之后的括号
+/// 说明都要能读出负载，否则自验声明与短结论被静默丢掉，收尾门禁形同不存在。
+#[cfg(test)]
+mod marker_payload_tolerance_tests {
+    use super::*;
+    use rumi_core::protocol::{StepStatus, TaskStep, TodoStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-marker-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn card(dir: &PathBuf, id: &str) -> TaskRecord {
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "标记解析".into(),
+            goal: "把回执读出来".into(),
+            ..Default::default()
+        };
+        card.dispatch_id = id.into();
+        card.status = TaskStatus::Doing;
+        card.steps = vec![TaskStep {
+            n: 1,
+            title: "补死锁测试".into(),
+            status: StepStatus::Pending,
+            ..Default::default()
+        }];
+        save(dir, &card).unwrap();
+        card
+    }
+
+    fn finish(dir: &PathBuf, id: &str, result: &str) -> TaskRecord {
+        on_job(
+            dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// 1a29b039902-3f：JSON 后面跟一句括号说明，整段回执不该作废。
+    #[test]
+    fn self_check_tolerates_note_after_json() {
+        let dir = scratch("trailing-note");
+        let id = "1a2ad47d116-t1";
+        card(&dir, id);
+        let finished = finish(
+            &dir,
+            id,
+            "本轮无步骤。\nRUMI_SELFCHECK {\"todos\":[]}（本卡无 steps）\nRUMI_CONCLUSION {\"text\":\"改动已提交\"}",
+        );
+        assert!(finished.self_check.is_some(), "JSON 后的括号说明不该让整段丢");
+        assert_eq!(finished.conclusion, "改动已提交");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 围栏代码块里跨行打印的 JSON（两种围栏写法都要认）。
+    #[test]
+    fn self_check_tolerates_fence_and_multiline_json() {
+        let dir = scratch("fence");
+        let id = "1a2ad47d116-t2";
+        card(&dir, id);
+        let finished = finish(
+            &dir,
+            id,
+            "收工。\n```RUMI_SELFCHECK\n{\n  \"todos\": [{\"n\": 1, \"status\": \"completed\", \"summary\": \"已补\"}]\n}\n```\n\
+             ```RUMI_CONCLUSION\n{\"text\":\"补了死锁测试\"}\n```",
+        );
+        let check = finished.self_check.as_ref().expect("围栏里的自验要读出来");
+        assert_eq!(check.todos.len(), 1);
+        assert!(todos_all_checked(&finished), "completed 折写后 TODO 全部了结");
+        assert_eq!(check.todos[0].status, TodoStatus::Completed);
+        assert_eq!(finished.conclusion, "补了死锁测试");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 只写 `todos: [...]` 与冒号后直接跟结论文字（真实回执里的两种写法）。
+    #[test]
+    fn receipts_tolerate_todos_shorthand_and_plain_conclusion() {
+        let dir = scratch("shorthand");
+        let id = "1a2ad47d116-t3";
+        card(&dir, id);
+        let finished = finish(
+            &dir,
+            id,
+            "收工。\nRUMI_SELFCHECK todos: [{\"n\":1,\"title\":\"补死锁测试\",\"status\":\"completed\",\"summary\":\"已补\"}]\n\
+             RUMI_CONCLUSION: 已完成，测试全绿。",
+        );
+        let check = finished.self_check.as_ref().expect("todos 简写要读出来");
+        assert_eq!(check.todos.len(), 1);
+        assert!(todos_all_checked(&finished), "completed 折写后 TODO 全部了结");
+        assert_eq!(finished.conclusion, "已完成，测试全绿。");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 1a29bbd4ce4-59：步骤状态写成 blocked 时仍算未了结，卡不自动结案。
+    #[test]
+    fn blocked_todo_status_keeps_card_open() {
+        let dir = scratch("blocked-todo");
+        let id = "1a2ad47d116-t4";
+        card(&dir, id);
+        let finished = finish(
+            &dir,
+            id,
+            "这一轮没能推进。\nRUMI_SELFCHECK {\"todos\":[{\"n\":1,\"status\":\"blocked\",\"summary\":\"缺凭据\"}]}",
+        );
+        let check = finished.self_check.as_ref().expect("blocked 写法的回执不该整段作废");
+        assert_eq!(check.todos.len(), 1);
+        assert_eq!(finished.steps[0].status, StepStatus::Failed);
+        assert!(!finalize_ready(&finished), "受阻的步骤不能当成了结");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
