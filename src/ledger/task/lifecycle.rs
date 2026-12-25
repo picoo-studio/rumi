@@ -160,9 +160,9 @@ pub fn delivery_declares_blocked(rec: &TaskRecord) -> bool {
         .is_some_and(|check| check.blocked.is_some())
 }
 
-/// 自动收尾触发前置：没有失败或跳过的步骤、回执没有声明受阻，且 TODO 全了结
+/// 自动收尾触发前置（结构部分）：没有失败或跳过的步骤、回执没有声明受阻，且 TODO 全了结
 /// 或回执提供了理由和依据的无改动声明。失败/跳过/受阻不等于已经完成，必须由提出人确认或先补做。
-pub fn finalize_ready(rec: &TaskRecord) -> bool {
+pub fn finalize_structurally_ready(rec: &TaskRecord) -> bool {
     rec.deferred.is_none()
         && !rec
             .steps
@@ -170,6 +170,18 @@ pub fn finalize_ready(rec: &TaskRecord) -> bool {
             .any(|step| matches!(step.status, StepStatus::Failed | StepStatus::Skipped))
         && !delivery_declares_blocked(rec)
         && (todos_all_checked(rec) || delivery_declares_no_change(rec))
+}
+
+/// 自动收尾触发前置：结构可收尾，且交付结果判成「办成了」或「确认无需改动」。
+/// 缺证据的交付不许按「办成了」结案。
+pub fn finalize_ready(rec: &TaskRecord) -> bool {
+    finalize_structurally_ready(rec) && judge_delivery(rec).is_closable()
+}
+
+/// 结构上可以收尾、但交付结果不是「办成了／确认无需改动」：不能自动结案，
+/// 应交回提出人决定（owner_decision），写明卡在谁那里、缺什么。
+pub fn finalize_needs_owner(rec: &TaskRecord) -> bool {
+    finalize_structurally_ready(rec) && !judge_delivery(rec).is_closable()
 }
 
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
@@ -403,6 +415,18 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     settle_unended_steps(&mut rec, ev.ts);
     if rec.status == TaskStatus::Done && rec.kind == TaskKind::Simple {
         rec.cursor = 0;
+    }
+    // 交付结果判定（独立于三态）：人停的记「已停止」，新一周期清掉上一轮判定，
+    // 其余按本轮回执内容现算。
+    if matches!(ev.phase, "cancelled" | "cleared" | "stopped") {
+        rec.delivery_verdict = DeliveryVerdict::Stopped;
+    } else if matches!(
+        ev.phase,
+        "queued" | "planned" | "inflight" | "running" | "continue" | "handoff"
+    ) {
+        rec.delivery_verdict = DeliveryVerdict::Unknown;
+    } else {
+        refresh_delivery_verdict(&mut rec);
     }
     if matches!(
         ev.phase,

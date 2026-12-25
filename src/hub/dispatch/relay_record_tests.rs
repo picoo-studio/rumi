@@ -2410,6 +2410,41 @@ fn no_change_declaration_closes_directly_without_judge() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 证据门禁：缺证据的交付不结案、不按「办成了」口吻汇报，交给提出人决定，
+/// 并写明卡在谁那里、缺什么。
+#[test]
+fn delivery_without_evidence_is_handed_back_to_owner() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("evidence-owner");
+    let created = create(&mut inner, "补完缺口", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.steps = vec![rumi_core::protocol::TaskStep {
+        n: 1,
+        title: "补死锁测试".into(),
+        status: rumi_core::protocol::StepStatus::Done,
+        ..Default::default()
+    }];
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    // 结构上可以收尾，但回执没有任何可核证据。
+    inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into());
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_ne!(rec.status, TaskStatus::Done, "缺证据不能结案");
+    let decision = rec.owner_decision.expect("缺证据应交回提出人决定");
+    assert!(decision.reason.contains("办成"), "{}", decision.reason);
+    assert!(decision.reason.contains("卡在"), "{}", decision.reason);
+    assert!(!decision.gaps.is_empty(), "应写明缺什么");
+    assert_eq!(rec.delivery_verdict, task::DeliveryVerdict::Unfinished);
+    assert!(rec.result.contains("缺可核证据"), "{}", rec.result);
+    assert!(inner.jobs.is_empty(), "不续派");
+    let log =
+        std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
+    assert!(log.contains("evidence:owner_decision"), "{log}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
 /// TODO 全勾完 → 执行 done 即直接结案，不再发起独立收尾推理（无模型配置也收口）。
 #[test]
 fn all_todos_checked_closes_without_judge_round() {
@@ -2428,7 +2463,13 @@ fn all_todos_checked_closes_without_judge_round() {
     let job = inner.jobs.get_mut(&id).unwrap();
     job.host = "rumi".into();
     job.life = Life::Inflight;
-    inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into());
+    // 证据门禁：判「办成了」必须带证据，回执里附 self_check 证据项。
+    inner.finish_inflight(
+        "rumi",
+        &id,
+        Phase::Done,
+        "补死锁测试已完成。\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"artifacts\":[\"src/x.rs\"],\"command\":\"cargo test --locked --lib\"}".into(),
+    );
     let rec = task::load(&inner.data, &id).unwrap();
     assert_eq!(rec.status, TaskStatus::Done, "TODO 全勾即直接结案");
     assert!(rec.owner_decision.is_none());
@@ -2544,12 +2585,12 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
         HUB_CHAT_HOST,
         id,
         Phase::Done,
-        "样本第一行原文".into());
+        "样本第一行原文\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}".into());
     let delivered = task::load(&inner.data, id).unwrap();
     let receipt = delivered.receipt_ref().unwrap();
     // 执行 done 即直接结案；回执已落盘可回读。
     assert_eq!(delivered.status, TaskStatus::Done);
-    assert_eq!(delivered.current_delivery_result(), "样本第一行原文");
+    assert!(delivered.current_delivery_result().starts_with("样本第一行原文"));
 
     std::fs::write(&queue_path, stale_queue).unwrap();
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
@@ -2558,7 +2599,7 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     // 已落盘的交付不重派：重启后回执仍可回读。
     let after = task::load(&inner.data, id).unwrap();
     assert_eq!(after.receipt_ref(), Some(receipt));
-    assert_eq!(after.current_delivery_result(), "样本第一行原文");
+    assert!(after.current_delivery_result().starts_with("样本第一行原文"));
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -3015,8 +3056,13 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         .iter()
         .any(|t| t.id == blocked && t.status == "todo" && t.result.contains("等待依赖")));
 
-    // 无独立收尾裁判：执行 done 即直接结案，依赖据此放行。
-    inner.finish_inflight("workerone", &left, Phase::Done, "left-marker".into());
+    // 无独立收尾裁判：执行 done 且带证据即直接结案，依赖据此放行。
+    inner.finish_inflight(
+        "workerone",
+        &left,
+        Phase::Done,
+        "left-marker\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}".into(),
+    );
     assert_eq!(
         task::load(&inner.data, &left).unwrap().status,
         task::TaskStatus::Done
@@ -3028,7 +3074,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "workertwo",
         &right,
         Phase::Done,
-        "right-marker".into());
+        "right-marker\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}".into());
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&three), [join.clone()]);
@@ -3036,7 +3082,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "workerthree",
         &join,
         Phase::Done,
-        "join-marker".into());
+        "join-marker\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}".into());
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&one), [tail]);
@@ -3318,7 +3364,15 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
         job.host = "workerone".into();
         job.life = Life::Inflight;
         inner.remember_job(id, "inflight", "");
-        inner.finish_inflight("workerone", id, phase, output.into());
+        // done 的一侧附上证据（证据门禁），error 的一侧保持原样。
+        let receipt = if phase == Phase::Done {
+            format!(
+                "{output}\nRUMI_SELFCHECK {{\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}}"
+            )
+        } else {
+            output.to_string()
+        };
+        inner.finish_inflight("workerone", id, phase, receipt.into());
 
         let card = crate::ledger::task::load(&inner.data, id).unwrap();
         assert_eq!(card.jobs, [id]);
@@ -3328,7 +3382,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
             // 执行 done 即直接结案；回执原样落盘。
             assert_eq!(card.status.as_str(), "done");
             assert_eq!(card.delivery_job, id);
-            assert_eq!(card.delivery_result, output);
+            assert!(card.delivery_result.starts_with(output));
         } else {
             assert_eq!(card.status.as_str(), "todo");
         }
@@ -4287,7 +4341,7 @@ fn failed_wake_job_returns_original_card_conclusion_and_link() {
         HUB_CHAT_HOST,
         &id,
         Phase::Done,
-        "已改完并验证。\nRUMI_CONCLUSION {\"text\":\"已改完并验证。\"}".into(),
+        "已改完并验证。\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}\nRUMI_CONCLUSION {\"text\":\"已改完并验证。\"}".into(),
     );
     let wake_id = inner
         .jobs
@@ -4340,7 +4394,7 @@ fn finalized_card_wakes_origin_session_with_card_and_result() {
         HUB_CHAT_HOST,
         &id,
         Phase::Done,
-        "已改完并验证。\nRUMI_CONCLUSION {\"text\":\"已改完并验证。\"}".into(),
+        "已改完并验证。\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}\nRUMI_CONCLUSION {\"text\":\"已改完并验证。\"}".into(),
     );
 
     let wake = inner
@@ -4888,7 +4942,7 @@ fn deferred_card_stays_open_until_cleared_then_done_auto_finalizes() {
         "rumi",
         &done_id,
         Phase::Done,
-        "外部结果已取回并核对，交付完成。".into(),
+        "外部结果已取回并核对，交付完成。\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}".into(),
     );
     let done = task::load(&inner.data, &done_id).unwrap();
     assert_eq!(done.status, TaskStatus::Done);

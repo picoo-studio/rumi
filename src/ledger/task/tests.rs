@@ -1787,3 +1787,159 @@ mod marker_payload_tolerance_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// 交付结果字段与证据门禁：判「办成了」必须有证据；三态与结案路径不变。
+mod delivery_verdict_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("rumi-verdict-{tag}-{}", rumi_core::protocol::nid()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dispatched(dir: &PathBuf, id: &str) {
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "交付结果门禁".into(),
+            goal: "跑到有证据为止".into(),
+            ..Default::default()
+        };
+        card.dispatch_id = id.into();
+        card.status = TaskStatus::Doing;
+        save(dir, &card).unwrap();
+    }
+
+    fn finish(dir: &PathBuf, id: &str, result: &str) -> TaskRecord {
+        on_job(
+            dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// 缺证据的交付不得判「办成了」：不自动结案，转「没办成待决定」，三态不变。
+    #[test]
+    fn missing_evidence_delivery_is_not_succeeded() {
+        let dir = scratch("no-evidence");
+        let id = "1a2af8b0963-v1";
+        dispatched(&dir, id);
+        let finished = finish(&dir, id, "做完了，改动已经提交并推送。");
+        assert!(!delivery_has_evidence(&finished));
+        assert_eq!(finished.delivery_verdict, DeliveryVerdict::Unfinished);
+        assert_eq!(judge_delivery(&finished), DeliveryVerdict::Unfinished);
+        assert!(finalize_structurally_ready(&finished));
+        assert!(!finalize_ready(&finished), "缺证据不能按办成了结案");
+        assert!(finalize_needs_owner(&finished), "缺证据要交回提出人");
+        assert!(!missing_evidence_gaps(&finished).is_empty());
+        // 三态不变：仍在 doing，等提出人决定，不新起状态。
+        assert_eq!(finished.status, TaskStatus::Doing);
+        assert_eq!(load(&dir, id).unwrap().delivery_verdict, DeliveryVerdict::Unfinished);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 有证据的交付正常结案，结案路径仍是 settle_done 一处。
+    #[test]
+    fn evidenced_delivery_is_succeeded_and_settles() {
+        let dir = scratch("evidence");
+        let id = "1a2af8b0963-v2";
+        dispatched(&dir, id);
+        let receipt = "改动已提交。\nRUMI_SELFCHECK {\"tests_passed\":12,\"baseline_passed\":10,\"diff_note\":\"+2\",\"artifacts\":[\"src/x.rs\"],\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}";
+        let mut finished = finish(&dir, id, receipt);
+        assert!(delivery_has_evidence(&finished));
+        assert_eq!(finished.delivery_verdict, DeliveryVerdict::Succeeded);
+        assert!(finalize_ready(&finished));
+        assert!(!finalize_needs_owner(&finished));
+        settle_done(&mut finished, "");
+        assert_eq!(finished.status, TaskStatus::Done);
+        assert_eq!(finished.delivery_verdict, DeliveryVerdict::Succeeded);
+        assert_eq!(finished.delivery_state()["verdict"], "succeeded");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 带理由和依据的无改动声明：判「确认无需改动」，可以结案。
+    #[test]
+    fn substantiated_no_change_is_no_change_verdict() {
+        let dir = scratch("no-change");
+        let id = "1a2af8b0963-v3";
+        dispatched(&dir, id);
+        let finished = finish(
+            &dir,
+            id,
+            "核对完成，本轮无新改动。\nRUMI_SELFCHECK {\"no_change\":{\"reason\":\"已核对现状\",\"evidence\":\"读过实现与测试，无需改动\"}}",
+        );
+        assert_eq!(finished.delivery_verdict, DeliveryVerdict::NoChange);
+        assert!(finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 受阻或步骤失败：一律「没办成待决定」，不许按办成了结案。
+    #[test]
+    fn blocked_or_failed_delivery_is_unfinished() {
+        let dir = scratch("blocked");
+        let id = "1a2af8b0963-v4";
+        dispatched(&dir, id);
+        let finished = finish(
+            &dir,
+            id,
+            "构建失败。\nRUMI_SELFCHECK {\"blocked\":{\"reason\":\"构建失败\",\"evidence\":\"cargo build 报错\"},\"tests_passed\":3}",
+        );
+        assert_eq!(finished.delivery_verdict, DeliveryVerdict::Unfinished);
+        assert!(!finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 人停的记「已停止」；重跑清掉上一轮判定。
+    #[test]
+    fn stop_records_stopped_and_start_resets() {
+        let dir = scratch("stopped");
+        let id = "1a2af8b0963-v5";
+        dispatched(&dir, id);
+        crate::ledger::control::record(
+            &dir,
+            id,
+            rumi_core::protocol::TaskAction::Stop,
+            "alice",
+            "job-1",
+            None,
+        )
+        .unwrap();
+        let stopped = load(&dir, id).unwrap();
+        assert_eq!(stopped.delivery_verdict, DeliveryVerdict::Stopped);
+        crate::ledger::control::record(
+            &dir,
+            id,
+            rumi_core::protocol::TaskAction::Start,
+            "alice",
+            "job-2",
+            None,
+        )
+        .unwrap();
+        assert_eq!(load(&dir, id).unwrap().delivery_verdict, DeliveryVerdict::Unknown);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 提出人拍板结案不改写交付结果：缺证据的卡结了案也仍是「没办成待决定」。
+    #[test]
+    fn owner_close_does_not_upgrade_verdict() {
+        let dir = scratch("owner-close");
+        let id = "1a2af8b0963-v6";
+        dispatched(&dir, id);
+        let mut rec = finish(&dir, id, "做完了，没有附证据。");
+        assert_eq!(rec.delivery_verdict, DeliveryVerdict::Unfinished);
+        close_by_owner(&mut rec);
+        assert_eq!(rec.status, TaskStatus::Done);
+        assert_eq!(rec.delivery_verdict, DeliveryVerdict::Unfinished);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

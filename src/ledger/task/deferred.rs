@@ -297,7 +297,10 @@ pub fn check_prompt(record: &TaskRecord, deferred: &DeferredFollowUp, final_roun
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::task::{finalize_ready, save, settle_done, TaskSource, TaskStatus};
+    use crate::ledger::task::{
+        finalize_needs_owner, finalize_ready, finalize_structurally_ready, save, settle_done,
+        TaskSource, TaskStatus,
+    };
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -388,7 +391,11 @@ mod tests {
 
         let cleared = set_deferred(&dir, "card-1", None).unwrap();
         assert!(cleared.deferred.is_none());
-        assert!(finalize_ready(&cleared));
+        // 清掉复查后结构上可以收尾，但这一轮还没有任何交付与证据：
+        // 不许判「办成了」，只能交回提出人决定。
+        assert!(finalize_structurally_ready(&cleared));
+        assert!(!finalize_ready(&cleared), "缺证据的交付不能自动结案");
+        assert!(finalize_needs_owner(&cleared));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -11,6 +11,7 @@
 use rumi_core::protocol::StepStatus;
 
 use super::record::{TaskRecord, TaskStatus};
+use super::verdict::refresh_delivery_verdict;
 
 /// 唯一 done 写入点：收尾判定与提出人拍板结案共用。未了结 TODO 落成 skipped，
 /// 保证 done 卡始终满足「TODO 全了结」不变量（见 store::check_invariants）。
@@ -35,6 +36,11 @@ pub fn settle_done(rec: &mut TaskRecord, note: &str) {
     rec.pending.clear();
     rec.deferred = None;
     rec.pause_req = false;
+    // 结案不改写交付结果判定：被拍板结案但缺证据的卡仍记「没办成待决定」，
+    // 不会因为结了案就变成「办成了」。
+    if rec.delivery_verdict.is_unknown() {
+        refresh_delivery_verdict(rec);
+    }
     append_result(rec, note);
 }
 

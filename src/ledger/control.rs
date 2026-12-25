@@ -100,6 +100,8 @@ fn clear_terminated_result(rec: &mut TaskRecord) {
     rec.conclusion.clear();
     rec.self_check = None;
     rec.deferred = None;
+    // 新一周期还没交付：清掉上一轮的交付结果判定。
+    rec.delivery_verdict = crate::ledger::task::DeliveryVerdict::Unknown;
 }
 
 /// 记一次控制动作：状态与原因落盘 + 过程记录。
@@ -142,6 +144,8 @@ pub fn record(
                     rec.status = TaskStatus::Todo;
                     rec.self_check = None;
                     rec.conclusion.clear();
+                    // 人停的：交付结果记「已停止」，不按办成或没办成算。
+                    rec.delivery_verdict = crate::ledger::task::DeliveryVerdict::Stopped;
                 }
                 if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
                     rec.result = super::task_fold::with_note(&rec.result, note);

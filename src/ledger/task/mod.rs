@@ -39,6 +39,8 @@ mod spill;
 pub(crate) use spill::*;
 mod store;
 pub use store::*;
+mod verdict;
+pub use verdict::*;
 
 #[cfg(test)]
 mod tests;

@@ -338,6 +338,10 @@ pub struct TaskRecord {
     /// 连续收尾判断「未完成」次数：第 4 次仍判未完成时强制收尾，剩余差距写进 result。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub finalize_failures: u32,
+    /// 交付结果判定（独立于三态，不是第四个状态）：办成了 / 确认无需改动 /
+    /// 没办成待决定 / 已停止。判「办成了」必须带证据，见 [`DeliveryVerdict`]。
+    #[serde(default, skip_serializing_if = "verdict_is_unknown")]
+    pub delivery_verdict: DeliveryVerdict,
     /// 收尾收敛后的待提出人拍板标记（可机读）：close＝stop 结案，
     /// continue＝start/resume/改派/追加要求续跑；默认 close。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,6 +415,8 @@ impl TaskRecord {
             "delivery": self.delivery_label(),
             // 完成定论来自收尾判断：done 即完成，其余仍在 todo/doing。
             "completion": { "complete": self.status == TaskStatus::Done },
+            // 交付结果判定（独立于三态）：succeeded / no_change / unfinished / stopped / unknown。
+            "verdict": self.delivery_verdict.as_str(),
         })
     }
 
@@ -455,6 +461,10 @@ impl TaskRecord {
 
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
+}
+
+fn verdict_is_unknown(value: &DeliveryVerdict) -> bool {
+    value.is_unknown()
 }
 
 /// 待提出人拍板的结构化标记：收尾判断连续判未完成且执行器声明无事可做时落卡，

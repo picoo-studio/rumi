@@ -1932,7 +1932,7 @@ mod tests {
         assert_eq!(load(&data, id).unwrap(), card);
         assert!(execute_async_with_origin(&data, &json!({"action": "wait", "task_id": id}), Some(id), None)
             .await.unwrap_err().contains("不能等待自己"));
-        on_job(&data, &JobEvent { id, phase: "done", kind: "managed_task", result: "已回报", ..Default::default() }).unwrap();
+        on_job(&data, &JobEvent { id, phase: "done", kind: "managed_task", result: "已回报\nRUMI_SELFCHECK {\"tests_passed\":1,\"commit\":\"abc1234\",\"command\":\"cargo test --locked --lib\"}", ..Default::default() }).unwrap();
         // 执行 done 不直接结案：卡停 doing 等收尾判断，wait 继续等而不提前交回执。
         let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
         assert_eq!((&receipt["status"], &receipt["last_observed_status"]), (&json!("unknown"), &json!("doing")));

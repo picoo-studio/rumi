@@ -21,6 +21,9 @@ const CONCLUDED_LOST_NOTE: &str =
     "执行端失联；卡上已有结论，未自动排队。可重派续跑，或人工处理";
 /// 反复失联或执行者未接通时的停留说明。
 const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
+/// 交付缺证据时交回提出人的说明：卡没有结案，也不按完成口吻汇报。
+const EVIDENCE_OWNER_NOTE: &str =
+    "这一轮交付缺可核证据，未按办成结案，已交回提出人决定（补做或结案）";
 /// 长任务进展播报：轮次阈值。到这一轮才往来源会话播一行，快速卡（少手轮）不额外播报。
 use super::*;
 
@@ -3223,26 +3226,68 @@ impl Inner {
     /// Hub 不再另起一次推理复判 done/gaps，也不再有补差续派回环。
     /// 返回：这张卡的收尾是否已由来源会话的唤醒轮接手汇报（含已被先前的唤醒覆盖）。
     fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) -> bool {
-        use crate::ledger::task::{finalize_ready, settle_done, TaskStatus};
-        if record.deleted
-            || record.pause_req
-            || record.status != TaskStatus::Doing
-            || !finalize_ready(record)
-            || self.jobs.values().any(|job| {
-                card_owner(&self.data, job).as_deref() == Some(record.id.as_str())
-            })
-        {
+        use crate::ledger::task::{
+            finalize_needs_owner, finalize_ready, missing_evidence_gaps, settle_done, OwnerDecision,
+            TaskStatus,
+        };
+        if record.deleted || record.pause_req || record.status != TaskStatus::Doing {
+            return false;
+        }
+        if self.jobs.values().any(|job| {
+            card_owner(&self.data, job).as_deref() == Some(record.id.as_str())
+        }) {
+            return false;
+        }
+        if !finalize_ready(record) && !finalize_needs_owner(record) {
             return false;
         }
         let Some(mut rec) = crate::ledger::task::load(&self.data, &record.id) else {
             return false;
         };
-        if rec.deleted
-            || rec.pause_req
-            || rec.status != TaskStatus::Doing
-            || !finalize_ready(&rec)
-            || (rec.conclusion.trim().is_empty() && rec.delivery_result.trim().is_empty())
-        {
+        if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing {
+            return false;
+        }
+        // 证据门禁：结构上可以收尾，但交付没判成「办成了／确认无需改动」——
+        // 不结案、不按完成口吻汇报，交给提出人决定，并写明卡在谁那里、缺什么。
+        if !finalize_ready(&rec) {
+            if !finalize_needs_owner(&rec) || rec.owner_decision.is_some() {
+                return false;
+            }
+            let gaps = missing_evidence_gaps(&rec);
+            let who = if rec.source.from.trim().is_empty() {
+                "提出人".to_string()
+            } else {
+                rec.source.from.trim().to_string()
+            };
+            rec.owner_decision = Some(OwnerDecision {
+                reason: format!(
+                    "这一轮交付还不能算办成：{}。现在卡在 {who} 这里，需要决定是补做还是结案。",
+                    crate::ledger::task::delivery_verdict(&rec).label()
+                ),
+                gaps,
+                default: "close".to_string(),
+                raised_ms: now_ms(),
+            });
+            rec.delivery_verdict = crate::ledger::task::DeliveryVerdict::Unfinished;
+            rec.status = TaskStatus::Todo;
+            rec.result = crate::ledger::task_fold::with_note(&rec.result, EVIDENCE_OWNER_NOTE);
+            rec.updated_ms = now_ms();
+            if let Err(error) = crate::ledger::task::save(&self.data, &rec) {
+                crate::log_err(&self.data, &format!("交回提出人保存失败 {}: {error}", rec.id));
+                return false;
+            }
+            crate::ledger::task::append_log(
+                &self.data,
+                &rec.id,
+                "evidence:owner_decision",
+                None,
+                "",
+                EVIDENCE_OWNER_NOTE,
+            );
+            self.publish_tasks();
+            return false;
+        }
+        if rec.conclusion.trim().is_empty() && rec.delivery_result.trim().is_empty() {
             return false;
         }
         settle_done(&mut rec, "");
@@ -3587,7 +3632,8 @@ impl Inner {
             self.emit_terminal(&job, Phase::Error, room_line(full.trim(), &reason));
             self.mark_blocked(&job, &reason);
         } else {
-            let shown = room_line(&full, "已完成");
+            // 不给空回执套固定完成话术：没内容就说没内容，不写成「已完成」。
+            let shown = room_line(&full, "这一轮没有返回内容。");
             let reported =
                 self.emit_terminal_with_archive_detail(&job, phase, shown.clone(), None);
             if reported == Phase::Done {
