@@ -1,6 +1,6 @@
 # Rumi 开发入口
 
-Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、帧编解码和 TCP 客户端。
+Rust 工作区：`rumi` 是应用，`crates/rumi-core` 放共享线协议、帧编解码和 TCP 客户端，`crates/rumi-runtime` 放 Rig-native 模型执行层（唯一直接对接 Rig 的一层）。
 
 ## 架构索引
 
@@ -8,7 +8,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 | 分册 | 覆盖范围 |
 |---|---|
-| [01-core-and-foundation](docs/architecture/01-core-and-foundation.md) | rumi-core 全部 5 文件 + src 顶层基础设施与执行器登记 |
+| [01-core-and-foundation](docs/architecture/01-core-and-foundation.md) | rumi-core、rumi-runtime 两个子 crate + src 顶层基础设施与执行器登记 |
 | [02-agent-runtime](docs/architecture/02-agent-runtime.md) | agent 运行时：llm、model_gateway、rig_loop、archive、记忆/追问/MCP 等 |
 | [03-agent-tools-and-prompts](docs/architecture/03-agent-tools-and-prompts.md) | agent/tools 全部 + prompts 全部 |
 | [04-hub-dispatch](docs/architecture/04-hub-dispatch.md) | hub 派发与调度：dispatch*、scheduler、队列/执行位/让位 |
@@ -16,7 +16,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | [06-ledger](docs/architecture/06-ledger.md) | ledger 基础设施 + ledger/task 任务卡账本 |
 | [07-cli-presentation-security](docs/architecture/07-cli-presentation-security.md) | cli + presentation + security |
 | [08-client-transport](docs/architecture/08-client-transport.md) | client 非 TUI（runner/execution/设备/send 等） |
-| [09-tui](docs/architecture/09-tui.md) | client/tui 全部 29 文件 |
+| [09-tui](docs/architecture/09-tui.md) | client/tui 各模块 |
 | [10-integrations](docs/architecture/10-integrations.md) | integrations（cron 定义） |
 
 要改什么 → 从哪里读：
@@ -27,6 +27,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | 队列、执行、回执 | `src/hub/scheduler.rs`（队列与调度）→ `src/hub/jobs.rs`（执行与收口） |
 | 执行器身份、职责和配置 | `src/executor.rs`；Hub 决定实际运行位置 |
 | 任务账本 | `src/ledger/task/`：`record.rs`（状态）、`lifecycle.rs`（变更）、`store.rs`（读写及排序）、`projection.rs`（读侧视图） |
+| 模型调用与 Rig 传输 | `crates/rumi-runtime/`；配置形状与网关提示看 `src/agent/model_gateway.rs` |
 | 聊天与执行归档 | `src/agent/archive.rs` 管 `log/chat`、`log/jobs` 的读写格式；日志回收靠 `scripts/log-retention.sh` |
 | 命令行、TUI、执行端 | `src/cli/`、`src/client/tui/`、`src/client/runner.rs` |
 | 回复口径、格式、Markdown 与词条／链接解析 | `src/presentation/`；终端布局、绘制和点击动作留在 `src/client/tui/` |

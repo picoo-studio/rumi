@@ -1,7 +1,7 @@
 # 01 · rumi-core 协议 crate 与应用基础设施
 
-本册覆盖共享线协议 crate `rumi-core` 全部 5 个文件，以及 `src/` 顶层基础设施（数据目录/配置/限额/小工具/MCP 检测/首次引导）与执行器登记（executor*）。
-本组覆盖共享线协议 crate `rumi-core`（`crates/rumi-core/src/`，共 4 个模块 + crate 根）与 `rumi` 应用 crate 的顶层基础设施文件（`src/lib.rs`、`src/main.rs` 及 8 个小工具模块）。`rumi-core` 是 hub 与客户端共用的「一份协议」：帧格式为 4 字节小端长度前缀 + 一个 JSON 对象（以 `t` 字段标记消息类型），`protocol` 定义 `ClientMsg`/`ServerMsg`/`Hist`/`Phase`/`Scope` 等全部线上类型与常量，`wire` 做帧编解码，`tcp` 设 socket 保活，`client` 提供连接已运行 hub 的异步 TCP 客户端（手机 chat-only、静默派发两种入会姿势）。`src` 顶层则是应用侧的地基：`lib.rs` 持有数据目录 OnceLock、日志/文本/哈希公共函数与运行时入口；`config.rs` 定义「新文件优先、旧文件回落」的配置与密钥读取；`limits.rs` 是执行位上限的唯一解析处；其余（links、note_name、result_page、process_util、health、backups、device_rpc、reach）是各子系统共用的小而专的工具。
+本册覆盖两个子 crate（共享线协议 `rumi-core`、Rig-native 模型执行层 `rumi-runtime`）与 `src/` 顶层基础设施（数据目录/配置/限额/小工具/设备 RPC 与状态/自更新/仓库策略/任务读侧工具）与执行器登记（executor*）。
+`rumi-core` 是 hub 与客户端共用的「一份协议」：帧格式为 4 字节小端长度前缀 + 一个 JSON 对象（以 `t` 字段标记消息类型），`protocol` 定义 `ClientMsg`/`ServerMsg`/`Hist`/`Phase`/`Scope` 等全部线上类型与常量，`wire` 做帧编解码，`tcp` 设 socket 保活，`client` 提供连接已运行 hub 的异步 TCP 客户端（手机 chat-only、静默派发两种入会姿势）。`rumi-runtime` 是唯一直接对接 Rig 的执行层：非 agent 模型调用（结构化路由、压缩摘要、短交接回复、一次性提及回复等）都走它，Rumi 自身只保留配置形状与代理提示。`src` 顶层则是应用侧的地基：`lib.rs` 持有数据目录 OnceLock、日志/文本/哈希公共函数与运行时入口；`config.rs` 定义「新文件优先、旧文件回落」的配置与密钥读取；`limits.rs` 是执行位上限的唯一解析处；其余（links、note_name、result_page、process_util、device_rpc、device_state、update、repo_policy、task_ops）是各子系统共用的工具；执行器登记在 `executor.rs` 与 `executor/duty.rs`。
 
 ### `crates/rumi-core/src/lib.rs`
 - 职责：crate 根，声明 `client`/`protocol`/`tcp`/`wire` 四个 pub 模块；文档注释固定帧格式契约（4 字节 LE 长度 + 单个 JSON，`t` 标记）与手机端入会约定（`agent=false`、`editor=false`、`client_kind=phone`，LLM 与工作区编辑留在桌面 `rumi --edit` 进程）。
@@ -53,12 +53,22 @@
 ### `crates/rumi-core/src/client.rs`
 - 职责：连接已运行 hub 的异步 TCP 客户端：一个后台 `pump` 任务同时收发，出向 mpsc 有界队列，入向 unbounded；自动应答 DevicePing，可跳过坏帧，Drop 时 abort。
 - 关键类型/函数/常量：`OUT_CAP: usize = 32`（client.rs，出向队列容量）；`Join{name,token,agent,editor,silent,device,client_kind,session}`，构造器 `Join::chat`（phone、不占 agent/工作区）与 `Join::silent`（名字固定 "send"，只可 assign）；`Client::connect/connect_chat/connect_silent/join/say/say_to/dm/assign/assign_task_with/rename/send/recv`；`pump`（`tokio::select!{biased}` 出向优先，`read_msg` future 被 pin 住跨 select 保持帧边界；收到 `ServerMsg::DevicePing` 即回 `ClientMsg::DevicePong`；`skippable_frame` 错误继续读，硬错误上报后断）。`recv` 返回 `None`＝读端已停。
-- 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）及外部适配器使用。
+- 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）使用。
+
+### `crates/rumi-runtime/src/lib.rs`
+- 职责：runtime crate 根，只导出 `model` 模块；文档注释固定边界：Rumi 保留产品控制面（Hub、账本、调度、TUI、权限、回执），本 crate 拥有其下的模型/agent 执行层且是唯一直接对接 Rig 的地方。
+- 关键类型/函数/常量：`pub mod model;`。
+- 上下游：被 `rumi` 应用（`agent/rig_loop.rs`、`agent/llm.rs` 等）依赖；自身依赖 `rig-core`。
+
+### `crates/rumi-runtime/src/model.rs`
+- 职责：Rig-native 的一次性模型调用层：构造 OpenAI 兼容网关端点、组装 Rig 模型与请求设置、提供纯文本/结构化补全，并统一错误分类（HTTP 状态、错误码、是否可重试）；工具循环的 Rig agent 由调用方用 `agent_model` 构造。不持有 Rumi 配置解析或产品路由。
+- 关键类型/函数/常量：`ModelEndpoint{base_url, api_key, model}`（`new`）；`agent_model(endpoint, …)`；`RequestSettings`（`with_temperature`/`with_max_tokens`/`with_additional_params`）；`ModelCallError`（`http_status`/`kind_code`/`retryable`）；`TextReply`；`complete_text`、`complete_typed<T>`、`assistant_text`。
+- 上下游：依赖 `rig_core`（`CompletionRequest`、`Message`、`AssistantContent`、OpenAI provider）、`serde_json`；被 `agent/rig_loop.rs`（OnceGateway/工具循环适配）、`agent/session_route.rs`（短分类）、`agent/model_gateway.rs` 的配置调用方使用。
 
 ### `src/lib.rs`
-- 职责：应用 crate 根：声明全部 25 个私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
-- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`；`set_data`/`data_dir -> Option<&'static Path>`（必须已设置）/`data_dir_or_default -> PathBuf`（回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`/`build_title`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
-- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 notify、agent/tools/note、integrations/cron/progress 等用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
+- 职责：应用 crate 根：声明全部私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
+- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`；`set_data`/`data_dir -> Option<&'static Path>`（必须已设置）/`data_dir_or_default -> PathBuf`（回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
+- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 repo_policy、agent/tools/note、integrations/cron/progress 等用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
 
 ### `src/main.rs`
 - 职责：二进制入口，仅调 `rumi::cli_main`。
@@ -66,15 +76,15 @@
 - 上下游：依赖 `src/lib.rs::cli_main`。
 
 ### `src/config.rs`
-- 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 四节 + `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。报错只给键名与行列号，密钥值绝不外泄。
+- 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 配置节（`permissions`/`prefer_hub`/`runtime`，另有不进 SECTIONS 的 `tool_roots`/`rules`/`prompts`）+ `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。**旧文件只回落读取，不做迁移，`rumi config migrate` 子命令已移除。**报错只给键名与行列号，密钥值绝不外泄。
 - 关键类型/函数/常量：
   - `CONFIG_FILE: &str = "rumi.config.json"`（config.rs）；`KEY_FILE: &str = "rumi.key"`（建议 0600）
   - 密钥映射：`LLM_KEY=("llm","llm.key")`、`HUB_TOKEN=("hub_token","hub.token")`、`GITHUB_TOKEN=("github","llm.token")`、`KEY_SOURCES`
-  - 节与旧文件回落：`PERMISSIONS=("permissions",None)`、`PREFER_HUB=("prefer_hub",Some("prefer-hub.json"))`、`NOTIFY=("notify",Some("notify.json"))`、`RUNTIME=("runtime",Some("llm.json"))`、`TOOL_ROOTS=("tool_roots",None)`、`RULES=("rules",None)`（笔记注入口径，见 `agent::rule_notes`）、`PROMPTS=("prompts",None)`（可调提示词文案，见 `prompts::texts`）；后两者不进 `SECTIONS`（show/migrate 管的 4 节）
-  - `RUNTIME_FIELDS: [&str; 10]`：turn_log_active_max_bytes、turn_log_archive_max_bytes、log_total_max_bytes、card_goal_max_chars、rule_notes_preamble_max_chars、rule_notes_preamble_mode、rule_notes_section_lead_max_chars、rule_notes_scope、shell_timeout_secs、shell_timeout_max_secs
-  - 函数：`section(dir,(name,legacy))`（每次重读文件，整份坏也只该节回落）、`Runtime` struct（`deny_unknown_fields`，`apply` 盖到 `agent::model_gateway::ChatConfig`；`log_total_max_bytes` 例外，由 `hub::prune::log_total_cap` 直接读本节并回落 `llm.json` 同名字段，不进 ChatConfig）、`runtime`/`runtime_with_legacy`（坏节整节回落 llm.json；`runtime_overlap` 报双写字段）、`secret`（缺失/空串/非对象一律 None 回落）、`hub_token`/`llm_key`（key_file 支持 `~/` 展开）/`github_token`、`read_legacy_key`、`describe_sources`（`rumi config show` 用）、`warn_once`（进程内同提示只出一次，写 stderr + error.log）。
-  - 优先级实测：新文件节 > 旧文件（prefer-hub.json / notify.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`hub.token` 明确不并入。
-- 上下游：依赖 serde_json、`crate::log_err_here`、`crate::agent::model_gateway::ChatConfig`；被 `src/cli/config.rs`（show/migrate）、hub/agent/notify/客户端配置读取方使用。
+  - 节与旧文件回落：`PERMISSIONS=("permissions",None)`、`PREFER_HUB=("prefer_hub",Some("prefer-hub.json"))`、`RUNTIME=("runtime",Some("llm.json"))`（`SECTIONS` 管这三节，`rumi config show` 列它们）；`TOOL_ROOTS=("tool_roots",None)`、`RULES=("rules",None)`（笔记注入口径，见 `agent::rule_notes`）、`PROMPTS=("prompts",None)`（可调提示词文案，见 `prompts::texts`）不进 `SECTIONS`。旧 `notify.json` 随内置通知模块移除，不再读取。
+  - `RUNTIME_FIELDS: [&str; 6]`：rule_notes_preamble_max_chars、rule_notes_preamble_mode、rule_notes_section_lead_max_chars、rule_notes_scope、shell_timeout_secs、shell_timeout_max_secs
+  - 函数：`section(dir,(name,legacy))`（每次重读文件，整份坏也只该节回落）、`Runtime` struct（`deny_unknown_fields`，字段即 runtime 节的 6 项，折算到 `agent::model_gateway::ChatConfig` 与规则渲染）、`runtime`/`runtime_with_legacy`（坏节整节回落 llm.json；`runtime_overlap` 报双写字段）、`secret`（缺失/空串/非对象一律 None 回落）、`hub_token`/`llm_key`（key_file 支持 `~/` 展开）、`secret(dir,"github")`（旧 `llm.token`）、`read_legacy_key`、`describe_sources`（`rumi config show` 用）、`warn_once`（进程内同提示只出一次，写 stderr + error.log）。
+  - 优先级实测：新文件节 > 旧文件（prefer-hub.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`hub.token` 明确不并入。
+- 上下游：依赖 serde_json、`crate::log_err_here`、`crate::agent::model_gateway::ChatConfig`；被 `src/cli/config.rs`（show/init/llm）、hub/agent/客户端配置读取方使用。
 
 ### `src/limits.rs`
 - 职责：执行位上限的唯一解析处，hub 调度、池视图、客户端本地队列共用。读 `{data}/runtime/config/execution-nodes.json`（NotFound 回落旧位置 `{data}/execution-nodes.json`）：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`；生效顺序＝本机节点名 > default > `BACKGROUND_SLOTS`；0 或非法配置报错不派发。
@@ -88,9 +98,9 @@
 - 上下游：依赖 `rumi_core::protocol::{BACKGROUND_SLOTS, device_agent_target}`、`crate::client::device::stable_device`；被 hub 调度/池视图与客户端本地队列调用。
 
 ### `src/links.rs`
-- 职责：文本中 URL 的提取与脱敏：剥去中英标点包裹后解析 http(s) 链接；query 键含敏感词时整段 query 丢弃。
-- 关键类型/函数/常量：`without_sensitive_query(link)`（敏感 needle 列表实测 `["token","secret","sig","signature","auth","key"]`，键小写 contains 匹配，links.rs）；`urls(text) -> impl Iterator<Item=reqwest::Url>`；私有 `clean_url_candidate`（trim 引号/括号/中英句读）。
-- 上下游：依赖 reqwest::Url；调用方：`src/ledger/task/record.rs`、`src/task_ops.rs`。
+- 职责：文本中 URL 的敏感参数脱敏：query 键含敏感词时整段 query 丢弃；URL 提取已不在此模块。
+- 关键类型/函数/常量：`without_sensitive_query(link)`（敏感 needle 列表 `["token","secret","sig","signature","auth","key"]`，键小写 contains 匹配）。
+- 上下游：无外部依赖；调用方：`src/ledger/task/record.rs`、`src/task_ops.rs`。
 
 ### `src/note_name.rs`
 - 职责：笔记名前缀形状与归档判定：前缀须为 ASCII 字母 + `-` + 非空主题；`Archive-` 识别为归档。`is_rule` 识别 `R-`，只为旧规则的排序与词典展示保留；当前哪些前缀注入由 `rules.inject` 决定（缺省 `Rule-` 全文、`A-` 目录）。
@@ -108,16 +118,16 @@
 - 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`。
 
 ### `src/device_rpc.rs`
-- 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
-- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`、`reach_connection_status(target)`（DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid` 作 request id）。`DeviceAction::Assign` 不经此文件：建卡只走 `rumi_task create`。
-- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）。
+- 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发设备操作请求，按 request id 对齐回执，整个请求 8s 超时。
+- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid` 作 request id）。旧 `list_devices`/`reach_connection_status`/`is_hub_unconfigured_error` 入口已移除。`DeviceAction::Assign` 不经此文件：建卡只走 `rumi_task create`。
+- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）。
 
 ### `src/device_state.rs`
 - 职责：采集本机部署状态（仓库 HEAD/脏度/落后 origin/main 计数、release 二进制版本与 sha、runtime 进程注册表），生成 `DeploymentState` 并作为 `ClientMsg::DeviceStatus` 周期上报 Hub；同时提供进程注册（写 `runtime/<pid>.json`，Drop 时删除）。
 - 关键类型/函数/常量：
   - `capture`：以 `LC_ALL=C` 运行外部命令（git/cargo/ps），失败只报操作与退出码，不泄露 stderr 中可能的凭据。
   - `release_path`：`cargo metadata --no-deps` 取 `target_directory`，拼 `release/rumi<EXE_SUFFIX>`；`release_version`跑 `--version`；`release_commit`从版本串提取 ≥7 位十六进制 sha，截最多 12 位。
-  - `process_start(pid)`：`ps -p <pid> -o lstart=` 取进程启动时间，仅自身 PID 用 `OnceLock` 缓存（防 PID 复用误判）；`process_starts`批量 `ps -axo pid=,lstart=`。
+  - `process_start(pid)`：`ps -p <pid> -o lstart=` 取进程启动时间，仅自身 PID 用 `OnceLock` 缓存（防 PID 复用误判）；`query_process_start` 为原始调用。
   - `Registration::new(data, role)`：写 `ProcessState{role,pid,version,sha,started_at,started_at_ms}` 到 `<data>/runtime/<pid>.json`（先 `.pending` 再 rename），`Drop` 删除；`is_registered_hub`校验 role=="hub" 且启动时间一致；`registrations`只认文件名为纯 pid 的 `.json`。
   - `worktree_status`：`git status --porcelain=v2 --branch --no-ahead-behind` 解析分支/HEAD/脏度；`collect_with_release`汇总为 `DeploymentState`，进程行以注册表 started_at 匹配 `scan_runtime_processes` 的扫描结果。
   - `report`：tokio 任务每 **30 秒**（`Duration::from_secs(30)`）采集并经 mpsc 发 `status_message`（附 `local_update_snapshot` 的 sha/update_state/update_error）；`Reporter` Drop 时 abort。
@@ -153,14 +163,14 @@
   - `links_note_first`：背景索引 note 链接排前；`link_task`登记 `TaskExternalLink`，open 缺省 `rumi task show <id>` 并经 `without_sensitive_query` 脱敏。
   - **`CONTINUE_ACTION = "task_continue"`、`CONTINUE_PREFIX = "RUMI_TASK_CONTINUE "`、`CONTINUE_FROM = "[rumi continue request]"`、`CONTINUE_SUBMISSION_PREFIX = "manual-continue:"`、`THREAD_KIND = "thread"`**。
   - `card_command`：只认显式 `/reassign <执行器> [交接说明]`（`CardCommand` 仅 `Reassign` 一个变体）；`/verify`、`/close` 与普通中文跟进语（含「验收/补验/复核验收」）都不算命令（负例测试 `ordinary_followups_are_not_task_commands`）。旧 `/verify`、`/close`/`/结案` 已随验收链路移除。
-  - `ContinueRequest{task_id,kind,session_id,open,text,previous}`：`encode` 前缀+JSON 单行；`continue_request`取最近一条 `kind=="llm"` 且 `open=="llm --resume <id>"` 的链接续接执行器会话，无则 kind=thread 在任务线开新一轮；retired adapter 拒绝；`prompt` 带上一轮结论。`continue_message`编码为 `ClientMsg::TaskEvent{action: task_continue}`。
+  - `ContinueRequest{task_id,kind,session_id,open,text,previous}`：`encode` 前缀+JSON 单行；`continue_request`取最近一条 `kind=="llm"` 且 `open=="llm --resume <id>"` 的链接续接执行器会话，无则 kind=thread 在任务线开新一轮；retired adapter 拒绝；`prompt` 带上一轮结论。返回的请求由调用方 `encode` 成 `ClientMsg::TaskEvent{action: task_continue}`。
   - `resolve_task_id`/`resolve_task_alias`：卡号 → owner 别名 → 唯一 dispatch_id 匹配 → 旧账本行 owner。
 - 上下游：依赖 `crate::ledger::{task, control, task_fold}`、`crate::agent::llm::one_line`、`crate::prompts::task`、`crate::links`、`rumi_core::protocol`；被 `agent/tools`（rumi_task）、hub 派发与 TUI 共用。
 
 ### `src/executor.rs`
 - 职责：执行器身份、职责/使用说明与展示卡片的最小读取层；外部 process/Python/动作执行后端已移除，任务统一由 Agent Rig 会话执行。
-- 关键类型/函数/常量：`Manifest`（id/display_name/description/usage/rules_scope/command/local/archived/link_rules）；`load_link_resolver`、`list_active_names`/`cards`/`card`/`is_registered_active`/`is_archived_name`/`has_local_turn_manifest`/`job_identity`、`execution_command`（仅保留 headless 命令解析，不回传 session_options）。
-- 上下游：依赖 `rumi_core::protocol`、`crate::presentation::links`、`crate::prompts::duty`；被 hub 派发/展示、client execution、TUI 候选链调用。
+- 关键类型/函数/常量：`Manifest`（id/display_name/description/usage/rules_scope/local/archived + 其余字段 flatten 保留）；`safe_id`、`list_active_names`/`card`/`is_registered_active`/`is_archived_name`/`has_local_turn_manifest`/`job_identity`；组装与同步在 `executor/duty.rs`（`sync_duties`/`read_duty`/`prompt_for`/`executor_prompt`）。
+- 上下游：依赖 `rumi_core::protocol`、`crate::prompts::duty`、`crate::process_util`；被 hub 派发/展示、client execution、TUI 候选链调用。
 
 ### `src/executor/duty.rs`
 - 职责：执行器职责文件（duty.md）的读写与提示词组装：职责路径可由清单 `extra.duty` 指定但必须在实例目录内；内置 Rumi 职责优先软链到源码仓文件，否则写内嵌文本。

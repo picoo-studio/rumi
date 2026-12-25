@@ -1,8 +1,8 @@
 # 04 · Hub 派发与调度（dispatch / scheduler / 队列）
 
-本册覆盖 Hub 派发与调度全部 13 个文件：消息路由 dispatch*、队列调度 scheduler、执行位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
+本册覆盖 Hub 派发与调度：消息路由 dispatch*、队列调度 scheduler、执行位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
 
-> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案，不另起收尾推理、不补差续派。历史遗留、现行代码不读写：旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环/结案确认已整体移除。
+> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（`deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案，不另起收尾推理、不补差续派。历史遗留、现行代码不读写：旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环/结案确认已整体移除。
 本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、执行器任务可见性（session_route）与纯工具函数（util）。
 
 ### `src/hub/mod.rs`
@@ -11,11 +11,11 @@
   - 常量：`TASK_FROM: &str = "[rumi task state]"`；`HISTORY: usize = 80`；`PROG_KEEP: usize = 4`；`OUT_SOFT: usize = 48`；`WRITE_TRIES: u32 = 3`；`SESSION_KEEPALIVE = Duration::from_secs(10)`（注释说明旧 30s 静默会被中间设备断链）。
   - `PendingFollowup`：投给在跑 job 的追问，任务线按 task_id 续跑、对话线按 runner/scope/to 重开。
   - `Inner`：全部 Hub 状态——clients/Outbox、silent 静默会话集、seats/seat_gen、jobs、room/dms 历史、pending_room_mentions、followups、task/cron 订阅者、loop_subscribers 等。
-  - `Hub`+ `shutdown`（先 clear 四个工具直投再 abort）+ `spawn_http`（port=0 不启动；无白名单只绑 127.0.0.1；等于 hub 端口时不开新监听、只往 `http_reuse` 装 token/白名单）。
-  - `accept_conn`（accept 后分流：同端口开了 HTTP 且 `looks_like_http` 窥探为 HTTP 方法时走 `client::http::serve_connection`，其余照旧 `handle`）。
+  - `Hub`+ `shutdown`（先 clear 四个工具直投再 abort）。Hub 只提供 TCP 线协议服务，内置 HTTP 服务与端口复用分发已移除。
+  - `accept_conn`（accept 后直接走 `handle`：单连接读帧、`on_client` 分流、坏帧可跳）。
   - 任务 MCP 配置不再由 Hub 缓存/下发：远端任务用执行设备自己的 `mcp.json`。
   - `spawn_session_keepalive`：每 10s 向所有 client 发 DevicePing。
-  - `start_hub`：history 装载→executor::sync_duties→scheduler::load_queue→事件目录迁移→ledger::enable_with_history→reconcile_running_task_liveness/ run_data_prune→`prune::enforce_log_total_cap` 启动即总量回收（不等每日清理；旧 retire_offline_confirmations / settle_answered_confirmations 已随确认链路移除）→cron tick→本机 device_state 每 30s 刷新→主 select 循环（shutdown/local_job/task_notice/accept）→阻塞线程做 `jobs::project_paused_task_jobs`→安装四个工具直投闭包（各带 2s try_lock 截止 + 2ms 重试）。
+  - `start_hub`：listener 绑定→history 装载（`load_for_startup`；空 hist 时回落 `log/chat` 尾部）→executor::sync_duties→scheduler::load_queue→ledger::enable_with_history→reconcile_running_task_liveness（旧 retire_offline_confirmations / settle_answered_confirmations 已随确认链路移除）→cron tick→本机 device_state 每 30s 刷新→主 select 循环（shutdown/local_job/accept）→阻塞线程做 `jobs::project_paused_task_jobs`→安装四个工具直投闭包（各带 2s try_lock 截止 + 2ms 重试）。日志总量回收与每日清理已随 prune 模块移除，日志由 `scripts/log-retention.sh` 按需保养。
   - `handle`：单连接循环，读帧→join/on_client，坏帧 `skippable_frame` 丢掉不断线，写端死亡经 watch 通知，退出时 leave。
   - 尾部子模块声明：clear/cron/devices/dispatch/execution_report/editors/history/jobs/join/outbox/presence/room_result/scheduler/session_route/task_pool/task_publication/types/util。
 - 上下游：依赖 `rumi_core::protocol`/`wire`/`tcp`、tokio、bytes、serde，crate 内 `ledger`、`executor`、`device_rpc`、`device_state`、`agent::{archive,llm,rig_rmcp,tools}`、`client::device`。被 `cli`（启动 Hub）与各 hub 子模块（共享 `Inner`、常量）使用。
@@ -27,13 +27,13 @@
   - 预检：`preflight_issue_for_dispatch`（身份能力校验）；`block_queued_job`（预检失败把卡回 Todo 并记原因、移出队列）。旧「预检失败挂待确认/补验超时回环」已随确认与验收链路移除。
   - 执行事件：`on_task_event`——continue/追问注入确认/心跳/turn_chunk/llm_session 外链，其余工具事件按「只写一本账」分流：有归属卡进任务事件目录并折叠，无卡进轮次目录（record_tool_event vs record_turn_tool_event）。`on_turn_chunk`按 seq 去重追加全文到 `agent::archive::open_turn`。
   - 追问链：`restart_action`（todo→Resume，其余 None）；`continue_task`（权限=原提出人或代主人；卡命令 reassign 短路；无运行体先 merge_requirement 再重启，重启失败且 held 则报错不开二份活；否则续跑一轮）；`follow_running`（在跑投递 Followup / HUB_CHAT_HOST 进程内直投，落 followup_route 日志）；`followup_injected`；`attach_chat_followup`；`requeue_followups`（未注入的按会话合并续接或按任务 continue_task）。独立回执复核 queue_receipt_recheck 已随验收链路移除。
-  - 计划：`reject_plan_with_receipt`；`seed_plan_requirement`（双门槛：similar_request 同意图 + 步骤双字覆盖率 ≥ `STEP_OVERLAP_THRESHOLD`（rules.rs 实测 0.5），候选必须唯一才塞种子）。
+  - 计划：执行端旧计划上报（`log/plan` 单向兼容）已不在派单路径；旧 `reject_plan_with_receipt`/`seed_plan_requirement` 计划待决与种子逻辑已随计划下发链路移除。
   - 路由主体：`on_client`——静默转 on_dispatch；extra 设备禁 Grant/Rumi；Ask 归一化为 Say/Dm；Say 分支做 @mention 解析（单点/群组/显式 runner/无指定回落）、去重（duplicate_submission）、先 accept_chat 落盘再 fanout，direct_request 分流：**注册执行器**的点名走 `assign` 对话 job（`flags.mention`，正常 chat 循环＋被点名者 duty/usage），**会话 MCP 名目标**走 `route_room_mention` 一次性语义路由；无 direct_request 则 assign 对话 job；Dm 类似；其余落 `handle_workspace_request`
-  - 重放与杂项：`retry_job`（仅本人、非 managed/review、原链确为「断线取消」才可重放，钉住原设备）；`rumi_say`（仅主人）；历史遗留、现行代码不读写：旧 `mull`已随琢磨退役删除。
+  - 重放与杂项：旧 `retry_job`（断线取消重放）与 `rumi_say`（主人代发）入口已移除；历史遗留、现行代码不读写：旧 `mull` 已随琢磨退役删除。
   - 静默与派单：`on_dispatch`（TaskEvent/Assign/TaskCreate；旧版 Task 帧拒绝提示更新执行端）；`dispatch`（from 校验 valid_source、normalize_resources、拒绝 --depends-on、默认优先级 `AUTO_PRIORITY`（record.rs 实测 i32::MIN）；带 to 走私信 managed job，否则房间 managed job + 预检失败阻塞）；`ack_dispatch` 仅把派单回执 Sys（`dispatch_notice(from,text)`）发回发起连接，供 `rumi send` / HTTP `/assign` 确认，不广播进房间与 DM。
-  - 执行器选择：`resolve_runner`；`resolve_unqualified_room_runner`；`sender_device_fallback_reason`（本机离线/无空槽则回落并给理由）；`hinted_runner_for_unqualified_room`（优先 @显式 > 链接设备 > 身份能力设备 > 发送者设备）；`resolve_room_mention_target`（@ 只认执行器名）；`resolve_chat_mention_target`（可命中会话 MCP，需 session_mcp_granted）；`link_device_hint`/`identity_server_hint`/`identity_device_hint`（多设备歧义报错）/`identity_runner_rejection`；`resolve_runner_for_resources`（无显式时选负载最小且槽未满、无资源冲突的 agent）；`resolve_qualified_runner`（`owner/device/agent` 与 `*` 通配、短机名匹配、唯一性校验）。
+  - 执行器选择：`resolve_runner`；`resolve_unqualified_room_runner`；`sender_device_fallback_reason`（本机离线/无空槽则回落并给理由）；`hinted_runner_for_unqualified_room`（优先 @显式 > 身份能力设备 > 发送者设备，旧链接设备提示项已移除）；`resolve_room_mention_target`（@ 只认执行器名）；`resolve_chat_mention_target`（可命中会话 MCP，需 session_mcp_granted）/`identity_server_hint`/`identity_device_hint`（多设备歧义报错）/`identity_runner_rejection`；`resolve_runner_for_resources`（无显式时选负载最小且槽未满、无资源冲突的 agent）；`resolve_qualified_runner`（`owner/device/agent` 与 `*` 通配、短机名匹配、唯一性校验）。
   - `build_mismatch_warning`（客户端与 Hub 构建版本不一致提示）。测试：restart_action 映射；`mod relay_record_tests`（见 04b）。
-- 上下游：依赖 `super::*`（Inner/types/util）、`crate::client::mention`、`crate::{ledger,task_ops,prompts,security}`、`crate::agent::{llm,followup,archive}`、`crate::client::device`、`crate::integrations`（经 ledger）；子模块 mention、workspace。被 `mod.rs::handle`（on_client）、`join.rs`/`presence.rs`（on_dispatch）、jobs/scheduler（resolve_runner 等）、`client::http`（经 dispatch）调用。
+- 上下游：依赖 `super::*`（Inner/types/util）、`crate::client::mention`、`crate::{ledger,task_ops,prompts,security}`、`crate::agent::{llm,followup,archive}`、`crate::client::device`、`crate::integrations`（经 ledger）；子模块 mention、workspace、task_queries。被 `mod.rs::handle`（on_client）、`join.rs`/`presence.rs`（on_dispatch）、jobs/scheduler（resolve_runner 等）、workspace（handle_workspace_request）调用；内置 HTTP 服务已移除，不再有 HTTP 派单入口。
 
 ### `src/hub/dispatch/mention.rs`
 - 职责：房间 @执行器 点名的收口：对只做语义路由的会话 MCP 名目标跑一次性决策（read/reply/task 三值），把结果落成房间回复或建卡，并保住幂等（同一条 mention 只路由一次）。注册执行器的点名已改走正常 chat 循环（dispatch.rs 分流，`flags.mention`），本模块不再做两阶段动作确认。
@@ -45,7 +45,7 @@
   - `room_mention_outcome`：拼回房间会话帧。
 - 上下游：依赖 `crate::agent::llm::{resolve_room_mention, RoomMentionRoute, SessionCompletion}`、`crate::agent::rig_rmcp::{MentionTools, load_mention_tools}`、`crate::client::mention`（`locate_mention`/`mention_body`）、`crate::security::{perm,log_redaction}`、`hub::room_result`、`hub::history`。被 `dispatch.rs`（`route_room_mention`/`mention_context`）与 `mod.rs`（`LocalJobEvent::RoomMention`→`finish_room_mention`）使用。
 ### `src/hub/dispatch/workspace.rs`
-- 职责：房间客户端、静默 RPC 与本进程工具三路共用的工作区操作：`handle_workspace_request` 统一处理 RoomResult/Note/TaskRead/TaskToolRead/TaskUpdate/JobCancel/TaskControl/TaskReassign/CronControl/CronSave/CronRead/CronPatch；`task_tool_local`/`note_tool_local` 是 install_hub_dispatch 的本机工具入口；`create_task_from_silent` 让任务执行中的 rumi_task 工具建卡（提出人记工作区主人）。
+- 职责：房间客户端、静默 RPC 与本进程工具三路共用的工作区操作：`handle_workspace_request` 统一处理 RoomResult/Note/TaskRead/TaskToolRead/TaskUpdate/JobCancel/TaskControl/TaskReassign/CronControl/CronSave/CronRead/CronPatch；`task_tool_local`/`note_tool_local` 是 install_hub_dispatch 的本机工具入口（cron 工具入口 `cron_tool_local` 在 `hub/cron.rs`）；`defer_task` 处理任务卡 defer/clear_deferred；`create_task_from_silent` 让任务执行中的 rumi_task 工具建卡（提出人记工作区主人）。
 - 关键类型/函数/常量：无数值常量。`sys_reply`；`request_actor`（房间用已认证身份、静默 RPC 才认 --from）；`task_tool_local`（Create→resolve_delegated_runner+start_independent，Created 回执注明「建卡成功不代表接单」，Reused 回 duplicate_of；Reassign/Update/Control 各分支）；`note_tool_local`（直转 `agent::tools::note::execute_request_in`）；`reused_create_receipt`；`resolve_delegated_runner`（create 必须显式 assignee）；`create_task_from_silent`（无主人拒绝；normalize_resources+身份预检）；`handle_workspace_request`（返回 bool 表示是否已处理；TaskControl/TaskReassign 失败时房间连接补发 send_tasks 刷新）。验收回执 verify_receipt 与回答提交 submit_task_answer 已随验收/待决链路移除。
 - 上下游：依赖 `crate::hub::{jobs::StartIndependentOutcome, scheduler::normalize_resources, types::HUB_CHAT_HOST, Inner}`、`crate::agent::tools::{task,note}`、`crate::ledger::control`、rumi_core protocol。被 `dispatch.rs`（on_client/on_dispatch 兜底分支）、`mod.rs::start_hub`（task/note 工具直投闭包）调用；实际业务落在 scheduler（update）与 jobs（start_independent/control_task/reassign_task）。
 
@@ -83,7 +83,7 @@
 
 ### `src/hub/util.rs`
 - 职责：Hub 纯函数工具箱：进度行裁剪、runner 展示与设备钉扎、历史行投影、消息 id 验收等，无状态、无 IO（除 nid 生成）。
-- 关键类型/函数/常量：无数值常量（内联裁剪长度：progress_line 状态 24 字/需求 12 字）。`image_caption`；`job_matches_clear`；`pair`（`\0` 连接的有序对键）；`progress_line`+`requirement_line`（剥「原任务：/原始需求：/任务需求：」前缀取首行）；`room_line`；`shown_runner`（rumi 且非设备目标显示 RUMI）；`pinned_runner`/`pinned_runner_parts`（续跑/resume 钉住原执行设备为 `*/device/agent`，避免同名 agent 重新选设备）；`job_host`（host 空则 runner 即宿主）；`person_hint`（`/人/设备` 取人名）；`settled_hist`（Note/Pulse 不算落定）；`hist_line`/`HistoryLine`/`hist_line_ref`（Msg 与非空 Done/Error 才可入上下文，assistant 加 `·assistant` 后缀）；`accept_line_id`（1–64 位字母数字连字符才保留客户端 id 作回放键，否则 nid）；`stored_msg`。
+- 关键类型/函数/常量：无数值常量（内联裁剪长度：progress_line 状态 24 字/需求 12 字）。`image_caption`；`job_matches_clear`；`pair`（`\0` 连接的有序对键）；`progress_line`+`requirement_line`（剥「原任务：/原始需求：/任务需求：」前缀取首行）；`room_line`；`public_runner`/`shown_runner`（rumi 且非设备目标显示 RUMI）；`pinned_runner`/`pinned_runner_parts`（续跑/resume 钉住原执行设备为 `*/device/agent`，避免同名 agent 重新选设备）；`job_host`（host 空则 runner 即宿主）；`settled_hist`（Note/Pulse 不算落定）；`hist_line`/`HistoryLine`/`hist_line_ref`（Msg 与非空 Done/Error 才可入上下文，assistant 加 `·assistant` 后缀）；`accept_line_id`（1–64 位字母数字连字符才保留客户端 id 作回放键，否则 nid）；`stored_msg`。
 - 上下游：`use super::*`；依赖 `crate::clip_prefix_with_ellipsis`、rumi_core protocol。被 dispatch/scheduler/task_pool/runner_seats/history/presence/jobs 等调用（pinned_runner_parts 与 job_host 是调度关键 helper）。
 
 ### `src/hub/session_route.rs`
@@ -118,7 +118,7 @@
 ## 测试覆盖面（按行为分组，覆盖全文件）
 
 **1. 房间点名 / 语义路由**
-`room_mention_routes_once_without_duplicate_dispatch`（HTTP 与 rig 双通道，经 `verify_room_mention_transport`）：mock LLM 网关＋mock MCP 服务器，以**会话 MCP 名**为目标验证一次性通道只路由一次、reply/task/read 三种语义决策；`named_executor_mention_routes_to_normal_chat_not_one_shot`（注册执行器点名走正常 chat 循环、不走一次性路由）、`room_mention_picker_lists_only_logical_executor_names`（点名候选只列逻辑名）、`a_group_address_routes_once_through_rumi_without_implicitly_dispatching`（群组地址经 rumi 路由不隐式派单）、`room_mention_rejects_unusable_model_before_mcp_discovery`（模型预检失败先拒、不探 MCP）、`direct_mention_reply_does_not_use_old_tool_events_as_evidence`。
+`room_mention_routes_once_without_duplicate_dispatch`（mock LLM 网关与 rig 双通道，经 `verify_room_mention_transport`）：mock LLM 网关＋mock MCP 服务器，以**会话 MCP 名**为目标验证一次性通道只路由一次、reply/task/read 三种语义决策；`named_executor_mention_routes_to_normal_chat_not_one_shot`（注册执行器点名走正常 chat 循环、不走一次性路由）、`room_mention_picker_lists_only_logical_executor_names`（点名候选只列逻辑名）、`a_group_address_routes_once_through_rumi_without_implicitly_dispatching`（群组地址经 rumi 路由不隐式派单）、`room_mention_rejects_unusable_model_before_mcp_discovery`（模型预检失败先拒、不探 MCP）、`direct_mention_reply_does_not_use_old_tool_events_as_evidence`。
 
 **2. 点名语法与权限**
 `workspace_edit_grant_applies_only_to_rumi_and_can_be_revoked`、`session_mcp_grant_covers_owner_aliases_and_authorized_editors`、`chat_mention_mcp_target_accepts_editors_not_strangers`、`manual_talk_still_records_line`。
@@ -144,8 +144,8 @@
 **9. 收尾与建卡契约**
 `no_change_declaration_closes_directly_without_judge`（执行器声明无事可做时直接结案、无独立裁判）、`all_todos_checked_closes_without_judge_round`、`blocked_receipt_reports_reason_to_room_without_completing`、`all_todos_checked_without_conclusion_does_not_complete`、`code_worker_receipts_never_dispatch_another_execution_job`（编码执行器回执不再另派执行 job）。
 
-**10. 完成声明核对**
-`chat_task_claim_publishes_only_current_receipts`（措辞×回执矩阵：声称建卡/派单必须有本轮成功工具回执，否则替换为固定回执文案；疑问句/否定句不误伤）、`chat_handoff_reports_only_cards_from_the_current_receipts`。
+**10. 完成态与回执不变量**
+`chat_task_claim_publishes_only_current_receipts`（措辞×回执矩阵：工具回执只认本轮真实成功事件；会话回复不再按正文词表改写或替换成固定「任务回执」文案，断言输出以模型原话开头且不含人工附记；`chat_handoff_reports_only_cards_from_the_current_receipts`）。
 
 已随退役链路整体移除、现行代码不读写：旧验收/回执复核组（逐项验收门禁、补验回环、结案确认、`promote_task` 自动升卡）、执行器动作确认（`PendingAction`/确认码/prepare-commit）、外部 Python/process 执行器适配器与动作目录、mull 后台联想、`!rumi` 会话命令、旧队列确认与共享确认信号。
 
@@ -154,12 +154,12 @@
 - **`scratch_inner(tag)`**：在 `std::env::temp_dir` 下建 `rumi-relay-{tag}-{pid}` 临时数据目录构造完整 `Inner`（主人固定 `smc`，`chat_epoch="test-epoch"`，`scheduling=true` 拦住真拉起执行）；各测试结束 `remove_dir_all` 清理，不碰真实 `~/.rumi`。
 - **`room_ask(id, text)`**：构造 `ClientMsg::Say{ask:true, runner:RUMI}`；消息 id 统一 `chat-v1-{epoch}-{tag}` 格式。
 - **`create(inner, text, to)` / `test_dispatch`**：经 `task_tool_local(Create)` 建标准卡，附固定 `TaskDispatchSpec`（input `fixture/snapshot@v1`、output `fixture/output`）。
-- **`active_chat` / `direct_terminal(_with_timeout)` / `next_local_event`**：起一轮在跑聊天；用 mpsc 通道替换 `local_job_tx`，泵 `LocalJobEvent` 直到 Done/Error 终帧（带超时），完全离线驱动，不拉真执行器。
+- **`active_chat` / `direct_terminal(_with_timeout)`**：起一轮在跑聊天；用 mpsc 通道替换 `local_job_tx`，泵 `LocalJobEvent` 直到 Done/Error 终帧（带超时），完全离线驱动，不拉真执行器。
 - **mock 网关**：`tokio::net::TcpListener` + axum 起本机 `/v1/chat/completions`（oneshot 通道由测试逐轮喂答案）与 `/mcp/:server`（JSON-RPC initialize/tools/list/tools/call）；`completion_sse` 把整条 completion 拆成流式 chunk 供 rig 循环。写 `llm.json`/`rumi.config.json`/`mcp.json`/`executors/*/executor.json` 到临时目录控制配置与权限。
 - **`cron_for_test`**：`@every 1h`、machine=test-machine、pause_after=1 的标准 CronDef。
 - 重启模拟统一手法：`save_queue` 落盘 → `scheduler::load_queue` 回读覆盖 `inner.jobs` → 再驱动 `schedule`/`cron_tick`/`reconcile_running_task_liveness`。
 
 ## 上下游（被测模块）
 
-- 直接被测：`src/hub/dispatch/`（含 `mention`、`session_route`、`workspace` 的 `task_tool_local`/`cron_tool_local`）、`src/hub/scheduler.rs`（load_queue/schedule）、`src/hub/jobs.rs`（finish_inflight/forward_local_chat/archive）、`src/hub/cron.rs`（busy/decide/run_status）。
+- 直接被测：`src/hub/dispatch/`（含 `mention`、`workspace`、`task_queries`）、`src/hub/cron.rs`（`cron_tool_local`/busy/decide/run_status）、`src/hub/scheduler.rs`（load_queue/schedule/activate_deferred）、`src/hub/jobs.rs`（finish_inflight/forward_local_chat/archive）与 `src/hub/session_route.rs`。
 - 协作依赖：`src/ledger/task/`（load/save/projected/view/receipt_ref）、`src/ledger/`（query/find/enable_cache）、`src/agent/`（rig_loop、llm、followup、rig_memory、rig_rmcp、tools::{task,executor,cron,note}）、`src/integrations/cron/`（mod/edit/expr/progress）、`src/security/perm.rs`、`src/presentation`（REPLY_STYLE、表格渲染）、`crates/rumi-core`（protocol 消息、wire 帧编解码）、`src/client/device`（save_linked_devices）。

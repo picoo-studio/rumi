@@ -48,13 +48,13 @@
   - `WARN_RULE_BYTES: usize = 5 * 1024`（R- 规则拆篇线）
   - `WARN_PROJECT_BYTES: usize = 5 * 1024`（P- 项目软阈值，超线只报 P- 一条）
   - `WARN_DIR_BYTES: u64 = 4 * 1024 * 1024`（目录总量软预算）
-  - 笔记名规则 `valid_name`：首字符字母/数字（排除 `.` 开头与 `..`），其余限字母/数字/空格/`.`/`-`/`_`，≤120 字节，不含 `/` `\` 杜绝路径穿越；落盘补 `.md` 后缀（`file_name`）。注意：代码层不强制 `R-/P-/A-/Archive-` 前缀——该约束写在工具描述（prompts/tools.rs note::DESCRIPTION）里由模型遵守；`is_rule_name`/`is_project_name`只用于分级软提示。
+  - 笔记名规则 `valid_name`：首字符字母/数字（排除 `.` 开头与 `..`），其余限字母/数字/空格/`.`/`-`/`_`，≤120 字节，不含 `/` `\` 杜绝路径穿越；落盘补 `.md` 后缀（`file_name`）。注意：代码层不强制 `R-/P-/A-/Archive-` 前缀——该约束写在工具描述（prompts/tools.rs note::DESCRIPTION）里由模型遵守；`prefix_badge`/`is_rule`/`is_archived`（`src/note_name.rs`）只用于分级软提示与排序。
   - `write_note`：非空 content、≤32KB；`edit_note`：`expected_sha256` 须为 64 位 hex 且与当前内容 sha256 一致（大小写不敏感），`replace_unique` 原文须恰好出现一次（含重叠计数），改后不能为空文。
   - `rename_note`：目标存在不覆盖；先 `plan_ref_updates` 再改名+改引用，失败按快照回滚。`merge_notes`：target 已存在且非源之一拒绝；先写目标→同步引用→删源，失败回滚。`delete_note`：只列出 `referenced_by`，不自动改。
   - 引用重写 `rewrite_refs`：`[[名]]`、`note:名`、反引号名、`notes/名.md`（含百分号编码）及边界定界的裸名；`sync_task_links`调 `ledger::task::rewrite_note_links` 同步任务卡 note 链接。
   - 排序 `order_notes`：R- 规则在前、按 frontmatter `priority:` 高→低、同权按名；其余按 mtime 新→旧。`note_links`：frontmatter `links:` 解析 `<kind> <ref>`。list 默认过滤 `Archive-*`（`list_action_in`），offset 分页。
   - 锁：`.rumi.lock` 文件锁（`notes_lock`），edit/rename/merge/delete 独占、get 共享；垃圾文件（`.` 开头、Thumbs.db、desktop.ini）不列不统计。
-  - 路由 `execute_routed`：prefer_remote 时 HUB_DISPATCH→CONNECTION 远端（edit 失败不回落本地，其余仅「远端不可用」类错误回落）→本地 `execute_action_in`。`execute_request_in`是 Hub 侧入口。UI 辅助 `list_notes_for_ui`/`read_note_for_ui` 翻页聚合远端列表。
+  - 路由 `execute_routed`/`execute_routed_async`：prefer_remote 时 HUB_DISPATCH→CONNECTION 远端（edit 失败不回落本地，其余仅「远端不可用」类错误回落）→本地 `execute_action_in`。`execute_request_in`是 Hub 侧入口。UI 侧面复用 `list_notes`/`list_notes_with_total`/`read_note`。
 - 上下游：use `rumi_core::client/protocol`（Note/NoteResult）、`agent::rule_notes`（frontmatter）、`crate::note_name`（stem/is_rule/is_archived）、`prompts::tools::note`；被 mod.rs 注册、Hub note 派发、TUI 笔记页、prompts/system.rs（notes_dir）使用。
 
 ### `src/agent/tools/task_read.rs`
@@ -67,7 +67,7 @@
   - `read_board`：query 1–120 字、按 id/title/goal 小写字面匹配；page≥1、size 1–100、statuses 非空数组且须是账本认得的状态名（三态规范名与旧状态名都映射到三态再筛），delivery ∈ delivered/awaiting/none；未指定 statuses 时只收「有 query 或未结案」的卡；行内给 status/delivery/complete（完成定论＝卡已结案）；返回 tasks/total/counts_by_status/page/size。
   - `call_if_read`：action 大小写不敏感命中 board/show/tasks 才接管；有当前 Hub 连接时先校验本地权限再发 `ClientMsg::TaskRead`，把 asker/room 交给 Hub `execute_rpc`；本地路径 `resolve_task_record`：`task::projected_if` + `task_ops::resolve_task_alias`，精确新卡优先于缓存的 dispatch 别名（有测试）。
   - `rig(access, task_id)`：读 action 走本文件，其余回落 `invoke_builtin_async(rumi_task,…,Lane::Session)`。
-- 上下游：use `ledger::task`（投影/状态）、`prompts::task::task_read`、`security::perm`；子模块 `tasks`；被 mod.rs `advertised_rig_for_session` 与 `handle_event` 调用。
+- 上下游：use `ledger::task`（投影/状态）、`prompts::task::task_read`、`security::perm`；子模块 `tasks`；被 `agent/tools/mod.rs`（`task_read::rig` 注册为模型工具）与 `task_read::call_if_read` 调用。
 
 ### `src/agent/tools/task_read/tasks.rs`
 - 职责：`rumi_task tasks`（按执行器查在途任务）的分页实现：经 Hub 注入的 `TaskLookup` 回调取在途列表，可选按当前卡过滤后分页；不查询操作系统进程。
@@ -87,7 +87,7 @@
   - 自操作防护：reassign/stop/cancel 不能作用于本卡执行轮（`is_current_task` 含 owner 链）；wait 不能等自己（`wait_target`）。旧 `reject_self_verify`（执行者自验拦截）已随验收链路移除。
   - from 解析：`resolve_from`（显式→卡 source.from→连接 owner，`valid_source` 1–24 且不含 `/`）；`resolve_control_from`（显式→task_ctx 卡的 runner（设备目标取 agent 段）→resolve_from）；`resolve_reassign_from`（from 是 rumi 时改取人类发起人/owner）。旧 answer 的 `ensure_answer_owner`/`build_answer`（撤回/已答/question_id+version 校验）已随验收链路移除。
   - 读侧：`SHOW_MAX_BYTES = 8*1024`、`SHOW_FIELD_BYTES = 1536`、`SHOW_DETAIL_PAGE_BYTES = 1024`（源字节页大小，JSON 转义最多 6 倍膨胀）。`show_summary`按优先级装字段（delivery_state/dispatch 不封顶，其余每字段 ≤1536），超预算列 truncated_fields；detail 分页 offset 须落在 char boundary，回 next_offset。`observed_task`结果预览 `PREVIEW_CHARS = 512`。
-  - `wait_task_with_poll`：`TaskChanges::subscribe` 唤醒 + 250ms 轮询兜底；结案（Done）或 Todo 且已有交付（`has_delivery`）即返回 observed，Doing 继续等；指定 dispatch 被替换报 `wait_superseded`（不读新派单回执）；超时报 `wait_timeout, status:"unknown"`，不改卡不重派。create+await_result 把等待结果挂 `observation`，保留建卡证据。
+  - `wait_task_with_poll`：`TaskChanges::subscribe` 唤醒 + 250ms 轮询兜底；结案（Done）或 Todo 且已有交付（`has_delivery`）即返回 observed，Doing 继续等；超时报 `wait_timeout, status:"unknown"`（note 写明执行状态未知、不判失败不重派），不改卡不重派。create+await_result 把等待结果挂 `observation`，保留建卡证据。
   - 写路由 `resolve_task_route`：InProcess（CONNECTION 已 configure）→ HubLocal（HUB_DISPATCH，owner=saved_name 或 DEFAULT_SOURCE）→ PreferredHub（`rpc_target` TCP）。`send_request`编码 TaskCreate/TaskReassign/TaskUpdate/TaskControl（promote 与 create 同参时产出同一个 Create 请求）；create 等 `RUMI_TASK_CREATED ` 前缀 JSON，其余走 `wait_simple_sys`（phase=reassign/update/control）。旧 TaskAnswer/TaskVerify 与 `TASK_VERIFY_RECEIPT` tag（历史遗留、现行代码不读写）已删除。
   - `created_id`/`created_task_id` 校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（会话首轮判 handoff 或超限时按当前来源会话建卡转后台，返回卡号）；`session_handoff_continue`（判成续办时通过 `TaskToolRequest::Continue` 续到在办卡，不新建第二张）。建卡意图在会话首轮由 `session_route::classify` 判定，不再靠参数里的旧 `handoff` 字段。
 - 上下游：use `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,ServerMsg,TaskAction}`（`TaskDispatchSpec` 走全路径）、`client::device::{rpc_target,HubCandidate}`、`prompts::task`；`crate::ledger::task`（投影/校验/订阅）与 `task_ops`（resolve/board/links）走全路径；被 mod.rs 两桥、task_read.rs（show_record/parameters 复用）、Hub（install_hub_dispatch/configure/set_owner）调用。
@@ -108,12 +108,12 @@
 
 ### `src/prompts/duty.rs`
 - 职责：执行器职责（duty）的装配 helper：内嵌 rumi 默认职责、外部执行器 duty 透传、职责前置拼接与执行器名归一。duty 正文本身是数据层（运行期可调），本文件只是装配逻辑。
-- 关键类型/函数/常量：`RUMI_DUTY_PATH = "src/prompts/duties/rumi/duty.md"`（仅 unix）；`EMBEDDED_RUMI_DUTY = include_str!("duties/rumi/duty.md")`；duty 正文要求收尾回执带卡标题链接与结果，并明确「没干完但能独立成事的差距另建新卡独立跟进，主卡按已达成的部分收尾」；`attach_duty`：非空 duty 前置「执行器职责：\n…」；`prompt_for`：显式 duty 优先，rumi 执行器用内嵌，其余空；`executor_name`：rumi→RUMI，否则 voice→设备目标 agent 段→runner。
+- 关键类型/函数/常量：`RUMI_DUTY_PATH = "src/prompts/duties/rumi/duty.md"`（仅 unix）；`EMBEDDED_RUMI_DUTY = include_str!("duties/rumi/duty.md")`；duty 正文要求收尾回执带卡标题链接与结果，并明确「没干完但能独立成事的差距另建新卡独立跟进，主卡按已达成的部分收尾」；`prompt_for`（显式 duty 优先，rumi 执行器用内嵌，其余空；非空 duty 前置「执行器职责：\n…」）；`executor_name`：rumi→RUMI，否则 voice→设备目标 agent 段→runner。
 - 上下游：use `rumi_core::protocol::{is_rumi, device_agent_parts, RUMI}`、`std::borrow::Cow`；被 prompts/system.rs（duty_body_in 兜底、executor_scope）与 Hub 执行侧调用。分层：装配属内核策略，duty.md 内容属数据。
 
 ### `src/prompts/runtime.rs`
-- 职责：运行期会话反馈的固定文案：会话进展播报口径、MCP 链接读取提示、任务结果历史行、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
-- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`；`SESSION_PROGRESS`：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`；`task_result_history_line`（标题截 40、首行截 80）；`followup_message_text`；`tool_activated_feedback`（已按需装载并声明不是权限拒绝，请原样重发）/`renamed_tool_feedback`（调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（按需工具只列名字 schema 未展开，直接按名调用自动装载重试；首报 `unknown or disallowed tool` 属装载步骤不是权限拒绝，不要改用 shell／CLI 或宣布无接口）/`denied_tool_feedback`/`missing_tool_feedback`/`unavailable_tool_feedback`。
+- 职责：运行期会话反馈的固定文案：会话进展播报口径、任务结果历史行、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
+- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`；`SESSION_PROGRESS`：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`task_result_history_line`（标题截 40、首行截 80）；`followup_message_text`；`tool_activated_feedback`（已按需装载并声明不是权限拒绝，请原样重发）/`renamed_tool_feedback`（调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（按需工具只列名字 schema 未展开，直接按名调用自动装载重试；首报 `unknown or disallowed tool` 属装载步骤不是权限拒绝，不要改用 shell／CLI 或宣布无接口）/`denied_tool_feedback`/`missing_tool_feedback`/`unavailable_tool_feedback`。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
 ### `src/prompts/system.rs`
@@ -132,7 +132,7 @@
   - `TOOL_ROUTING`（内核策略）：改代码与排障验证交给执行器；无 `read` 权限时不借 shell 翻源码，专用工具做不到时才用 shell；互不依赖的只读查询可同轮并行，有依赖或会改状态的按顺序来。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
   - `task_tool_guide`（内核策略，文案可调）：接卡执行侧工具指引——先用内置三件（rumi_task、rumi_note、rumi_cron）与按需 MCP 直达，够不到才用 shell；外部异步工作用 `rumi_task action=defer` 登记复查，由调度到点续跑同一张卡；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。
   - `system_prompt`：preamble+优先级+duty+规则笔记＋常驻目录，总长超 `OPENING_MAX_BYTES` 时优先保规则正文、再截常驻目录；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+SELF_CHECK_RULE+DECISION_DEFAULT_RULE+TOOL_ROUTING+SESSION_EXIT+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs`，task 轮不附加**。
-  - `compose_prompt`/`rule_notes_block`（cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`/`duty_body_in`（opts.duty→盘上 duty→内嵌）/`executor_scope`（rumi-tui 归一到 RUMI）/`for_chat_reply`（kind∈{chat,foreground}）。
+  - `compose_prompt`/`rule_notes_block`（cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`duty_body_in`（opts.duty→盘上 duty→内嵌）/`executor_scope`（rumi-tui 归一到 RUMI）/`for_chat_reply`（kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`prompts::texts`；被 agent::llm 各轮与 Hub 房间路由调用。
 
 ### `src/prompts/task_history.rs`

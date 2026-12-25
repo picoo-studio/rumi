@@ -1,7 +1,8 @@
 # 07 · CLI、呈现层与权限安全
 
-本册覆盖命令行入口 cli 全部 4 个文件、呈现层 presentation 全部 6 个文件、权限安全 security 全部 3 个文件。
-本组覆盖 rumi 的三块外围支撑：`src/cli/` 是进程入口与本机运维命令（参数解析、数据目录、hub 拉起/重启、配置迁移与首次配置、设备清单、房间长回复分页）；`src/presentation/` 是与 UI 状态无关的回复口径与文本语义（词条、链接、Markdown、表格）；`src/security/` 提供工具权限判定（lane 分档 + 硬拒黑名单）与日志脱敏。三者共同点：都以显式命令与结构化数据为准，权限与配置写坏时一律 fail-closed。
+本册覆盖命令行入口 `cli`、呈现层 `presentation` 与权限安全 `security` 三块外围支撑。
+`src/cli/` 是进程入口与本机运维命令（参数解析、数据目录、hub 拉起/重启、配置查询与首次配置、设备清单、房间长回复分页）；`src/presentation/` 是与 UI 状态无关的回复口径与文本语义（词条、链接、Markdown、表格）；`src/security/` 提供工具权限判定（lane 分档 + 硬拒黑名单）与日志脱敏。三者共同点：都以显式命令与结构化数据为准，权限与配置写坏时一律 fail-closed。
+**已移除能力**：配置迁移入口（`rumi config migrate`）、内置通知（`notify.rs`）与事故备份批处理（`backups`）已随 12-24/25 清理移除；旧文件现在只回落读取。
 
 ### `src/cli/mod.rs`
 - 职责：CLI 总入口。解析 argv 分流到 6 个入口子命令（`update`/`__reload-hub`/`config`/`send`/`result`/`device`）或三种运行形态（TUI 客户端、`serve` 前台 hub、`runner` 无界面执行端）；负责数据目录解析、prefer-hub 偏好回落、口令选择、本机 hub 自动拉起与重启、过期 runner 重启。`rumi service`/`rumi channel`/`rumi worktree`/`rumi executor` 等子命令与 `fix/task/jobs/cron/prefs/agent` 旧命令已移除。
@@ -14,13 +15,13 @@
   - runner 重启：`split_command_tokens`、`command_option`、`process_runner_restart_plan`、`wait_runner_lock_free/taken`（`runner.lock` 文件锁，50ms 轮询）、`spawn_runner`（setsid 脱离）、`restart_outdated_runners`（核对 started_at 防 PID 替换，SIGTERM 后等锁 6s、新进程接管锁 2s）、`restart_self`（unix 用 exec）。
   - update：`UpdateArgs`/`parse_update_args`（仅 --restart 与 --help）、`update_entry`（委托 `crate::update::run_with_options`）。
   - 连接探测与 spawn：`is_loopback`（127.0.0.1/localhost/::1）、`can_connect`、`spawn_serve`、`serve_command`（口令写 `{data}/hub.token` 0600，经 `--token-file` 传递不进 argv；stdout/stderr 共用 `log/service/hub.stdout.log`；setsid）。
-  - 测试：`parse_update_args_tests`、`hub_start_tests`、`config_llm_tests`。
-- 上下游：依赖 `crate::client::tui`/`client::runner`/`client::device`（偏好与进程表）、`crate::hub::start_hub`、`crate::update`、`crate::ledger`、`crate::config`、`crate::security::perm`、`rumi_core::protocol`；被 `src/lib.rs`（run 入口）、`client/tui/mod.rs`（ensure_hub/reload/take_hub_note/active_running_jobs）、`client/send.rs`、`update.rs`（restart_outdated_runners）、`security/perm.rs`（entry_command/data_dir/is_loopback 复用分类）、`repo_policy.rs`、`notify.rs` 等使用。
+  - 测试：`parse_update_args_tests`、`hub_start_tests` 与 `cli/config.rs` 的 init/llm 单测。
+- 上下游：依赖 `crate::client::tui`/`client::runner`/`client::device`（偏好与进程表）、`crate::hub::start_hub`、`crate::update`、`crate::ledger`、`crate::config`、`crate::security::perm`、`rumi_core::protocol`；被 `src/lib.rs`（run 入口）、`client/tui/mod.rs`（ensure_hub/reload/take_hub_note/active_running_jobs）、`client/send.rs`、`update.rs`（restart_outdated_runners）、`security/perm.rs`（entry_command/data_dir/is_loopback 复用分类）、`repo_policy.rs` 等使用。
 
 ### `src/cli/config.rs`
-- 职责：`rumi config show|init|llm|migrate` 子命令。show 打印三个配置节与三个密钥各自由哪份文件生效；init 首次写默认 `rumi.config.json`（含 session/task 分 lane 权限）与 `rumi.key`（生成 hub_token，0600），已存在的文件不覆盖；llm 配置 OpenAI 兼容模型网关；migrate 把 `prefer-hub.json`/`notify.json` 整份并入 `rumi.config.json`，`llm.json` 中 rumi 自身参数并入 `runtime` 节（LLM 连接参数留原地），三个旧密钥文件值复制进 `rumi.key`（0600），旧密钥文件原地保留。
-- 关键类型/函数/常量：`USAGE`、`moved_files`（SECTIONS 中除 RUNTIME 外有旧文件的节）、`entry`（返回进程退出码 0/1/2）、`migrate`（目标已存在拒绝除非 `--force`；先经 `backups::Batch(Kind::ConfigMigration)` 备份到 `log/backups/config-migrate/` 再改文件，备份失败不动原配置；force 时连被替换的新文件也备份）、`read_optional`、`pretty`、`write_private`（临时文件 create_new + rename，private 时 unix mode 0600）。测试覆盖迁移、拒绝覆盖、force 备份权限（批目录 0700、密钥 0600）、备份不可用保原文件。
-- 上下游：依赖 `crate::config`（config_path/key_path/describe_sources/SECTIONS/RUNTIME/RUNTIME_FIELDS/KEY_SOURCES/read_legacy_key）、`crate::backups`、`crate::cli::data_dir`、`rumi_core::protocol::nid`；被 `cli/mod.rs` 的 `Config` 分流调用；`security/perm.rs` 硬拒任务进程调用 `rumi config`（--help 除外）。
+- 职责：`rumi config show|init|llm` 子命令。show 打印三个配置节与三个密钥各自由哪份文件生效；init 首次写默认 `rumi.config.json`（含 session/task 分 lane 权限）与 `rumi.key`（生成 hub_token，0600），已存在的文件不覆盖；llm 显式配置 OpenAI 兼容模型网关（写 `llm.json` + `rumi.key`）。旧配置迁移入口已移除，旧文件只回落读取。
+- 关键类型/函数/常量：`USAGE`、`entry`（返回进程退出码 0/1/2）、`init`、`ensure_base_setup`（首次引导补基础配置与密钥）、`llm_entry`/`llm_status`、`is_local_gateway_url`、`default_permissions`/`default_config_doc`、`random_token`、`read_json_*`、`write_private`（临时文件 create_new + rename，private 时 unix mode 0600）。测试覆盖首次写入与不覆盖已有文件、llm 配置。
+- 上下游：依赖 `crate::config`（config_path/key_path/describe_sources/KEY_SOURCES）、`crate::cli::data_dir`；被 `cli/mod.rs` 的 `Config` 分流调用与 TUI 首启（`ensure_base_setup`）使用；`security/perm.rs` 硬拒任务进程调用 `rumi config`（--help 除外）。
 
 ### `src/cli/device.rs`
 - 职责：`rumi device` 子命令：list（查看设备配置与 roles）、status（Hub 汇总源码/release/进程，可加 `--device`）、role set/add/remove（设备通用职能标签）。
@@ -80,6 +81,6 @@
   - MCP 门：`explicitly_allows_mcp_server`（服务器须字面点名或非空前缀+`*`；`mcp`/`mcp/*`/`mcp/**` 不开门）、`allows_mcp_tool`、`may_allow_mcp_server`（目录查询前的粗筛）、`explicitly_allows`。
   - 配置解析：`section_policy`、`resolve_lane_policy`（lane 节只认 allow 数组与可选 shell 数组；未知字段 Broken；缺 lane 节回落共享 allow，两者皆无 Broken）、`parse_shell_rules`（命令前缀字符串数组，沿用 64/128/8 上限）、`parse_value`（`{"allow":[...]}` 或裸数组）、`obsolete_shell_policy`（节顶层旧 shell 字段 fail-closed 给迁移指引）、`parse_allow`/`parse_allow_with`。
   - 判定与硬拒：`Reply{result,denial}`（approve-once/reject JSON）、`reply`、`hard_denial`、`shell_denial`（引号/转义不完整拒绝；sh/bash/zsh/dash/ksh 的 `-c` 脚本递归核对）、`command_denial`（`rumi channel` 子命令已移除，仍一律拒；`rumi config` 非 `--help` 拒；禁拉 TUI；pkill/killall 拒绝；kill 仅确定性单 PID 且核对目标不是本地 Hub 进程）、`shell_rule_denial`、`command_rule_denial`（lane `shell` 规则非空时逐子命令核对，`sh -c` 递归 ≤8 层，拒绝语带允许规则）、`rule_matches`（按空白切 token 前缀匹配，首 token 比命令名，逐 token `*` 通配）、`kill_targets`（拒 pid 0/进程组/非数字）、`launches_rumi_tui`、`touches_local_hub_restart`（kill/pkill/killall 且 token 含 `rumi`；任一 token 含 `org.rumi.hub`；`rumi __reload-hub`；非 `--help` 时出现 `/reload`／`/restart` 或 `rumi update`；`rumi serve`）、`first_rumi_subcommand`（跳过带值选项）、`rumi_option_takes_value`、`rumi_help_flag`、`unwrapped_command`（剥 env/command/exec/nohup/VAR= 前缀）、`shell_tokens`（按 `;&|` 与空白切分多命令；识别 heredoc：`<<[-] ['"]定界符['"]` 的正文是数据不按 shell 引号分词，未终止拒；未引号定界符正文里的 `$(…)`/反引号命令替换片段仍递归过硬约束）。
-  - 请求抽取与匹配：`inspect`（toolName/tool/mcpToolName/serverName/kind → 键集合）、`custom_tool_name`、`request_objects`/`collect_objects`（沿 permissionRequest/request/data/params 下钻 ≤3 层）、`expand`（别名互认 shell/bash、write/edit、read/view、url、mcp、custom-tool、hook）、`listed`/`normalize`（trim+小写）、`glob_match`（递归 `*` 通配）。
+  - 请求抽取与匹配：`inspect`（toolName/tool/mcpToolName/serverName/kind 的键集合；`custom-tool`/`custom_tool` 互认）、`normalize`（trim+小写，含 `custom-tool` 归一）、`request_objects`/`collect_objects`（沿 permissionRequest/request/data/params 下钻 ≤3 层）、`expand`（别名互认 shell/bash、write/edit、read/view、url、mcp、custom-tool、hook）、`listed`/`normalize`（trim+小写）、`glob_match`（递归 `*` 通配）。
   - 测试：permissions 节权威、lane 覆盖不互通、MCP 点名/前缀通配边界、tool_roots 只认合并配置、CLI 与 shell 硬拒共用分类、会话 lane 无 `shell` 规则时不做子白名单、lane `shell` 规则开放并收口命令（含串联/替换/`sh -c`/写坏 fail-closed）、节顶层旧 shell 配置 fail-closed。
 - 上下游：依赖 `crate::config`（section/PERMISSIONS/TOOL_ROOTS/CONFIG_FILE）、`crate::cli::{entry_command, EntryCommand, data_dir}`、`crate::client::device::collect_runtime_processes`、`serde_json`；被 `agent/llm.rs`、`agent/rig_loop.rs`、`agent/rig_rmcp.rs`、`agent/tools/*`、`executor.rs`、`hub/jobs.rs`、`hub/presence.rs`、`hub/dispatch/mention.rs`、`cli/mod.rs` 使用。

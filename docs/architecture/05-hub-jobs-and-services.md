@@ -1,8 +1,8 @@
 # 05 · Hub 执行收口（jobs）与服务面
 
-本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面 9 个文件（入会/在场/历史回放/cron 到点判定/清理裁剪/编辑者名单/执行汇报/设备/房间结果分页）。外部执行器接入（进程/Python 适配器、动作目录与转发通道）已随外部执行器移除。
+本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面（入会/在场/历史回放/cron 到点判定/清理裁剪/编辑者名单/执行汇报/设备/房间结果分页）。外部执行器接入（进程/Python 适配器、动作目录与转发通道）已随外部执行器移除。
 
-> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
+> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（`deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
 
 > 现状口径：三态＋TODO 直接收尾（`maybe_finalize`→`settle_done`），失联三态去向、写侧收口与升卡入口按现行代码。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已移除。
 ### `src/hub/jobs.rs`
@@ -42,40 +42,40 @@
 - `on_job_prog`：执行端进度分派——Pulse 更新执行态、Streaming/Replace 累积 answer、Thinking/Note 更新 status 并 `touch_job_progress` + `publish_tasks`、Done/Error → `finish_inflight`；`guard_reason` 命中记 guard 不终态（cron 除外）。
 - `touch_job_progress`：`ledger::persist_progress` 写轻量 `log/jobs` 进度行（只带 ts/id/inflight，不重复任务原文；cron 除外）；同一 job 5s 内节流（`PROGRESS_ARCHIVE_GAP_MS`），避免 Pulse/Thinking 毫秒级落盘拖住 Hub。
 - `reconcile_running_task_liveness`：按 `latest_liveness_ts`（进度行 updated_ms、heartbeat_ms、accepted_ms 取最大）超 `RUNNER_HEARTBEAT_LEASE_MS` 判死；交互 lane 也覆盖（否则对话 lane 永久卡死）；有卡的走 `settle_lost_task`：手动暂停（pause_req）不动文案；`card_concluded`（步骤全了结 Done/Skipped/NoChange 或结果正文非失联/断线说明）→ 停 doing 不重跑、写 `CONCLUDED_LOST_NOTE`（崩溃不引入新状态）；否则 `requeue_lost` 日志计数 < 2 且 runner 在线 → 先落卡 Todo（清 pause_req）再 `assign` 续派（顺序反了会被孤儿判定按回失联停留），否则原地留 `LOST_STAYED_NOTE`。第二遍扫账本：Doing 但无交付、不在收尾、无 pending 且无活 job（本机旧执行进程仍在跑的跳过）的卡同样走 `settle_lost_task` 并 hold 队列。调用点：`scheduler.rs`（每次 schedule）、`join.rs`（设备断开）、`mod.rs`（周期）。
-- `note_turn_stats`/`interactive_turn`：一轮统计只记交互 lane。
+- 本轮统计：`publish` 在交互 lane 的 Prog 上带 `turn`，随 hist.json 落盘供 `scripts/session-stats.py` 统计。
 - `end_disconnected`：任务类 job 断线落 `paused`（`disconnect_pause_note` 带设备+时间戳），线上仍推 Error「断线取消」；普通派发直接 Error 终态。
 
 **回执落盘 log/jobs 与任务投影**
 - `archive` / `archive_card`：`ledger::task::on_job` 投影卡片（isolated_stop 且同卡还有其他 job 时不动卡）→ `ledger::persist_meta` 写 job 行。`remember_job`queued 时补等待原因。旧「done/accepted 但卡未 Done 改用 unsettled_card_report」分支已随验收链路移除。
 - `project_paused_task_jobs`：**仅 hub 启动时一次**（`mod.rs` spawn_blocking 调用）。把 Todo+pause_req 卡在 `log/jobs` 里仍是未完结 phase（running/continue/handoff 等，`is_unfinished_task_phase`）的行改写为 `paused`——即「重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对」的落盘半边；dm 卡只对原提出人可见的投影生效；done/scheduled 行不动（见测试 `startup_pauses_live_rows_for_visible_cards_only`）。
-- 任务列表发布：投影与节流已下沉 `task_publication.rs`（见下节）；jobs.rs 只留入口——`send_tasks`有 tokio runtime 走 `task_publication::queue_task_publication`、否则 `publish_now`；`task_publication`构造快照上下文（排队位置、依赖阻塞与等待原因仍由调度侧提供）；`publish_tasks`调度中只置 pending 标志，否则遍历订阅者合并发布；`send_task_detail`/`send_deleted_tasks`详情与最近删除按需拉取。
+- 任务列表发布：投影与节流已下沉 `task_publication.rs`（见下节）；jobs.rs 只留入口——`send_tasks`有 tokio runtime 走 `task_publication::queue_task_publication`、否则 `publish_now`；`task_publication`构造快照上下文（排队位置、依赖阻塞与等待原因仍由调度侧提供）；`publish_tasks`调度中只置 pending 标志，否则遍历订阅者合并发布；`send_task_detail` 按需发单卡详情。
 
 **收尾（finalize：Hub 直接结案）**
-- 触发 `maybe_finalize`：job 终态经 `emit_terminal_as`→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（lifecycle.rs：TODO 全了结 **或** 回执结构化声明无事可做）。满足即 `settle_done`（ledger/task/finalize.rs）把卡置 done（清未了结 TODO、清待拍板标记、写 result），静默在 doing 的卡仍可继续、改派或追加要求。不另起收尾推理、不补差续派。
+- 触发 `maybe_finalize`：job 终态经 `emit_terminal_as`→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（lifecycle.rs：`deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结 **或** 有效 no_change 声明）。满足即 `settle_done`（ledger/task/finalize.rs）把卡置 done（未了结 TODO 记 skipped、清 `owner_decision` 与 `deferred`、写 result），静默在 doing 的卡仍可继续、改派或追加要求。不另起收尾推理、不补差续派。
 - worktree 自动化已移除：结案不再自动删 `.worktrees/<id>` 或 `task/<id>` 分支，也没有 worktree 准备/登记/回收链路；`repo_policy` 现在只剩 `agents_md`、`shared_cargo_target` 与构建缓存清理（`prune_build_caches`/`prune_stale_build_artifacts`）。提出人 stop 结案（`control::record`，见 `owner_decision` 置 Done）同样不动工作区。
 - 待提出人拍板：执行端失联且自动重试未恢复时卡落 Todo 并置可机读标记 `owner_decision{reason,gaps,default:"close",raised_ms}`（`jobs.rs::settle_lost_task`）；提出人 stop＝结案（`ledger/control.rs` 经 `close_by_owner` 走同一 `settle_done`）、start/resume/改派/追加要求＝继续（清标记）。
 - 历史遗留、现行代码不读写：旧独立收尾裁判轮次（`complete_once`/`finish_finalize`/`parse_verdict`/`apply_verdict`/`redispatch_for_gaps`/`FORCE_CLOSE_AFTER`）与 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已整体移除（详见 06-ledger finalize.rs/lifecycle.rs 分册）。
 
 **失败/暂停/恢复/控制**
-- `finish_inflight`：终态收口总闸。isolated_stop 强制 Error/STOPPED；cron 直接 settle；`QUEUE_SKIPPED` 落 paused 不计失败；`EXECUTION_TOOLS_REQUIRED` → `reject_toolless_job`；`unsupported_completion` 无成功工具回执的完成声明打回 Error；STOPPED 不进闭环；正常结束把未确认追问 `requeue_followups` 续跑。旧 `not_executed_report`/`check_not_executed` 未执行回执采纳分支已随验收链路移除。
+- `finish_inflight`：终态收口总闸。isolated_stop 强制 Error/STOPPED；cron 直接 settle；`QUEUE_SKIPPED` 落 paused 不计失败；`EXECUTION_TOOLS_REQUIRED` → `reject_toolless_job`；STOPPED 不进闭环；正常结束把未确认追问 `requeue_followups` 续跑。旧 `unsupported_completion` 自由文本完成声明拦截与 `not_executed_report`/`check_not_executed` 未执行回执采纳分支已随自由文本替换与验收链路移除。
 - `settle`：分流 cron/`manual-continue:`（结论回写卡 steps+`continue_result` 日志）/chat（`chat_task_report`）；`STARTUP_FAILED` 直接终态；Error 或空回执 → `mark_blocked`（保留卡上「已做」段）；成功且卡真 Done → `archive("accepted")` + `tell(Accepted)` + `retire_superseded_queued_jobs`（清同卡更早 seq 的旧排队 job 防双答）。旧复核分流与 pending_gate_notice/stop_chain_on_pending_gate 待决停链已随验收/待决链路移除。
 - `control_task`：Delete（软删+cleared 落盘）/Stop/Pause（排队 job pause 置 held、stop 移除；落盘失败回滚；在途发 Cancel）/Resume/Start（held 先释放；否则 `resume_prompt` 续派，reroute 交 RUMI，`pinned_runner_for_resume` 钉住原执行者；retired adapter 拒绝）。
 - `cancel_job`：单 job 取消，仅发起人；唯一 job 时记 Stop；isolated_stop 不连坐卡。
 - 旧 `answer_task`/`withdraw_task_answer` 待决问题作答与撤回、结案确认同步收口已移除（历史遗留、现行代码不读写；`control::answer`/`pending_confirmation` 不再存在）。
 - `reassign_task`/`apply_reassign`：仅主人/发起人/rumi；在途须先停；换 runner、`begin_dispatch(nid)` 新批次、note 入 requirement_updates、`control:reassign` 日志、resume_prompt 续派；改派回执截 96/256 存卡。
-- `release_yielded_cards`：让位交接卡等老 job 真收口才放行（仅 Todo 卡），用 `tool_event_lines` 重算事实清单防重复写操作；每次调度扫一遍即重启自愈。
+- 会话到任务交接只转归属，不做让位等待；防重做靠来源标识（旧 `release_yielded_cards` 已移除）。
 
-**其他**：`card_link` 把卡写成标题 Markdown 链接，`wake_text` 唤醒回执与 `task_progress_line` 进展行均带标题链接而非裸卡号；`retag_msg`/`tag_assign_for_job`真建卡后把发起发言标 assign+卡号；`result_marker`任务终态标 TAG_RESULT；`publish`后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`；`terminal_report`Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要。文件内测试：MCP 快照缺失/为空回落 Hub 配置、启动 paused 投影只对可见卡生效；快照瘦身单测随投影下沉 task_publication。
+**其他**：`wake_text_for_cards` 唤醒回执与进展行带标题链接而非裸卡号；`retag_msg`/`tag_assign_for_job` 真建卡后把发起发言标 assign+卡号；`result_marker` 任务终态标 TAG_RESULT；`publish` 后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`；`terminal_report` Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要。文件内测试：MCP 快照缺失/为空回落 Hub 配置、启动 paused 投影只对可见卡生效；快照瘦身单测随投影下沉 task_publication。
 
 #### 上下游
 
 - `use super::*`：Job/Life/Inner/AskFlags/Hist/Phase/LocalJobEvent 等均来自 `src/hub/mod.rs` 及兄弟模块；`mod jobs` 声明于 `mod.rs`。
 - **scheduler**（`src/hub/scheduler.rs`）：`schedule`调 `launch_eligible`（LaunchResult）与 `reconcile_running_task_liveness`；jobs.rs 反向调 `scheduler::normalize_resources`、`eligible`/`save_queue`/`queue_positions`/`waiting_reason` 与身份族。旧 legacy_queue_confirmation/apply_task_verification/ensure_independent_verify_allowed 已随确认/验收链路移除。
-- **ledger**：`crate::ledger::{query, persist_meta, root, job_root_sender, load_plan, is_unfinished_task_phase}`；`ledger::task::{load, save, matching, owner, view, view_one, view_deleted, on_job, on_progress, merge_requirement, append_log, read_log, unsupported_completion, tool_history, tool_event_lines, paused_recovery_views, …}`；`ledger::control::{record, check, resume_prompt, same_requester_identity}`；`ledger::context::task_state`。旧 `on_job_with_acceptance`/`note_receipt_review`/`check_not_executed`/`ledger_checks`/`review_ledger_delivery`/`control::answer`/`pending_confirmation` 已随验收/确认链路移除。
-- **executor**：`crate::executor::{require_task_executor, is_archived_name, local_process, python_adapter, prompt_for, executor_prompt, read_duty, read_usage}`。
-- **archive/agent**：`crate::agent::archive::open_turn`（chat 归档）；`crate::agent::llm::{run, Opts, Ev, cwd, which_bin, STARTUP_FAILED, EXECUTION_TOOLS_REQUIRED}`；`crate::client::execution::run_from_server_job`（本机 headless）；`super::external_executor::{run, Backend}`。旧 `RECEIPT_REVIEW`/`ReviewReceipt`/`ReviewTool` 已随验收链路移除。
+- **ledger**：`crate::ledger::{query, persist_meta, root, job_root_sender, load_plan, is_unfinished_task_phase}`；`ledger::task::{load, save, matching, owner, view, view_one, view_with_deleted, on_job, on_progress, merge_requirement, append_log, read_log, tool_history, tool_event_lines, paused_recovery_views, …}`；`ledger::control::{record, check, resume_prompt, same_requester_identity}`；`ledger::context::task_state`。旧 `on_job_with_acceptance`/`note_receipt_review`/`check_not_executed`/`ledger_checks`/`review_ledger_delivery`/`control::answer`/`pending_confirmation` 已随验收/确认链路移除。
+- **executor**：`crate::executor::{safe_id, list_active_names, card, is_registered_active, is_archived_name, has_local_turn_manifest, job_identity}`；`executor/duty.rs::{read_duty, sync_duties, prompt_for, executor_prompt}`。外部执行器（进程/Python 适配器）接入已移除。
+- **archive/agent**：`crate::agent::archive::open_turn`（chat 归档）；`crate::agent::llm::{run, run_side, run_voice, Opts, cwd, STARTUP_FAILED, EXECUTION_TOOLS_REQUIRED}`；`crate::client::execution::run_from_server_job`（本机 headless）；外部执行器模块（旧 `external_executor::{run, Backend}`）已移除。旧 `RECEIPT_REVIEW`/`ReviewReceipt`/`ReviewTool` 已随验收链路移除。
 - **dispatch**：`start_independent`/`control_task`/`reassign_task` 等被 `dispatch.rs`、`dispatch/workspace.rs` 调用；`session_route::visible_executor_tasks`、`room_result`、`util::pair` 为兄弟模块。旧 `queue_receipt_recheck`（dispatch.rs）已随验收链路移除。
-- **task_publication**（`src/hub/task_publication.rs`）：`send_tasks`/`publish_tasks` 调 `queue_task_publication`/`publish_now`；`task_publication` 构造 `TaskPublication`/`TaskJobView` 并用 `queued_waiting_from_status`。投影只读 Hub 状态，调度权不动。
+- **task_publication**（`src/hub/task_publication.rs`）：`send_tasks`/`publish_tasks` 调 `queue_task_publication`/`publish_now`；构造 `TaskPublication`/`TaskJobView`（`waiting` 来自调度侧 `waiting_reason`）。投影只读 Hub 状态，调度权不动。
 - **调用点**：`mod.rs`（周期活性核对）、`mod.rs`（启动 `project_paused_task_jobs`）、`join.rs`（设备断线核对）；回归测试在 `dispatch/relay_record_tests.rs`。
 
 ### `src/hub/task_publication.rs`
@@ -91,7 +91,7 @@
 | `TaskPublication` | 快照上下文：数据目录、person、Outbox、packed、jobs/active 映射、TaskPool |
 | `TaskPublication::message` | ledger 全量视图 + 在途覆盖（inflight/queue_order/waiting）+ `pause_orphan` + `apply_missing_assignee`；packed 时 `slim_ended_detail` 后经 `pack_tasks` 压缩，失败回落未压缩 `Tasks` |
 | `ended_status`/`slim_ended_detail` | 结案卡（status=="done"）列表只留摘要，详情按需 `TaskDetail` 再拉 |
-| `queued_waiting_from_status` | 从 status 的「（排队中：…）」标记提取等待原因 |
+| `TaskJobView.waiting`/`queue_order` | 排队位置与等待原因由调度侧（`scheduler::waiting_reason`）提供；排队/孤儿标注在快照里归一 |
 | `apply_missing_assignee` | 执行者已归档的卡补 `MISSING_ASSIGNEE` 标记；结案卡不动、已带标记不重复追加 |
 | `queue_task_publication` | 按 Outbox 连接唯一 id 合并快照（OnceLock 全局槽表，不用 Arc 指针以免分配器复用串槽）、`deliver_if_changed` 去重、发出后歇 `TASK_SNAPSHOT_GAP`、连接已关立即退槽、空转 75ms；PublicationGuard 在 runtime 关闭时清理合并槽 |
 | `publish_now` | 无 tokio runtime 时的同步发布路径：直接编码投递，不走合并节流 |
@@ -102,19 +102,19 @@
 
 - `use super::*`：Outbox/ServerMsg/deliver/deliver_if_changed/nid 等来自 hub/mod.rs 及兄弟模块；`mod task_publication` 声明于 `mod.rs`。
 - 依赖：`crate::ledger::{query, JobQuery, load_plan}`、`crate::ledger::task::{view, load, pause_orphan, MISSING_ASSIGNEE}`、`crate::executor::is_archived_name`、`rumi_core::protocol::{TaskPool, pack_tasks}`。
-- 调用方：`jobs.rs::send_tasks`、`jobs.rs::publish_tasks`、`jobs.rs::task_publication`（构造 `TaskPublication`/`TaskJobView` 并用 `queued_waiting_from_status`）。
+- 调用方：`jobs.rs::send_tasks`、`jobs.rs::publish_tasks`、`jobs.rs::task_publication`（构造 `TaskPublication`/`TaskJobView`）。
 
 ### `src/hub/cron.rs`
 
-- 职责：Hub 内的定时任务调度器。每 30 秒扫一遍 `log/cron/*.json`，到点把定义渲染成提示词走现有执行队列（不建任务卡，运行与结果只记在 Cron 定义里）；同一应运行时刻先原子写 `last_due` 再触发，跨重启只触发一次；顺带驱动每日数据清理（`run_data_prune`）。
+- 职责：Hub 内的定时任务调度器。每 30 秒扫一遍 `log/cron/*.json`，到点把定义渲染成提示词走现有执行队列（不建任务卡，运行与结果只记在 Cron 定义里）；同一应运行时刻先原子写 `last_due` 再触发，跨重启只触发一次。每日数据清理（旧 `run_data_prune`）与日志总量回收已随 prune 模块移除，日志由 `scripts/log-retention.sh` 按需保养。
 - 关键类型/函数/常量：
-  - 常量：`TICK_MS: i64 = 30_000`；补跑判定阈值 `now - due > 2 * TICK_MS`；清理间隔 `24 * 3600 * 1000` ms。
+  - 常量：`TICK_MS: i64 = 30_000`；补跑判定阈值 `now - due > 2 * TICK_MS`。
   - 纯规则层：`machine_names`（取 `RUMI_MACHINE` 环境变量、`scutil --get ComputerName`、`hostname`、`hostname -s`，供本机设备名回落）；`Decision{Idle,Fire,Skip}`；`busy`；`decide`（不碰磁盘：解析表达式/时区、算 next、区分 Schedule/Catchup、按 `OnMiss::Skip`/`OnOverlap::Skip`/watch 决定跳过）；`run_status`（卡状态→运行状态：Done→Ok、Todo+pause_req→Stopped、Todo→Failed、Doing→None、已删→Stopped）。
-  - tick 主循环：`run_ticks`（`Weak<Mutex<Inner>>` 定时升级）；`Inner::cron_tick`（先 `run_data_prune`，逐定义 refresh→机器核对→迁移旧 AwaitConfirm→decide→先落 `last_due` 再 Fire/Skip，派不出去回滚 `last_due` 并记 `cron_deferred` 下轮强制补跑）；`cron_refresh`（重启后收口 Started 运行：先判单轮时间预算——`Life::Inflight` 且已执行时长超过 `round_budget_ms` 时发取消、摘 job 并强制收尾 Failed，reason 写明超时与已到进度，busy 随之归零，下一轮照常到点触发；job 仍在内存但 `Life::Inflight` 超 `RUNNER_HEARTBEAT_LEASE_MS` 无心跳/进度/受理痕迹的按僵尸轮收口 Failed（reason 带结构化前缀 `CRON_ZOMBIE_REAPED`，并移除僵尸 job 与本地取消标记，后续轮次不再被 `on_overlap: skip` 永久挡掉；活轮靠 30s 心跳续租不受影响）；job 已不在内存则查 `log/cron` 运行账，retired 记 `SELF_HEAL_RETIRED`，否则记 Failed「执行已中断…不会自动重跑」；无 job 兼容旧任务卡查 ledger）；`cron_machine_mismatch`（机器不符到点落 Failed 运行并按 on_fail 通知/自动暂停，不静默跳过）。
+  - tick 主循环：`run_ticks`（`Weak<Mutex<Inner>>` 定时升级）；`Inner::cron_tick`（逐定义 refresh→机器核对→迁移旧 AwaitConfirm→decide→先落 `last_due` 再 Fire/Skip，派不出去回滚 `last_due` 并记 `cron_deferred` 下轮强制补跑）；`cron_refresh`（重启后收口 Started 运行：先判单轮时间预算——`Life::Inflight` 且已执行时长超过 `round_budget_ms` 时发取消、摘 job 并强制收尾 Failed，reason 写明超时与已到进度，busy 随之归零，下一轮照常到点触发；job 仍在内存但 `Life::Inflight` 超 `RUNNER_HEARTBEAT_LEASE_MS` 无心跳/进度/受理痕迹的按僵尸轮收口 Failed（reason 带结构化前缀 `CRON_ZOMBIE_REAPED`，并移除僵尸 job 与本地取消标记，后续轮次不再被 `on_overlap: skip` 永久挡掉；活轮靠 30s 心跳续租不受影响）；job 已不在内存则查 `log/cron` 运行账，retired 记 `SELF_HEAL_RETIRED`，否则记 Failed「执行已中断…不会自动重跑」；无 job 兼容旧任务卡查 ledger）；`cron_machine_mismatch`（机器不符到点落 Failed 运行并按 on_fail 通知/自动暂停，不静默跳过）。
   - 触发与收口：`cron_fire`（watch 输入核对 `progress::input_version`/`should_review`，无变化记 NoChange；不看任务线忙不忙，槽位满/执行器不在时返回 false 延后补跑；`prompts::cron::render_run` 渲染文本，`AskFlags::task` + `flags.cron=true` + `submission_id="cron:{id}:{run_id}"` 经 `assign` 入队，落盘失败回滚移除 job）；`settle_cron_job`（按终帧收口：STOPPED→Stopped、QUEUE_SKIPPED→Skipped、`CRON_WORKTREE_PREP_FAILED` 前缀且上一轮 job 仍 Started→Skipped 不计 fail_streak（上一轮已结束仍 Failed）、guard→Failed、空终稿→Failed；非空 Done 终稿把自然话交给 `spawn_cron_settlement`，经 `SessionCompletion::extract_typed::<CronConclusion>` 异步抽取后以 `LocalJobEvent::CronSettled` 回主循环，`finish_cron_settlement` 重读定义与运行并套用 `progress::settle_conclusion`；无观察门槛的旧语义在抽取失败时回落 Checked）；`cron_record`（追加运行账 + 失败或受阻（`RunStatus::stalled`）的通知/自动暂停广播）。
   - 管理与工具入口：`cron_control`（Pause/Resume/Delete/Run/Dry，运行中不许删）；`may_manage_cron`（创建人本人、工作区主人、代主人执行的 rumi）；`cron_create_check`（创建期静态干跑校验：`edit::validate_def`/`validate_steps`、`ensure_task_executor`（在线设备上报或 Hub 本机）、`assignee_rejection`；只读不派发，不过不落盘）；`cron_put`（校验表达式/时区/watch，新建先过 `cron_create_check` 再落盘，更新保留原创建人与 runs/last_due/fail_streak、沿用原校验）；`cron_tool_local`（`rumi_cron` 工具 Put/Patch/Control 共用同一鉴权与落盘）；`cron_actor`（显式 from 优先否则工作区主人，缺则拒）。
   - 投影：`send_crons`/`publish_crons`（推给 `cron_subscribers`）；`item`（定义→`CronItem` 协议行）；`verb`。
-- 上下游：依赖 `crate::integrations::cron`（expr/progress/edit、CronDef/CronRun/OnMiss/OnOverlap/RunStatus/Trigger）、`crate::ledger::task`（TaskStatus、`CRON_SUBMISSION="cron:"`）、`crate::prompts::cron`、`rumi_core::protocol::CronAction`、`super::prune`、`super::execution_report`。调用方：`mod.rs` spawn `run_ticks`；`dispatch/workspace.rs`（CronControl/CronSave）；`jobs.rs` 收口；`mod.rs` 工具入口。
+- 上下游：依赖 `crate::integrations::cron`（expr/progress/edit、CronDef/CronRun/OnMiss/OnOverlap/RunStatus/Trigger）、`crate::ledger::task`（TaskStatus、`CRON_SUBMISSION="cron:"`）、`crate::prompts::cron`、`rumi_core::protocol::CronAction`、`super::execution_report`。调用方：`mod.rs` spawn `run_ticks`；`dispatch/workspace.rs`（CronControl/CronSave）；`jobs.rs` 收口；`mod.rs` 工具入口。
 
 ### `src/hub/devices.rs`
 
@@ -127,13 +127,12 @@
 
 ### `src/hub/clear.rs`
 
-- 职责：`/clear` 的清理责任：清空房间或指定私聊的内存历史与上下文、归档对应 rig checkpoint、丢弃非托管在跑 job；不改 `log/chat` 归档。另承担断线时按 host/runner 取消在途 job 的两个入口。
+- 职责：`/clear` 的清理责任：清空房间内存历史与上下文、归档对应 rig checkpoint、丢弃非托管在跑 job；不改 `log/chat` 归档。另承担断线时按 host/runner 取消在途 job 的两个入口。
 - 关键类型/函数/常量：
   - `checkpoint_archive_dir`（`memory/checkpoints-archive`）；`archive_session_checkpoint`（把活跃 checkpoint rename 进归档目录，文件名 `{ts}-{key}.json`，冲突后缀最多试 `0..1024`）。
-  - `clear_dm_history`（删 dms/contexts、`drop_cleared_jobs`、归档 checkpoint、置空相关 chat_receipts）；`Inner::clear`（带 to 清指定私聊；不带 to 清房间 + 发起人与 RUMI 的私聊 + pending mentions + Room 回执，`legacy_review_receipts` 只保留 managed_task 卡，广播 `Cleared`）。
-  - `clear_context`；`drop_cleared_jobs`（Room 清空时把非 managed 的 pending 卡 `persist_meta` 标 "cleared"；移除匹配的非托管 job 记 "cleared" 并 `promote` 补位）。
+  - `Inner::clear`（清房间：`room`、`pending_room_mentions`、Room 回执、`clear_context("")`、`drop_cleared_jobs`，归档 checkpoint，save 后广播 `Cleared`）；`clear_context`；`drop_cleared_jobs`（Room 清空时把非 managed 的 pending 卡 `persist_meta` 标 "cleared"；移除匹配的非托管 job 记 "cleared" 并 `promote` 补位）。
   - `cancel_host`（只取消该 socket 上的 Inflight，按 seq 排序 `end_disconnected`）；`cancel_runner`（按 runner 名取消；排队工作保持持久）。
-- 上下游：依赖 `crate::agent::rig_memory`（checkpoint_path/dir、history_key、sanitize_key）、`crate::ledger`（query/pending_tasks/persist_meta）、`super::*`。调用方：`dispatch.rs`（ClientMsg::Clear）；`join.rs`（takeover 与 drop_peer 调 cancel_host/cancel_runner）。
+- 上下游：依赖 `crate::agent::rig_memory`（checkpoint_path/dir、sanitize_key）、`crate::ledger`（query/pending_tasks/persist_meta）、`super::*`。调用方：`dispatch.rs`（ClientMsg::Clear）；`join.rs`（takeover 与 drop_peer 调 cancel_host/cancel_runner）。
 
 ### `src/hub/editors.rs`
 
@@ -149,14 +148,14 @@
 
 ### `src/hub/history.rs`
 
-- 职责：对话历史的内存队列、`hist.json` 落盘与启动回放，以及 Hub 的通用发消息底座（send_to/send_person/fanout）。聊天先落盘成功才发收件回执；损坏的 hist.json 按事故备份后从空历史启动。
+- 职责：对话历史的内存队列、`hist.json` 落盘与启动回放，以及 Hub 的通用发消息底座（send_to/send_person/fanout）。聊天先落盘成功才发收件回执；损坏的 hist.json 改名为同目录 `hist.json.corrupt-<id>` 后从空历史启动。
 - 关键类型/函数/常量（按功能块）：
   - 常量/类型：`TRANSCRIPT_LINES: usize = 8`；`LegacyReviewReceipts = HashMap<String, Value>`；内存上限用 `mod.rs` 的 `HISTORY: usize = 80`；chat_receipts 保留窗 `elapsed < 120s`。
   - 收件与落盘：`accept_chat`（先 `persist_chat_item` 成功再插 `chat-v1-` 回执）；`persist_chat_item`（容量满先弹出队首，`try_save` 失败则回滚内存插入，成功后 `archive::keep` 追加 `log/chat`）；`reject_chat`（chat-v1 id 回 ChatRejected 否则 Err）。
-  - 发送底座：`send_task_notice`（仅 Done 发 Sys 消息给发起人在线 Desktop 席位，其余状态不发；正文用 `[卡标题](rumi-task:<卡号>) 已完成`，查不到卡时标题回落「任务卡」，不出现裸卡号）；`source_tag`（按注册执行器判 TAG_EXECUTOR，不按 agent 席位）；`send_person`；`push_room`/`push_dm`（先 archive 后内存 trim+save）；`fanout`/`send_to`（投递失败按消息类型决定是否 drop_peer——Presence/DevicePing 失败不踢人）。
-  - 落盘与回放：`try_save`（序列化 `Disk{room,dms,contexts,reviews}` 写 `hist.json.tmp` 再 rename `hist.json`）；`transcript`（取最近 8 条已收口消息喂执行器）；`Disk`（`legacy_review_receipts` serde rename 为 `reviews` 原样保留不重放）；`DmLog`；`load_for_startup`（先 `HistoryReplay::capture` 再收集 room+dms 全量进度——包括被欢迎历史裁掉的行）；`read_disk`（损坏时 `backups::Batch(Kind::CorruptHistory)` 备份到 `log/backups/history-corrupt` 后移走原件，备份失败则报错保留原文件）；`normalize_disk`（只留 settled、person_hint 归一、合并同 pair、trim）；`repair_assignment_tags`（TAG_ASSIGN 必须指向真卡：旧 job 号经归属索引换成卡号，无卡则去标记）。
-  - 测试：clear 只清发起人私聊不回灌房间归档、任务通知只达发起人 Desktop、assign 标记修复、损坏历史逐事故备份不覆盖、备份失败原件保留。
-- 上下游：依赖 `crate::agent::archive`（keep/read_room_chat_tail）、`crate::ledger::HistoryReplay`、`crate::backups`、`crate::notify::TaskNotice`、`super::util::person_hint`。调用方：`mod.rs` 启动 `load_for_startup`；send_to/fanout/push_room 等被整个 hub 模块广泛使用；`jobs.rs`/`dispatch.rs` 的聊天收口经 accept_chat/persist_chat_item。
+  - 发送底座：`source_tag`（按注册执行器判 TAG_EXECUTOR，不按 agent 席位）；`send_person`；`push_room`/`push_dm`（先 archive 后内存 trim+save）；`fanout`/`send_to`（投递失败按消息类型决定是否 drop_peer——Presence/DevicePing 失败不踢人）。旧 `send_task_notice` 任务通知已随内置通知模块移除。
+  - 落盘与回放：`try_save`（序列化 `Disk{room,dms,contexts,reviews}` 写 `hist.json.tmp` 再 rename `hist.json`）；`transcript`（取最近 8 条已收口消息喂执行器）；`Disk`（`legacy_review_receipts` serde rename 为 `reviews` 原样保留不重放）；`DmLog`；`load_for_startup`（先 `HistoryReplay::capture` 再收集 room+dms 全量进度——包括被欢迎历史裁掉的行）；`read_disk`（损坏时移到 `hist.json.corrupt-<id>`，不覆盖旧副本；移开失败则报错保留原文件）；`normalize_disk`（只留 settled、person_hint 归一、合并同 pair、trim）；`repair_assignment_tags`（TAG_ASSIGN 必须指向真卡：旧 job 号经归属索引换成卡号，无卡则去标记）。
+  - 测试：`corrupt_history_moves_aside_without_overwriting_previous_copy`（损坏历史逐次移开不覆盖旧副本）。
+- 上下游：依赖 `crate::agent::archive`（keep/read_room_chat_tail）、`crate::ledger::HistoryReplay`、`super::util::person_hint`。调用方：`mod.rs` 启动 `load_for_startup`；send_to/fanout/push_room 等被整个 hub 模块广泛使用；`jobs.rs`/`dispatch.rs` 的聊天收口经 accept_chat/persist_chat_item。
 
 ### `src/hub/join.rs`
 

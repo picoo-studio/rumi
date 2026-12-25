@@ -1,6 +1,6 @@
 # 10 · 集成层（cron 定义）
 
-本册覆盖 `src/integrations/` 全部 5 个文件：cron 定义/表达式/编辑/进度。cron 定义留在集成层，到点交 Hub 排入独立 cron 执行槽运行，不创建任务卡。
+本册覆盖 `src/integrations/`：cron 定义/表达式/编辑/进度。cron 定义留在集成层，到点交 Hub 排入独立 cron 执行槽运行，不创建任务卡。
 集成层只放「外部世界的接入与数据」：cron 子模块负责定时任务定义、表达式解析、建改校验与 watch 运行判定，全部只加工数据，不调度、不派发——到点由 Hub（`src/hub/cron.rs`、`src/hub/scheduler.rs`）取定义，排入独立 cron 执行槽运行并记入 `log/cron`，不创建任务卡。`mod.rs` 只声明 `cron` 子模块；tailscale 适配与隧道探测已随隧道与设备同步子命令移除。
 
 ### `src/integrations/mod.rs`

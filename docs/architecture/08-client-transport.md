@@ -1,20 +1,20 @@
 # 08 · 客户端传输与执行端
 
-本组覆盖 `src/client/` 下除 TUI 外的 10 个文件：客户端模块入口与登录名（mod）、无头执行端 runner 及其共享执行引擎 execution、登录握手 handshake、Hub 地址候选链与口令选择（device/hub_config）、设备标签与设备侧配置（device）、静默派发通道（`rumi send`）、@ 提及解析（mention）、运行日志（run_log）、主题配色（theme）。它们共同构成「Hub 之外的另一半」：runner 以 `agent=true` 入会领 `ServerMsg::Job`，用 execution 驱动 LLM，把进度（Prog）与工具事件（TaskEvent）经 TCP 回传 Hub；send 则用 `rumi_core::client::Client` 的静默连接派发任务并盯回执。所有连接超时、退避、心跳常量都在本组实测列出。HTTP/Webhook 静默入口、artifact_receipt 与 term_uri 已移除。
+本组覆盖 `src/client/` 下除 TUI 外的模块：客户端模块入口与登录名（mod）、无头执行端 runner 及其共享执行引擎 execution、登录握手 handshake、Hub 地址候选链与口令选择（device/hub_config）、设备标签与设备侧配置（device）、静默派发通道（`rumi send`）、@ 提及解析（mention）、运行日志（run_log）、主题配色（theme）。它们共同构成「Hub 之外的另一半」：runner 以 `agent=true` 入会领 `ServerMsg::Job`，用 execution 驱动 LLM，把进度（Prog）与工具事件（TaskEvent）经 TCP 回传 Hub；send 则用 `rumi_core::client::Client` 的静默连接派发任务并盯回执。所有连接超时、退避、心跳常量都在本组实测列出。HTTP/Webhook 静默入口、artifact_receipt 与 term_uri 已移除。
 
 ### `src/client/mod.rs`
-- 职责：client 模块根，声明 9 个子模块（device、execution、handshake、mention、run_log、runner、send、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
+- 职责：client 模块根，声明子模块（device、execution、handshake、mention、run_log、runner、send、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
 - 关键类型/函数/常量：`saved_name`（读名字文件并经 `rumi_core::protocol::valid_name` 校验）；`name_file`（优先 `RUMI_CONFIG_DIR/name`，否则 `XDG_CONFIG_HOME`（缺省 `~/.config`）`/rumi/name`）；`save_name`（建目录后写入，失败静默）；`ClientOpts`：host/port/token/`host_explicit`（显式 `--host` 时不读写 prefer-hub.json）/name/allow_tools/edit/data。
 - 上下游：依赖 `rumi_core::protocol::valid_name`；被 `src/cli/mod.rs`（构造 ClientOpts、调 runner/send 入口）、`runner.rs`、`tui/` 使用。
 
 ### `src/client/device.rs`
-- 职责：多设备在场的设备标签与座位语义（模块文档：name+device+session 决定一个座位，重连替换旧 socket；空 session 沿用旧规则；静默入会不进在场）；同时承载设备侧本地状态：运行版本快照、Rumi 进程扫描、linked-devices.json（设备/职责/MCP 服务器映射）与 mcp.json 配置管理，并 re-export hub_config 的全部接口。
+- 职责：多设备在场的设备标签与座位语义（模块文档：name+device+session 决定一个座位，重连替换旧 socket；空 session 沿用旧规则；静默入会不进在场）；同时承载设备侧本地状态：运行版本快照、Rumi 进程扫描、linked-devices.json（设备与职责映射）与 mcp.json 配置管理，并 re-export hub_config 的全部接口。
 - 关键类型/函数/常量（按功能块）：
-  - 标签：`MAX_CHARS: usize = 32`；`kind_label`（桌面/手机/未知）、`presence_label`（`桌面 · MacBook`）、`normalize_device`（去控制字符与 `/`、折叠空白、截 32 字符）、`normalize_session`（同规则）、`stable_device`（`{data}/device` 文件优先，首次落 hostname；`hostname_label` 先 /etc/hostname 再 `hostname -s`）。
+  - 标签：`MAX_CHARS: usize = 32`；`normalize_device`（去控制字符与 `/`、折叠空白、截 32 字符，设备名与会话 id 同规则）、`normalize_session`、`stable_device`（`{data}/device` 文件优先，首次落 hostname；`hostname_label` 先 /etc/hostname 再 `hostname -s`）。
   - 版本/仓库：`UpdateSnapshot`、`local_update_snapshot`（sha 取 `build_commit` 前 12 字符，状态 idle/unknown）；`update_repo_candidate`（可执行文件所在 git 根优先，回落 cwd）、`primary_repo_and_common_dir`（git common dir 推主仓，`GIT_DIR`/`GIT_COMMON_DIR` 覆盖时不复用，回落 `git worktree list --porcelain` 首行）。
   - 进程扫描：`RuntimeProcessInfo`；`collect_runtime_processes`/`scan_runtime_processes`（`ps -axo pid=,lstart=,command=`、LC_ALL=C；用 device_state 注册表按 pid+started_at 防 PID 复用；无注册按子命令猜 hub/runner/tui；`runner_targets_official_hub` 判 `--host` 或 prefer-hub host 非回环）。
-  - linked-devices：`LinkedDevices`（synced_ms/devices/roles/mcp_servers，untagged 兼容旧两段格式）；路径 `{data}/linked-devices.json`；`load_linked_devices`/`save_linked_devices`（tmp+rename 原子写）；`device_roles`/`set_device_roles`；`device_mcp_servers`/`device_has_mcp_server`/`devices_with_mcp_server`；`normalize_mcp_server`（小写、空白转 `-`、上限 96 字节）、`normalize_role`（同法上限 64）。
-  - MCP 配置：`mcp_config_path`＝`{data}/mcp.json`；`prepare_mcp_config`（本地文件优先，否则 `RUMI_MCP_CONFIG` 环境变量导入）；`save_mcp_config`（0o600＋原子写）；`normalize_mcp_config`（≤1 MiB、须 mcpServers/servers 对象、enabled:false 归一为 disabled:true）；`managed_mcp_config_path`。
+  - linked-devices：`LinkedDevices`（synced_ms/devices/roles；untagged 兼容旧两段格式）；路径 `{data}/linked-devices.json`；`load_linked_devices`/`save_linked_devices`（tmp+rename 原子写）；`device_roles`/`set_device_roles`；`normalize_role`（小写、空白转 `-`、上限 64 字节）。旧 `mcp_servers` 字段与 `device_mcp_servers`/`devices_with_mcp_server`/`normalize_mcp_server` 已随设备 MCP 映射移除。
+  - MCP 配置：`mcp_config_path`＝`{data}/mcp.json`；`prepare_mcp_config`（本地文件优先，否则 `RUMI_MCP_CONFIG` 环境变量导入）；`save_mcp_config`（0o600＋原子写）；`normalize_mcp_config`（≤1 MiB、须 mcpServers/servers 对象、enabled:false 归一为 disabled:true）。
 - 上下游：依赖 `rumi_core::protocol`（ClientKind、ProcessState、now_ms）、serde、`crate::device_state`、`crate::repo_policy`、`crate::build_commit`；被 `src/cli/device.rs`、`src/device_rpc.rs`、`src/device_state.rs`、`src/update.rs`、`src/hub/presence.rs`、`src/executor/duty.rs`、`src/security/perm.rs`、runner 与 TUI 广泛使用。
 
 ### `src/client/device/hub_config.rs`
@@ -36,7 +36,7 @@
   - 路由与权限：`resolve_rumi_tool_access`（foreground/chat 随席位；任务需 edit 或 task，edit 但席位不可编辑则报错）；`chat_route`、`light_chat`；`attach_session`（任务走 `task_thread::key`，交互走 `rig_memory::history_key`，后台一 job 一线 `background_key`）；`job_task_id`（续跑请求→卡快照→`ledger::task::owner`）；`job_in_clear`。
   - 驱动与上报：`packed`（Opts 缺省）；`drive`（事件通道容量 32：Execution→Prog、ToolEvent→TaskEvent、Trace 只进 RunLog、Delta/Replace 更新草稿、Status→Thinking、Milestone→Note；voice 非空走 `llm::run_voice`，否则 `llm::run`）；`finish`（Prog Done/Error）；`prog`。
   - 上下文：`prepare_execution_context`（`executor::job_identity` 定执行器身份，`executor::executor_prompt` 取 duty/rules_scope，失败只记日志）；`prepare_task_context`（`ledger::context::assemble` 拼卡快照进 prompt）；`turn_rec_with_relay`。
-- 上下游：依赖 `crate::agent::llm`（Ev/Opts/run*）、`crate::agent::archive`、`crate::task_ops`、`crate::ledger::{context,task}`、`crate::executor`、`rumi_core::protocol`、同目录 mention/run_log；被 `runner.rs`、`tui/`、`src/hub/jobs.rs`（run_from_server_job）调用。
+- 上下游：依赖 `crate::agent::llm`（`Opts`/`run`/`run_side`/`run_voice`/`resume`/`cwd`/`STARTUP_FAILED`/`EXECUTION_TOOLS_REQUIRED`）、`crate::ledger::run::Ev`、`crate::agent::archive`、`crate::task_ops`、`crate::ledger::{context,task}`、`crate::executor`、`rumi_core::protocol`、同目录 mention/run_log；被 `runner.rs`、`tui/`、`src/hub/jobs.rs`（run_from_server_job）调用。
 
 ### `src/client/handshake.rs`
 - 职责：入会握手共用件：带超时的帧写入与 Join→Ok 确认，并把登录失败分成「值得换候选」与「明确被拒」两档，供 runner 与 TUI 重连共用。
@@ -50,7 +50,7 @@
 
 ### `src/client/run_log.rs`
 - 职责：从事件循环抽出的运行日志缓冲：保留最近若干条有价值的 Trace 行与当前输出草稿，供 TUI 侧栏/摘要展示；转圈类短状态不算日志。
-- 关键类型/函数/常量：`RunLog{lines: VecDeque<String>, draft: String}`；`push`（`llm::one_line` 压平、worth_log 过滤、与上一条相同去重、上限 12 条（`while self.lines.len > 12`））；`set_draft`；`worth_log`（滤掉「仍在进行/正在思考中/正在接通中…」及「正在…中」≤12 字符无空白的转圈状态）；`draft_clip`（取最后非空行，≤72 字符原样，否则 `…`＋末 71 字符）；`write_log`（side 车道不写日志返回 None）。
+- 关键类型/函数/常量：`RunLog{draft: String}`（只保留当前输出草稿，Trace 行不再缓存列表）；`set_draft`；`draft_clip`（取最后非空行，≤72 字符原样，否则 `…`＋末 71 字符）；`write_log`（side 车道不写日志返回 None）。
 - 上下游：依赖 `crate::agent::llm::one_line`；被 `runner.rs`、`execution.rs`（drive 里 Trace/Delta/Replace 写入）、TUI 使用。
 
 ### `src/client/runner.rs`
@@ -81,4 +81,4 @@
   - RGB 常量（实测）：`ACCENT=(186,154,255)`、`YOU=(126,214,168)`、`PEER=(126,196,232)`、`SELF_CORNER=(255,255,255)`、`BODY=(232,234,240)`、`DIM=(128,128,140)`、`GOLD=(214,178,92)`、`MIST=(168,170,178)`、`SUMMARY`＝MIST 与纯白中点、`ERR=(232,112,112)`、`ONLINE=(72,199,116)`、`RULE=(189,147,249)`、`MENTION=(90,170,255)`、`REPLY=(168,168,168)`、`CODE_BG=(48,48,58)`；灰阶档 `CODE_BG_RAMP: u8 = 237`、`REPLY_RAMP: u8 = 248`、`BODY_RAMP: u8 = 252`。
   - `ColorEnv`（NO_COLOR/FORCE_COLOR/RUMI_COLOR/RUMI_THEME/COLORTERM/TERM/TERM_PROGRAM）；`load`/`detect`；`level_of`（RUMI_COLOR=truecolor|256|16|0 最优先；NO_COLOR 且无 FORCE_COLOR→None；FORCE_COLOR 0|1|2|3）；`auto_level`（TERM=dumb→None，COLORTERM=truecolor/24bit→真彩，256color 或 Apple_Terminal→256，其余 color 系→16）；`theme_of`（仅 gray/grey 用灰阶）。
   - `Palette::resolve`/`plain`（全 Reset）/`color`（三档映射）/`gray`（真彩也用 Indexed 防老 Terminal 漂色）；`cube`（`STEPS=[0,95,135,175,215,255]`，最近邻量化 `16+36r+6g+b`）。
-- 上下游：依赖 ratatui::style::Color；被 `src/client/tui/`（paint/state/mod/transcript/cron/tasks）使用。
+- 上下游：依赖 ratatui::style::Color；被 `src/client/tui/`（paint/state/mod/transcript/detail 等）使用。

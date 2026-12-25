@@ -24,13 +24,14 @@ Rumi 是「单 Hub 多客户端」的房间式协作系统，同时也是围绕�
 
 ## 2. crate 与模块依赖方向
 
-工作区两个 crate：`rumi`（应用）与 `crates/rumi-core`（共享线协议）。**依赖方向单向**：`rumi → rumi-core`，`rumi-core` 不依赖应用侧任何代码。
+工作区三个 crate：`rumi`（应用）、`crates/rumi-core`（共享线协议与 TCP 客户端）、`crates/rumi-runtime`（Rig-native 模型执行层，唯一直接对接 Rig 的一层）。**依赖方向单向**：`rumi → rumi-core`、`rumi → rumi-runtime`；两个子 crate 互不依赖，也不依赖应用侧任何代码。
 
 ```
 crates/rumi-core:  protocol ← wire ← client
                    protocol ← tcp ↗        （帧格式：4 字节 LE 长度 + 单 JSON）
+crates/rumi-runtime: model               （一次性模型补全与 Rig 传输；Rumi 自身只管配置形状与代理提示）
         ▲
-        │ rumi_core::{protocol, wire, tcp, client}
+        │ rumi_core::{protocol, wire, tcp, client} / rumi_runtime::model
 src/（rumi 应用）
   cli ──────────► hub（start_hub） / client（tui、send、device）
   hub ──────────► ledger（任务账本） / agent（llm、archive） / executor
@@ -82,16 +83,18 @@ src/（rumi 应用）
 2. **调度**：`scheduler.rs::schedule` 按执行节点的后台槽位（缺省 `BACKGROUND_SLOTS`，可由 `execution-nodes.json` 配置）、依赖、资源与 lane 让位挑 job → `jobs.rs::launch_eligible` → `launch` 按目标执行器分路：`local: true` 的清单在 Hub 本机跑 Rig 回合／远端设备交给在线 runner。
 3. **在途**：执行端进度与心跳落到 job；活性按 `RUNNER_HEARTBEAT_LEASE_MS`（180s）判死，失联自动回排队上限 `EXECUTION_LOST_REQUEUE_MAX`（2 次），超限停在 doing 并交提出人拍板。
 4. **收口**：执行终态 Done/Error 经 `finish_inflight` → `settle` → `archive_card` 写 `log/jobs` 终态并投影到卡。**执行结束 ≠ 任务结案**：Done 后卡停 doing，等收尾条件满足。
-5. **收尾**：终态投影触发 `maybe_finalize`：卡未删、未暂停、仍在 doing 且 `finalize_ready`＝TODO 全了结（`Done|Skipped|NoChange`）**或**回执结构化声明无事可做时，直接 `settle_done` 把卡置 done（未了结 TODO 记 skipped、清 `owner_decision`、写 result），再唤醒来源会话交代结果；不再另起收尾裁判、不补差续派。执行端失联且重试未恢复时，卡落 todo 并置可机读 `owner_decision`：提出人 stop 经 `close_by_owner` 走同一 `settle_done`，start/resume/改派/追加要求则继续。
+5. **收尾**：终态投影触发 `maybe_finalize`：卡未删、未暂停、仍在 doing 且 `finalize_ready`（`ledger/task/lifecycle.rs`）成立——`deferred` 为空、没有 `Failed`/`Skipped` 步骤、回执没有声明受阻，且 TODO 全了结（`todos_all_checked`）或回执结构化声明无事可做（`delivery_declares_no_change`，`no_change` 的理由与依据都要非空）——直接 `settle_done` 把卡置 done（未了结 TODO 记 skipped、清 `owner_decision` 与 `deferred`、写 result），再唤醒来源会话交代结果；向会话汇报时只合流带结论或交付正文的卡（`task_chat_conclusions`）。不再另起收尾裁判、不补差续派。执行端失联且重试未恢复时，卡落 todo 并置可机读 `owner_decision`：提出人 stop 经 `close_by_owner` 走同一 `settle_done`，start/resume/改派/追加要求则继续。
 6. **重启恢复**：队列只恢复待派单；已落盘交付可继续收尾、不重派；仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。
 
 ### 4.2 房间对话
 
-入会与历史回放 → `Say`/`Ask` → `dispatch.rs` 语义路由（由模型输出 read/write/reply/task 结构化决定，不靠固定词句猜意图）→ chat lane 复用在途会话 job 或启动本机 LLM 会话 → rig 工具循环（交互线有轮次/时长硬预算，超限先转后台卡并用一次短推理回应用户）→ 事件经 `jobs.rs` 限流转回房间 → 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页。上下文回放与滚动压缩在 `agent/rig_memory.rs`，追问注入见 `followup.rs`/`rig_inbox.rs`；后台 lane 终态不进聊天历史。
+入会与历史回放 → `Say`/`Ask` → `dispatch.rs` 语义路由（由模型输出 read/write/reply/task 结构化决定，不靠固定词句猜意图）→ 会话线首轮由 `agent/session_route.rs` 做一次短分类三选一：`reply`（问句/咨询/确认）与 `inline`（只读查证、当轮办完）进对话循环，`handoff`（要改代码、一轮做不完或权限不够）不进循环，直接建卡或续办到在办卡；分类超时/失败按 `inline` 回落 → chat lane 复用在途会话 job 或启动本机 LLM 会话 → rig 工具循环（交互线硬预算 `SESSION_MAX_TURNS = 20` 轮、`SESSION_MAX_SECS = 300` 秒，超限结束当前轮并用一次短推理回应用户，不代决定是否成任务）→ 事件经 `jobs.rs` 限流转回房间 → 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页。上下文回放与滚动压缩在 `agent/rig_memory.rs`，追问注入见 `followup.rs`/`rig_inbox.rs`；后台 lane 终态不进聊天历史。
 
 ### 4.3 cron
 
 定义留在集成层：`integrations/cron/` 管表达式、编辑校验与进度判定，存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。Hub 的 `hub/cron.rs` 周期扫描，到点按 `decide` 纯规则判 Fire/Skip/Idle：先原子写 `last_due` 再触发，跨重启同一时刻只触发一次；派不出去则回滚并记 `cron_deferred` 下轮补跑。**cron 运行排入独立 cron 执行槽（`CRON_SLOTS = 1`），不创建任务卡**，运行与结果只记在 Cron；本轮有真实业务推进时，结构化 `progress` 必须且只能交付一项：新任务卡 `task_id`（`rumi_task.create` 实际建立）或 `output_versions` 登记的输出笔记。单轮时间预算超限强制收尾并写明已到进度，不阻塞下一轮。写入按创建人/主人门控，创建期先静态干跑校验。`rumi_cron` 与 TUI 定时面板只是命令入口。
+
+任务卡的通用异步复查（`ledger/task/deferred.rs` 的 `deferred`）由 `scheduler.rs::activate_deferred` 周期驱动：到点或到达 deadline 时续跑同一张卡（`rumi_task` 的 `defer` 登记、`clear_deferred` 清除），卡仍是唯一责任主体，不引入额外状态机或通知系统；`deferred` 非空时 `finalize_ready` 拦住自动结案。
 
 ### 4.4 本机工具调用
 
@@ -100,7 +103,7 @@ src/（rumi 应用）
 ## 5. 横切约束
 
 - **只写一本账**：任务卡快照 `log/task` 是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史。`TaskStatus` 只有 todo/doing/done，区分执行结束与任务结案。重复终帧幂等；改派换 `dispatch_id` 使旧回执整体失效。项目已拍板的目标、规则和指标定义单独存 `log/decision`，只由用户显式确认生效/替代/撤销；任务卡与 cron 只钉住 `id@revision` 快照并在开场注入，不把口径复制回任务状态机。
-- **话术不是协议**：不用固定词句、前缀或关键词推断自然语言意图；执行、权限和状态以显式命令、结构化数据及真实回执为准。声称建卡/派单/写入必须有本轮成功工具回执，否则替换为固定「任务回执」文案（回归测试 `hub::dispatch::relay_record_tests`）。
+- **话术不是协议**：不用固定词句、前缀或关键词推断自然语言意图；执行、权限和状态以显式命令、结构化数据及真实回执为准。旧的自由文本完成声明替换逻辑已移除（`attach_receipt_status` 只透传原文，回归测试 `hub::dispatch::relay_record_tests` 断言对话里不出现人工附加的核实标记）；完成与否只按 `RUMI_SELFCHECK` 等结构化回执和 TODO 写回落账。
 - **执行器外部注入**：内核不固化执行器 ID、业务逻辑或产品路由；执行器由设备持有并上报，Hub 只保留在线投影与路由。
 - **prompts 三层划界**：协议层（冻结：决策 JSON、交付/回执拼装、`RUMI_COMMIT`/`RUMI_SELFCHECK` 契约）／内核策略与口径层（`PROCESS_EVIDENCE`、`REPLY_STYLE` 引用、runtime/tools 描述）／数据层（duty、usage、链接规则、规则笔记、cron 内容、`prompts` 配置等，运行期可调）。详见分册 03。
 - **权限与隐私**：身份判据三分（显示归属／控制权限／回执等待）；SessionUpdate/终帧 details 只到请求者或主人；日志脱敏，密钥值绝不外泄。
