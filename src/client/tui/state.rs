@@ -112,6 +112,8 @@ pub(super) struct UiState {
     /// 当前 hub 候选链：链首是首选地址，其后是 fallback。
     /// 启动时由 `hub_candidates` 算，`/hub` 切换后按新目标重算。
     pub(super) hub_chain: Vec<crate::client::device::HubCandidate>,
+    /// 最近成功连过的 hub，最近在前；只用于 `/hub` 列出可切换服务器，不参与自动回落。
+    pub(super) hub_history: Vec<crate::client::device::HubCandidate>,
     /// 当前连接在候选链中的位置；断开时为空。
     pub(super) hub_connected_index: Option<usize>,
     /// 启动时显式给了 `--host`：不读写 prefer-hub.json（沿用命令行语义）。
@@ -201,6 +203,7 @@ pub(super) fn bare(name: &str) -> UiState {
         want_update: Default::default(),
         want_reconnect: Default::default(),
         hub_chain: Default::default(),
+        hub_history: Default::default(),
         hub_connected_index: None,
         hub_explicit: Default::default(),
         hub_switch: Default::default(),

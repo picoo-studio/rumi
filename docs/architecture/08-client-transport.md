@@ -18,13 +18,14 @@
 - 上下游：依赖 `rumi_core::protocol`（ClientKind、ProcessState、now_ms）、serde、`crate::device_state`、`crate::repo_policy`、`crate::build_commit`；被 `src/cli/device.rs`、`src/device_rpc.rs`、`src/device_state.rs`、`src/update.rs`、`src/hub/presence.rs`、`src/executor/duty.rs`、`src/security/perm.rs`、runner 与 TUI 广泛使用。
 
 ### `src/client/device/hub_config.rs`
-- 职责：Hub 端点配置唯一口径：prefer-hub 配置读取/校验/写回、候选回落链、每跳口令选择，以及 RPC 单目标解析（写操作可能已落地，禁止换 hub 重试）。
+- 职责：Hub 端点配置唯一口径：prefer-hub 配置读取/校验/写回、候选回落链、每跳口令选择、最近成功连接的服务器历史，以及 RPC 单目标解析（写操作可能已落地，禁止换 hub 重试）。
 - 关键类型/函数/常量：
   - `DEFAULT_HUB_PORT: u16 = 8787`；`is_loopback_host`（localhost/127.0.0.1/::1，去 `[]` 小写比较）。
   - `PreferredHub`（host/port/token 可选＋`fallback: Vec<PreferredHub>`，`deny_unknown_fields`）；`HubCandidate{host,port,token}`。
   - `rpc_target`：prefer-hub host → `crate::cli::read_hub_meta` 的 launch 地址；`rpc_host`把未指定 IP（0.0.0.0/）折成 127.0.0.1；口令＝prefer-hub token → `crate::config::hub_token`（含 keychain/合并密钥）→ 空。
   - `hub_candidates`：主地址恒在链首＋fallback 按序，(host,port) 去重；每轮重连从链首重跑，主 hub 恢复自然回切。`fallback_token`：候选自带 token → 回环候选用 `local_hub_token` → 主 prefer-hub token → 入参主 token。
   - `load_preferred_hub`：合并配置 `rumi.config.json` 的 `prefer_hub` 节优先，无节才读 `prefer-hub.json`（NotFound＝默认空）；`validate_preferred_hub`（host 须合法、port≠0）；`local_hub_token`（先 `{data}/hub.token` 再 `{data}/token`）；`valid_hub_host`（IP 或主机名：总长 ≤253、每段 ≤63、字母数字与 `-`、不以 `-` 开头结尾）；`save_preferred_hub`（只换 host/port/token、fallback 原样保留、tmp+rename、0o600）。
+  - `load_hub_history`/`record_hub_history`：读写 `{data}/hub-history.json` 的最近成功连接列表（`HubHistoryFile`/`HubHistoryEntry`，有界、最近在前、按 host+port 忽略大小写去重并更新口令，tmp+rename、0o600）；缺文件或坏文件当没有历史，不挡启动，不参与自动回落，只供 `/hub` 列出并手动切换。
 - 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
 
 ### `src/client/execution.rs`

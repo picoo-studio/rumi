@@ -37,8 +37,9 @@ use serde::{Deserialize, Serialize};
 
 mod hub_config;
 pub(crate) use hub_config::{
-    hub_candidates, is_loopback_host, load_preferred_hub, local_hub_token, rpc_target,
-    save_preferred_hub, valid_hub_host, HubCandidate, DEFAULT_HUB_PORT,
+    hub_candidates, is_loopback_host, load_hub_history, load_preferred_hub, local_hub_token,
+    record_hub_history, rpc_target, save_preferred_hub, valid_hub_host, HubCandidate,
+    DEFAULT_HUB_PORT,
 };
 
 const MAX_CHARS: usize = 32;
@@ -826,6 +827,66 @@ mod tests {
         assert_eq!(value["port"], 8787);
         assert_eq!(value["token"], "t");
         assert_eq!(value["fallback"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 连接历史：最近在前、按地址去重、更新的口令覆盖旧的，文件权限 600，只留上限条。
+    #[test]
+    fn hub_history_records_recent_first_private_and_bounded() {
+        let dir = temp_dir("hub-history");
+        assert!(load_hub_history(&dir).is_empty(), "没有历史文件时为空");
+        let remote = HubCandidate {
+            host: "wt.picoo.studio".into(),
+            port: 8787,
+            token: "remote-token".into(),
+        };
+        let local = HubCandidate {
+            host: "127.0.0.1".into(),
+            port: 8787,
+            token: "local-token".into(),
+        };
+        record_hub_history(&dir, &remote).expect("记第一台");
+        record_hub_history(&dir, &local).expect("记第二台");
+        let again = record_hub_history(
+            &dir,
+            &HubCandidate {
+                host: "WT.PICOO.STUDIO".into(),
+                port: 8787,
+                token: "fresh-token".into(),
+            },
+        )
+        .expect("再连第一台");
+        assert_eq!(again.len(), 2, "同 (host, port) 只留一条：{again:?}");
+        assert_eq!(again[0].host, "WT.PICOO.STUDIO");
+        assert_eq!(again[0].token, "fresh-token", "最新口令覆盖旧口令");
+        assert_eq!(again[1].host, "127.0.0.1");
+        assert_eq!(load_hub_history(&dir), again, "回读顺序与内容一致");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("hub-history.json"))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "历史里有口令，必须 600");
+        }
+        for index in 0..20 {
+            let candidate = HubCandidate {
+                host: format!("hub-{index}.example"),
+                port: 8787,
+                token: String::new(),
+            };
+            record_hub_history(&dir, &candidate).expect("记新服务器");
+        }
+        let bounded = load_hub_history(&dir);
+        assert_eq!(bounded.len(), 10, "只保留最近若干台");
+        assert_eq!(bounded[0].host, "hub-19.example");
+        assert_eq!(bounded[9].host, "hub-10.example");
+        std::fs::write(dir.join("hub-history.json"), "not json").expect("写坏文件");
+        assert!(load_hub_history(&dir).is_empty(), "坏文件当没有历史，不挡启动");
+        let recovered = record_hub_history(&dir, &remote).expect("坏文件后仍能重新记");
+        assert_eq!(recovered, vec![remote]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

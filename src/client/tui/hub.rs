@@ -10,7 +10,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const USAGE: &str = "用法 /hub（列候选）或 /hub <host[:port]>（切过去）";
+const USAGE: &str = "用法 /hub（列候选）或 /hub <序号|host[:port]>（切过去）";
 const NO_CURRENT_HUB: &str = "还没连上 hub，读不到候选";
 
 /// 一跳的 TCP connect 超时：只判端口通不通，300–500ms 之间。
@@ -64,7 +64,22 @@ impl HubPeek {
     }
 }
 
-/// `/hub` 无参：当前连接与链首 → 已配置 fallback。
+/// `/hub` 列表：当前候选链在前，再补最近成功连过、链上没有的服务器（按地址去重）。
+pub(super) fn available_servers(ui: &UiState) -> Vec<HubCandidate> {
+    let mut servers = ui.hub_chain.clone();
+    for recent in &ui.hub_history {
+        if !servers.iter().any(|known| same_endpoint(known, recent)) {
+            servers.push(recent.clone());
+        }
+    }
+    servers
+}
+
+fn same_endpoint(a: &HubCandidate, b: &HubCandidate) -> bool {
+    a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
+}
+
+/// `/hub` 无参：当前连接与链首 → 可切换服务器（候选链＋最近连过）→ 已配置 fallback。
 /// 可达性读的是上一轮后台探测的缓存；本次 `/hub` 之后再去刷新，主循环不等。
 pub(super) fn report(ui: &UiState) -> String {
     let peek = ui
@@ -72,7 +87,10 @@ pub(super) fn report(ui: &UiState) -> String {
         .lock()
         .map(|peek| peek.clone())
         .unwrap_or_default();
-    let mut pending = false;
+    let servers = available_servers(ui);
+    let pending = servers
+        .iter()
+        .any(|candidate| chain_reach(&peek, candidate).is_none());
     let mut lines = vec!["## Hub 状态\n\n### 当前 Hub".to_string()];
     let current = connected_candidate(ui);
     if let Some(current) = current {
@@ -85,13 +103,32 @@ pub(super) fn report(ui: &UiState) -> String {
     if let Some(head) = ui.hub_chain.first().filter(|head| Some(*head) != current) {
         lines.push(format!("- 候选链首：{}", candidate_status(&peek, head)));
     }
-    pending |= ui
-        .hub_chain
-        .iter()
-        .any(|candidate| chain_reach(&peek, candidate).is_none());
     lines.push(format!("- 候选链：{} 跳", ui.hub_chain.len()));
     if ui.hub_explicit {
         lines.push("- 显式 `--host` 启动：不读写 `prefer-hub.json`".into());
+    }
+    lines.push(format!("\n### 可切换服务器（{} 个）", servers.len()));
+    if servers.is_empty() {
+        lines.push("- 还没有可切换的服务器".into());
+    }
+    for (index, candidate) in servers.iter().enumerate() {
+        let role = if Some(index) == ui.hub_connected_index {
+            " · 当前"
+        } else if index < ui.hub_chain.len() {
+            if index == 0 {
+                " · 首选"
+            } else {
+                " · fallback"
+            }
+        } else {
+            " · 最近连过"
+        };
+        lines.push(format!(
+            "- {}｜{}{}",
+            index + 1,
+            candidate_status(&peek, candidate),
+            role
+        ));
     }
     lines.push(format!(
         "\n### 已配置 fallback（{} 跳）",
@@ -121,7 +158,8 @@ pub(super) fn report(ui: &UiState) -> String {
     lines.push("- **口令未验**：端口通，但该候选未配置口令。".into());
     lines.push(
         "\n## Hub 用法\n\n\
-         - `/hub`：查看当前 Hub、候选链及探测结果。\n\
+         - `/hub`：查看当前 Hub、可切换服务器及探测结果。\n\
+         - `/hub <序号>`：切换到上面列表里对应编号的服务器。\n\
          - `/hub <host[:port]>`：切换 Hub；IPv6 指定端口时用 `[addr]:port`。"
             .into(),
     );
@@ -190,7 +228,7 @@ pub(super) fn probe_port(host: &str, port: u16, timeout: Duration) -> bool {
 
 /// `/hub` 触发的懒探测：每跳 TCP connect 都在后台线程做，
 /// 结果写进 `HubPeek` 由下一次 `/hub` 显示；主循环只加一次锁、起一个线程。
-pub(super) fn start_peek(peek: &Arc<Mutex<HubPeek>>, chain: &[HubCandidate]) {
+pub(super) fn start_peek(peek: &Arc<Mutex<HubPeek>>, servers: &[HubCandidate]) {
     let Ok(mut cache) = peek.lock() else {
         return;
     };
@@ -200,13 +238,13 @@ pub(super) fn start_peek(peek: &Arc<Mutex<HubPeek>>, chain: &[HubCandidate]) {
     cache.running = true;
     drop(cache);
     let cache = Arc::clone(peek);
-    let chain = chain.to_vec();
+    let servers = servers.to_vec();
     let spawned = std::thread::Builder::new()
         .name("hub-peek".into())
         .spawn(move || {
             let _done = RunFlag(Arc::clone(&cache));
             let mut reach = HashMap::new();
-            for (host, port) in peek_targets(&chain) {
+            for (host, port) in peek_targets(&servers) {
                 let reachable = probe_port(&host, port, PEEK_TIMEOUT);
                 reach.insert(endpoint(&host, port), reachable);
             }
@@ -242,19 +280,21 @@ fn has_token(token: &str) -> &'static str {
 
 /// `/hub` 的入口：无参列候选，带参只是登记目标，真正切换在主循环里做。
 pub(super) fn command(ui: &mut UiState, arg: &str) {
-    if arg.trim().is_empty() {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let servers = available_servers(ui);
         let text = report(ui);
         ui.toast = match connected_candidate(ui).or_else(|| ui.hub_chain.first()) {
             Some(current) => format!(
-                "当前 {}，候选 {} 个（明细见上）",
+                "当前 {}，可切换服务器 {} 个（明细见上）",
                 current.label(),
-                ui.hub_chain.len()
+                servers.len()
             ),
             None => NO_CURRENT_HUB.into(),
         };
         say(ui, text);
         // 本次只显示上一轮的缓存：端口探测在后台，下一次 `/hub` 才看到新结果。
-        start_peek(&ui.hub_peek, &ui.hub_chain);
+        start_peek(&ui.hub_peek, &servers);
         return;
     }
     if ui.hub_switch.is_some() {
@@ -265,19 +305,14 @@ pub(super) fn command(ui: &mut UiState, arg: &str) {
         ui.toast = "还在连接，先让这次连完".into();
         return;
     }
-    let (host, port) = match parse_target(arg) {
+    let target = match resolve_target(ui, arg) {
         Ok(target) => target,
         Err(why) => {
             ui.toast = why;
             return;
         }
     };
-    let Some(data) = crate::data_dir() else {
-        ui.toast = "不知道 rumi 数据目录，切不了 hub".into();
-        return;
-    };
-    let target = candidate_for(data, &ui.hub_chain, &host, port);
-    if ui.hub_chain.first() == Some(&target) {
+    if connected_candidate(ui) == Some(&target) {
         ui.toast = format!(
             "已经连着 {}（口令{}）",
             target.label(),
@@ -287,6 +322,46 @@ pub(super) fn command(ui: &mut UiState, arg: &str) {
     }
     ui.toast = format!("正在切到 {}", target.label());
     ui.hub_switch = Some(target);
+}
+
+/// 把 `/hub` 的参数解析成目标：纯数字按服务器列表的编号取，其余按 host[:port] 解析。
+fn resolve_target(ui: &UiState, arg: &str) -> Result<HubCandidate, String> {
+    if arg.chars().all(|ch| ch.is_ascii_digit()) {
+        let servers = available_servers(ui);
+        let number = arg
+            .parse::<usize>()
+            .map_err(|_| format!("服务器序号不对：{arg}（当前 {} 个）", servers.len()))?;
+        if number == 0 || number > servers.len() {
+            return Err(if servers.is_empty() {
+                "服务器列表是空的，没有可选的序号".into()
+            } else {
+                format!("服务器序号超出范围：{number}（当前 1-{}）", servers.len())
+            });
+        }
+        return Ok(servers[number - 1].clone());
+    }
+    let (host, port) = parse_target(arg)?;
+    let Some(data) = crate::data_dir() else {
+        return Err("不知道 rumi 数据目录，切不了 hub".into());
+    };
+    Ok(candidate_for(data, &ui.hub_chain, &ui.hub_history, &host, port))
+}
+
+/// 连上之后把当前服务器记入本机历史，刷新 `/hub` 列表；写盘失败只记日志，不影响连接。
+pub(super) fn remember_connected(ui: &mut UiState, data: &std::path::Path) {
+    let Some(connected) = ui
+        .hub_connected_index
+        .and_then(|index| ui.hub_chain.get(index))
+        .cloned()
+    else {
+        return;
+    };
+    match crate::client::device::record_hub_history(data, &connected) {
+        Ok(history) => ui.hub_history = history,
+        Err(error) => {
+            crate::log_err(data, &format!("记录 hub 连接历史失败: {error}"));
+        }
+    }
 }
 
 /// 解析 `/hub` 的参数：`host`、`host:port`，IPv6 用 `[addr]:port`（裸 IPv6 当 host 认）。
@@ -328,25 +403,23 @@ fn parse_port(raw: &str, text: &str) -> Result<u16, String> {
     }
 }
 
-/// 目标地址的完整候选：端口缺省沿用链上同主机的写法，口令沿用 prefer-hub.json／hub.token 的现有口径。
-/// 都对不上就用当前口令——切本机 hub 时 ensure_hub 仍按本机口令鉴权。
+/// 目标地址的完整候选：端口缺省沿用链上或历史里同主机的写法，口令沿用 prefer-hub.json／hub.token 的现有口径。
+/// 曾连过的地址优先复用它当时的口令；都对不上就用当前口令——切本机 hub 时 ensure_hub 仍按本机口令鉴权。
 pub(super) fn candidate_for(
     data: &std::path::Path,
     chain: &[HubCandidate],
+    history: &[HubCandidate],
     host: &str,
     port: Option<u16>,
 ) -> HubCandidate {
+    let same_host = |known: &&HubCandidate| known.host.eq_ignore_ascii_case(host);
     let port = port
-        .or_else(|| {
-            chain
-                .iter()
-                .find(|known| known.host == host)
-                .map(|known| known.port)
-        })
+        .or_else(|| chain.iter().find(same_host).map(|known| known.port))
+        .or_else(|| history.iter().find(same_host).map(|known| known.port))
         .unwrap_or(DEFAULT_HUB_PORT);
     if let Some(known) = chain
         .iter()
-        .find(|known| known.host == host && known.port == port)
+        .find(|known| known.host.eq_ignore_ascii_case(host) && known.port == port)
     {
         return known.clone();
     }
@@ -358,6 +431,12 @@ pub(super) fn candidate_for(
                 token,
             };
         }
+    }
+    if let Some(known) = history
+        .iter()
+        .find(|known| known.host.eq_ignore_ascii_case(host) && known.port == port)
+    {
+        return known.clone();
     }
     let token = chain
         .first()
@@ -464,8 +543,13 @@ mod tests {
             candidate("mac", 8787, "secret-main"),
             candidate("10.0.0.9", 8788, ""),
         ];
+        ui.hub_history = vec![candidate("wt.picoo.studio", 8787, "remote-secret")];
         ui.hub_connected_index = Some(0);
-        ui.hub_peek = peek_cache(&[("mac", 8787, true), ("10.0.0.9", 8788, false)]);
+        ui.hub_peek = peek_cache(&[
+            ("mac", 8787, true),
+            ("10.0.0.9", 8788, false),
+            ("wt.picoo.studio", 8787, true),
+        ]);
         let text = report(&ui);
         assert!(
             text.contains("### 当前 Hub\n- 已连接：`mac:8787`（口令有·在线）"),
@@ -474,6 +558,19 @@ mod tests {
         assert!(text.contains("### 已配置 fallback（1 跳）"), "{text}");
         assert!(
             text.contains("- 候选 1：`10.0.0.9:8788`（口令无·离线）"),
+            "{text}"
+        );
+        assert!(text.contains("### 可切换服务器（3 个）"), "{text}");
+        assert!(
+            text.contains("- 1｜`mac:8787`（口令有·在线） · 当前"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- 2｜`10.0.0.9:8788`（口令无·离线） · fallback"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- 3｜`wt.picoo.studio:8787`（口令有·在线） · 最近连过"),
             "{text}"
         );
         assert!(!text.contains("secret"), "不该回显口令：{text}");
@@ -601,7 +698,7 @@ mod tests {
             candidate("10.0.0.1", 8787, "main"),
             candidate("127.0.0.1", 8787, "local"),
         ];
-        let target = candidate_for(&dir, &chain, "127.0.0.1", None);
+        let target = candidate_for(&dir, &chain, &[], "127.0.0.1", None);
         assert_eq!(target, candidate("127.0.0.1", 8787, "local"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -612,10 +709,10 @@ mod tests {
         let dir = temp_dir("new");
         std::fs::write(dir.join("hub.token"), "local-secret\n").expect("写 hub.token");
         let chain = vec![candidate("10.0.0.1", 8787, "main")];
-        let local = candidate_for(&dir, &chain, "127.0.0.1", None);
+        let local = candidate_for(&dir, &chain, &[], "127.0.0.1", None);
         assert_eq!(local.port, DEFAULT_HUB_PORT, "端口缺省 8787");
         assert_eq!(local.token, "local-secret", "本机候选换 hub.token");
-        let remote = candidate_for(&dir, &chain, "10.0.0.5", Some(9000));
+        let remote = candidate_for(&dir, &chain, &[], "10.0.0.5", Some(9000));
         assert_eq!(remote, candidate("10.0.0.5", 9000, "main"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -679,6 +776,96 @@ mod tests {
         assert!(ui.bubbles[0].text.contains("10.0.0.1:8787"));
         assert!(ui.bubbles[0].text.contains("后台探测进行中"));
         assert!(!ui.toast.contains("secret"));
+    }
+
+    /// 历史里有、候选链没有的服务器按编号就能切，不再重输地址；口令沿用当时记下的那份。
+    #[test]
+    fn command_switches_by_number_to_recorded_server() {
+        let mut ui = super::state::bare("tester");
+        ui.hub_chain = vec![candidate("127.0.0.1", 8787, "local")];
+        ui.hub_history = vec![
+            candidate("127.0.0.1", 8787, "local"),
+            candidate("wt.picoo.studio", 8787, "remote"),
+        ];
+        ui.hub_connected_index = Some(0);
+        command(&mut ui, " 2 ");
+        assert_eq!(
+            ui.hub_switch,
+            Some(candidate("wt.picoo.studio", 8787, "remote"))
+        );
+        assert!(ui.toast.contains("正在切到 wt.picoo.studio:8787"), "{}", ui.toast);
+    }
+
+    /// 当前已连着列表里的那台时只回执，不重复登记切换；越界序号只报范围。
+    #[test]
+    fn command_number_handles_current_and_out_of_range() {
+        let mut ui = super::state::bare("tester");
+        ui.hub_chain = vec![candidate("127.0.0.1", 8787, "local")];
+        ui.hub_history = vec![candidate("wt.picoo.studio", 8787, "remote")];
+        ui.hub_connected_index = Some(0);
+        command(&mut ui, "1");
+        assert!(ui.hub_switch.is_none(), "当前服务器不重复切");
+        assert!(ui.toast.contains("已经连着 127.0.0.1:8787"), "{}", ui.toast);
+        for bad in ["0", "3", "999"] {
+            command(&mut ui, bad);
+            assert!(ui.hub_switch.is_none(), "{bad} 不该登记切换");
+            assert!(ui.toast.contains("超出范围"), "{bad}: {}", ui.toast);
+        }
+    }
+
+    /// 手工重输一个曾连过的地址：端口与口令都沿用历史记录。
+    #[test]
+    fn candidate_for_reuses_recorded_host_and_token() {
+        let dir = temp_dir("history");
+        let chain = vec![candidate("10.0.0.1", 8787, "main")];
+        let history = vec![
+            candidate("127.0.0.1", 8787, "local"),
+            candidate("wt.picoo.studio", 9000, "remote"),
+        ];
+        let recorded = candidate_for(&dir, &chain, &history, "wt.picoo.studio", None);
+        assert_eq!(recorded, candidate("wt.picoo.studio", 9000, "remote"));
+        let explicit = candidate_for(&dir, &chain, &history, "WT.PICOO.STUDIO", Some(9000));
+        assert_eq!(explicit, candidate("wt.picoo.studio", 9000, "remote"));
+        let unknown = candidate_for(&dir, &chain, &history, "new.example", None);
+        assert_eq!(unknown, candidate("new.example", 8787, "main"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 连上后写入本机历史并刷新列表：旧 hub 仍留在后面，之后 `/hub 2` 能切回去。
+    #[test]
+    fn remember_connected_updates_switching_list() {
+        let dir = temp_dir("remember");
+        let mut ui = super::state::bare("tester");
+        ui.hub_chain = vec![candidate("127.0.0.1", 8787, "local")];
+        ui.hub_connected_index = Some(0);
+        remember_connected(&mut ui, &dir);
+        assert_eq!(
+            ui.hub_history,
+            vec![candidate("127.0.0.1", 8787, "local")]
+        );
+        ui.hub_chain = vec![candidate("wt.picoo.studio", 8787, "remote")];
+        ui.hub_connected_index = Some(0);
+        remember_connected(&mut ui, &dir);
+        assert_eq!(
+            ui.hub_history,
+            vec![
+                candidate("wt.picoo.studio", 8787, "remote"),
+                candidate("127.0.0.1", 8787, "local")
+            ]
+        );
+        assert_eq!(
+            available_servers(&ui)
+                .iter()
+                .map(HubCandidate::label)
+                .collect::<Vec<_>>(),
+            vec!["wt.picoo.studio:8787", "127.0.0.1:8787"]
+        );
+        assert_eq!(
+            crate::client::device::load_hub_history(&dir),
+            ui.hub_history,
+            "历史落盘后下次启动还能列出"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 非法用法只改 toast，不登记切换。

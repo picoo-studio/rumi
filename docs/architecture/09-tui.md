@@ -77,15 +77,15 @@
 - 上下游：依赖 crossterm/ratatui/tokio，`rumi_core::protocol/wire`，`crate::{agent::llm, cli::ensure_hub, client::{execution, mention, run_log, theme, device, term_uri}, ledger, limits, update, device_state}`。入口被 `src/cli/mod.rs` 调用（返回值决定是否重启进程）；作为模块根向所有 tui 子模块提供 UiState/Note 等共享类型（state.rs 定义）。
 
 ### `src/client/tui/hub.rs`
-- 职责：实现 `/hub` 命令：无参列出当前连接与候选链 fallback（可达性读上一轮后台探测缓存）；带参登记一次切换目标，真正切换由主循环执行。切换只换地址与口令、目标链仍交给 `spawn_boot`，失败留在原 hub 不静默降级；成功后按配置优先级写回 prefer-hub.json 并清掉旧 hub 的全部本地缓存。
+- 职责：实现 `/hub` 命令：无参列出当前连接、候选链 fallback 和可切换服务器（候选链＋最近成功连过的服务器，带编号；可达性读上一轮后台探测缓存）；带参按编号或 host[:port] 登记一次切换目标，真正切换由主循环执行。切换只换地址与口令、目标链仍交给 `spawn_boot`，失败留在原 hub 不静默降级；成功后记入本机历史、按配置优先级写回 prefer-hub.json，并清掉旧 hub 的全部本地缓存。
 - 关键类型/函数/常量：
   - 常量：`USAGE`（用法文案）、`NO_CURRENT_HUB`、`PEEK_TIMEOUT = Duration::from_millis(400)`（单跳 TCP connect 超时，注释口径 300–500ms）。
-  - 切换登记：`HubSwitch { chain }`与 `label`；`command`（`/hub` 入口：无参 report+start_peek，带参校验后写 `ui.hub_switch`）；`parse_target`（host / host:port / `[v6]:port` / 裸 IPv6 四种写法，非法即报用法）、`parse_port`；`candidate_for`（端口缺省沿用链上同主机或 `DEFAULT_HUB_PORT`，口令按链上已知→本机 hub.token→当前口令的顺序解析）。
+  - 切换登记：`HubSwitch { chain }`与 `label`；`available_servers`（候选链在前，补 `ui.hub_history` 里链上没有的地址，按 host+port 忽略大小写去重）；`command`（`/hub` 入口：无参 report+start_peek，带参解析目标后写 `ui.hub_switch`）；`resolve_target`（纯数字按列表编号取，越界报范围；其余交给 `parse_target`）；`remember_connected`（连接成功后记入本机历史并刷新 `ui.hub_history`）；`parse_target`（host / host:port / `[v6]:port` / 裸 IPv6 四种写法，非法即报用法）、`parse_port`；`candidate_for`（端口缺省沿用链上或历史里同主机，再到 `DEFAULT_HUB_PORT`；口令按链上已知→本机 hub.token→历史记录→当前口令的顺序解析）。
   - 可达性口径：`Reach` 三档枚举 Online/Offline/TokenUnverified（「在线/离线/口令未验」，端口通不等于鉴权通过）；`chain_reach`、`paren`（没探过只写口令有无，不编第四档）、`has_token`。
   - 懒探测：`HubPeek { running, reach }`（仅内存缓存，不碰 prefer-hub.json）；`start_peek`（同时只起一个后台线程，逐跳 TCP connect）；`RunFlag`（Drop 时复位 running，panic 也能再探）；`peek_targets`（链上每跳按地址去重）；`probe_port`（只 connect 不握手不发 token）。
-  - 报告与收尾：`report`（两段 Markdown：当前 Hub／已配置 fallback，附探测口径与用法）；`candidate_status`、`connected_candidate`、`chain_refers_to`（主机名/IP 命中即算链上已有）、`short`（降级原因只留首行 120 字符）；`after_switch`（显式 `--host` 或合并配置 prefer_hub 节优先时不写文件并点名改哪处）；`clear_cache`（气泡、任务/cron/笔记页、设备、执行端、选区、进度全清，候选链不清）；`say`（落一条系统气泡）。
-  - 测试：两段分组、口令未验、DNS 名回退、超时判离线、目标去重、参数解析、口令复用、写回口径、清缓存、无参只回执等用例。Tailscale 发现与节点渲染已随 tailscale 适配移除。
-- 上下游：依赖 `crate::client::device`（HubCandidate、DEFAULT_HUB_PORT、hub_candidates、local_hub_token、save/load_preferred_hub、valid_hub_host）、`crate::config`（PREFER_HUB、CONFIG_FILE）、`crate::data_dir`；`mod.rs` 以 `use hub::*` 并入主循环（登记后的切换与 `after_switch`/`clear_cache` 由连接流程调用），`commands.rs` 派发 `/hub` 到 `command`。
+  - 报告与收尾：`report`（Markdown：当前 Hub／可切换服务器编号列表／已配置 fallback，附探测口径与用法）；`candidate_status`、`connected_candidate`、`chain_refers_to`（主机名/IP 命中即算链上已有）、`short`（降级原因只留首行 120 字符）；`after_switch`（显式 `--host` 或合并配置 prefer_hub 节优先时不写文件并点名改哪处）；`clear_cache`（气泡、任务/cron/笔记页、设备、执行端、选区、进度全清，候选链不清）；`say`（落一条系统气泡）。
+  - 测试：分组与编号列表、口令未验、超时判离线、目标去重、参数解析、历史口令复用、按编号切换、连接历史落盘、写回口径、清缓存、无参只回执等用例。Tailscale 发现与节点渲染已随 tailscale 适配移除。
+- 上下游：依赖 `crate::client::device`（HubCandidate、DEFAULT_HUB_PORT、hub_candidates、local_hub_token、save/load_preferred_hub、load/record_hub_history、valid_hub_host）、`crate::config`（PREFER_HUB、CONFIG_FILE）、`crate::data_dir`；`mod.rs` 以 `use hub::*` 并入主循环（启动读历史，登记后的切换与 `remember_connected`/`after_switch`/`clear_cache` 由连接流程调用），`commands.rs` 派发 `/hub` 到 `command`。
 
 ### `src/client/tui/activity.rs`
 - 职责：追踪「一次用户提交」的生命周期（等待收件→已收件→关联执行 job→终态收口），据此决定输入框上方活动行显示什么、哪些过程气泡该露出；并把 Hub 下发的 TaskPool 渲染成执行池占用图（旧 hub 单行槽位、新 hub 按设备身份分格，另有版本号下方竖排的设备行）。

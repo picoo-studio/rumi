@@ -2301,9 +2301,10 @@ mod tests {
             .iter()
             .filter(|row| row.contains("• ") && row.contains("/hub"))
             .collect::<Vec<_>>();
-        assert_eq!(switches.len(), 2, "{rendered:?}");
+        assert_eq!(switches.len(), 3, "{rendered:?}");
         assert!(switches[0].contains("查看当前 Hub"));
-        assert!(switches[1].contains("/hub <host[:port]>"));
+        assert!(switches[1].contains("/hub <序号>"));
+        assert!(switches[2].contains("/hub <host[:port]>"));
         assert!(rendered.iter().all(|row| !row.contains('`')));
     }
 

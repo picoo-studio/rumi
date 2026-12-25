@@ -28,6 +28,26 @@ pub(crate) struct PreferredHub {
 /// hub 缺省端口，候选没写 port 时用它。
 pub(crate) const DEFAULT_HUB_PORT: u16 = 8787;
 
+/// 最近成功连过的服务器上限：只用于 `/hub` 列表与快捷切换，不是候选回落链。
+const HUB_HISTORY_LIMIT: usize = 10;
+const HUB_HISTORY_FILE: &str = "hub-history.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HubHistoryFile {
+    #[serde(default)]
+    servers: Vec<HubHistoryEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HubHistoryEntry {
+    host: String,
+    port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    token: String,
+}
+
 /// 候选链上的一跳：地址加上该地址要用的口令（本机候选换 hub.token）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HubCandidate {
@@ -84,6 +104,114 @@ impl HubCandidate {
     pub(crate) fn label(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+}
+
+fn same_hub_endpoint(a: &HubCandidate, b: &HubCandidate) -> bool {
+    a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
+}
+
+/// 读最近成功连接的服务器，最近在前；缺文件、坏文件都当没有历史，不挡 TUI 启动。
+pub(crate) fn load_hub_history(data: &Path) -> Vec<HubCandidate> {
+    let path = data.join(HUB_HISTORY_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            crate::log_err_here(&format!("读取 {} 失败: {error}", path.display()));
+            return Vec::new();
+        }
+    };
+    let file: HubHistoryFile = match serde_json::from_slice(&bytes) {
+        Ok(file) => file,
+        Err(error) => {
+            crate::log_err_here(&format!(
+                "{} 无效，忽略已记录的 hub 列表（{error}）",
+                path.display()
+            ));
+            return Vec::new();
+        }
+    };
+    let mut history: Vec<HubCandidate> = Vec::new();
+    for entry in file.servers {
+        let host = entry.host.trim();
+        let port = entry.port;
+        if host.is_empty() || port == 0 || !valid_hub_host(host) {
+            continue;
+        }
+        let candidate = HubCandidate {
+            host: host.to_string(),
+            port,
+            token: entry.token.trim().to_string(),
+        };
+        if history
+            .iter()
+            .any(|known| same_hub_endpoint(known, &candidate))
+        {
+            continue;
+        }
+        history.push(candidate);
+        if history.len() >= HUB_HISTORY_LIMIT {
+            break;
+        }
+    }
+    history
+}
+
+/// 记一次成功连接：最近连的排最前，按 (host, port) 去重，只留上限条；文件权限 600。
+/// 记录内含该服务器的口令，只落在本机数据目录，界面不回声。
+pub(crate) fn record_hub_history(
+    data: &Path,
+    candidate: &HubCandidate,
+) -> Result<Vec<HubCandidate>, String> {
+    let host = candidate.host.trim();
+    if host.is_empty() || candidate.port == 0 || !valid_hub_host(host) {
+        return Err(format!("hub 地址不完整，无法记录：{}", candidate.label()));
+    }
+    let existing = load_hub_history(data);
+    let fresh = HubCandidate {
+        host: host.to_string(),
+        port: candidate.port,
+        token: candidate.token.trim().to_string(),
+    };
+    let mut history = vec![fresh.clone()];
+    history.extend(
+        existing
+            .iter()
+            .filter(|known| !same_hub_endpoint(known, &fresh))
+            .cloned(),
+    );
+    history.truncate(HUB_HISTORY_LIMIT);
+    if history == existing {
+        return Ok(history);
+    }
+    std::fs::create_dir_all(data).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let path = data.join(HUB_HISTORY_FILE);
+    let file = HubHistoryFile {
+        servers: history
+            .iter()
+            .map(|known| HubHistoryEntry {
+                host: known.host.clone(),
+                port: known.port,
+                token: known.token.clone(),
+            })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("序列化 {HUB_HISTORY_FILE} 失败: {e}"))?;
+    text.push('\n');
+    let tmp = data.join("hub-history.json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入 {HUB_HISTORY_FILE} 失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 {HUB_HISTORY_FILE} 权限失败: {e}"))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存 {HUB_HISTORY_FILE} 失败: {e}")
+    })?;
+    Ok(history)
 }
 
 /// 候选链 = 主地址 + `prefer-hub.json` 的 `fallback`（缺省为空，即只用主地址）。

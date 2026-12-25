@@ -420,7 +420,7 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 只支持 `host`／`token` 字符串、`port` 整数（1-65535）、`fallback` 数组；写别的会报「仅支持 …」并指出行列（`src/client/device.rs`）。
 
-在 TUI 输入 `/hub` 可查看当前地址、fallback 和端口探测；探测在后台刷新，再输入 `/hub` 查看结果。「在线」只表示 TCP 端口可达，不代表鉴权通过。用 `/hub <host[:port]>` 切换，IPv6 指定端口时用 `[addr]:port`。
+在 TUI 输入 `/hub` 可查看当前地址、fallback、可切换服务器和端口探测；探测在后台刷新，再输入 `/hub` 查看结果。「在线」只表示 TCP 端口可达，不代表鉴权通过。成功连过的服务器会记在本机 `hub-history.json`（仅本人可读，含该服务器的口令）并带编号列在 `/hub` 里：用 `/hub <序号>` 切过去，不必重输地址；也可以用 `/hub <host[:port]>` 直接切到新地址，IPv6 指定端口时用 `[addr]:port`。历史只用于手动切换，不参与断线自动回落；删掉这份文件就清空列表。
 
 ### 3.7 `runtime` —— 调参，不填就用默认
 

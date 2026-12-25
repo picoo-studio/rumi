@@ -154,6 +154,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_update: false,
         want_reconnect: false,
         hub_chain: Vec::new(),
+        hub_history: Vec::new(),
         hub_connected_index: None,
         hub_explicit: opts.host_explicit,
         hub_switch: None,
@@ -209,6 +210,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     // 链本身可变：`/hub` 切过之后按新目标重算，重连从新链首重跑。
     ui.hub_chain =
         crate::client::device::hub_candidates(&opts.data, &opts.host, opts.port, &opts.token);
+    ui.hub_history = crate::client::device::load_hub_history(&opts.data);
 
     if !ui.login.is_empty() {
         ui.busy = true;
@@ -536,6 +538,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             None => None,
                         };
                         ui.hub_connected_index = Some(connected_index);
+                        remember_connected(&mut ui, &opts.data);
                         hub_identity =
                             snapshot_hub_identity(&opts.data, ui.hub_chain.get(connected_index));
                         let again = recon_fails > 0;

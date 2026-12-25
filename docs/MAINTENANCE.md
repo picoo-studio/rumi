@@ -38,6 +38,7 @@ find ~/.rumi/log -maxdepth 2 -type f -exec du -h {} + | sort -hr | head -20
 | `notes/` | `src/agent/tools/note.rs` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
 | `skills/` | 技能发现已移除，本版本不再读取（用户或外部工具链投放的旧目录） | 不增长 | 可删 |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
+| `hub-history.json` | `src/client/device/hub_config.rs` 的 `record_hub_history`（成功连接后 tmp+rename，权限 600） | 有界（只留最近成功连过的若干台） | 可删（只丢 `/hub` 的快捷列表；文件含服务器口令，按密钥对待） |
 | `runtime/*.json` | 心跳 | 按进程存活清理 | 交给清理器 |
 | `runtime/cargo-target/<hash>/` | `src/repo_policy.rs`（按主仓 git common dir 哈希的共享编译目录；worktree 自动化已移除，目录仍按同一哈希复用） | cargo 只增不删；**有自动清理**：每次 update 编译前 `prune_build_caches` 删除 7 天未写入的 `deps/build/.fingerprint/incremental` 产物条目 | 可删（纯编译缓存，cargo 按需重建） |
 | `log/backups/` | 配置迁移与损坏历史的恢复副本 | 按来源与批次写入，当前不自动删除 | 核对恢复需求后手动清理 |
