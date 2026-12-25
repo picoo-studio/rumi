@@ -4,7 +4,7 @@
 //! `reply` 问句、咨询、确认，照常回话；`inline` 只读查证、清点、核对，当轮就地办完；
 //! `handoff` 要改代码、一轮做不完或会话线权限不够，当轮建卡交出去。
 //! 分类过程不外露：判成 reply/inline 照旧进对话循环（只在开场末尾补一句去向），
-//! 判成 handoff 不进循环，直接按当前会话轮建卡（已有在办卡就续办到那张）并回一句回执。
+//! 判成 handoff 不进循环，直接按当前会话轮建卡（已有在办卡就续办到那张）；回给用户的一句由 rig_loop 按用户这句话短推理生成，下面的固定句只作回落。
 //! 分类超时、失败或解析不出来都按 inline 走原路，路由本身不挡回话。
 //!
 //! 中途出口另有两处：会话轮里模型自己建卡／续办成功即当轮停止（`rig_hook::HANDOFF_STOP`，
@@ -78,6 +78,7 @@ pub(crate) enum Handoff {
 }
 
 impl Handoff {
+    /// 动态接手回执生成失败或没有用户原话时的固定回落句。
     pub(crate) fn reply(&self) -> &'static str {
         match self {
             Self::Created(_) => HANDOFF_CREATED_REPLY,

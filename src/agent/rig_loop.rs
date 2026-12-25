@@ -57,6 +57,12 @@ const SESSION_BUDGET_SHORT_SYSTEM: &str =
      和接下来要做什么，一到两句话的大白话；不复述用户的问题；\
      不提任务、卡、编号、预算这类内部说法，不预告要多久。";
 
+/// 首轮/中途把事接过去后回给用户的一句：按用户这句话与去向生成，不重复固定句。
+const SESSION_HANDOFF_SHORT_SYSTEM: &str =
+    "你刚把用户交办的事接过去继续做，先回用户一句自然的大白话。结合用户刚才这句话，     说明你接下来会把哪件事做完、会接着哪件推进；一到两句话；不复述用户的问题；     不提任务、卡、编号、预算这类内部说法；不承诺完成时间。";
+/// 接手回执短推理自己的时限：拿不到一句自然回话就用带用户请求摘要的回落句。
+const SESSION_HANDOFF_SHORT_SECS: u64 = 8;
+
 /// 超限收口的固定文案（短推理不可用时才用）：有本轮进展就先说这一轮做到哪里，
 /// 再说后续去向；不出现任务号与内部术语。没进展时退回自然短句，不用固定句式。
 fn session_budget_message(progress: Option<&str>, handed_off: bool) -> String {
@@ -180,9 +186,99 @@ async fn session_budget_reply(
     Ok(text)
 }
 
+fn handoff_receipt_fallback(
+    opts: &Opts,
+    done: &super::session_route::Handoff,
+    open_cards: &[super::session_route::OpenCard],
+) -> String {
+    let brief = crate::clip_head(opts.prompt.trim().trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.' | '！' | '!' | '？' | '?')), 48);
+    match done {
+        super::session_route::Handoff::Created(_) => {
+            if brief.is_empty() {
+                done.reply().to_string()
+            } else {
+                format!("「{brief}」我接过去继续做，做完把结果送到这里。")
+            }
+        }
+        super::session_route::Handoff::Continued(id) => {
+            let title = open_cards
+                .iter()
+                .find(|card| card.id == *id)
+                .map(|card| card.title.trim())
+                .filter(|title| !title.is_empty());
+            if let Some(title) = title {
+                format!("「{}」这件事我接着往下做完，结果送到这里。", crate::clip_head(title, 40))
+            } else if !brief.is_empty() {
+                format!("「{brief}」我接着原来的继续做完，结果送到这里。")
+            } else {
+                done.reply().to_string()
+            }
+        }
+    }
+}
+
+/// 移交任务线后回给用户的一句：短推理按“用户这句话 + 新建/续办去向”自然生成；
+/// 失败、空话或带内部术语时回落带用户请求/在办卡主题的说明句，不再全员同一句。
+async fn session_handoff_receipt(
+    config: &ChatConfig,
+    opts: &Opts,
+    done: &super::session_route::Handoff,
+    open_cards: &[super::session_route::OpenCard],
+) -> String {
+    let fallback = handoff_receipt_fallback(opts, done, open_cards);
+    let direction = match done {
+        super::session_route::Handoff::Created(_) => {
+            "去向：这件事刚接过去，接下来由后台接着做完。".to_string()
+        }
+        super::session_route::Handoff::Continued(id) => {
+            let title = open_cards
+                .iter()
+                .find(|card| card.id == *id)
+                .map(|card| card.title.trim())
+                .filter(|title| !title.is_empty());
+            match title {
+                Some(title) => format!(
+                    "去向：已有一件在做的「{}」，接下来接着原来的继续推进。",
+                    crate::clip_head(title, 60)
+                ),
+                None => "去向：已有一件在做的同一件事，接下来接着原来的继续推进。".to_string(),
+            }
+        }
+    };
+    let content = format!(
+        "用户刚才说：{}\n{}\n请直接回用户一句。",
+        crate::clip_head(opts.prompt.trim(), 400),
+        direction
+    );
+    let Ok(gateway) = OneShotGateway::load(crate::data_dir(), config) else {
+        return fallback;
+    };
+    let Ok(Ok(reply)) = tokio::time::timeout(
+        Duration::from_secs(SESSION_HANDOFF_SHORT_SECS),
+        gateway.complete_limited(
+            config,
+            SESSION_HANDOFF_SHORT_SYSTEM,
+            rig_core::message::Message::user(content),
+            2048,
+        ),
+    )
+    .await
+    else {
+        return fallback;
+    };
+    let text = final_text(reply);
+    let text = text.trim();
+    if text.is_empty() || SESSION_BUDGET_BANNED.iter().any(|word| text.contains(word)) {
+        fallback
+    } else {
+        text.to_string()
+    }
+}
+
 /// 会话线首轮路由／中途出口的统一出口：判成建卡就这一轮交出去，返回回给用户的一句；
 /// 建卡失败只记日志并返回 None，由调用方回落原路，不让路由本身挡回话。
 async fn session_route_handoff(
+    config: &ChatConfig,
     opts: &Opts,
     origin: &crate::ledger::task::TaskOrigin,
     decision: &super::session_route::Decision,
@@ -191,7 +287,7 @@ async fn session_route_handoff(
     match super::session_route::handoff(&opts.prompt, &opts.asker, origin, decision, open_cards)
         .await
     {
-        Ok(done) => Some(done.reply().to_string()),
+        Ok(done) => Some(session_handoff_receipt(config, opts, &done, open_cards).await),
         Err(error) => {
             crate::log_err_here(&format!("会话路由交出去失败：{error}"));
             None
@@ -514,7 +610,7 @@ pub(crate) async fn run(
                 Some(decision) if decision.route == super::session_route::Route::Handoff => {
                     session_budget_handoff = handoff_allowed;
                     if let Some(reply) =
-                        session_route_handoff(opts, origin, &decision, &open_cards).await
+                        session_route_handoff(config, opts, origin, &decision, &open_cards).await
                     {
                         let _ = tx.send(Ev::Replace(reply.clone())).await;
                         return Ok(reply);
@@ -746,7 +842,7 @@ pub(crate) async fn run(
                     if denied_here {
                         let decision = super::session_route::Decision::handoff(None);
                         if let Some(reply) =
-                            session_route_handoff(opts, origin, &decision, &open_cards).await
+                            session_route_handoff(config, opts, origin, &decision, &open_cards).await
                         {
                             let _ = tx.send(Ev::Replace(reply.clone())).await;
                             return Ok(reply);
@@ -1373,6 +1469,25 @@ mod tests {
     }
 
     #[test]
+    fn handoff_fallback_uses_request_or_open_card_not_one_fixed_sentence() {
+        let opts = session_route_opts("把这几篇校准过的笔记和文档再过一遍");
+        let created = super::super::session_route::Handoff::Created("card-1".into());
+        let text = super::handoff_receipt_fallback(&opts, &created, &[]);
+        assert!(text.contains("把这几篇校准过的笔记和文档再过一遍"), "{text}");
+        assert!(!text.contains("任务") && !text.contains("卡") && !text.contains("预算"));
+        let opts = session_route_opts("接着往下做");
+        let open = vec![super::super::session_route::OpenCard {
+            id: "card-2".into(),
+            status: "doing".into(),
+            title: "校准通道与集成笔记".into(),
+        }];
+        let continued = super::super::session_route::Handoff::Continued("card-2".into());
+        let text = super::handoff_receipt_fallback(&opts, &continued, &open);
+        assert!(text.contains("校准通道与集成笔记"), "{text}");
+        assert_ne!(text, super::super::session_route::HANDOFF_CONTINUED_REPLY);
+    }
+
+    #[test]
     fn session_budget_is_decided_by_lane_not_channel() {
         assert_eq!(
             session_turn_budget("chat"),
@@ -1701,7 +1816,11 @@ mod tests {
     /// 首轮路由：会话第一轮判成建卡就这一轮建卡并回执，不进对话循环、不等到预算上限。
     #[tokio::test]
     async fn session_first_round_hands_a_code_change_to_a_card_without_entering_the_loop() {
-        let fixture = session_route_fixture("{\"route\":\"handoff\"}", None).await;
+        let fixture = session_route_fixture(
+            "{\"route\":\"handoff\"}",
+            Some("好的，我接着把导出改成 CSV，完成后把结果送到这里。"),
+        )
+        .await;
         let captured = Arc::new(std::sync::Mutex::new(None));
         let seen = Arc::clone(&captured);
         let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock()
@@ -1734,7 +1853,13 @@ mod tests {
         fixture.shutdown();
 
         let reply = outcome.as_deref().expect("routed handoff should succeed");
-        assert_eq!(reply, super::super::session_route::HANDOFF_CREATED_REPLY);
+        assert_eq!(reply, "好的，我接着把导出改成 CSV，完成后把结果送到这里。");
+        let bodies = fixture.bodies.lock().unwrap().clone();
+        assert!(
+            bodies.iter().any(|body| body.contains("帮我改一下导出，改成 CSV")
+                && body.contains("刚接过去")),
+            "接手回执应按用户这句话生成：{bodies:?}"
+        );
         let captured = captured.lock().unwrap().clone().expect("create request");
         assert_eq!(
             captured,
@@ -1742,8 +1867,7 @@ mod tests {
         );
         // 进不了对话循环：一条流式请求都没有，只有首轮分类那一次。
         assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0);
-        let bodies = fixture.bodies.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
         assert!(bodies[0].contains("在办卡"), "{}", bodies[0]);
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events
@@ -1801,7 +1925,7 @@ mod tests {
     async fn session_first_round_continues_the_open_card_instead_of_a_second_card() {
         let fixture = session_route_fixture(
             "{\"route\":\"handoff\",\"continue\":\"card-open-1\"}",
-            None,
+            Some("好，我接着把原来那件改完，完成后把结果送回来。"),
         )
         .await;
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1834,21 +1958,25 @@ mod tests {
 
         assert_eq!(
             outcome.as_deref(),
-            Ok(super::super::session_route::HANDOFF_CONTINUED_REPLY)
+            Ok("好，我接着把原来那件改完，完成后把结果送回来。")
         );
         assert_eq!(*asked.lock().unwrap(), vec!["continue:card-open-1".to_string()]);
         assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0);
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events
             .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text.ends_with("接着原来的做，做完把结果送到这里。"))));
+            .any(|event| matches!(event, Ev::Replace(text) if text == "好，我接着把原来那件改完，完成后把结果送回来。")));
         std::fs::remove_dir_all(fixture.data).unwrap();
     }
 
     /// 中途出口：会话轮里点了会话线没授权的工具，当轮建卡交接，不等轮次／时间上限。
     #[tokio::test]
     async fn session_mid_turn_permission_denial_hands_off_immediately() {
-        let fixture = session_route_fixture("{\"route\":\"inline\"}", None).await;
+        let fixture = session_route_fixture(
+            "{\"route\":\"inline\"}",
+            Some("好，我现在就把导出这处改掉，完成后把结果送到这里。"),
+        )
+        .await;
         fixture
             .tools
             .lock()
@@ -1879,7 +2007,7 @@ mod tests {
 
         assert_eq!(
             outcome.as_deref(),
-            Ok(super::super::session_route::HANDOFF_CREATED_REPLY)
+            Ok("好，我现在就把导出这处改掉，完成后把结果送到这里。")
         );
         assert_eq!(*captured.lock().unwrap(), Some(opts.prompt.clone()));
         // 只跑了一轮（那次被拒的工具调用），没接着空转。

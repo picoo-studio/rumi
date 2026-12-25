@@ -26,7 +26,7 @@
 
 ### `src/agent/session_route.rs`
 - 职责：会话线首轮路由（reply／inline／handoff）与中途出口。`classify` 用 `OneShotGateway::complete_limited`（15 秒、1024 tokens、temperature 0）做一次短分类；超时/失败/解析不出返回 None，调用方按原路走。handoff 当轮通过 `session_handoff_create` 建卡，已有在办卡就 `session_handoff_continue` 续办，不再进对话循环；reply/inline 只在开场末尾附一句去向（`route_note`）。
-- 关键类型/函数：`Route`、`Decision { route, continue_task }`、`OpenCard`、`Handoff::{Created,Continued}`、`open_cards`、`route_messages`、`parse_route`、`classify`、`handoff`、`route_note`；回执固定自然句不含任务/卡/预算字样。
+- 关键类型/函数：`Route`、`Decision { route, continue_task }`、`OpenCard`、`Handoff::{Created,Continued}`、`open_cards`、`route_messages`、`parse_route`、`classify`、`handoff`、`route_note`。`Handoff::reply()` 的固定句只作回落；`rig_loop::session_handoff_receipt` 用一次短推理（8 秒）按用户这句话与新建/续办去向生成自然回执，失败或带内部说法时回退到含用户请求摘要或在办卡主题的说明句。
 - 上下游：被 `rig_loop::run` 首轮与中途权限拒绝出口使用；`tools::task::{session_handoff_create,session_handoff_continue}` 负责实际建卡/续办；依赖 `rig_memory::HistoryTurn`、`rig_loop::OneShotGateway`。
 
 ### `src/agent/rig_loop.rs`
