@@ -302,6 +302,8 @@ mod tests {
     fn record(id: &str) -> TaskRecord {
         TaskRecord {
             id: id.into(),
+            dispatch_id: id.into(),
+            scope: "room".into(),
             title: "跟进外部异步结果".into(),
             goal: "拿到外部结果并验收".into(),
             status: TaskStatus::Doing,
@@ -358,6 +360,12 @@ mod tests {
         assert_eq!(again.max_checks, 5);
         assert!(again.deadline_ms.is_some());
         assert!(again.next_check_at_ms >= now_ms() + 89_000);
+        let projected = crate::ledger::task::detail(&dir, "alice", "card-1").expect("可见卡投影");
+        let view = projected.deferred.expect("详情投影应带自动复查");
+        assert_eq!(view.attempts, 2);
+        assert_eq!(view.max_checks, 5);
+        assert_eq!(view.interval_ms, 90_000);
+        assert_eq!(view.done_when, "会话空闲且最终回复给出可核结果");
 
         let cleared = set_deferred(&dir, "card-1", None).unwrap();
         assert!(cleared.deferred.is_none());

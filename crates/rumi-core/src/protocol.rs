@@ -1113,6 +1113,21 @@ pub struct TaskReceiptRef {
     pub receipt_id: String,
 }
 
+/// 任务卡当前登记的自动跟进安排（只读投影，给详情展示用）。
+/// 权威记录仍在任务账本的 `deferred`；这里只带用户需要知道的等待信息。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskDeferredView {
+    pub next_check_at_ms: u64,
+    pub interval_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    pub max_checks: u32,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub done_when: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -1179,6 +1194,9 @@ pub struct Task {
     /// 定时任务 id（source=cron 时）；其它来源为空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cron: String,
+    /// 正在自动复查时的时间与次数；空表示当前没有自动复查安排。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<TaskDeferredView>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

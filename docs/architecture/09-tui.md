@@ -193,6 +193,7 @@
 - 绘制：`draw`（顶部留 1 空行、左侧留 4 列；正文宽 = inner.width - 5（4 列间隔 + 1 列滚动条），滚动条贴面板最右列，高度同 inner）。
 - 选择与复制（当前实现，选区存在 `State::selection_anchor/selection_end`，与对话区 `UiState::selection_*` 各自独立、互不跨越）：`draw` 记下正文区原点/尺寸与可见纯文本行（`text_origin`/`text_size`/`selectable_lines`），`in_text` 判命中，`selected_text` 按屏幕列切片出纯文本（无样式/边框控制符，保留换行与缩进），`copy_payload` 无选区时复制整篇正文；`key` 里 Ctrl+G 选中可见正文、↑↓/Shift+↑↓ 调整、Ctrl+Y 复制、Esc 先清选区；鼠标左键拖选后松开即复制，Shift+左键留给终端原生选择。
 - 任务面与待拍板：`build_active_tasks_view` 按同一分类把任务分为待拍板（`Decision`，只含 `await_owner` 的卡，标题「待拍板任务」）、受阻（`Blocked`，「受阻任务」）、未办完（`Unfinished`，「未办完任务」）、异常（`Anomaly`，「异常任务」）与在做（`Doing`，「在途任务」）分组，抬头计数的金色待拍板/受阻/未办完与红色异常沿用 `status::decision_style` / 异常样式；任务卡正文的「当前等待你拍板确认」等金色分支同样复用 `status::decision_style`。
+- 触发器与自动复查：`build_cron_view` 只作触发器详情——首屏给「触发对象」与「最近运行」，最近触发产生的任务显示可点标题与当前状态，原触发说明和步骤折进工程字段，不复述任务正文。`build_task_view` 对带 `deferred` 的卡在首屏显示「自动复查」（下次检查、已复查/上限、间隔、最晚时间、等待条件），状态派生为「自动跟进中」；数据来自协议 `Task.deferred` 对账本的只读投影，权威仍是 `TaskRecord.deferred`。
 - 上下游：依赖 `paint`、`frame::highlight_selection`、`tasks::Action`、theme；被 `tasks`（任务详情）、`notes`（笔记阅读）、`cron`（预约详情）三页绘制与按键处理调用。
 
 ### `src/client/tui/detail_doc.rs`

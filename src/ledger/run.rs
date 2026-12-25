@@ -396,6 +396,7 @@ pub(crate) fn task_list(
                 conclusion: String::new(),
                 external_links: Vec::new(),
                 cron: String::new(),
+                deferred: None,
             },
         );
     }

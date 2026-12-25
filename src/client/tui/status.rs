@@ -342,6 +342,7 @@ mod tests {
                 no_go: Vec::new(),
                 cron: String::new(),
                 external_links: Vec::new(),
+                deferred: None,
             }
         };
         ui.task_records = vec![
@@ -576,6 +577,7 @@ mod tests {
             scope_note: String::new(),
             no_go: Vec::new(),
             cron: String::new(),
+            deferred: None,
             external_links: Vec::new(),
         };
         ui.task_records = vec![

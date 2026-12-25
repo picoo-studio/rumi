@@ -765,6 +765,16 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         cron: cron_of(&record.source.submission_id)
             .unwrap_or_default()
             .to_string(),
+        deferred: record.deferred.as_ref().map(|deferred| {
+            rumi_core::protocol::TaskDeferredView {
+                next_check_at_ms: deferred.next_check_at_ms,
+                interval_ms: deferred.interval_ms,
+                deadline_ms: deferred.deadline_ms,
+                max_checks: deferred.max_checks,
+                attempts: deferred.attempts,
+                done_when: deferred.done_when.clone(),
+            }
+        }),
     }
 }
 
@@ -1043,6 +1053,7 @@ fn view_in_repo_recs(
             conclusion: String::new(),
             external_links: Vec::new(),
             cron: String::new(),
+            deferred: None,
         });
     }
     tasks.sort_by(|a, b| {

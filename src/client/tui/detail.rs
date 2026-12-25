@@ -1452,10 +1452,6 @@ fn build_note_view(ui: &UiState, name: &str, width: usize) -> DetailView {
     }
 }
 
-/// 长正文默认预览行数（超过该阈值时定时任务先展示前几行并给折叠展开入口）。
-const CRON_GOAL_PREVIEW_LINES: usize = 6;
-const CRON_GOAL_COLLAPSE_LINES: usize = 12;
-const CRON_GOAL_COLLAPSE_WIDTH: usize = 600;
 /// 任务说明短于此阈值且不与标题重复时直接展示；更长的任务书默认折叠，不抢首屏。
 const TASK_GOAL_INLINE_LINES: usize = 3;
 const TASK_GOAL_INLINE_WIDTH: usize = 160;
@@ -1538,55 +1534,100 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let mut toc = Vec::new();
     let mut serial = SectionSerial::default();
 
-    // 上半段核心信息：任务内容恒定置顶，不再把「要做什么」藏没导致整屏一片黑。
-    let goal = item.goal.trim();
-    push_section_toc(&mut rows, &mut toc, "任务内容", ui, &mut serial);
-    if !goal.is_empty() {
-        let total_lines = goal.lines().count();
-        let total_width = UnicodeWidthStr::width(goal);
-        let is_very_long =
-            total_lines > CRON_GOAL_COLLAPSE_LINES || total_width > CRON_GOAL_COLLAPSE_WIDTH;
-        if is_very_long && !ui.detail.prompt_open {
-            let preview: String = goal
-                .lines()
-                .take(CRON_GOAL_PREVIEW_LINES)
-                .collect::<Vec<_>>()
-                .join("\n");
-            push_markdown(ui, &mut rows, &preview, width);
-            push_fold_row(
-                &mut rows,
-                false,
-                format!("展开完整任务内容（共 {total_lines} 行）"),
-                ActionKind::TogglePrompt,
-                ui,
-            );
-        } else {
-            push_markdown(ui, &mut rows, goal, width);
-            if is_very_long {
-                push_fold_row(
+    // 定时只负责触发：先给用户看它关联到哪件事，不在这里复述任务正文或步骤。
+    push_section_toc(&mut rows, &mut toc, "触发对象", ui, &mut serial);
+    let linked = item.runs.iter().rev().find_map(|run| {
+        if run.task_id.is_empty() {
+            return None;
+        }
+        let task = ui.task_records.iter().find(|task| task.id == run.task_id);
+        Some((run.task_id.as_str(), task))
+    });
+    match linked {
+        Some((task_id, Some(task))) => {
+            let title = if task.title.trim().is_empty() {
+                task_id
+            } else {
+                task.title.trim()
+            };
+            let shown = crate::clip_head(first_line(title), 48);
+            let (state, _) = task_state(ui, task);
+            let spans = vec![
+                Span::raw("  "),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(ui.palette.mention)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+                Span::styled(format!(" · {state}"), dim_style(ui)),
+            ];
+            let links = vec![
+                None,
+                Some(DictLink {
+                    kind: LinkKind::Task,
+                    target: task_id.to_string(),
+                }),
+                None,
+            ];
+            for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 2) {
+                rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                    wrapped.spans,
+                    wrapped.links,
+                )));
+            }
+            if let Some(deferred) = task.deferred.as_ref() {
+                if deferred.next_check_at_ms > 0 {
+                    push_indented(
+                        &mut rows,
+                        &format!("下次自动检查 {}", crate::ledger::format_ts(deferred.next_check_at_ms)),
+                        dim_style(ui),
+                        2,
+                        width,
+                    );
+                }
+            }
+            let summary = task.conclusion.trim();
+            if !summary.is_empty() {
+                push_indented(
                     &mut rows,
-                    true,
-                    format!("收起任务内容（共 {total_lines} 行）"),
-                    ActionKind::TogglePrompt,
-                    ui,
+                    &crate::clip_head(first_line(summary), 120),
+                    dim_style(ui),
+                    2,
+                    width,
                 );
             }
         }
-    } else if item.steps.is_empty() {
-        push_text(&mut rows, "暂未配置任务说明", dim_style(ui), width);
-    }
-
-    if !item.steps.is_empty() {
-        push_section_toc(&mut rows, &mut toc, "执行步骤", ui, &mut serial);
-        for (at, step) in item.steps.iter().enumerate() {
-            let trimmed = step.trim();
-            let text = if trimmed.starts_with(&format!("{}.", at + 1)) {
-                trimmed.to_string()
-            } else {
-                format!("{}. {trimmed}", at + 1)
-            };
-            push_indented(&mut rows, &text, body_style(ui), 2, width);
+        Some((task_id, None)) => {
+            let spans = vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("最近触发产生的事项 {task_id}"),
+                    Style::default()
+                        .fg(ui.palette.mention)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ];
+            let links = vec![
+                None,
+                Some(DictLink {
+                    kind: LinkKind::Task,
+                    target: task_id.to_string(),
+                }),
+            ];
+            for wrapped in wrap_spans_links_hanging(spans, links, width.max(1), 2) {
+                rows.push(BodyRow::plain(RenderedLine::from_spans_links(
+                    wrapped.spans,
+                    wrapped.links,
+                )));
+            }
         }
+        None => push_text(
+            &mut rows,
+            "按计划独立执行一次，不绑定长期事项。",
+            body_style(ui),
+            width,
+        ),
     }
 
     // 下半段：最近运行记录紧随其后。
@@ -1605,9 +1646,26 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         }
     }
 
-    // 底部默认折叠：低频工程字段（编号、原始表达式、时区、执行器、创建人）
-    push_meta_fold(&mut rows, &mut toc, "编号 · 计划 · 执行器", ui);
+    // 底部默认折叠：触发器的工程字段和原始说明，主视图只保留触发与最近运行。
+    push_meta_fold(&mut rows, &mut toc, "触发说明 · 编号 · 计划 · 执行器", ui);
     if ui.detail.meta_open {
+        let goal = item.goal.trim();
+        if !goal.is_empty() {
+            push_indented(&mut rows, "触发说明：", dim_style(ui), 2, width);
+            push_markdown(ui, &mut rows, goal, width);
+        }
+        if !item.steps.is_empty() {
+            push_indented(&mut rows, "原执行步骤：", dim_style(ui), 2, width);
+            for (at, step) in item.steps.iter().enumerate() {
+                let trimmed = step.trim();
+                let text = if trimmed.starts_with(&format!("{}.", at + 1)) {
+                    trimmed.to_string()
+                } else {
+                    format!("{}. {trimmed}", at + 1)
+                };
+                push_indented(&mut rows, &text, dim_style(ui), 4, width);
+            }
+        }
         if !item.id.is_empty() {
             push_indented(&mut rows, &format!("编号：{}", item.id), dim_style(ui), 2, width);
         }
@@ -1674,8 +1732,19 @@ fn push_cron_run(rows: &mut Vec<BodyRow>, ui: &UiState, run: &CronRunItem, width
     if !run.task_id.is_empty() {
         spans.push(Span::styled(" · ".to_string(), dim_style(ui)));
         links.push(None);
+        let label = match ui.task_records.iter().find(|task| task.id == run.task_id) {
+            Some(task) => {
+                let title = if task.title.trim().is_empty() {
+                    run.task_id.as_str()
+                } else {
+                    task.title.trim()
+                };
+                format!("{} · {}", crate::clip_head(first_line(title), 24), task_state(ui, task).0)
+            }
+            None => format!("事项 {}", run.task_id),
+        };
         spans.push(Span::styled(
-            format!("卡 {}", run.task_id),
+            label,
             Style::default()
                 .fg(ui.palette.mention)
                 .add_modifier(Modifier::UNDERLINED),
@@ -2003,6 +2072,35 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let mut rows = Vec::new();
     let mut toc = Vec::new();
     let mut serial = SectionSerial::default();
+    if let Some(deferred) = task.deferred.as_ref() {
+        push_section_toc(&mut rows, &mut toc, "自动复查", ui, &mut serial);
+        let next = if deferred.next_check_at_ms > 0 {
+            crate::ledger::format_ts(deferred.next_check_at_ms)
+        } else {
+            "未排期".to_string()
+        };
+        push_text(&mut rows, &format!("下次自动检查：{next}"), body_style(ui), width);
+        let mut schedule = vec![format!("已复查 {} 次", deferred.attempts)];
+        if deferred.max_checks > 0 {
+            schedule.push(format!("最多 {} 次", deferred.max_checks));
+        }
+        if deferred.interval_ms > 0 {
+            schedule.push(format!("大约每 {} 一次", format_duration_ms(deferred.interval_ms)));
+        }
+        if let Some(deadline) = deferred.deadline_ms {
+            schedule.push(format!("最晚 {}", crate::ledger::format_ts(deadline)));
+        }
+        push_text(&mut rows, &schedule.join(" · "), dim_style(ui), width);
+        let waiting = deferred.done_when.trim();
+        if !waiting.is_empty() {
+            push_text(
+                &mut rows,
+                &format!("在等：{}", crate::clip_head(first_line(waiting), 120)),
+                dim_style(ui),
+                width,
+            );
+        }
+    }
     let status = TaskStatus::from_name(&task.status);
     let is_failed = matches!(task.status.as_str(), "failed" | "blocked");
     let is_terminal = matches!(status, Some(TaskStatus::Done))
@@ -2877,12 +2975,15 @@ fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
     match TaskStatus::from_name(&task.status) {
         Some(status) => {
             let blocked = task.blocked && status != TaskStatus::Done;
+            let auto_review = task.deferred.is_some() && status != TaskStatus::Done;
             let unfinished = status != TaskStatus::Done
                 && task.steps.iter().any(|step| {
                     matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
                 });
             (
-            if !task.await_owner && blocked {
+            if !task.await_owner && auto_review {
+                "自动跟进中".to_string()
+            } else if !task.await_owner && blocked {
                 "还没办成".to_string()
             } else if !task.await_owner && unfinished {
                 "还没办完".to_string()
@@ -3168,6 +3269,83 @@ mod tests {
     }
 
     #[test]
+    fn cron_detail_links_related_task_and_task_detail_shows_auto_review() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-auto",
+            "job_id": "job-auto",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "跟进票据失败用例",
+            "status": "doing",
+            "result": "",
+            "created_ms": 1_796_562_000_000u64,
+            "updated_ms": 1_796_562_012_000u64,
+            "deferred": {
+                "next_check_at_ms": 1_796_562_208_000u64,
+                "interval_ms": 900_000,
+                "deadline_ms": 1_796_570_000_000u64,
+                "max_checks": 5,
+                "attempts": 1,
+                "done_when": "AIDE 会话空闲且结果可验收"
+            }
+        }))
+        .expect("task");
+        assert_eq!(task_state(&ui, &task).0, "自动跟进中");
+        ui.task_records.push(task);
+        ui.cron_items.push(CronItem {
+            id: "cron-1".into(),
+            name: "票据跟进".into(),
+            human: "每 15 分钟".into(),
+            expr: "*/15 * * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            enabled: true,
+            goal: "这里不应占据 cron 首屏".into(),
+            runs: vec![CronRunItem {
+                status: "checked".into(),
+                trigger: "schedule".into(),
+                fired_at: 1_796_562_200_000,
+                task_id: "card-auto".into(),
+                reason: "已完成一次核对".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        open_cron(&mut ui, "票据跟进", None);
+        let view = build_view(&ui, 80);
+        assert_eq!(view.toc[0].title, "01 触发对象");
+        let text: String = view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("跟进票据失败用例 · 自动跟进中"), "{text}");
+        assert!(text.contains("下次自动检查"), "{text}");
+        assert!(!text.contains("这里不应占据 cron 首屏"), "{text}");
+        assert!(view
+            .body
+            .iter()
+            .flat_map(|row| row.rendered.links.iter().flatten())
+            .any(|link| link.kind == LinkKind::Task && link.target == "card-auto"));
+
+        open_task(&mut ui, "card-auto", None);
+        let task_view = build_view(&ui, 80);
+        let task_text: String = task_view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(task_view.toc.iter().any(|entry| entry.title.ends_with("自动复查")));
+        assert!(task_text.contains("下次自动检查"), "{task_text}");
+        assert!(task_text.contains("已复查 1 次 · 最多 5 次"), "{task_text}");
+        assert!(task_text.contains("大约每 15"), "{task_text}");
+        assert!(task_text.contains("在等：AIDE 会话空闲且结果可验收"), "{task_text}");
+    }
+
+    #[test]
     fn cron_detail_lists_sections_in_toc_and_folds_engineering_meta() {
         let mut ui = state::bare("tester");
         ui.cron_items.push(CronItem {
@@ -3209,7 +3387,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.title.as_str())
                 .collect::<Vec<_>>(),
-            ["01 任务内容", "02 执行步骤", "03 最近运行（1 次）", "工程字段"]
+            ["01 触发对象", "02 最近运行（1 次）", "工程字段"]
         );
         let collapsed: String = view
             .body
@@ -3217,14 +3395,15 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(collapsed.starts_with("▍01 任务内容"), "{collapsed}");
+        assert!(collapsed.starts_with("▍01 触发对象"), "{collapsed}");
         assert!(
             !collapsed.contains("目录"),
             "目录改走左侧窄栏，不再占正文行：{collapsed}"
         );
-        assert!(collapsed.contains("巡检磁盘与进程"), "{collapsed}");
-        assert!(collapsed.contains("检查磁盘"), "{collapsed}");
-        assert!(collapsed.contains("卡 card-9"), "{collapsed}");
+        assert!(collapsed.contains("最近触发产生的事项 card-9"), "{collapsed}");
+        assert!(!collapsed.contains("巡检磁盘与进程"), "默认不展开触发说明：{collapsed}");
+        assert!(!collapsed.contains("检查磁盘"), "默认不展开原执行步骤：{collapsed}");
+        assert!(collapsed.contains("事项 card-9"), "{collapsed}");
         assert!(collapsed.contains("▸ 工程字段"), "{collapsed}");
         assert!(!collapsed.contains("编号：cron-1"), "默认应折叠工程字段：{collapsed}");
         // 状态与最近一次结论只出现在摘要行，正文顶上不再重复一遍。
@@ -3239,6 +3418,8 @@ mod tests {
             .join("\n");
         assert!(expanded.contains("编号：cron-1"), "{expanded}");
         assert!(expanded.contains("计划：每天 03:00 · 0 3 * * * · Asia/Shanghai"), "{expanded}");
+        assert!(expanded.contains("巡检磁盘与进程"), "{expanded}");
+        assert!(expanded.contains("检查磁盘"), "{expanded}");
     }
 
     #[test]
@@ -3678,14 +3859,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(jumps.len(), 4, "四个章节各一个锚点：{jumps:?}");
+        assert_eq!(jumps.len(), 3, "触发对象、最近运行与工程字段各一个锚点：{jumps:?}");
         // 锚点行号必须正好落在对应章节标题上（目录进窄栏后不再偏移）。
         let view = build_view(&ui, 86);
         let titles = [
-            "任务内容",
-            "执行步骤",
+            "触发对象",
             "最近运行（1 次）",
-            "工程字段（编号 · 计划 · 执行器）",
+            "工程字段（触发说明 · 编号 · 计划 · 执行器）",
         ];
         for ((_, _, line), title) in jumps.iter().zip(titles) {
             let row = &view.body[*line];
@@ -3695,7 +3875,7 @@ mod tests {
                 row.rendered.plain
             );
         }
-        let (x, y, line) = jumps[2];
+        let (x, y, line) = jumps[1];
         assert!(click_action(&mut ui, None, x, y), "点击目录锚点应命中");
         assert_eq!(ui.detail.scroll, line.min(ui.detail.max_scroll));
     }
@@ -3848,6 +4028,8 @@ mod tests {
             ..Default::default()
         });
         open_cron(&mut ui, "每日巡检", None);
+        // 原始触发说明收在工程字段里，展开后其中的链接仍可点。
+        ui.detail.meta_open = true;
         draw_panel(&mut ui, 80, 24);
         let cron_hit = ui
             .detail
@@ -3963,6 +4145,7 @@ mod tests {
             ..Default::default()
         });
         open_cron(&mut ui, "每日巡检", None);
+        ui.detail.meta_open = true;
         draw_panel(&mut ui, 60, 20);
         select_visible_all(&mut ui);
         let text = selected_text(&ui).expect("应有选区文本");
@@ -4120,6 +4303,7 @@ mod tests {
                 scope_note: String::new(),
                 no_go: Vec::new(),
                 cron: String::new(),
+                deferred: None,
                 external_links: Vec::new(),
             },
             Task {
@@ -4154,6 +4338,7 @@ mod tests {
                 no_go: Vec::new(),
                 cron: String::new(),
                 external_links: Vec::new(),
+                deferred: None,
             },
         ];
         open_active_tasks(&mut ui, super::super::StatusBadgeKind::Doing);
