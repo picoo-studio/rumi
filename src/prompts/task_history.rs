@@ -17,6 +17,20 @@ pub(crate) fn card(record: &TaskRecord) -> String {
             out.push_str(&format!("\n需求更新：{}", update.text.trim()));
         }
     }
+    if !record.decisions.is_empty() {
+        out.push_str("\n\n已定口径（建卡时绑定的生效版本，按此执行；版本变更先核对）：");
+        for pin in &record.decisions {
+            out.push_str(&format!(
+                "\n- [{}@v{} · {} · {}] {}：{}",
+                pin.id,
+                pin.revision,
+                pin.scope,
+                pin.kind.as_str(),
+                pin.title.trim(),
+                pin.statement.trim()
+            ));
+        }
+    }
     out
 }
 

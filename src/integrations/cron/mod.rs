@@ -104,6 +104,12 @@ pub struct CardTemplate {
     pub scope_note: String,
     pub no_go: Vec<String>,
     pub decisions: Vec<Decision>,
+    /// 绑定当前生效口径的作用域；global 口径始终自动带出。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub decision_scope: String,
+    /// 保存/更新定时任务时由 Hub 从口径账钉下的版本快照；运行按此版本提示。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decision_pins: Vec<crate::ledger::decision::DecisionPin>,
     pub steps: Vec<CardStep>,
 }
 

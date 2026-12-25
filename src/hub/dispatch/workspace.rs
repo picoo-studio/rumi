@@ -59,6 +59,7 @@ impl Inner {
                 from,
                 dispatch,
                 origin,
+                decision_scope,
             } => {
                 let from = from.trim();
                 if !from.is_empty() && !valid_source(from) {
@@ -88,15 +89,20 @@ impl Inner {
                         task_id,
                         dispatch_id,
                     } => {
+                        let pins = crate::ledger::decision::pin_task(&self.data, &task_id, &decision_scope)?;
                         let mut receipt =
                             self.created_task_receipt(&task_id, dispatch_id.as_deref(), &runner);
                         receipt["note"] = serde_json::json!(
                             "建卡成功；不代表执行器已接单。请引用 task_id，当前状态用 show 核对。"
                         );
+                        receipt["decision_refs"] = serde_json::json!(pins.iter().map(|pin| format!("{}@v{}", pin.id, pin.revision)).collect::<Vec<_>>());
                         Ok(receipt)
                     }
                     StartIndependentOutcome::Reused { task_id, phase } => {
-                        Ok(self.reused_create_receipt(&task_id, phase))
+                        let pins = crate::ledger::decision::pin_task(&self.data, &task_id, &decision_scope)?;
+                        let mut receipt = self.reused_create_receipt(&task_id, phase);
+                        receipt["decision_refs"] = serde_json::json!(pins.iter().map(|pin| format!("{}@v{}", pin.id, pin.revision)).collect::<Vec<_>>());
+                        Ok(receipt)
                     }
                 }
             }
@@ -178,7 +184,32 @@ impl Inner {
         &mut self,
         request: crate::agent::tools::note::NoteToolRequest,
     ) -> Result<serde_json::Value, String> {
-        crate::agent::tools::note::execute_request_in(&self.data, request)
+        let action = request.args.get("action").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let mut out = crate::agent::tools::note::execute_request_in(&self.data, request)?;
+        if matches!(action.as_str(), "decision_confirm" | "decision_retract") {
+            let decision_id = out.pointer("/decision/id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let ids: Vec<String> = out["affected_crons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
+                .collect();
+            let reason = if action == "decision_confirm" {
+                format!("口径 {decision_id} 已替代旧版，待核对更新")
+            } else {
+                format!("口径 {decision_id} 已撤销，待核对更新")
+            };
+            let mut paused = Vec::new();
+            for id in ids {
+                if self.pause_cron_for_decision(&id, &reason)? {
+                    paused.push(id);
+                }
+            }
+            if !paused.is_empty() {
+                out["paused_crons"] = serde_json::json!(paused);
+            }
+        }
+        Ok(out)
     }
 
     fn reused_create_receipt(&self, task_id: &str, phase: &str) -> serde_json::Value {
@@ -213,6 +244,7 @@ impl Inner {
         depends_on: Vec<String>,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
         origin: crate::ledger::task::TaskOrigin,
+        decision_scope: String,
         name: &str,
     ) -> Result<(), String> {
         let who = self
@@ -243,8 +275,12 @@ impl Inner {
             Some(dispatch),
             origin,
         )? {
-            StartIndependentOutcome::Created { .. } => Ok(()),
+            StartIndependentOutcome::Created { task_id, .. } => {
+                crate::ledger::decision::pin_task(&self.data, &task_id, &decision_scope)?;
+                Ok(())
+            }
             StartIndependentOutcome::Reused { task_id, phase } => {
+                crate::ledger::decision::pin_task(&self.data, &task_id, &decision_scope)?;
                 self.send_silent_create_receipt(name, self.reused_create_receipt(&task_id, phase));
                 Ok(())
             }

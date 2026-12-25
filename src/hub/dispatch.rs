@@ -953,6 +953,7 @@ impl Inner {
                 dispatch,
                 session,
                 anchor_job,
+                decision_scope,
             } => {
                 let reply = self.create_task_from_silent(
                     text,
@@ -965,6 +966,7 @@ impl Inner {
                         session,
                         anchor_job,
                     },
+                    decision_scope,
                     name,
                 );
                 if let Err(message) = reply {

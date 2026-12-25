@@ -55,6 +55,20 @@ pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
             out.push_str(&format!("- {}：{}（{}）\n", d.q, d.choice, d.why));
         }
     }
+    if !card.decision_pins.is_empty() {
+        out.push_str("已定口径（绑定版本，按此执行；版本变更先核对）：\n");
+        for pin in &card.decision_pins {
+            out.push_str(&format!(
+                "- [{}@v{} · {} · {}] {}：{}\n",
+                pin.id,
+                pin.revision,
+                pin.scope,
+                pin.kind.as_str(),
+                pin.title.trim(),
+                pin.statement.trim()
+            ));
+        }
+    }
     if !card.steps.is_empty() {
         out.push_str("步骤：\n");
         let only_dry = dry && card.steps.iter().any(|s| s.dry);
@@ -127,6 +141,24 @@ mod tests {
         let body = "执行说明：先核对盘上基线，再动手改。";
         let out = render_run(&def_with_text(body), &CronRun::default(), false);
         assert!(out.contains(body), "{out}");
+    }
+
+    #[test]
+    fn render_run_carries_pinned_decisions_with_versions() {
+        let mut def = def_with_text("");
+        def.card.decision_scope = "餐饮自助餐".into();
+        def.card.decision_pins = vec![crate::ledger::decision::DecisionPin {
+            id: "dc-abc".into(),
+            revision: 2,
+            scope: "餐饮自助餐".into(),
+            kind: crate::ledger::decision::DecisionKind::Metric,
+            title: "用例分母".into(),
+            statement: "分母按平台在册 197 条".into(),
+        }];
+        let out = render_run(&def, &CronRun::default(), false);
+        assert!(out.contains("已定口径（绑定版本"), "{out}");
+        assert!(out.contains("dc-abc@v2"), "{out}");
+        assert!(out.contains("分母按平台在册 197 条"), "{out}");
     }
 
     #[test]

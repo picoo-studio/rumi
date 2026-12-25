@@ -11,6 +11,7 @@
 mod cache;
 pub mod context;
 pub mod control;
+pub mod decision;
 pub mod filing;
 mod plan;
 mod run;

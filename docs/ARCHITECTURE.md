@@ -62,6 +62,7 @@ src/（rumi 应用）
 | `log/task/`（含 `event/`、`job/`） | **任务卡快照与过程记录**（当前状态权威）：`<id>.json`；工具事件、事件侧车、job→task 归属索引；归档动作追加 `.filing.jsonl` | ledger/task/ |
 | `log/plan/` | 旧执行端计划上报快照 `<job>.json`；只单向兼容映射为任务步骤，不回写 | ledger/plan.rs、ledger/cache.rs |
 | `log/t/`、`log/index`、`log/out/` | 轮次全文归档与索引、长输出落盘；日志不自动回收，由 `scripts/log-retention.sh` 按需保养 | agent/archive.rs |
+| `log/decision/decisions.json` | **项目决策与口径账**：稳定 ID、版本、作用域、状态与替代关系的结构化记录；与任务状态、自由笔记分开 | ledger/decision.rs |
 | `log/cron/<id>.json`、`log/cron/runs/<id>.jsonl` | cron 定义与运行记录 | integrations/cron/、hub/cron.rs |
 | `log/room-results/` | 房间长回复/查询回执分页结果 | hub/room_result.rs |
 | `notes/` | 笔记 Markdown。默认 `Rule-` 全文注入、`A-` 只注入 summary 目录；`R-`/`P-`/`Archive-` 默认不注入。口径由 `rumi.config.json` 的 `rules.inject` 决定；单篇硬上限 32KB | agent/tools/note.rs、agent/rule_notes.rs |
@@ -98,7 +99,7 @@ src/（rumi 应用）
 
 ## 5. 横切约束
 
-- **只写一本账**：任务卡快照 `log/task` 是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史。`TaskStatus` 只有 todo/doing/done，区分执行结束与任务结案。重复终帧幂等；改派换 `dispatch_id` 使旧回执整体失效。
+- **只写一本账**：任务卡快照 `log/task` 是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史。`TaskStatus` 只有 todo/doing/done，区分执行结束与任务结案。重复终帧幂等；改派换 `dispatch_id` 使旧回执整体失效。项目已拍板的目标、规则和指标定义单独存 `log/decision`，只由用户显式确认生效/替代/撤销；任务卡与 cron 只钉住 `id@revision` 快照并在开场注入，不把口径复制回任务状态机。
 - **话术不是协议**：不用固定词句、前缀或关键词推断自然语言意图；执行、权限和状态以显式命令、结构化数据及真实回执为准。声称建卡/派单/写入必须有本轮成功工具回执，否则替换为固定「任务回执」文案（回归测试 `hub::dispatch::relay_record_tests`）。
 - **执行器外部注入**：内核不固化执行器 ID、业务逻辑或产品路由；执行器由设备持有并上报，Hub 只保留在线投影与路由。
 - **prompts 三层划界**：协议层（冻结：决策 JSON、交付/回执拼装、`RUMI_COMMIT`/`RUMI_SELFCHECK` 契约）／内核策略与口径层（`PROCESS_EVIDENCE`、`REPLY_STYLE` 引用、runtime/tools 描述）／数据层（duty、usage、链接规则、规则笔记、cron 内容、`prompts` 配置等，运行期可调）。详见分册 03。

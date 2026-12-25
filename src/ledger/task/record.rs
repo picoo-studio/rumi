@@ -269,6 +269,12 @@ pub struct TaskRecord {
     pub id: String,
     pub parent_task: String,
     pub project: String,
+    /// 建卡时显式指定的口径作用域；空则沿用 `project`，并始终叠加 global 生效口径。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub decision_scope: String,
+    /// 建卡时钉到卡上的生效口径快照；后续替代不改写这里，便于核对任务依据哪一版。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::ledger::decision::DecisionPin>,
     pub repository: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filing: Option<ledger::filing::Filing>,

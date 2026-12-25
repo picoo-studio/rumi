@@ -456,8 +456,12 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::NoteResult { id, result, error } => {
-            // 详情面板的笔记正文与清单回执：按请求 id 对齐，不是本模块发的就忽略。
-            super::notes::apply_result(ui, &id, result, error);
+            // `/口径` 与详情面板的笔记正文共走 Note 路由：按请求前缀分流，再按 id 对齐。
+            if id.starts_with("tui-decision-") {
+                super::decisions::apply_result(ui, &id, result, error);
+            } else {
+                super::notes::apply_result(ui, &id, result, error);
+            }
         }
         ServerMsg::Job { .. }
         | ServerMsg::Compact { .. }

@@ -51,6 +51,8 @@ pub(crate) enum TaskToolRequest {
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
         /// 开卡这一轮所属的来源会话与定位；Hub 记到卡上，任务开场按它回读会话、回程按它投递。
         origin: crate::ledger::task::TaskOrigin,
+        /// 建卡时要绑定的项目口径作用域；空则沿用任务已有 project，并始终叠加 global。
+        decision_scope: String,
     },
     /// 向已有卡追加要求：在跑就投递，没在跑先并入要求再重启，不新建卡。
     Continue {
@@ -248,6 +250,8 @@ pub(crate) struct TaskArgs {
     #[serde(default)]
     pub(crate) depends_on: Option<Vec<String>>,
     #[serde(default)]
+    pub(crate) decision_scope: Option<String>,
+    #[serde(default)]
     pub(crate) limit: Option<usize>,
     #[serde(default)]
     pub(crate) done_limit: Option<usize>,
@@ -306,6 +310,7 @@ impl Task {
                 "text":{"type":"string"},
                 "assignee":{"type":"string","description":prompt::ASSIGNEE},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":prompt::DEPENDS_ON},
+                "decision_scope":{"type":"string","description":prompt::DECISION_SCOPE},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
                     "properties":{
@@ -412,6 +417,7 @@ pub(crate) async fn session_handoff_create(
         from: from.trim().to_string(),
         dispatch: None,
         origin: origin.clone(),
+        decision_scope: String::new(),
     };
     let data = config_dir
         .map(Path::to_path_buf)
@@ -573,6 +579,7 @@ fn prepare_with_origin(
                     from,
                     dispatch,
                     origin: origin.cloned().unwrap_or_default(),
+                    decision_scope: args.decision_scope.clone().unwrap_or_default(),
                 },
                 TaskReply::Create {
                     await_result: args.await_result,
@@ -1291,6 +1298,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             depends_on,
             dispatch,
             origin,
+            decision_scope,
             ..
         } => {
             client
@@ -1303,6 +1311,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     dispatch,
                     session: origin.session,
                     anchor_job: origin.anchor_job,
+                    decision_scope,
                 })
                 .await
                 .map_err(|error| format!("创建任务写出失败：{error}"))?;

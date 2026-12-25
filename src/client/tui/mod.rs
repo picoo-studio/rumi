@@ -61,6 +61,7 @@ const RECONNECT_STABLE: Duration = Duration::from_secs(8);
 
 mod agents;
 mod commands;
+mod decisions;
 mod completion;
 mod hub;
 mod input;

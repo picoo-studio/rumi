@@ -11,6 +11,7 @@ pub(super) enum Command {
     Stop,
     Tools,
     Clear,
+    Decision,
     Restart,
     Reload,
     Update,
@@ -35,6 +36,12 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         false,
     ),
     (Command::Clear, &["clear"], "清空当前会话", false),
+    (
+        Command::Decision,
+        &["口径", "decision"],
+        "项目口径账：/口径、确认、撤销、查看",
+        true,
+    ),
     (
         Command::Reconnect,
         &["reconnect"],
@@ -252,6 +259,7 @@ pub(super) fn handle_cmd(
             },
             Command::Reconnect => ui.want_reconnect = true,
             Command::Hub => super::hub::command(ui, arg),
+            Command::Decision => super::decisions::command(ui, arg, net_tx),
             Command::Name => set_name(ui, net_tx, arg),
         }
         return false;

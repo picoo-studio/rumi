@@ -142,6 +142,7 @@ fn context_fields(rec: &TaskRecord, limit: usize) -> serde_json::Value {
         "no_go": rec.no_go,
         "resources": rec.resources,
         "depends_on": rec.depends_on,
+        "decisions": rec.decisions,
         "steps": rec.steps,
         "events": events,
         "events_hint": events_hint(rec, events.len()),

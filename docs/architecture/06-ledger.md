@@ -25,7 +25,7 @@
 - 关键类型/函数/常量：
   - 常量：`BYTES_PER_KB: u64 = 1024`、`BYTES_PER_MB: u64 = 1024*1024`、`DECIMAL_PLACES: usize = 1`、`STATE_FROM: &str = "__rumi_execution_context__"`（注入消息的 from 标记）、`DEFAULT_EVENT_LIMIT: usize = 5`、`EVENT_LIMIT_ENV = "RUMI_TASK_CONTEXT_EVENT_LIMIT"`。
   - 事件窗口：`event_limit`（env 解析失败回默认并告警）、`event_limit_for`（`max(配置,5 + steps.len)`）、`recent_events`（倒取非空 summary 事件）、`events_hint`（提示用 `rumi_task show detail=events` 看其余）。
-  - 字段构造：`context_goal`（goal→original_request→title 兜底，全文不退化为指针）、`progress_state`（done/total/next_n/next_title，区分「没开工/已收工」）、`context_requirement_updates`（去重：已并入 goal 标「（已并入 goal）」，重复标「（与原任务重复，已省略）」）、`context_fields`（goal/original_request/requirement_updates/pending/scope/no_go/resources/depends_on/steps/events/events_hint/progress/dispatch/delivery_state/result/refs 全部注入字段）。
+  - 字段构造：`context_goal`（goal→original_request→title 兜底，全文不退化为指针）、`progress_state`（done/total/next_n/next_title，区分「没开工/已收工」）、`context_requirement_updates`（去重：已并入 goal 标「（已并入 goal）」，重复标「（与原任务重复，已省略）」）、`context_fields`（goal/original_request/requirement_updates/pending/scope/no_go/resources/depends_on/decisions/steps/events/events_hint/progress/dispatch/delivery_state/result/refs 全部注入字段；decisions 为建卡时钉定的口径快照）。
   - 出口：`badge`/`label`、`measured_bytes`（只累计 JSON 字符串字节）、`task_state`（context_fields + id + cursor 兼容字段）、`assemble(base, state, cwd)`（有派单（`delivery_state.dispatch_id` 为字符串）时调 `crate::prompts::task::task_acceptance_assemble` 拼交付与回执指引；`cwd` 经 `repo_policy::agents_md` 取仓库根 `AGENTS.md` 正文一并注入，非代码仓库目录不给）、`with_input_body`（附 dispatch.input.reference 实际正文）。
 - 上下游：依赖 `super::task::TaskRecord`、`rumi_core::protocol::{StepStatus, TaskStep}`、serde_json、`crate::prompts::task`。调用方：`cache::context_bytes`、`src/ledger/task/{rules,projection}.rs`、`src/client/execution.rs`（用 STATE_FROM 注入/识别上下文消息）、`src/hub/{jobs,external_executor}.rs`。
 
@@ -39,6 +39,12 @@
   - 落盘：`record`（Pause→Todo+pause_req；Stop→Todo+清 pending，**若卡带 `owner_decision` 则 stop＝结案：置 Done＋「提出人拍板结案（close）」并清标记**，note 结案理由经 `task_fold::with_note` 写进 result；Start/Resume→Todo+清零 finalize_failures+**清 `owner_decision`（继续）**；Delete→deleted+清 pending；写 `control:*` 日志，cursor>0 才记）。stop 新落成 Done 后调用 `repo_policy::reclaim_done_worktree` 自动回收任务 worktree（失败只记内部日志，不阻塞结案）。
   - 展示与续跑：`resume_prompt`（转 `prompts::task::resume_prompt`）、`mark`（✓●○✗–≠，含 NoChange）、`verb`（停止/暂停/启动/继续/删除）；`same_requester_identity` 经 从 rumi_core 重导出。
 - 上下游：依赖 `super::task`（load/save/append_log）、`super::task_fold`、`rumi_core::protocol::{TaskAction, now_ms, same_requester_identity}`、`crate::prompts::task`、`crate::repo_policy`（done 自动回收）。调用方：`src/hub/{dispatch,scheduler,jobs}.rs`、`src/hub/dispatch/workspace.rs`、`src/task_ops.rs`、`src/agent/tools/task.rs`、`src/client/tui/{task_view,tasks}.rs`、`src/ledger/task/*`。
+
+### `src/ledger/decision.rs`
+
+- 职责：项目决策与口径账（`log/decision/decisions.json`，原子写）。记录已由用户确认、会被后续任务继承的目标、规则、指标定义；不改任务状态，也不替代笔记正文。模型只能 `decision_propose` 草案，生效/替代/撤销由用户经 TUI `/口径` 的 `ClientMsg::Note` 路由触达 Hub 后执行。
+- 关键类型/函数/常量：`DecisionKind`（rule/goal/metric）、`DecisionStatus`（draft/active/superseded/retracted）、`DecisionPin`（钉在任务卡/cron 上的 id/revision/scope/kind/title/statement 快照）；`execute_in` 分派 `decision_list/show/propose/confirm/retract`；`active_for_scope` 取作用域生效卡（`global` 始终叠加）；`pin_task` 把当前生效卡钉到 `TaskRecord.decisions`，复用旧卡未显式改作用域时保留原绑定；`confirm` 在同一份账内原子把旧卡置 `superseded` 并让新卡生效。确认/撤销回执列出仍钉旧版的任务与 cron，不静默改写它们；Hub 的 `note_tool_local` 在确认替代或撤销后把仍启用且钉旧版的 cron 自动暂停并写明原因（`pause_cron_for_decision`），旧版任务卡保留旧快照供人工核对/续办。
+- 上下游：依赖 `ledger::task`（读写卡快照、影响面）与标准库；被 `agent::tools::note`（`rumi_note` 的 decision_* action 路由）、Hub 任务创建与 cron 保存（钉版本）、`prompts::task_history` / `prompts::cron`（开场注入）、TUI `/口径`（经 Hub Note RPC）使用。测试覆盖草案不生效、确认替代原子性、全局/作用域匹配、旧卡保留旧快照与新卡钉新版、撤销与 Note 路由。
 
 ### `src/ledger/filing.rs`
 - 职责：任务结案时的 PARA 归档元数据（Inbox/Project/Area/Resource/Archive），与任务来源和执行日志解耦、绝不删执行日志。规则优先级：祖先卡已有非 Inbox filing → 祖先/本卡 project 字段 → repository 名 → 命中 rumi 核心路径的 commit_files → Inbox 兜底；Inbox 在任何网络动作前先持久化。

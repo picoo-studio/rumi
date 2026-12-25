@@ -15,7 +15,7 @@
   - 工作区根：`coding_roots_from`＝cwd（confine=true）加配置 `tool_roots` 额外只读根；`read` 走多根适配器按 path 选根（`select_root_for_path_arg`），`write`/`edit`/`shell` 用主根；描述经 `scoped_tool_description_for_roots` 写入可见根；目录外错误追加提示（`with_outside_root_guidance`：notes 路径→改用 rumi_note，其余→改用 shell）。
   - `normalize_shell_args`：只认字符串 `command`，兼容 cmd/script 与 argv 数组；`apply_shell_timeout`：`timeout_secs` 缺省 default、上限 max；`waits_with_sleep`：命令段以 `sleep`/`wait` 起头即 refused（`SHELL_WAIT_DENIAL`），回合内不等待。
   - `ToolReply`：`text` 与 `result_type`（`success`／`failure`）；`cli_name_ok` 只认字母数字与 `_-`。
-  - 描述预算测试：`BUDGET = [("rumi_task",255,283),("rumi_note",500,516),("rumi_cron",202,208)]`，`TOTAL_BUDGET = 971`。
+  - 描述预算测试：`BUDGET = [("rumi_task",255,283),("rumi_note",614,630),("rumi_cron",202,208)]`，`TOTAL_BUDGET = 1087`。
 - 上下游：use `rig_core`（DynamicTool/ToolAdapter）、`rig_tools`（Read/Write/Edit/Shell/Seen/Root）、`security::perm`、`prompts::tools::workspace`、`agent::shell_timeout`、`agent::task_read`；被 `agent::llm`（会话工具面）与 Hub dispatch 调用。
 
 ### `src/agent/tools/cron.rs`
@@ -36,7 +36,7 @@
 - 上下游：依赖 `crate::client::device::HubCandidate`、std Mutex；被 `agent/tools/{cron,note,task}.rs` 的写路径与测试夹具读写。
 
 ### `src/agent/tools/note.rs`
-- 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list 七个 action。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → 当前连接 Hub（`ClientMsg::Note`；登录/candidate 回落/切链时重配，远端失败不回落本地）→ 仅无连接时本地直写。`list` 回执附带 `hint`/`entry`/`dictionary_entries` 供 TUI 词典与补全投影。
+- 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list 七个笔记 action，另有 `decision_list`/`decision_show`/`decision_propose` 三个项目口径卡动作（转 `ledger::decision::execute_in`；只提案与读取，不能确认生效）。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → 当前连接 Hub（`ClientMsg::Note`；登录/candidate 回落/切链时重配，远端失败不回落本地）→ 仅无连接时本地直写。`list` 回执附带 `hint`/`entry`/`dictionary_entries` 供 TUI 词典与补全投影。
 - 关键类型/函数/常量：
   - `WAIT = Duration::from_secs(10)`
   - `MAX_NAME_BYTES: usize = 120`

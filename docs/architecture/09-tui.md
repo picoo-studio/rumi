@@ -1,6 +1,6 @@
 # 09 · TUI 客户端
 
-本册覆盖 `src/client/tui/` 全部 29 个文件：主循环与输入、聊天转录、笔记/任务/cron 详情与阅读视图、绘制管线、命令分发与重连。TUI 只渲染与发命令，本地不做任务状态机。
+本册覆盖 `src/client/tui/` 全部 30 个文件：主循环与输入、聊天转录、笔记/任务/cron 详情与阅读视图、绘制管线、命令分发与重连。TUI 只渲染与发命令，本地不做任务状态机。
 
 > 现状口径：`StepStatus::NoChange` 在任务页与详情行视同已了结步骤参与分组/筛选，渲染标记「≠」（control.rs）/摘要「 · 无需改动」（step_summary.rs），与 Skipped 同列。历史遗留、现行代码不读写：旧验收/确认作答链路（`TaskAnswer`/`TaskConfirmation`/词条抽屉/待决选项）已移除；`term_links.rs` 为外部链接模块。
 
@@ -118,9 +118,13 @@
 - 上下游：依赖 `super::*`（UiState、Bubble、Kind、transcript、commands 的 restore_pending_send/save_name 等）、`rumi_core::protocol`（ServerMsg、Hist、Phase、Scope、unpack_tasks、legacy_tag、TurnDetails、STOPPED、TAG_EXECUTOR）、`super::activity`、`crate::ledger::step_summary`、`crate::agent::tools::task::set_owner`；`mod.rs` 以 `use net_apply::*` 并入主循环（网络读线程与重连回放调 apply_server/apply_hist）。
 
 ### `src/client/tui/commands.rs`
-- 职责：从事件循环抽出的斜杠命令分发与聊天发送入口：解析 `/name /hub /stop /tools /clear /reconnect /restart /reload /update /quit`，管理待确认发送帧（pending_send）的登记、退回与重连重放，以及 Esc/Ctrl-C/命令三种来源的停止请求。
-- 关键类型/函数/常量：`enum Command`（10 个命令）与注册表 `COMMANDS: &[CommandEntry]`（含中文别名 `名称`、`q`）；`Command::parse`；`StopSource{Esc,CtrlC,Command}`、`StopTarget{Job,Task}`、`StopResult`；`request_stop`（优先停活动提交→选中可停任务→本地 inflight）、`send_pending_stop`；核心入口 `handle_cmd`（未知命令且未起名时当作 `/name`；未注册的斜杠词只回提示，不发起操作；自由文本经 `mentions::agent_route` 语义路由）；`restore_draft`、`restore_pending_send`、`restore_pending_sends`；`replay_pending_sends`（重放条件：同 chat_epoch 前缀 `chat-v1-<epoch>-`、同 owner、30 秒内且过 `outbound::replay_check`）；`send_chat`→`queue_chat`（先 `payload.check`）→`track_chat`；`set_name`（禁用 `rumi` 系统名）；`hand_error`（点击错误标记丢给 rumi）、`send_ask`、`chat_message`（`ClientMsg::Say{ask:true}`）。测试覆盖同 Hub 重放、拒收退回、防篡改回执。
+- 职责：从事件循环抽出的斜杠命令分发与聊天发送入口：解析 `/name /hub /口径（decision） /stop /tools /clear /reconnect /restart /reload /update /quit`，管理待确认发送帧（pending_send）的登记、退回与重连重放，以及 Esc/Ctrl-C/命令三种来源的停止请求。`/口径` 交由 `decisions` 子模块。
+- 关键类型/函数/常量：`enum Command`（11 个命令）与注册表 `COMMANDS: &[CommandEntry]`（含中文别名 `名称`、`口径`、`q`）；`Command::parse`；`StopSource{Esc,CtrlC,Command}`、`StopTarget{Job,Task}`、`StopResult`；`request_stop`（优先停活动提交→选中可停任务→本地 inflight）、`send_pending_stop`；核心入口 `handle_cmd`（未知命令且未起名时当作 `/name`；未注册的斜杠词只回提示，不发起操作；自由文本经 `mentions::agent_route` 语义路由）；`restore_draft`、`restore_pending_send`、`restore_pending_sends`；`replay_pending_sends`（重放条件：同 chat_epoch 前缀 `chat-v1-<epoch>-`、同 owner、30 秒内且过 `outbound::replay_check`）；`send_chat`→`queue_chat`（先 `payload.check`）→`track_chat`；`set_name`（禁用 `rumi` 系统名）；`hand_error`（点击错误标记丢给 rumi）、`send_ask`、`chat_message`（`ClientMsg::Say{ask:true}`）。测试覆盖同 Hub 重放、拒收退回、防篡改回执。
 - 上下游：依赖 `outbound`（拼装校验）、`mentions`（路由）、`activity`（提交跟踪）、`tasks`/`task_view`（可停目标）、`hub`（/hub 命令）、`notes`（笔记引用）rumi-core 协议；被 TUI 事件循环（mod.rs 键盘/鼠标处理）与 `net_apply`（拒收/重连）调用。
+
+### `src/client/tui/decisions.rs`
+- 职责：TUI `/口径` 入口：无参列出全部口径卡，`/口径 查看 <id>` 读详情，`/口径 确认 <id>` 由用户显式触发生效，`/口径 撤销 <id>` 撤销生效卡。请求走 Hub 既有 `ClientMsg::Note`（action=decision_*，请求 id 前缀 `tui-decision-`），不直接改本地盘；`ServerMsg::NoteResult` 按前缀分流到这里渲染系统气泡。模型工具只能提出草案，确认/撤销只能经此用户命令。
+- 上下游：依赖 `rumi_core::protocol::ClientMsg`、`UiState`、`reconnect::sys_bubble`；被 `commands.rs` 派发、`net_apply.rs` 回执分流。测试覆盖草案显示确认命令、生效卡不显示、替代回执列出受影响任务/cron 并标注自动暂停、空账提示。
 
 ### `src/client/tui/dictionary.rs`
 - 职责：TUI 侧词条库与笔记篇名索引：从 `notes/R-<词条>.md`（frontmatter `entry: true`）与旧表格 `R-dictionary.md` 双来源建典（篇优先），另建全量 `.md` 篇名索引供 `#` 补全与笔记整名链接；按目录签名缓存、秒级节流。

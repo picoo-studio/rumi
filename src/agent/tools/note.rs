@@ -1333,6 +1333,11 @@ pub(crate) fn execute_request_in(
     {
         request.args["action"] = Value::String(request.action);
     }
+    if let Some(action) = request.args.get("action").and_then(Value::as_str) {
+        if action.starts_with("decision_") {
+            return crate::ledger::decision::execute_in(data, &request.args);
+        }
+    }
     execute_action_in(&data.join("notes"), &request.args)
 }
 
@@ -1346,7 +1351,7 @@ impl Note {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"], "description": prompt::ACTION},
+                "action": {"type": "string", "enum": ["write", "edit", "rename", "merge", "delete", "list", "get", "decision_list", "decision_show", "decision_propose"], "description": prompt::ACTION},
                 "name": text(prompt::NAME),
                 "offset": {"type": "integer", "minimum": 0, "description": "仅 list；续读使用上次的 next_offset"},
                 "new_name": text(prompt::NEW_NAME),
@@ -1355,7 +1360,14 @@ impl Note {
                 "content": text(prompt::CONTENT),
                 "old_text": text(prompt::OLD_TEXT),
                 "expected_sha256": text(prompt::EXPECTED_SHA256),
-                "new_text": text(prompt::NEW_TEXT)
+                "new_text": text(prompt::NEW_TEXT),
+                "id": text(prompt::DECISION_ID),
+                "scope": text(prompt::DECISION_SCOPE),
+                "kind": {"type": "string", "enum": ["goal", "rule", "metric"], "description": prompt::DECISION_KIND},
+                "title": text(prompt::DECISION_TITLE),
+                "statement": text(prompt::DECISION_STATEMENT),
+                "evidence": text(prompt::DECISION_EVIDENCE),
+                "supersedes": text(prompt::DECISION_SUPERSEDES)
             },
             "required": ["action"]
         })

@@ -992,10 +992,10 @@ mod tool_description_budget_tests {
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
     const BUDGET: [(&str, usize, usize); 3] = [
-        ("rumi_task", 255, 283), ("rumi_note", 500, 516),
+        ("rumi_task", 255, 283), ("rumi_note", 614, 630),
         ("rumi_cron", 202, 208),
     ];
-    const TOTAL_BUDGET: usize = 971;
+    const TOTAL_BUDGET: usize = 1087;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![

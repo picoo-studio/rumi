@@ -390,6 +390,9 @@ pub enum ClientMsg {
         /// 开出这张卡的那一轮对话 job id；回程按它把结果关联回原会话。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         anchor_job: String,
+        /// 可选的项目口径作用域；空则建卡后沿用任务已有的 project 归属并叠加 global 口径。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        decision_scope: String,
     },
     JobCancel {
         id: String,

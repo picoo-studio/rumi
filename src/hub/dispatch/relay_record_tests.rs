@@ -2367,6 +2367,7 @@ fn create(inner: &mut Inner, text: &str, _to: Option<String>) -> serde_json::Val
             from: "smc".into(),
             dispatch: test_dispatch(),
             origin: Default::default(),
+            decision_scope: String::new(),
         })
         .expect("工具建卡应成功")
 }
@@ -2697,6 +2698,7 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
             from: "smc".into(),
             dispatch: test_dispatch(),
             origin: Default::default(),
+            decision_scope: String::new(),
         })
         .unwrap();
     let id = result["task_id"].as_str().unwrap();
@@ -2911,6 +2913,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
                 from: "smc".into(),
                 dispatch: test_dispatch(),
                 origin: Default::default(),
+                decision_scope: String::new(),
             })
             .unwrap();
         assert_eq!(receipt["phase"], "created");
@@ -3114,6 +3117,7 @@ async fn silent_create_validates_dispatch_and_persists_the_card() {
             dispatch,
             session: String::new(),
             anchor_job: String::new(),
+            decision_scope: String::new(),
         };
         serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap()
     };
@@ -3306,6 +3310,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
                 from: "smc".into(),
                 dispatch: test_dispatch(),
                 origin: Default::default(),
+                decision_scope: String::new(),
             })
             .unwrap();
         let id = created["task_id"].as_str().unwrap();
@@ -3848,6 +3853,7 @@ async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
             from: "smc".into(),
             dispatch: test_dispatch(),
             origin: Default::default(),
+            decision_scope: String::new(),
         })
         .unwrap();
     let child = child["task_id"].as_str().unwrap();
@@ -3995,6 +4001,7 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
                     from: "smc".into(),
                     dispatch: Some(spec),
                     origin: Default::default(),
+                    decision_scope: String::new(),
                 })
                 .unwrap();
             assert_eq!(out["phase"], "created", "{change}: {out}");
@@ -4162,6 +4169,7 @@ fn create_from_session(
             from: "smc".into(),
             dispatch: test_dispatch(),
             origin,
+            decision_scope: String::new(),
         })
         .expect("工具建卡应成功")
 }
@@ -4436,4 +4444,122 @@ fn user_message_during_yield_starts_a_new_turn_without_waiting_for_the_card() {
     );
     let _ = Phase::Done;
     std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn task_create_pins_active_scoped_decisions_and_reports_refs() {
+    let mut inner = scratch_inner("task-decision-pins");
+    let proposed = crate::ledger::decision::execute_in(
+        &inner.data,
+        &json!({
+            "action": "decision_propose",
+            "scope": "餐饮自助餐",
+            "kind": "metric",
+            "title": "有效用例分母",
+            "statement": "分母按平台在册 197 条",
+            "evidence": "负责人确认"
+        }),
+    )
+    .unwrap();
+    let decision_id = proposed["decision"]["id"].as_str().unwrap().to_string();
+    crate::ledger::decision::execute_in(
+        &inner.data,
+        &json!({"action":"decision_confirm","id":decision_id,"confirmed_by":"owner"}),
+    )
+    .unwrap();
+    let receipt = inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+            text: "按新口径统计自助餐覆盖".into(),
+            runner: "rumi".into(),
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            from: "owner".into(),
+            dispatch: test_dispatch(),
+            origin: Default::default(),
+            decision_scope: "餐饮自助餐".into(),
+        })
+        .unwrap();
+    let task_id = receipt["task_id"].as_str().unwrap();
+    assert_eq!(receipt["decision_refs"][0], format!("{decision_id}@v2"));
+    let record = crate::ledger::task::load(&inner.data, task_id).unwrap();
+    assert_eq!(record.decision_scope, "餐饮自助餐");
+    assert_eq!(record.decisions[0].id, decision_id);
+    assert_eq!(record.decisions[0].statement, "分母按平台在册 197 条");
+    let prompt = crate::prompts::task_history::card(&record);
+    assert!(prompt.contains("已定口径"), "{prompt}");
+    assert!(prompt.contains(&format!("{decision_id}@v2")), "{prompt}");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+#[test]
+fn cron_save_pins_active_decisions_and_round_job_carries_them() {
+    let mut inner = scratch_inner("cron-decision-pins");
+    inner.machine.push("test-machine".into());
+    let proposed = crate::ledger::decision::execute_in(
+        &inner.data,
+        &json!({
+            "action": "decision_propose",
+            "scope": "餐饮自助餐",
+            "kind": "goal",
+            "title": "本期目标",
+            "statement": "用例覆盖 100%，Issue 只监控",
+            "evidence": "负责人确认"
+        }),
+    )
+    .unwrap();
+    let decision_id = proposed["decision"]["id"].as_str().unwrap().to_string();
+    crate::ledger::decision::execute_in(
+        &inner.data,
+        &json!({"action":"decision_confirm","id":decision_id,"confirmed_by":"owner"}),
+    )
+    .unwrap();
+    let input = json!({
+        "name":"按口径巡检",
+        "schedule":{"expr":"@every 1h"},
+        "tz":"UTC",
+        "card":{"title":"覆盖巡检","goal":"按生效口径汇报","decision_scope":"餐饮自助餐"}
+    });
+    inner.cron_put("smc", &input.to_string()).unwrap();
+    let log = inner.data.join("log");
+    let def = crate::integrations::cron::load_all(&log)
+        .into_iter()
+        .find(|d| d.name == "按口径巡检")
+        .unwrap();
+    assert_eq!(def.card.decision_pins.len(), 1);
+    assert_eq!(def.card.decision_pins[0].id, decision_id);
+    inner.cron_tick(def.next_run);
+    let saved = crate::integrations::cron::load(&log, &def.id).unwrap();
+    let run = saved.last().expect("到点应有运行记录");
+    let job = &inner.jobs[&run.job_id];
+    assert!(job.text.contains("已定口径（绑定版本"), "{}", job.text);
+    assert!(job.text.contains(&format!("{decision_id}@v2")), "{}", job.text);
+    assert!(job.text.contains("用例覆盖 100%，Issue 只监控"), "{}", job.text);
+
+    // 新口径确认后，仍钉旧版的 cron 自动暂停，不能继续按旧目标排期。
+    let proposed_new = crate::ledger::decision::execute_in(
+        &inner.data,
+        &json!({
+            "action": "decision_propose",
+            "scope": "餐饮自助餐",
+            "kind": "goal",
+            "title": "本期目标",
+            "statement": "本期主打订单覆盖，Issue 继续监控",
+            "evidence": "负责人再次确认",
+            "supersedes": decision_id
+        }),
+    )
+    .unwrap();
+    let new_id = proposed_new["decision"]["id"].as_str().unwrap().to_string();
+    let out = inner
+        .note_tool_local(crate::agent::tools::note::NoteToolRequest {
+            action: "decision_confirm".into(),
+            args: json!({"action":"decision_confirm","id":new_id,"confirmed_by":"owner"}),
+        })
+        .unwrap();
+    assert_eq!(out["paused_crons"][0], def.id);
+    let paused = crate::integrations::cron::load(&log, &def.id).unwrap();
+    assert!(!paused.enabled);
+    assert!(paused.paused_reason.contains("已替代旧版"), "{}", paused.paused_reason);
+    let _ = std::fs::remove_dir_all(&inner.data);
 }

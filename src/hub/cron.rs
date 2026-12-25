@@ -826,6 +826,11 @@ impl Inner {
             def.created_by.kind = "chat".into();
         }
         def.schedule.human = cron_expr::human(&def.schedule.expr);
+        // 口径在保存/更新时钉成版本快照；以后口径变更不会悄悄改动已排期的判断依据。
+        let decision_scope = def.card.decision_scope.trim().to_string();
+        if !decision_scope.is_empty() || def.card.decision_pins.is_empty() {
+            def.card.decision_pins = crate::ledger::decision::active_for_scope(&self.data, &decision_scope);
+        }
         def.next_run = 0;
         def.next_run = decide(&def, now).1;
         drop(spec);
@@ -842,6 +847,20 @@ impl Inner {
             def.name,
             def.schedule.human
         ))
+    }
+
+    /// 口径被替代/撤销后，旧版 cron 不能继续按旧判据触发：自动暂停并写明原因，等用户核对更新。
+    pub(in crate::hub) fn pause_cron_for_decision(&mut self, id: &str, reason: &str) -> Result<bool, String> {
+        let log = self.cron_log();
+        let Some(mut def) = cron::load(&log, id) else { return Ok(false) };
+        if !def.enabled {
+            return Ok(false);
+        }
+        def.enabled = false;
+        def.paused_reason = reason.to_string();
+        self.cron_save(&def);
+        self.publish_crons();
+        Ok(true)
     }
 
     /// 对话工具 `rumi_cron` 的本地写入口：与人工通道共用 `cron_put`/`cron_control`

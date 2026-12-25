@@ -13,6 +13,7 @@ pub(crate) const AWAIT_RESULT: &str = "已弃用：不在轮内等结果";
 pub(crate) const ASSIGNEE: &str =
     "可选：执行器 ID 或 owner/device/agent 设备目标；缺省由 rumi 按能力与在线状态自动选择执行位置，无需人工派单";
 pub(crate) const DEPENDS_ON: &str = "前置卡号";
+pub(crate) const DECISION_SCOPE: &str = "可选：建卡时绑定当前生效口径的作用域（如 餐饮自助餐）；global 口径始终自动带出，留空沿用任务 project";
 pub(crate) const OUTPUT_REFERENCE: &str = "worktree:相对路径（本卡 worktree 内的产物坐标）";
 pub(crate) const OFFSET: &str = "show 续页用 next_offset";
 pub(crate) const CONFIRM: &str =
