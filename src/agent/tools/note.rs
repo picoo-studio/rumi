@@ -1,11 +1,11 @@
 //! `rumi_note`：持久笔记，根固定为 `{data}/notes/`（默认 `~/.rumi/notes/`）。
 //!
-//! 职责单一：只管笔记（含日记）的写入、修改、改名、合并、删除、列表、读取。
+//! 职责单一：只管笔记（含日记）的写入、修改、改名、合并、删除、列表、检索、读取。
 //! - 不碰其他路径：任意文件读写是工作区 `read`/`write`/`edit` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
 //! - 这也是用户要求记下的规则或长期约定的入口；不要写进 执行器职责。
 //! - 可复用的知识一律进这里：执行器短描述有上限，超长拒写只会提示改用本工具。
 //! - 不做任务状态：那是 `rumi_task` 的地盘。
-//! `write` 新建或整篇覆盖；`edit` 按原文精确替换一处；`rename` 整理名字；`merge` 多篇合成一篇；`delete` 删除不要的笔记；`get` 读全文；`list` 列目录。
+//! `write` 新建或整篇覆盖；`edit` 按原文精确替换一处；`rename` 整理名字；`merge` 多篇合成一篇；`delete` 删除不要的笔记；`get` 读全文；`list` 列目录；`search` 按篇名、摘要和正文检索。
 //! `rename`/`merge` 会同步其他笔记里对旧名的引用；`delete` 只列出仍引用它的笔记，不自动改。
 
 use std::fs::{File, OpenOptions};
@@ -42,6 +42,10 @@ const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 /// 篇数硬上限：达到后只允许覆盖已有笔记，不阻断改名与合并的内部写入。
 const MAX_NOTES: usize = 500;
+/// 搜索默认/最多返回篇数与单条摘录的字符上限。
+const SEARCH_DEFAULT_LIMIT: usize = 5;
+const SEARCH_MAX_LIMIT: usize = 10;
+const SEARCH_SNIPPET_CHARS: usize = 160;
 
 /// 进程数据目录；hub 未 set 时按 env/HOME 解析（与 任务与定时 工具一致）。
 pub(crate) fn notes_dir() -> PathBuf {
@@ -1087,11 +1091,236 @@ fn missing_expected_sha256_error(notes: &Path, name: &str, old_text: &str) -> St
     }
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// 查询词：空白切开的整词优先，中文长词再补相邻二字片段，兼顾“内化退化”与“内化、退化”的写法。
+fn search_units(query: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    for part in query.split_whitespace() {
+        let part = part.to_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        if !units.contains(&part) {
+            units.push(part.clone());
+        }
+        let chars: Vec<char> = part.chars().collect();
+        for window in chars.windows(2) {
+            if window.iter().all(|c| is_cjk_char(*c)) {
+                let bigram: String = window.iter().collect();
+                if !units.contains(&bigram) {
+                    units.push(bigram);
+                }
+            }
+        }
+    }
+    units
+}
+
+fn search_field_score(text: &str, query_lower: &str, units: &[String], weight: i64) -> (i64, bool) {
+    let hay = text.to_lowercase();
+    let exact = !query_lower.is_empty() && hay.contains(query_lower);
+    let mut score = if exact { weight * 2 } else { 0 };
+    let mut hit = exact;
+    for unit in units {
+        if hay.contains(unit.as_str()) {
+            score += weight;
+            hit = true;
+        }
+    }
+    (score, hit)
+}
+
+fn search_field_hit(text: &str, query_lower: &str, units: &[String]) -> bool {
+    search_field_score(text, query_lower, units, 1).1
+}
+
+fn search_summary(summary: &str, body: &str) -> String {
+    if !summary.is_empty() {
+        return crate::clip_head(summary, SEARCH_SNIPPET_CHARS);
+    }
+    body.lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with('|')
+                && !line.starts_with("```")
+        })
+        .map(|line| crate::clip_head(line, SEARCH_SNIPPET_CHARS))
+        .unwrap_or_default()
+}
+
+fn search_clip_around(line: &str, needle: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max_chars {
+        return line.to_string();
+    }
+    let lower = line.to_lowercase();
+    let byte = lower.find(needle).unwrap_or(0);
+    let char_pos = lower[..byte].chars().count().min(chars.len());
+    let start = char_pos
+        .saturating_sub(max_chars / 3)
+        .min(chars.len().saturating_sub(max_chars));
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn search_snippet(body: &str, query_lower: &str, units: &[String]) -> String {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let matched = lines
+        .iter()
+        .copied()
+        .find(|line| search_field_hit(line, query_lower, units));
+    let line = matched
+        .or_else(|| {
+            lines.iter().copied().find(|line| {
+                !line.starts_with('#') && !line.starts_with('|') && !line.starts_with("```")
+            })
+        })
+        .or_else(|| lines.first().copied());
+    let Some(line) = line else {
+        return String::new();
+    };
+    if matched.is_some() {
+        let lower = line.to_lowercase();
+        let needle = if !query_lower.is_empty() && lower.contains(query_lower) {
+            Some(query_lower.to_string())
+        } else {
+            units
+                .iter()
+                .find(|unit| lower.contains(unit.as_str()))
+                .cloned()
+        };
+        if let Some(needle) = needle.filter(|needle| !needle.is_empty()) {
+            return search_clip_around(line, &needle, SEARCH_SNIPPET_CHARS);
+        }
+    }
+    crate::clip_head(line, SEARCH_SNIPPET_CHARS)
+}
+
+struct SearchHit {
+    name: String,
+    path: String,
+    summary: String,
+    snippet: String,
+    matched_in: Vec<&'static str>,
+    score: i64,
+}
+
+/// `rumi_note search`：只读检索未归档笔记的篇名、摘要、scope 与正文，按相关度返回少量命中和片段。
+fn search_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .ok_or("rumi_note search 需要非空 query")?;
+    let limit = match args.get("limit") {
+        None => SEARCH_DEFAULT_LIMIT,
+        Some(value) => value
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| (1..=SEARCH_MAX_LIMIT).contains(limit))
+            .ok_or_else(|| format!("rumi_note search 的 limit 须为 1–{SEARCH_MAX_LIMIT} 的整数"))?,
+    };
+    let query_lower = query.to_lowercase();
+    let units = search_units(query);
+    let (entries, _) = list_notes_filtered(notes, false)?;
+    let mut hits = Vec::new();
+    for entry in entries {
+        let path = notes.join(&entry.name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_READ_BYTES as u64 {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let (fields, body) = rule_notes::split_frontmatter(&content);
+        let summary = fields
+            .get("summary")
+            .map(|summary| crate::one_line_ws(summary.trim()))
+            .unwrap_or_default();
+        let scope = fields.get("scope").cloned().unwrap_or_default();
+        let (name_score, name_hit) =
+            search_field_score(&entry.name, &query_lower, &units, 12);
+        let (summary_score, summary_hit) =
+            search_field_score(&summary, &query_lower, &units, 8);
+        let (scope_score, scope_hit) =
+            search_field_score(&scope, &query_lower, &units, 4);
+        let (body_score, body_hit) = search_field_score(body, &query_lower, &units, 3);
+        let score = name_score + summary_score + scope_score + body_score;
+        if score == 0 {
+            continue;
+        }
+        let mut matched_in = Vec::new();
+        if name_hit {
+            matched_in.push("name");
+        }
+        if summary_hit {
+            matched_in.push("summary");
+        }
+        if scope_hit {
+            matched_in.push("scope");
+        }
+        if body_hit {
+            matched_in.push("body");
+        }
+        hits.push(SearchHit {
+            name: entry.name.clone(),
+            path: crate::short_path(&path),
+            summary: search_summary(&summary, body),
+            snippet: search_snippet(body, &query_lower, &units),
+            matched_in,
+            score,
+        });
+    }
+    hits.sort_by(|left, right| right.score.cmp(&left.score).then_with(|| left.name.cmp(&right.name)));
+    let total = hits.len();
+    let results: Vec<Value> = hits
+        .into_iter()
+        .take(limit)
+        .map(|hit| {
+            json!({
+                "name": hit.name,
+                "path": hit.path,
+                "summary": hit.summary,
+                "snippet": hit.snippet,
+                "matched_in": hit.matched_in,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "query": query,
+        "count": results.len(),
+        "total": total,
+        "limit": limit,
+        "results": results,
+    }))
+}
+
 fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
-        .ok_or("rumi_note 需要 action：write|edit|rename|merge|delete|list|get")?;
+        .ok_or("rumi_note 需要 action：write|edit|rename|merge|delete|list|get|search")?;
     // 改名和合并也会写其他笔记的引用，必须与单篇编辑共用同一把锁。
     let _lock = match action {
         "edit" | "rename" | "merge" | "delete" => {
@@ -1225,6 +1454,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 Err(error) => archived_note_receipt(notes, name, error),
             }
         }
+        "search" => search_action_in(notes, args),
         "list" => {
             let offset = match args.get("offset") {
                 None => 0,
@@ -1236,7 +1466,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
             list_action_in(notes, offset)
         }
         other => Err(format!(
-            "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get"
+            "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get|search"
         )),
     }
 }
@@ -1351,9 +1581,11 @@ impl Note {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["write", "edit", "rename", "merge", "delete", "list", "get", "decision_list", "decision_show", "decision_propose"], "description": prompt::ACTION},
+                "action": {"type": "string", "enum": ["write", "edit", "rename", "merge", "delete", "list", "get", "search", "decision_list", "decision_show", "decision_propose"], "description": prompt::ACTION},
                 "name": text(prompt::NAME),
+                "query": text(prompt::QUERY),
                 "offset": {"type": "integer", "minimum": 0, "description": "仅 list；续读使用上次的 next_offset"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "description": prompt::LIMIT},
                 "new_name": text(prompt::NEW_NAME),
                 "sources": {"type": "array", "items": {"type": "string"}, "description": prompt::SOURCES},
                 "target": text(prompt::TARGET),
@@ -1600,6 +1832,74 @@ mod tests {
         wait_note_result(client, id).await
     }
 
+    #[test]
+    fn note_search_matches_name_summary_body_and_skips_archived() {
+        let notes = temp_notes("search");
+        std::fs::write(
+            notes.join("R-任务机制.md"),
+            "---\nsummary: 任务卡与超限处理\nscope: global\n---\n## 收口\n超限只收口，不自动建卡。\n先查实时进程再下结论。\n",
+        ).unwrap();
+        std::fs::write(
+            notes.join("A-通用-笔记骨架与内化退化.md"),
+            "---\nsummary: 笔记骨架与分层\nscope: global\n---\n内化前先查引用，退化前先归档。\n",
+        ).unwrap();
+        std::fs::write(
+            notes.join("P-项目.md"),
+            "---\nsummary: 项目概况\n---\n这里讨论任务推进和笔记整理。\n",
+        ).unwrap();
+        std::fs::write(
+            notes.join("Archive-old.md"),
+            "---\nsummary: 任务归档\n---\n内化退化旧稿。\n",
+        ).unwrap();
+
+        let by_name = act(&notes, json!({"action":"search","query":"任务机制"})).unwrap();
+        assert_eq!(by_name["results"][0]["name"], "R-任务机制.md");
+        assert!(by_name["results"][0]["matched_in"].as_array().unwrap().contains(&json!("name")));
+
+        let by_summary = act(&notes, json!({"action":"search","query":"超限处理"})).unwrap();
+        assert_eq!(by_summary["results"][0]["name"], "R-任务机制.md");
+        assert!(by_summary["results"][0]["matched_in"].as_array().unwrap().contains(&json!("summary")));
+
+        let by_body = act(&notes, json!({"action":"search","query":"先查引用"})).unwrap();
+        assert_eq!(by_body["results"][0]["name"], "A-通用-笔记骨架与内化退化.md");
+        assert!(by_body["results"][0]["snippet"].as_str().unwrap().contains("先查引用"));
+        assert!(by_body["results"][0]["matched_in"].as_array().unwrap().contains(&json!("body")));
+
+        // 中文查询补二字片段，不要求原文写成一整串；归档篇不进入检索。
+        let by_bigrams = act(&notes, json!({"action":"search","query":"内化、退化"})).unwrap();
+        assert_eq!(by_bigrams["total"], 1);
+        assert_eq!(by_bigrams["results"][0]["name"], "A-通用-笔记骨架与内化退化.md");
+
+        let limited = act(&notes, json!({"action":"search","query":"任务","limit":1})).unwrap();
+        assert_eq!(limited["count"], 1);
+        assert_eq!(limited["results"].as_array().unwrap().len(), 1);
+        assert!(limited["total"].as_u64().unwrap() >= 2);
+
+        let before = std::fs::read_to_string(notes.join("R-任务机制.md")).unwrap();
+        let _ = act(&notes, json!({"action":"search","query":"超限处理"})).unwrap();
+        assert_eq!(std::fs::read_to_string(notes.join("R-任务机制.md")).unwrap(), before, "search 只读");
+        std::fs::remove_dir_all(&notes).unwrap();
+    }
+
+    #[test]
+    fn note_search_validates_query_limit_and_exposes_schema() {
+        let notes = temp_notes("search-validation");
+        assert!(act(&notes, json!({"action":"search"})).is_err());
+        assert!(act(&notes, json!({"action":"search","query":"  "})).is_err());
+        assert!(act(&notes, json!({"action":"search","query":"笔记","limit":0})).is_err());
+        assert!(act(&notes, json!({"action":"search","query":"笔记","limit":11})).is_err());
+        assert!(act(&notes, json!({"action":"search","query":"笔记","limit":"5"})).is_err());
+        let none = act(&notes, json!({"action":"search","query":"不存在"})).unwrap();
+        assert_eq!(none["count"], 0);
+        assert_eq!(none["total"], 0);
+        assert!(none["results"].as_array().unwrap().is_empty());
+        let schema = Note::parameters();
+        assert!(schema["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("search")));
+        assert!(schema["properties"]["query"].is_object());
+        assert_eq!(schema["properties"]["limit"]["maximum"], 10);
+        std::fs::remove_dir_all(&notes).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_note_roundtrip_across_two_clients() {
         let data = temp_notes("hub-roundtrip");
@@ -1613,6 +1913,9 @@ mod tests {
         send_note(&mut a, "a-write", "write", json!({"action":"write","name":"P-共享","content":"跨端内容"})).await.unwrap();
         let listed = send_note(&mut b, "b-list", "list", json!({"action":"list"})).await.unwrap();
         assert!(list_names(&listed).contains(&"P-共享.md"), "B 端应看见 A 写入");
+        let searched = send_note(&mut b, "b-search", "search", json!({"action":"search","query":"跨端"})).await.unwrap();
+        assert_eq!(searched["count"], 1);
+        assert_eq!(searched["results"][0]["name"], "P-共享.md");
         let got = send_note(&mut b, "b-get", "get", json!({"action":"get","name":"P-共享"})).await.unwrap();
         assert_eq!(got["content"], "跨端内容");
         send_note(&mut a, "a-update", "write", json!({"name":"P-共享","content":"跨端内容

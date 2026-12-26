@@ -77,7 +77,7 @@ src/（rumi 应用）
 | `log/decision/decisions.json` | **项目决策与口径账**：稳定 ID、版本、作用域、状态与替代关系的结构化记录；与任务状态、自由笔记分开 | ledger/decision.rs |
 | `log/cron/<id>.json`、`log/cron/runs/<id>.jsonl` | cron 定义与运行记录 | integrations/cron/、hub/cron.rs |
 | `log/room-results/` | 房间长回复/查询回执分页结果 | hub/room_result.rs |
-| `notes/` | 笔记 Markdown，`rumi_note` 按需读写；不再自动注入 agent 常驻提示，旧 `rules.inject` 仅兼容保留。单篇硬上限 32KB | agent/tools/note.rs、agent/rule_notes.rs |
+| `notes/` | 笔记 Markdown，`rumi_note` 按需检索、读取和写入；不再自动注入 agent 常驻提示，旧 `rules.inject` 仅兼容保留。单篇硬上限 32KB | agent/tools/note.rs、agent/rule_notes.rs |
 | `memory/checkpoints/<key>.json` | 上下文压缩检查点；键 room／dm-a-b／task-<id>／bg-<job> | agent/rig_memory.rs |
 | `mcp.json`、`log/mcp/` | 会话 MCP 配置与 stdio MCP stderr 日志 | agent/rig_rmcp.rs |
 | `executors/<id>/` | 执行器清单 `executor.json`、职责正文 `duty.md`、usage；**设备持有，不跨设备同步** | executor.rs 及各客户端 |

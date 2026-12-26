@@ -1,7 +1,9 @@
 pub(crate) mod note {
-    pub(crate) const DESCRIPTION: &str = "管理持久笔记（write/edit/rename/merge/delete/list/get）；新建或改名前先 list 对齐既有族，按当前关系分类，同族合并，新增域先问用户；单篇≤32KB。项目口径卡用 decision_*，草案须用户显式 /口径 确认。";
+    pub(crate) const DESCRIPTION: &str = "管理持久笔记（write/edit/rename/merge/delete/list/get/search）；新建或改名前先 list 对齐既有族，按当前关系分类，同族合并，新增域先问用户；单篇≤32KB。项目口径卡用 decision_*，草案须用户显式 /口径 确认。";
     pub(crate) const ACTION: &str = "操作类型";
     pub(crate) const NAME: &str = "笔记名";
+    pub(crate) const QUERY: &str = "search 必填：查旧口径、相关规则或主题的关键词；命中后用 get 读原文";
+    pub(crate) const LIMIT: &str = "仅 search；返回最多几条，默认 5，范围 1–10";
     pub(crate) const NEW_NAME: &str = "重命名后的笔记名";
     pub(crate) const SOURCES: &str = "合并的源笔记";
     pub(crate) const TARGET: &str = "合并后的笔记名";

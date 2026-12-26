@@ -36,7 +36,7 @@
 - 上下游：依赖 `crate::client::device::HubCandidate`、std Mutex；被 `agent/tools/{cron,note,task}.rs` 的写路径与测试夹具读写。
 
 ### `src/agent/tools/note.rs`
-- 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list 七个笔记 action，另有 `decision_list`/`decision_show`/`decision_propose` 三个项目口径卡动作（转 `ledger::decision::execute_in`；只提案与读取，不能确认生效）。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → 当前连接 Hub（`ClientMsg::Note`；登录/candidate 回落/切链时重配，远端失败不回落本地）→ 仅无连接时本地直写。`list` 回执附带 `hint`/`entry`/`dictionary_entries` 供 TUI 词典与补全投影。
+- 职责：`rumi_note` 持久笔记工具，根固定 `{data}/notes/`；write/edit/rename/merge/delete/get/list/search 八个笔记 action，另有 `decision_list`/`decision_show`/`decision_propose` 三个项目口径卡动作（转 `ledger::decision::execute_in`；只提案与读取，不能确认生效）。edit 用 sha256 乐观并发控制 + 唯一原文替换；rename/merge 同步其他笔记与任务卡上的旧名引用（快照回滚保原子性）；路由：本机 Hub dispatch → 当前连接 Hub（`ClientMsg::Note`；登录/candidate 回落/切链时重配，远端失败不回落本地）→ 仅无连接时本地直写。`list` 回执附带 `hint`/`entry`/`dictionary_entries` 供 TUI 词典与补全投影。`search` 只读检索未归档笔记的篇名、摘要、scope 与正文，返回少量命中（默认 5、最多 10）及摘要、命中片段和命中字段，不改写任何笔记；不依赖额外模型。
 - 关键类型/函数/常量：
   - `WAIT = Duration::from_secs(10)`
   - `MAX_NAME_BYTES: usize = 120`
@@ -117,7 +117,7 @@
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
 ### `src/prompts/system.rs`
-- 职责：系统提示词组装中心。`OPENING_MAX_BYTES = 1024`（UTF-8 字节）；`system_prompt` 只拼内置紧凑规则，不读取或注入规则笔记、A/R 目录、技能清单或链接格式文档。`chat`/`foreground` 为 `PREAMBLE_LINE` + `duty_body_in` + `SESSION_RULES` + `PROCESS_EVIDENCE` + 短 `REPLY_STYLE`；`task` 为 `PREAMBLE_LINE` + duty + `TASK_RULES` + 可选的 `task_tool_guide`。自定义 `opts.duty` 或超长配置最终按 UTF-8 字符边界硬截到 1024 字节并写错误日志。笔记与口径通过 `rumi_note list/get` 按需读取；任务专属协议、仓库 AGENTS.md 和交付要求由 task 提示另行追加，不占常驻开场。
+- 职责：系统提示词组装中心。`OPENING_MAX_BYTES = 1024`（UTF-8 字节）；`system_prompt` 只拼内置紧凑规则，不读取或注入规则笔记、A/R 目录、技能清单或链接格式文档。`chat`/`foreground` 为 `PREAMBLE_LINE` + `duty_body_in` + `SESSION_RULES` + `PROCESS_EVIDENCE` + 短 `REPLY_STYLE`；`task` 为 `PREAMBLE_LINE` + duty + `TASK_RULES` + 可选的 `task_tool_guide`。自定义 `opts.duty` 或超长配置最终按 UTF-8 字符边界硬截到 1024 字节并写错误日志。笔记与口径通过 `rumi_note list/search/get` 按需检索与读取；任务专属协议、仓库 AGENTS.md 和交付要求由 task 提示另行追加，不占常驻开场。
 - 关键类型/函数/常量：`PREAMBLE_LINE`＝「你是 rumi。」；`OPENING_MAX_BYTES`；`SESSION_RULES`（授权边界、先自查再问、默认自办、不改仓库代码/文件、交付验收、未验证不称完成、查现状优先工具与 MCP 且独立只读取数可并发）；`TASK_RULES`（执行侧先读仓库 AGENTS.md、缺工具如实说、失败/未验证不写成完成）；`PROCESS_EVIDENCE`；`SELF_CHECK_RULE`；`duty_body_in`（opts.duty→内嵌，非 rumi 空）；`executor_scope`；`sections`；`clip_to_opening`。`ROOM_MENTION`/`room_mention_prompt` 保留三 kind 决策 JSON 与 reply 的短回复口径（≤1024 字节）。
 - 旧分区已移除：`NOTE_PARA_BLOCK`、`RULE_NOTES_HEADER`/索引块、`SESSION_FOLLOWUP`、`DECISION_DEFAULT_RULE`、`TOOL_ROUTING`、`SESSION_EXIT`、`SESSION_PROGRESS` 不再进入 agent 提示。首轮模型路由模块也已移除；查证、编码交办、默认 driver 与建卡去重由主模型使用工具、`agent::tools::task` 和实际工具权限承担。
 - 测试辅助：`compose_prompt` 与 `rule_notes_block` 仅在 `#[cfg(test)]` 下供旧规则读取测试/诊断使用，不参与生产开场。`rule_notes_block` 只返回笔记渲染，不再前挂 PARA 或截断到开场预算。
@@ -152,7 +152,7 @@
 ### `src/prompts/tools.rs`
 - 职责：工具描述与参数说明的固定文案库，按工具分三个子模块：note、cron、workspace；技能（skill）与 reach 子模块已随对应工具移除。属内核策略层（描述是内核固定的工具契约口径）。
 - 关键类型/函数/常量：
-  - `mod note`：DESCRIPTION 为紧凑笔记使用说明（管理持久笔记、先 list 对齐既有族、按当前关系分类、同族合并、新增域先问、单篇≤32KB、口径卡走 decision_*）；不再重复旧的前缀注入语义。＋ACTION/NAME/NEW_NAME/SOURCES/TARGET/CONTENT/OLD_TEXT/EXPECTED_SHA256（「edit 必填：先 get，原样传入该次回执的 sha256」）/NEW_TEXT。
+  - `mod note`：DESCRIPTION 为紧凑笔记使用说明（管理持久笔记、先 list 对齐既有族、按当前关系分类、同族合并、新增域先问、单篇≤32KB、口径卡走 decision_*）；不再重复旧的前缀注入语义。＋ACTION/NAME/QUERY（search 必填）/LIMIT/NEW_NAME/SOURCES/TARGET/CONTENT/OLD_TEXT/EXPECTED_SHA256（「edit 必填：先 get，原样传入该次回执的 sha256」）/NEW_TEXT。
   - `mod cron`：DESCRIPTION（list/show/create/update/run/dry/pause/resume/delete；到点后台跑完，有结果才汇报；仅发起人或主人可改删；machine 缺省本机；dry 只分析）＋ACTION/ID/FROM/DEF（单轮时间预算、创建前静态可运行性校验）/PATCH。
   - `mod workspace`：`NOTES_PATH_HINT`（「~/.rumi/notes 下路径请改用 rumi_note get/write。」）、`OUTSIDE_ROOT_HINT`（「其余目录外路径请改用 shell。」）、`SHELL_OBJECT_REQUIRED`/`SHELL_COMMAND_REQUIRED`；`scoped_description(base, roots)`：根目录写进描述＋「此限制不是安全边界」；`shell(default_secs, max_secs, session)`：sh -c 执行、默认/最大超时，session lane 注明同受 allow 名单与黑名单约束。
 - 上下游：workspace 子模块 use `std::path::PathBuf`；被 tools/note.rs、tools/cron.rs、tools/mod.rs（编码工具描述与 shell 报错）引用。

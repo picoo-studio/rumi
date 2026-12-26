@@ -435,7 +435,7 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 来源：`src/config.rs`、`src/agent/shell_timeout.rs`。日志上限与任务卡字数提醒字段已移除；日志回收用 `scripts/log-retention.sh`（见维护手册）。
 
-Agent 常驻提示由内核内置的紧凑规则生成，系统提示硬上限 `OPENING_MAX_BYTES = 1024` 字节；规则笔记、口径目录、技能清单不再自动拼进开场。笔记通过 `rumi_note list/get` 按需读取，`Rule-/A-/P-/R-/Archive-` 只是笔记归类前缀，不再表示自动注入层级。旧的 `rules.inject`、`rule_notes_preamble_*` 仅为兼容保留，不再影响 agent 常驻提示。
+Agent 常驻提示由内核内置的紧凑规则生成，系统提示硬上限 `OPENING_MAX_BYTES = 1024` 字节；规则笔记、口径目录、技能清单不再自动拼进开场。笔记通过 `rumi_note list/search/get` 按需检索与读取，`Rule-/A-/P-/R-/Archive-` 只是笔记归类前缀，不再表示自动注入层级。旧的 `rules.inject`、`rule_notes_preamble_*` 仅为兼容保留，不再影响 agent 常驻提示。
 
 **座位的职责文本**来自显式 `opts.duty`，或 Rumi 内嵌的短职责；其他执行器的盘上 `duty.md` 仍由执行器侧读取，不因此自动注入规则笔记。外部 CLI 的固定配方放 duty，长期结论与事项才写笔记。
 
@@ -592,7 +592,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 - 历史遗留、现行代码不读写：旧 Mulling 页、`Ctrl+R` 词云与 Loop 意图已随琢磨退役移除；旧 `ruminations/` 文件保留但不再生成或读取。
 - `rumi_note` 是**笔记与长期规则的唯一入口**，根固定 `{data}/notes/`，不越出笔记目录。
 - 不要写进执行器身份的短字段或 `executors/<id>/duty.md`（那是执行器提示词本体，不是笔记）。
-- 五类前缀只是笔记归类：`Rule-` 硬规矩、`R-` 参考资料、`P-` 项目、`A-` 长期口径、`Archive-` 归档；都不再自动注入 agent 常驻开场，需要时用 `rumi_note list/get` 读取。
+- 五类前缀只是笔记归类：`Rule-` 硬规矩、`R-` 参考资料、`P-` 项目、`A-` 长期口径、`Archive-` 归档；都不再自动注入 agent 常驻开场，需要时用 `rumi_note list/search/get` 查找和读取。
 - 旧 `rules.inject`（全文/目录）仅作兼容保留，不再改变系统提示；旧 `rule_notes_preamble_*` 字段同理。
 - `edit` 成功回执带 `bytes` 与 `sha256`；失败回执（版本冲突／原文未找到／出现多次／缺 `expected_sha256`）一律带当前字节数、`sha256` 与**目标区首行**（命中处所在行，未命中时取最相近行），用来分清「被别的执行器改掉」与「自己抄错原文」。
 - 整篇搬进 `notes/Archive-*/` 的笔记，`get` 会回退到归档目录返回正文并标 `archived`／`archived_in`／`hint`（「已归档于 <路径>」）；同名多份只报位置，不替调用方猜。归档目录只读，`edit`／`rename`／`delete` 不动归档目录。

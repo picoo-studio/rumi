@@ -85,7 +85,7 @@
 - 上下游：use `rig_rmcp`（McpConnection/McpTool/rmcp transports）、`rig_core::tool::DynamicTool`、`crate::security::perm::{Lane, Policy}`、`crate::security::log_redaction`。调用方：`agent/llm.rs`、`rig_loop.rs`（装载工具）、`hub/dispatch/mention.rs`（提及调用）、`hub/mod.rs`、`hub/presence.rs`（会话服务器清单）。测试用进程内 duplex MCP 服务验证缓存共用、失败重试、白名单/权限过滤与命名。
 
 ### `src/agent/rule_notes.rs`
-- 职责：笔记 frontmatter 解析与旧的规则/口径渲染工具。生产函数只保留 `split_frontmatter`/`priority_of` 供 `rumi_note` 与词典使用；规则笔记的注入/摘要/目录渲染不再被 `system_prompt` 调用，`rules.inject` 仅作旧配置兼容。笔记通过 `rumi_note list/get` 按需读取，不占 agent 常驻提示预算。
+- 职责：笔记 frontmatter 解析与旧的规则/口径渲染工具。生产函数只保留 `split_frontmatter`/`priority_of` 供 `rumi_note` 与词典使用；规则笔记的注入/摘要/目录渲染不再被 `system_prompt` 调用，`rules.inject` 仅作旧配置兼容。笔记通过 `rumi_note list/search/get` 按需检索与读取，不占 agent 常驻提示预算。
 - 关键类型/函数/常量：`priority_of`、`split_frontmatter`、`scope_set` 仍为生产辅助；旧的 `Inject`/`Mode`/`RenderOpts`/`preamble_block_with`/`preamble_block_within`/`collect_rules`/`fit_full_blocks` 等只为诊断和单测保留（模块级 `allow(dead_code)`），不参与 agent 开场。`split_frontmatter` 兼容 BOM/CRLF、键小写、值去引号。
 - 命名与体积限制不在本文件：前缀形状与归档判定在 `note_name.rs`；字节上限在 `agent/tools/note.rs`（`MAX_CONTENT_BYTES = 32KB` 硬拒、`WARN_CONTENT_BYTES = 5KB` 软告警）。`note_name::is_rule` 只为 `R-` 旧规则的排序/词典展示保留，不代表当前默认注入前缀。
 - 上下游：use `crate::note_name`、`crate::prompts::system`。调用方：`prompts/system.rs`（compose_prompt 注入）、`model_gateway.rs`（`ChatConfig::rule_notes_opts`）、`agent/tools/note.rs`（复用 split_frontmatter/priority_of 排序）、`presentation/glossary.rs`（frontmatter 解析）。测试覆盖多值 scope、global、注入表配置与回退、Full/Summary 渲染。
