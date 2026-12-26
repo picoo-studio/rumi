@@ -11,7 +11,6 @@ pub(crate) mod rig_loop;
 pub(crate) mod rig_memory;
 pub(crate) mod rig_rmcp;
 pub(crate) mod rule_notes;
-mod session_route;
 pub(crate) mod shell_timeout;
 pub(crate) mod task_thread;
 pub(crate) mod tools;

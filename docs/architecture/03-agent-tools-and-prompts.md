@@ -89,7 +89,7 @@
   - 读侧：`SHOW_MAX_BYTES = 8*1024`、`SHOW_FIELD_BYTES = 1536`、`SHOW_DETAIL_PAGE_BYTES = 1024`（源字节页大小，JSON 转义最多 6 倍膨胀）。`show_summary`按优先级装字段（delivery_state/dispatch 不封顶，其余每字段 ≤1536），超预算列 truncated_fields；detail 分页 offset 须落在 char boundary，回 next_offset。`observed_task`结果预览 `PREVIEW_CHARS = 512`。
   - `wait_task_with_poll`：`TaskChanges::subscribe` 唤醒 + 250ms 轮询兜底；结案（Done）或 Todo 且已有交付（`has_delivery`）即返回 observed，Doing 继续等；超时报 `wait_timeout, status:"unknown"`（note 写明执行状态未知、不判失败不重派），不改卡不重派。create+await_result 把等待结果挂 `observation`，保留建卡证据。
   - 写路由 `resolve_task_route`：InProcess（CONNECTION 已 configure）→ HubLocal（HUB_DISPATCH，owner=saved_name 或 DEFAULT_SOURCE）→ PreferredHub（`rpc_target` TCP）。`send_request`编码 TaskCreate/TaskReassign/TaskUpdate/TaskControl（promote 与 create 同参时产出同一个 Create 请求）；create 等 `RUMI_TASK_CREATED ` 前缀 JSON，其余走 `wait_simple_sys`（phase=reassign/update/control）。旧 TaskAnswer/TaskVerify 与 `TASK_VERIFY_RECEIPT` tag（历史遗留、现行代码不读写）已删除。
-  - `created_id`/`created_task_id` 校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（会话首轮判 handoff 或超限时按当前来源会话建卡转后台，返回卡号；新建 handoff 可带路由选出的外部 Agent 驱动）；`session_handoff_continue`（判成续办时通过 `TaskToolRequest::Continue` 续到在办卡，不新建第二张）。建卡意图在会话首轮由 `session_route::classify` 判定，不再靠参数里的旧 `handoff` 字段。
+  - `created_id`/`created_task_id` 校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（仅会话中途因工具权限不足被迫交办时，按当前来源会话建卡并指定 dsh 驱动，返回卡号）。首轮不做模型路由；日常交办由主模型调用 `rumi_task create`。
 - 上下游：use `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,ServerMsg,TaskAction}`（`TaskDispatchSpec` 走全路径）、`client::device::{rpc_target,HubCandidate}`、`prompts::task`；`crate::ledger::task`（投影/校验/订阅）与 `task_ops`（resolve/board/links）走全路径；被 mod.rs 两桥、task_read.rs（show_record/parameters 复用）、Hub（install_hub_dispatch/configure/set_owner）调用。
 
 ### `src/prompts/mod.rs`
@@ -119,7 +119,7 @@
 ### `src/prompts/system.rs`
 - 职责：系统提示词组装中心。`OPENING_MAX_BYTES = 1024`（UTF-8 字节）；`system_prompt` 只拼内置紧凑规则，不读取或注入规则笔记、A/R 目录、技能清单或链接格式文档。`chat`/`foreground` 为 `PREAMBLE_LINE` + `duty_body_in` + `SESSION_RULES` + `PROCESS_EVIDENCE` + 短 `REPLY_STYLE`；`task` 为 `PREAMBLE_LINE` + duty + `TASK_RULES` + 可选的 `task_tool_guide`。自定义 `opts.duty` 或超长配置最终按 UTF-8 字符边界硬截到 1024 字节并写错误日志。笔记与口径通过 `rumi_note list/get` 按需读取；任务专属协议、仓库 AGENTS.md 和交付要求由 task 提示另行追加，不占常驻开场。
 - 关键类型/函数/常量：`PREAMBLE_LINE`＝「你是 rumi。」；`OPENING_MAX_BYTES`；`SESSION_RULES`（授权边界、先自查再问、默认自办、不改仓库代码/文件、交付验收、未验证不称完成、查现状优先工具与 MCP 且独立只读取数可并发）；`TASK_RULES`（执行侧先读仓库 AGENTS.md、缺工具如实说、失败/未验证不写成完成）；`PROCESS_EVIDENCE`；`SELF_CHECK_RULE`；`duty_body_in`（opts.duty→内嵌，非 rumi 空）；`executor_scope`；`sections`；`clip_to_opening`。`ROOM_MENTION`/`room_mention_prompt` 保留三 kind 决策 JSON 与 reply 的短回复口径（≤1024 字节）。
-- 旧分区已移除：`NOTE_PARA_BLOCK`、`RULE_NOTES_HEADER`/索引块、`SESSION_FOLLOWUP`、`DECISION_DEFAULT_RULE`、`TOOL_ROUTING`、`SESSION_EXIT`、`SESSION_PROGRESS` 不再进入 agent 提示。`TOOL_ROUTING`/`SESSION_EXIT` 的编码转交、默认 driver 与建卡去重由 `agent::session_route`、`agent::tools::task` 和实际工具权限承担。
+- 旧分区已移除：`NOTE_PARA_BLOCK`、`RULE_NOTES_HEADER`/索引块、`SESSION_FOLLOWUP`、`DECISION_DEFAULT_RULE`、`TOOL_ROUTING`、`SESSION_EXIT`、`SESSION_PROGRESS` 不再进入 agent 提示。首轮模型路由模块也已移除；查证、编码交办、默认 driver 与建卡去重由主模型使用工具、`agent::tools::task` 和实际工具权限承担。
 - 测试辅助：`compose_prompt` 与 `rule_notes_block` 仅在 `#[cfg(test)]` 下供旧规则读取测试/诊断使用，不参与生产开场。`rule_notes_block` 只返回笔记渲染，不再前挂 PARA 或截断到开场预算。
 
 ### `src/prompts/task_history.rs`

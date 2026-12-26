@@ -50,7 +50,7 @@ pub struct Opts {
     pub source_device: String,
     pub source_role: String,
     pub source_job_id: Option<String>,
-    /// 卡收尾唤醒来源会话的回执轮：正文是系统回执、不是用户新消息，不走首轮路由。
+    /// 卡收尾唤醒来源会话的回执轮：正文是系统回执、不是用户新消息，不触发中途交办。
     pub card_wake: bool,
     /// Checkpoint key (`room` or a sanitized DM pair). Empty skips history load.
     pub history_key: String,

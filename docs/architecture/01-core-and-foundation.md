@@ -63,7 +63,7 @@
 ### `crates/rumi-runtime/src/model.rs`
 - 职责：Rig-native 的一次性模型调用层：构造 OpenAI 兼容网关端点、组装 Rig 模型与请求设置、提供纯文本/结构化补全，并统一错误分类（HTTP 状态、错误码、是否可重试）；工具循环的 Rig agent 由调用方用 `agent_model` 构造。不持有 Rumi 配置解析或产品路由。
 - 关键类型/函数/常量：`ModelEndpoint{base_url, api_key, model}`（`new`）；`agent_model(endpoint, …)`；`RequestSettings`（`with_temperature`/`with_max_tokens`/`with_additional_params`）；`ModelCallError`（`http_status`/`kind_code`/`retryable`）；`TextReply`；`complete_text`、`complete_typed<T>`、`assistant_text`。
-- 上下游：依赖 `rig_core`（`CompletionRequest`、`Message`、`AssistantContent`、OpenAI provider）、`serde_json`；被 `agent/rig_loop.rs`（OnceGateway/工具循环适配）、`agent/session_route.rs`（短分类）、`agent/model_gateway.rs` 的配置调用方使用。
+- 上下游：依赖 `rig_core`（`CompletionRequest`、`Message`、`AssistantContent`、OpenAI provider）、`serde_json`；被 `agent/rig_loop.rs`（OnceGateway/工具循环适配与短回执）、`agent/model_gateway.rs` 的配置调用方使用。
 
 ### `src/lib.rs`
 - 职责：应用 crate 根：声明全部私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。

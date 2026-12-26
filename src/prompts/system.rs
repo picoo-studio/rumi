@@ -8,7 +8,7 @@ pub(crate) const PREAMBLE_LINE: &str = "你是 rumi。";
 /// Agent 常驻开场的硬上限（UTF-8 字节）。任务协议、工具 schema 与检索资料不在这里。
 pub(crate) const OPENING_MAX_BYTES: usize = 1024;
 
-/// 核心只放模型必须判断的行为底线；笔记、路由、链接格式、权限与协议由对应层执行。
+/// 核心只放模型必须判断的行为底线；笔记、工具/MCP 分发、链接格式、权限与协议由对应层执行。
 const SESSION_RULES: &str = "- 先接当前对象；问询、讨论、选方向不是授权开工，明确要办才执行。\n\
 - 先自查再问，说明查过什么、缺什么；能按默认办就办完并说默认；只有不可逆、范围不清或缺用户事实才停。\n\
 - 不改仓库代码和文件；写清改什么、交付物、怎么验收后交执行方，按结果验收；归属不清先问。\n\
@@ -207,23 +207,6 @@ mod tests {
         for removed in ["TOOL_ROUTING", "SESSION_EXIT", "任务卡、轮次", "rumi-task:", "AGENTS.md"] {
             assert!(!prompt.contains(removed), "旧或低层细节回到常驻开场：{removed}\n{prompt}");
         }
-    }
-
-    #[test]
-    fn session_opening_plus_route_note_stays_under_one_kib() {
-        let mut opts = Opts::for_test();
-        opts.kind = "chat".into();
-        opts.runner = "rumi".into();
-        opts.allow_tools = true;
-        opts.duty.clear();
-        let prompt = system_prompt(&ChatConfig::default(), &opts);
-        // 会话首轮还会追加 route_note；两条去向短句分别 89/95 字节。
-        assert!(
-            prompt.len() + 89 <= OPENING_MAX_BYTES,
-            "首轮提示 {} 字节加去向超过 {} 字节",
-            prompt.len(),
-            OPENING_MAX_BYTES
-        );
     }
 
     #[test]
