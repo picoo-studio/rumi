@@ -109,11 +109,29 @@ pub(crate) fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     if at >= text.len() || !text.is_char_boundary(at) {
         return None;
     }
-    if text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-    {
+    if text[..at].chars().next_back().is_some_and(is_ref_word) {
+        return None;
+    }
+    scan_nid_at(text, at)
+}
+
+/// 定时任务号形态：`c-<任务号>`（如 `c-1a2afa0cb9f-1e11`），两侧要求非词字符。
+pub(crate) fn cron_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    if at >= text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    if text[..at].chars().next_back().is_some_and(is_ref_word) {
+        return None;
+    }
+    if !text[at..].starts_with("c-") {
+        return None;
+    }
+    let (end, _) = scan_nid_at(text, at + 2)?;
+    Some((end, &text[at..end]))
+}
+
+fn scan_nid_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    if at >= text.len() || !text.is_char_boundary(at) {
         return None;
     }
     let bytes = text.as_bytes();
@@ -247,6 +265,20 @@ pub(crate) fn builtin_bare_at(text: &str, at: usize) -> Option<(usize, DictLink)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cron_ids_and_task_ids_keep_word_boundaries() {
+        let text = "（c-1a2afa0cb9f-1e11）与 1a2b294b51f-d0d";
+        let at = text.find("c-1").unwrap();
+        let (end, id) = cron_id_at(text, at).unwrap();
+        assert_eq!(id, "c-1a2afa0cb9f-1e11");
+        assert_eq!(&text[end..], "）与 1a2b294b51f-d0d");
+        assert!(cron_id_at("(c-1a2afa0cb9f-1e11)", 1).is_some());
+        assert!(cron_id_at("xc-1a2afa0cb9f-1e11", 1).is_none());
+        assert!(cron_id_at("c-probe", 0).is_none());
+        let task_at = text.find("1a2b").unwrap();
+        assert_eq!(task_id_at(text, task_at).unwrap().1, "1a2b294b51f-d0d");
+    }
 
     #[test]
     fn cron_links_parse_scheme_and_bracketed_name() {

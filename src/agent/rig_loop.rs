@@ -19,7 +19,7 @@ use crate::agent::rig_memory::{
     plan_context, text_tokens_and_chars, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
-use crate::presentation::final_text;
+use crate::presentation::{final_text, warn_reply_style};
 use crate::prompts::system::system_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
@@ -167,6 +167,7 @@ async fn session_budget_short_reply(
     if text.is_empty() || SESSION_BUDGET_BANNED.iter().any(|word| text.contains(word)) {
         return None;
     }
+    warn_reply_style(&text);
     Some(text)
 }
 
@@ -438,6 +439,7 @@ async fn session_handoff_receipt(
     if text.is_empty() || SESSION_BUDGET_BANNED.iter().any(|word| text.contains(word)) {
         fallback
     } else {
+        warn_reply_style(text);
         text.to_string()
     }
 }
@@ -1104,6 +1106,9 @@ async fn run_with_task_turn_limit_inner(
                 let answer = final_text(response.output());
                 if answer.is_empty() {
                     return Err("Rig loop 返回空回复".into());
+                }
+                if Lane::for_turn(opts.kind) == Lane::Session {
+                    warn_reply_style(&answer);
                 }
                 let _ = tx.send(Ev::Replace(answer.clone())).await;
                 return Ok(answer);

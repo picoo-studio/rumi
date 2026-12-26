@@ -34,8 +34,8 @@
 - 上下游：依赖 `rumi_core::client::Client`（connect_silent）与 `rumi_core::protocol::{ClientMsg, ServerMsg}`；被 `cli/mod.rs` 的 `Result` 分流调用；host/port/token 由 `client_args_with_preferred_hub` 预先注入偏好。
 
 ### `src/presentation/mod.rs`
-- 职责：呈现层门面：声明 glossary/links/markdown/reply/table 五个子模块，re-export `final_text`/`split_reasoning`/`trim_owned`/`REPLY_STYLE`/`TableIntent`；定位是「共享回复呈现：输出约定与文本语义，不含 UI 状态」。
-- 关键类型/函数/常量：`pub(crate) use reply::{final_text, split_reasoning, trim_owned, REPLY_STYLE}`、`pub(crate) use table::TableIntent`；glossary/links/markdown 为 pub(crate) 模块，reply/table 私有仅经 re-export。
+- 职责：呈现层门面：声明 glossary/links/markdown/reply/table 五个子模块，re-export `final_text`/`split_reasoning`/`trim_owned`/`warn_reply_style`/`REPLY_STYLE`/`TableIntent`；定位是「共享回复呈现：输出约定与文本语义，不含 UI 状态」。
+- 关键类型/函数/常量：`pub(crate) use reply::{final_text, split_reasoning, trim_owned, warn_reply_style, REPLY_STYLE}`、`pub(crate) use table::TableIntent`；glossary/links/markdown 为 pub(crate) 模块，reply/table 私有仅经 re-export。
 - 上下游：被 `src/agent/`（llm/rig_loop/rig_hook）、`src/prompts/system.rs`、`src/client/tui/` 各视图、`src/cli/mod.rs`（links::install）使用。
 
 ### `src/presentation/glossary.rs`
@@ -45,7 +45,7 @@
 
 ### `src/presentation/links.rs`
 - 职责：链接语义中枢：只做内置识别——`rumi-note:`/`rumi-task:`/`rumi-cron:`/裸 URL/任务号/笔记名/定时名；执行器注入的外部链接规则（`LinkResolver`）已移除，规则只认白名单 scheme。
-- 关键类型/函数/常量：`LinkKind`（Url/Note/Task/Cron/Cmd/Other(String)）、`DictLink{kind,target}`、`parse_link`（`kind:target`，可带 `link:` 前缀，目标禁控制字符）、`dict_link_from_dest`（Markdown 目的地入口，只认内置 scheme）、`builtin_dest`（`%20` 还原空格）、`task_id_at`（首段 ≥6 位小写 hex 且含字母 + `-` + 1–6 位 hex，两侧非词字符，`2026-12-04` 不误认）、`note_name_at`（前缀 `R-/P-/A-/Archive-`）、`cron_name_at`、`url_at`、`bare_link_at`/`builtin_bare_at`。
+- 关键类型/函数/常量：`LinkKind`（Url/Note/Task/Cron/Cmd/Other(String)）、`DictLink{kind,target}`、`parse_link`（`kind:target`，可带 `link:` 前缀，目标禁控制字符）、`dict_link_from_dest`（Markdown 目的地入口，只认内置 scheme）、`builtin_dest`（`%20` 还原空格）、`task_id_at`（首段 ≥6 位小写 hex 且含字母 + `-` + 1–6 位 hex，两侧非词字符，`2026-12-04` 不误认）、`cron_id_at`（`c-` + 任务号形，两侧非词字符）、`note_name_at`（前缀 `R-/P-/A-/Archive-`）、`cron_name_at`、`url_at`、`bare_link_at`/`builtin_bare_at`。
 - 上下游：依赖 `regex`、`url`、`serde`；被 `client/tui/`（notes/tasks/transcript/markdown/input/state）、`agent/llm.rs`、`agent/rig_rmcp.rs`、`glossary.rs` 使用。
 
 ### `src/presentation/markdown.rs`
@@ -54,9 +54,9 @@
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
 ### `src/presentation/reply.rs`
-- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏、常规答复不超 300 字；描述任务进展只用「在办／等你决定／已结束」，具体情况用排队中／正在做／会自动复查／受阻／有一步没做成／上次中断，不出现任务卡、轮次、交接、收尾、结案、回执、待拍板等内部或旧状态词；提到任务卡不写裸卡号，一律用 `[卡标题](rumi-task:<卡号>)` Markdown 链接、链接文字用标题）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
-- 关键类型/函数/常量：`REPLY_STYLE: &str`、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）。测试覆盖缓冲复用与未闭合块行为。
-- 上下游：经 `presentation/mod.rs` re-export；被 `agent/llm.rs`、`agent/rig_loop.rs`、`agent/rig_hook.rs`、`prompts/system.rs`（REPLY_STYLE 进系统提示）使用。
+- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、一段说清、不铺过程与路径、不附核实行；描述任务进展只用「在办／等你决定／已结束」，具体情况用排队中／正在做／会自动复查／受阻／有一步没做成／上次中断，不出现任务卡、轮次、交接、收尾、结案、回执、待拍板等内部或旧状态词；附详情用事情名称作链接标题，不写裸编号）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
+- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词、裸卡号与裸定时编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。测试覆盖缓冲复用、未闭合块、扫描命中与链接/URL 豁免。
+- 上下游：经 `presentation/mod.rs` re-export；被 `agent/rig_loop.rs`（聊天回复与短回执出口）与 `prompts/system.rs`（REPLY_STYLE 进系统提示）使用。
 
 ### `src/presentation/table.rs`
 - 职责：把工具返回的结构化 JSON 按 `TableIntent`（rows 路径 + 标题 + 列映射）渲染成 Markdown 表格：字节预算内逐字写入，单元格字面转义（控制字符换空格、ASCII 标点加 `\`），超预算或列全不匹配返回 None 走原始文本回落。
