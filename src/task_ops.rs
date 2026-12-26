@@ -229,6 +229,22 @@ fn ordinary_followups_are_not_task_commands() {
     }
 }
 
+#[test]
+fn launch_prompt_summary_hides_continue_protocol_wire_text() {
+    let request = ContinueRequest {
+        task_id: "card-1".into(),
+        kind: "thread".into(),
+        session_id: String::new(),
+        open: String::new(),
+        text: "目前进展怎么样".into(),
+        previous: "上一轮结论".into(),
+    }
+    .encode();
+    assert_eq!(launch_prompt_summary(&request), "继续任务：目前进展怎么样");
+    assert_eq!(launch_prompt_summary("RUMI_TASK_CONTINUE not-json"), "继续任务");
+    assert_eq!(launch_prompt_summary("普通任务正文"), "普通任务正文");
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ContinueRequest {
     pub task_id: String,
@@ -269,6 +285,17 @@ impl ContinueRequest {
 
 /// 没有可续接的执行器会话时，追问直接在任务线上开新一轮。
 pub(crate) const THREAD_KIND: &str = "thread";
+
+/// Hub 启动状态用的人话摘要。续跑请求在线上是协议文本，绝不能原样展示给用户。
+pub(crate) fn launch_prompt_summary(text: &str) -> String {
+    if let Ok(Some(request)) = ContinueRequest::decode(text) {
+        return format!("继续任务：{}", crate::agent::llm::one_line(&request.text));
+    }
+    if text.trim_start().starts_with(CONTINUE_PREFIX) {
+        return "继续任务".to_string();
+    }
+    crate::agent::llm::one_line(text)
+}
 
 pub(crate) fn continue_request(
     record: &task::TaskRecord,

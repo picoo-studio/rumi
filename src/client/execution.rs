@@ -254,6 +254,48 @@ pub(super) async fn run_rumi(
     .await;
 }
 
+/// 续跑和普通 Rumi 回合共用同一套活进度：普通 drive 会转发 Ev::Status，
+/// 手动续跑也必须转发，否则启动文案会一直停在“正在接通”。这里只做传输，
+/// 不落任务日志、不改状态机。
+pub(super) async fn forward_manual_continue_event(
+    job: &JobReq,
+    event: Ev,
+    net: &mpsc::Sender<ClientMsg>,
+) {
+    match event {
+        Ev::Status(text) => {
+            let _ = net.send(prog(job, Phase::Thinking, text)).await;
+        }
+        Ev::Milestone(text) => {
+            let _ = net.send(prog(job, Phase::Note, text)).await;
+        }
+        Ev::ToolEvent {
+            action,
+            target,
+            result,
+        } => {
+            let _ = net
+                .send(ClientMsg::TaskEvent {
+                    job_id: job.job_id.clone(),
+                    action,
+                    target,
+                    result,
+                })
+                .await;
+        }
+        Ev::Execution(state) => {
+            let _ = net
+                .send(prog(
+                    job,
+                    Phase::Pulse,
+                    serde_json::to_string(&state).expect("execution serializes"),
+                ))
+                .await;
+        }
+        _ => {}
+    }
+}
+
 async fn run_manual_continue(
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
@@ -275,6 +317,9 @@ async fn run_manual_continue(
         finish(net, job, Err("旧版续跑适配器已退出，未新建会话".into())).await;
         return true;
     }
+    // 续跑从 Hub 启动到模型第一个 token 之间也有上下文准备；先给用户一个真实的
+    // 进度态，别让启动时的协议摘要一直挂到第一次工具事件。
+    let _ = net.send(prog(job, Phase::Thinking, "正在准备续跑".into())).await;
     let mut opts = packed(
         cwd.into(),
         request.prompt(),
@@ -291,35 +336,7 @@ async fn run_manual_continue(
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
         while let Some(event) = rx.recv().await {
-            match event {
-                Ev::ToolEvent {
-                    action,
-                    target,
-                    result,
-                } => {
-                    let _ = net
-                        .send(ClientMsg::TaskEvent {
-                            job_id: job.job_id.clone(),
-                            action,
-                            target,
-                            result,
-                        })
-                        .await;
-                }
-                Ev::Milestone(text) => {
-                    let _ = net.send(prog(job, Phase::Note, text)).await;
-                }
-                Ev::Execution(state) => {
-                    let _ = net
-                        .send(prog(
-                            job,
-                            Phase::Pulse,
-                            serde_json::to_string(&state).expect("execution serializes"),
-                        ))
-                        .await;
-                }
-                _ => {}
-            }
+            forward_manual_continue_event(job, event, net).await;
         }
     };
     let work = async {
@@ -435,6 +452,22 @@ mod tests {
         prepare_task_context(&mut opts, &job);
         assert_eq!(opts.prompt, job.text);
         assert_eq!(opts.prompt_log.as_deref(), Some("audit"));
+    }
+
+    #[tokio::test]
+    async fn manual_continue_forwards_live_status_and_milestone() {
+        let job = job("继续任务", json!([]));
+        let (net, mut events) = mpsc::channel(8);
+        forward_manual_continue_event(&job, Ev::Status("正在思考中".into()), &net).await;
+        forward_manual_continue_event(&job, Ev::Milestone("正在核对改动".into()), &net).await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ClientMsg::Prog { phase: Phase::Thinking, text, .. } if text == "正在思考中"
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ClientMsg::Prog { phase: Phase::Note, text, .. } if text == "正在核对改动"
+        ));
     }
 
     #[tokio::test]

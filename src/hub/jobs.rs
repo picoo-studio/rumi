@@ -2889,7 +2889,7 @@ impl Inner {
             let runner = public_runner(&self.jobs[id]);
             let status = match &request {
                 Some(ServerMsg::Job { text, .. }) => {
-                    format!("{runner} 正在接通（{}）", crate::agent::llm::one_line(text))
+                    format!("{runner} 正在接通（{}）", crate::task_ops::launch_prompt_summary(text))
                 }
                 _ => format!("{runner} 正在处理（Hub 直达）"),
             };
