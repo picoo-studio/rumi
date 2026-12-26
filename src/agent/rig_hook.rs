@@ -836,6 +836,62 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// 任务线执行器可见的轮次提示：每轮把「当前第几轮 / 共几轮 / 还剩几轮」写进本轮 preamble，
+/// 最后一轮直接要求交回阶段结果；同时把实际用到的轮次记到共享计数，外层重跑共用同一份总上限。
+pub(super) struct TurnBudgetHook {
+    base_preamble: String,
+    offset: usize,
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl TurnBudgetHook {
+    pub(super) fn new(
+        base_preamble: String,
+        used: Arc<AtomicUsize>,
+        offset: usize,
+        limit: usize,
+    ) -> Self {
+        Self {
+            base_preamble,
+            offset,
+            limit,
+            used,
+        }
+    }
+}
+
+impl AgentHook for TurnBudgetHook {
+    async fn on_completion_call(
+        &self,
+        _ctx: &HookContext,
+        event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        let turn = self.offset + event.turn;
+        self.used.fetch_max(turn, Ordering::Relaxed);
+        CompletionCallAction::Patch(
+            RequestPatch::new().preamble(format!(
+                "{}\n\n{}",
+                self.base_preamble,
+                task_turn_note(turn, self.limit)
+            )),
+        )
+    }
+}
+
+/// 任务线当前轮次与剩余轮数：执行器据此决定何时先交阶段结果。
+pub(super) fn task_turn_note(turn: usize, limit: usize) -> String {
+    let remaining = limit.saturating_sub(turn);
+    let turn = turn.min(limit);
+    if remaining == 0 {
+        format!(
+            "执行轮次：第 {turn}/{limit} 轮，这是最后一轮。请直接交回阶段结果：已经做成什么、还差什么、下一步是什么；没做完的不要写成已完成。"
+        )
+    } else {
+        format!("执行轮次：第 {turn}/{limit} 轮，还剩 {remaining} 轮。接近上限时先交回阶段结果。")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

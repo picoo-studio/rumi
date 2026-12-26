@@ -24,8 +24,18 @@ use crate::prompts::system::system_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
-// rig API 强制要求传入 usize；任务线不设硬轮次上限，使用 usize::MAX。
-const RIG_MAX_TURNS: usize = usize::MAX;
+/// 任务线（非交互 lane，含任务与 cron）总轮次硬上限。
+///
+/// 到线不判失败也不冒充完成：走任务收尾路径交回阶段结果（已经做成什么、
+/// 还差什么、下一步是什么），并写明已到轮次上限；外层重跑共用同一份总上限。
+const RIG_MAX_TURNS: usize = 128;
+/// 任务线到线收尾短推理自己的时限。
+const TASK_TURN_LIMIT_SHORT_REPLY_SECS: u64 = 20;
+/// 到线收尾短推理的系统提示：只要阶段结果三件事，不冒充完成。
+const TASK_TURN_LIMIT_SHORT_SYSTEM: &str =
+    "你是后台任务的执行侧，这次执行的轮次上限到了，先交回当前阶段结果。用两到四行写清：\
+     已经做成什么、还差什么、下一步是什么，并写明已到轮次上限；\
+     只说真的做成或查到的事，没做完的不写成已完成；不提内部工具名、编号或卡号。";
 /// Native invalid-tool retries are bounded per distinct feedback by
 /// `UnknownToolHook`; this ceiling is only a safety net against a runaway
 /// provider that keeps inventing new wrong names.
@@ -206,6 +216,136 @@ async fn session_budget_reply(
     let (handed_off, fallback) =
         session_budget_takeover(opts, allow_handoff, progress.clone()).await;
     let text = session_budget_short_reply(config, opts, progress.as_deref(), handed_off)
+        .await
+        .unwrap_or(fallback);
+    let _ = tx.send(Ev::Replace(text.clone())).await;
+    Ok(text)
+}
+
+/// 任务卡上已了结与未了结的事项，用于到线收尾时如实说明「还差什么」。
+#[derive(Default)]
+struct TaskStage {
+    done: Vec<String>,
+    open: Vec<String>,
+}
+
+fn task_stage_snapshot(opts: &Opts) -> TaskStage {
+    let (Some(data), Some(id)) = (crate::data_dir(), opts.task_id.as_deref()) else {
+        return TaskStage::default();
+    };
+    let Some(rec) = crate::ledger::task::load(&data, id) else {
+        return TaskStage::default();
+    };
+    let mut stage = TaskStage::default();
+    for step in &rec.steps {
+        let title = step.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        match step.status {
+            rumi_core::protocol::StepStatus::Done
+            | rumi_core::protocol::StepStatus::Skipped
+            | rumi_core::protocol::StepStatus::NoChange => stage.done.push(title.to_string()),
+            _ => stage.open.push(title.to_string()),
+        }
+    }
+    stage
+}
+
+/// 任务线到线收尾的固定文案：带本轮真实进展与卡上未了结事项，写明已到轮次上限。
+fn task_turn_limit_message(progress: Option<&str>, limit: usize, stage: &TaskStage) -> String {
+    let progress = progress.map(trim_progress).filter(|text| !text.is_empty());
+    let done = match (progress, stage.done.is_empty()) {
+        (Some(progress), true) => progress.to_string(),
+        (Some(progress), false) => format!("{progress}；已了结的步骤：{}", stage.done.join("、")),
+        (None, true) => "这轮还没留下可确认的阶段产出".to_string(),
+        (None, false) => format!("已了结的步骤：{}", stage.done.join("、")),
+    };
+    let open = if stage.open.is_empty() {
+        "卡上剩余步骤还没全部了结".to_string()
+    } else {
+        format!("还没做完 {} 项：{}", stage.open.len(), stage.open.join("；"))
+    };
+    let next = stage
+        .open
+        .first()
+        .map(|first| format!("接着做「{first}」，做完按验收收尾。"))
+        .unwrap_or_else(|| "接着把剩下的部分补上，再按验收收尾。".to_string());
+    format!(
+        "已到轮次上限（{limit} 轮），还没全部办完，先把当前阶段结果交回来。\n已经做成：{done}\n还差什么：{open}\n下一步：{next}"
+    )
+}
+
+fn task_turn_limit_brief(
+    opts: &Opts,
+    progress: Option<&str>,
+    stage: &TaskStage,
+    limit: usize,
+) -> String {
+    let brief = crate::clip_head(opts.prompt.trim(), 600);
+    let progress = progress
+        .map(trim_progress)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("没有记录到可确认的阶段进展");
+    let done = if stage.done.is_empty() {
+        "（卡上没有已了结的步骤）".to_string()
+    } else {
+        stage.done.join("；")
+    };
+    let open = if stage.open.is_empty() {
+        "（卡上没读到未了结步骤）".to_string()
+    } else {
+        stage.open.join("；")
+    };
+    format!(
+        "已到轮次上限（{limit} 轮）。\n任务说明：{brief}\n本轮最近进展：{progress}\n已了结步骤：{done}\n未了结步骤：{open}"
+    )
+}
+
+async fn task_turn_limit_short_reply(
+    config: &ChatConfig,
+    opts: &Opts,
+    progress: Option<&str>,
+    stage: &TaskStage,
+    limit: usize,
+) -> Option<String> {
+    let content = task_turn_limit_brief(opts, progress, stage, limit);
+    let gateway = OneShotGateway::load(crate::data_dir(), config).ok()?;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(TASK_TURN_LIMIT_SHORT_REPLY_SECS),
+        gateway.complete_limited(
+            config,
+            TASK_TURN_LIMIT_SHORT_SYSTEM,
+            rig_core::message::Message::user(content),
+            1024,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = final_text(reply);
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.contains("轮次上限") {
+        Some(text.to_string())
+    } else {
+        Some(format!("已到轮次上限（{limit} 轮），还没全部办完，先交回阶段结果。\n{text}"))
+    }
+}
+
+/// 任务线到线收尾：不返回错误，也不冒充完成，走现有收尾路径交阶段结果。
+async fn task_turn_limit_reply(
+    opts: &Opts,
+    config: &ChatConfig,
+    tx: &mpsc::Sender<Ev>,
+    progress: Option<String>,
+    limit: usize,
+) -> Result<String, String> {
+    let stage = task_stage_snapshot(opts);
+    let fallback = task_turn_limit_message(progress.as_deref(), limit, &stage);
+    let text = task_turn_limit_short_reply(config, opts, progress.as_deref(), &stage, limit)
         .await
         .unwrap_or(fallback);
     let _ = tx.send(Ev::Replace(text.clone())).await;
@@ -473,6 +613,16 @@ pub(crate) async fn run(
     cancel: &mut watch::Receiver<bool>,
     config: &ChatConfig,
 ) -> Result<String, String> {
+    run_with_task_turn_limit(opts, tx, cancel, config, RIG_MAX_TURNS).await
+}
+
+async fn run_with_task_turn_limit(
+    opts: &Opts,
+    tx: &mpsc::Sender<Ev>,
+    cancel: &mut watch::Receiver<bool>,
+    config: &ChatConfig,
+    task_turn_limit: usize,
+) -> Result<String, String> {
     let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)?;
@@ -488,6 +638,9 @@ pub(crate) async fn run(
     };
     let lane = Lane::for_turn(opts.kind);
     let session_budget = session_turn_budget(opts.kind);
+    // 任务线硬轮次上限：外层重跑（MCP 激活 / 压缩重试）共用同一份已用轮次。
+    let task_turn_cap = (lane == Lane::Task).then_some(task_turn_limit);
+    let task_turns_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // 会话从 Hub 的 mcp.json 装载；任务没有派发配置时用执行设备自己的 mcp.json。
     let mcp_data: Option<&Path> = opts
         .session_mcp_data
@@ -674,6 +827,14 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
+        // 上一轮外层重跑（MCP 激活 / 压缩重试）可能已把任务线轮次用完：
+        // 到线直接收尾交阶段结果，不再起新 run，也不判失败。
+        if let Some(limit) = task_turn_cap {
+            if task_turns_used.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+                return task_turn_limit_reply(opts, config, tx, turn_progress.latest(), limit)
+                    .await;
+            }
+        }
         // Snapshot before `prepare` borrows the face for this run. Active MCP
         // membership only changes between runs, when the outer loop activates a
         // deferred server group.
@@ -702,7 +863,7 @@ pub(crate) async fn run(
         );
         // 长工具调用期间由后台节拍补事实进度；守卫随本轮 run 结束自动取消。
         let _tool_heartbeat = observability.spawn_heartbeat();
-        let builder = AgentBuilder::new(model.clone())
+        let mut builder = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools)
@@ -724,6 +885,14 @@ pub(crate) async fn run(
                 Arc::clone(&delivered_tool_feedback),
                 session_origin.is_some(),
             ));
+        if let Some(limit) = task_turn_cap {
+            builder = builder.add_hook(crate::agent::rig_hook::TurnBudgetHook::new(
+                preamble.clone(),
+                Arc::clone(&task_turns_used),
+                task_turns_used.load(std::sync::atomic::Ordering::Relaxed),
+                limit,
+            ));
+        }
         let agent = builder.build();
 
         let mut prepared = plan_context(
@@ -761,9 +930,16 @@ pub(crate) async fn run(
         // The hook itself stops repeated identical feedback; the large Rig
         // budget only replaces the old outer-loop retry ceiling for distinct
         // recoverable invalid tool calls.
+        let max_turns = match (session_budget, task_turn_cap) {
+            (Some((turns, _)), _) => turns,
+            (None, Some(limit)) => limit.saturating_sub(
+                task_turns_used.load(std::sync::atomic::Ordering::Relaxed),
+            ).max(1),
+            (None, None) => RIG_MAX_TURNS,
+        };
         let mut run = agent
             .prompt(opts.prompt.as_str())
-            .max_turns(session_budget.map_or(RIG_MAX_TURNS, |(turns, _)| turns))
+            .max_turns(max_turns)
             .tool_concurrency(RIG_TOOL_CONCURRENCY)
             .ordered_by_footprint(true)
             .max_invalid_tool_call_retries(RIG_INVALID_TOOL_RETRY_BUDGET)
@@ -826,6 +1002,28 @@ pub(crate) async fn run(
                         turn_progress.latest(),
                     )
                     .await;
+                }
+                if let Some(limit) = task_turn_cap {
+                    if matches!(error, PromptError::MaxTurns { .. }) {
+                        return task_turn_limit_reply(
+                            opts,
+                            config,
+                            tx,
+                            turn_progress.latest(),
+                            limit,
+                        )
+                        .await;
+                    }
+                    if task_turns_used.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+                        return task_turn_limit_reply(
+                            opts,
+                            config,
+                            tx,
+                            turn_progress.latest(),
+                            limit,
+                        )
+                        .await;
+                    }
                 }
                 let handed_off = match local_session_stop(&error) {
                     Some(SessionStop::Handoff) => handoff_batch.as_ref().is_some_and(|batch| {
@@ -2720,5 +2918,146 @@ mod tests {
         assert!(explicit.contains("worktrees 改代码"));
         assert!(!explicit.contains("回报格式"));
         let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    /// 任务线默认硬上限 128 轮；会话线 20 轮 / 300 秒预算未动。
+    #[test]
+    fn task_turn_limit_defaults_to_128_and_session_budget_is_unchanged() {
+        assert_eq!(RIG_MAX_TURNS, 128);
+        assert_eq!(session_turn_budget("task"), None);
+        assert_eq!(session_turn_budget("cron"), None);
+        assert_eq!(
+            session_turn_budget("chat"),
+            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
+        );
+        assert_eq!(
+            session_turn_budget("foreground"),
+            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
+        );
+        assert_eq!((SESSION_MAX_TURNS, SESSION_MAX_SECS), (20, 300));
+    }
+
+    /// 执行器每轮看得到当前第几轮与还剩多少，最后一轮明确要求交阶段结果。
+    #[test]
+    fn task_turn_note_reports_current_turn_and_remaining() {
+        let first = crate::agent::rig_hook::task_turn_note(1, 3);
+        assert!(
+            first.contains("第 1/3 轮") && first.contains("还剩 2 轮"),
+            "{first}"
+        );
+        let last = crate::agent::rig_hook::task_turn_note(3, 3);
+        assert!(
+            last.contains("第 3/3 轮") && last.contains("最后一轮"),
+            "{last}"
+        );
+        assert_eq!(crate::agent::rig_hook::task_turn_note(4, 3), last);
+    }
+
+    /// 任务线到小上限不判失败也不冒充完成：走收尾路径交阶段结果，带已到进度与未了结事项。
+    #[tokio::test]
+    async fn task_kind_closes_at_turn_limit_with_stage_result_and_progress() {
+        const CAP: usize = 3;
+        const PROGRESS: &str = "已查清轮次上限在 rig_loop.rs 里";
+        let data =
+            std::env::temp_dir().join(format!("rumi-task-limit-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&bodies);
+        let index = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&index);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let seen = Arc::clone(&seen);
+                let served = Arc::clone(&served);
+                async move {
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    seen.lock().unwrap().push(body.clone());
+                    // 到线收尾短推理走非流式 JSON；这里让它失败，验回落固定文案。
+                    if !body.contains("\"stream\":true") {
+                        return axum::response::Response::builder()
+                            .status(500)
+                            .body(axum::body::Body::from("fixture short reply failure"))
+                            .unwrap();
+                    }
+                    let round = served.fetch_add(1, Ordering::Relaxed);
+                    let choice = if round < CAP {
+                        answer_with_tool(PROGRESS, "rumi_cron", json!({"action":"list"}))
+                    } else {
+                        answer("fixture should not reach this round")
+                    };
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_reply(&choice)))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "task".into();
+        opts.prompt = "keep going until the task turn limit closes the turn".into();
+        opts.allow_tools = true;
+        let (tx, mut events) = mpsc::channel(256);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            run_with_task_turn_limit(&opts, &tx, &mut stop, &config, CAP),
+        )
+        .await
+        .expect("task turn limit replay timed out");
+        server.abort();
+
+        // 到上限是收尾交阶段结果，不是 Err 失败。
+        let reply = outcome.expect("task turn limit should close with a stage result");
+        assert!(reply.contains("已到轮次上限（3 轮）"), "{reply}");
+        assert!(reply.contains(PROGRESS), "{reply}");
+        assert!(
+            reply.contains("已经做成") && reply.contains("还差什么") && reply.contains("下一步"),
+            "{reply}"
+        );
+
+        let bodies = bodies.lock().unwrap().clone();
+        let stream_bodies: Vec<&String> = bodies
+            .iter()
+            .filter(|body| body.contains("\"stream\":true"))
+            .collect();
+        assert_eq!(stream_bodies.len(), CAP);
+        assert!(
+            stream_bodies[0].contains("第 1/3 轮") && stream_bodies[0].contains("还剩 2 轮"),
+            "{}",
+            stream_bodies[0]
+        );
+        assert!(
+            stream_bodies[CAP - 1].contains("第 3/3 轮")
+                && stream_bodies[CAP - 1].contains("最后一轮"),
+            "{}",
+            stream_bodies[CAP - 1]
+        );
+        let final_bodies: Vec<&String> = bodies
+            .iter()
+            .filter(|body| !body.contains("\"stream\":true"))
+            .collect();
+        assert_eq!(final_bodies.len(), 1);
+        assert!(
+            final_bodies[0].contains(PROGRESS) && final_bodies[0].contains("已到轮次上限（3 轮）"),
+            "{}",
+            final_bodies[0]
+        );
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Ev::Replace(text) if text == &reply)));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }
