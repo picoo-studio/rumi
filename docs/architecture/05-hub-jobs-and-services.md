@@ -2,7 +2,7 @@
 
 本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面（入会/在场/历史回放/cron 到点判定/清理裁剪/编辑者名单/执行汇报/设备/房间结果分页）。外部执行器接入（进程/Python 适配器、动作目录与转发通道）已随外部执行器移除。
 
-> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（`deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
+> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（结构上 `deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结或回执结构化声明无事可做；同时交付结果判定是 succeeded/no_change，判办成要有结构化证据）直接 `settle_done` 结案；结构可收尾但缺证据、没办成或无结论时走已有 `owner_decision` 交回提出人并写明缺什么；受阻或步骤失败/跳过不自动结案、卡继续停在 doing；不再有独立收尾裁判轮次与补差续派。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation` 验收链路已整体移除。
 
 > 现状口径：三态＋TODO 直接收尾（`maybe_finalize`→`settle_done`），失联三态去向、写侧收口与升卡入口按现行代码。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已移除。
 ### `src/hub/jobs.rs`
@@ -53,7 +53,7 @@
 - 任务列表发布：投影与节流已下沉 `task_publication.rs`（见下节）；jobs.rs 只留入口——`send_tasks`有 tokio runtime 走 `task_publication::queue_task_publication`、否则 `publish_now`；`task_publication`构造快照上下文（排队位置、依赖阻塞与等待原因仍由调度侧提供）；`publish_tasks`调度中只置 pending 标志，否则遍历订阅者合并发布；`send_task_detail` 按需发单卡详情。
 
 **收尾（finalize：Hub 直接结案）**
-- 触发 `maybe_finalize`：job 终态经 `emit_terminal_as`→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（lifecycle.rs：`deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结 **或** 有效 no_change 声明）。满足即 `settle_done`（ledger/task/finalize.rs）把卡置 done（未了结 TODO 记 skipped、清 `owner_decision` 与 `deferred`、写 result），静默在 doing 的卡仍可继续、改派或追加要求。不另起收尾推理、不补差续派。
+- 触发 `maybe_finalize`：job 终态经 `emit_terminal_as`→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、没有仍归属此卡的在途 job，且 `finalize_ready`（lifecycle.rs：结构上 `deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结 **或** 有效 no_change 声明；交付结果判定为 succeeded/no_change）。满足即 `settle_done`（ledger/task/finalize.rs）把卡置 done（未了结 TODO 记 skipped、清 `owner_decision` 与 `deferred`、写 result），静默在 doing 的卡仍可继续、改派或追加要求。结构可收尾但交付结果不是办成（缺证据、没办成或无结论）时，`maybe_finalize` 走 `owner_decision` 把卡落 todo 并交回提出人，写明缺什么；受阻或步骤失败/跳过时不在收尾门内，卡继续停在 doing；结案不改写交付结果判定。不另起收尾推理、不补差续派。
 - worktree 自动化已移除：结案不再自动删 `.worktrees/<id>` 或 `task/<id>` 分支，也没有 worktree 准备/登记/回收链路；`repo_policy` 现在只剩 `agents_md`、`shared_cargo_target` 与构建缓存清理（`prune_build_caches`/`prune_stale_build_artifacts`）。提出人 stop 结案（`control::record`，见 `owner_decision` 置 Done）同样不动工作区。
 - 待提出人拍板：执行端失联且自动重试未恢复时卡落 Todo 并置可机读标记 `owner_decision{reason,gaps,default:"close",raised_ms}`（`jobs.rs::settle_lost_task`）；提出人 stop＝结案（`ledger/control.rs` 经 `close_by_owner` 走同一 `settle_done`）、start/resume/改派/追加要求＝继续（清标记）。
 - 历史遗留、现行代码不读写：旧独立收尾裁判轮次（`complete_once`/`finish_finalize`/`parse_verdict`/`apply_verdict`/`redispatch_for_gaps`/`FORCE_CLOSE_AFTER`）与 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已整体移除（详见 06-ledger finalize.rs/lifecycle.rs 分册）。

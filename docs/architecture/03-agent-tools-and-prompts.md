@@ -128,8 +128,8 @@
   - 旧 `receipt_review_system_prompt`（独立只读验收员 prompt）已随验收链路移除。
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
-  - `SESSION_EXIT`（内核策略）：会话中途出口——会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 `rumi_task` 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后；改代码/测试/仓库文件建新卡时 `agent_driver` 默认 dsh，用户点名 Copilot 用 copilot，非编码或用户明确要 Rumi 自己做才省略。首轮去向由 `agent::session_route` 先定，这句管进对话循环之后半路才发现的事。
-  - `TOOL_ROUTING`（内核策略）：改代码与排障验证交给执行器；无 `read` 权限时不借 shell 翻源码，专用工具做不到时才用 shell；互不依赖的只读查询可同轮并行，有依赖或会改状态的按顺序来。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
+  - `SESSION_EXIT`（内核策略）：会话中途出口——会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 `rumi_task` 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后；改代码/测试/仓库文件建新卡时 `agent_driver` 默认 dsh，用户点名 Copilot 用 copilot，非编码或用户明确要 Rumi 自己做才省略；外部异步工作要等结果的，在卡上用 `rumi_task action=defer` 登记复查。首轮去向由 `agent::session_route` 先定，这句管进对话循环之后半路才发现的事。
+  - `TOOL_ROUTING`（内核策略）：改代码、改测试和改仓库文件交给外部编码 Agent——建卡时 `agent_driver` 默认选 dsh，用户点名 Copilot 时选 copilot，不要让 Rumi 自己逐轮改代码；非编码任务、只读查证或用户明确要 Rumi 自己做才省略 `agent_driver`。无 `read` 权限时不借 shell 翻源码，专用工具做不到时才用 shell；互不依赖的只读查询可同一轮并行发出，有依赖或会改状态的调用按顺序来。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
   - `task_tool_guide`（内核策略，文案可调）：接卡执行侧工具指引——先用内置三件（rumi_task、rumi_note、rumi_cron）与按需 MCP 直达，够不到才用 shell；外部异步工作用 `rumi_task action=defer` 登记复查，由调度到点续跑同一张卡；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。
   - `system_prompt`：preamble+优先级+duty+规则笔记＋常驻目录，总长超 `OPENING_MAX_BYTES` 时优先保规则正文、再截常驻目录；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+SELF_CHECK_RULE+DECISION_DEFAULT_RULE+TOOL_ROUTING+SESSION_EXIT+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs`，task 轮不附加**。
   - `compose_prompt`/`rule_notes_block`（cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`duty_body_in`（opts.duty→盘上 duty→内嵌）/`executor_scope`（rumi-tui 归一到 RUMI）/`for_chat_reply`（kind∈{chat,foreground}）。

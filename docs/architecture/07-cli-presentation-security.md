@@ -54,7 +54,7 @@
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
 ### `src/presentation/reply.rs`
-- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏、常规答复不超 300 字；提到任务卡不写裸卡号，一律用 `[卡标题](rumi-task:<卡号>)` Markdown 链接、链接文字用标题）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
+- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、短答一段、少标题表格、代码用反引号/围栏、常规答复不超 300 字；描述任务进展只用「在办／等你决定／已结束」，具体情况用排队中／正在做／会自动复查／受阻／有一步没做成／上次中断，不出现任务卡、轮次、交接、收尾、结案、回执、待拍板等内部或旧状态词；提到任务卡不写裸卡号，一律用 `[卡标题](rumi-task:<卡号>)` Markdown 链接、链接文字用标题）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
 - 关键类型/函数/常量：`REPLY_STYLE: &str`、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）。测试覆盖缓冲复用与未闭合块行为。
 - 上下游：经 `presentation/mod.rs` re-export；被 `agent/llm.rs`、`agent/rig_loop.rs`、`agent/rig_hook.rs`、`prompts/system.rs`（REPLY_STYLE 进系统提示）使用。
 

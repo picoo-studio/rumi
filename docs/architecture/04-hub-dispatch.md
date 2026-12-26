@@ -2,8 +2,8 @@
 
 本册覆盖 Hub 派发与调度：消息路由 dispatch*、队列调度 scheduler、执行位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
 
-> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（`deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结或回执结构化声明无事可做）直接 `settle_done` 结案，不另起收尾推理、不补差续派。历史遗留、现行代码不读写：旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环/结案确认已整体移除。
-本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、执行器任务可见性（session_route）与纯工具函数（util）。
+> 收尾口径：终态收口后由 `jobs::maybe_finalize` 按 `finalize_ready`（结构上 `deferred` 为空、无 Failed/Skipped 步骤、未声明受阻，且 TODO 全了结或回执结构化声明无事可做；交付结果判定须为 succeeded/no_change，判办成要有结构化证据）直接 `settle_done` 结案；结构可收尾但缺证据/未办成/无结论时交回提出人（`owner_decision`），受阻或步骤失败/跳过不自动结案、卡继续停在 doing；不另起收尾推理、不补差续派。历史遗留、现行代码不读写：旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环/结案确认已整体移除。
+本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、执行器任务可见性（session_route）、停住报警（alarm）、外部 Agent 分流（agent_routing）、来源终态补送（origin_delivery）与纯工具函数（util）。
 
 ### `src/hub/mod.rs`
 - 职责：Hub 会话事件循环与生命周期：绑定 TCP、逐连接读帧派发、维护全部共享状态 `Inner`（clients/seats/jobs/room/dms 等）、启动 cron tick 与保活、装载队列与账本恢复、向本进程工具（device_rpc / task / note / cron）安装 `install_hub_dispatch` 直投闭包。是 `hub` 模块的根，所有子模块经 `use ...::*` 共享 `Inner`。
@@ -17,7 +17,7 @@
   - `spawn_session_keepalive`：每 10s 向所有 client 发 DevicePing。
   - `start_hub`：listener 绑定→history 装载（`load_for_startup`；空 hist 时回落 `log/chat` 尾部）→executor::sync_duties→scheduler::load_queue→ledger::enable_with_history→reconcile_running_task_liveness（旧 retire_offline_confirmations / settle_answered_confirmations 已随确认链路移除）→cron tick→本机 device_state 每 30s 刷新→主 select 循环（shutdown/local_job/accept）→阻塞线程做 `jobs::project_paused_task_jobs`→安装四个工具直投闭包（各带 2s try_lock 截止 + 2ms 重试）。日志总量回收与每日清理已随 prune 模块移除，日志由 `scripts/log-retention.sh` 按需保养。
   - `handle`：单连接循环，读帧→join/on_client，坏帧 `skippable_frame` 丢掉不断线，写端死亡经 watch 通知，退出时 leave。
-  - 尾部子模块声明：clear/cron/devices/dispatch/execution_report/editors/history/jobs/join/outbox/presence/room_result/scheduler/session_route/task_pool/task_publication/types/util。
+  - 尾部子模块声明：alarm/agent_routing/clear/cron/devices/dispatch/execution_report/editors/history/jobs/join/origin_delivery/outbox/presence/room_result/scheduler/session_route/task_pool/task_publication/types/util。
 - 上下游：依赖 `rumi_core::protocol`/`wire`/`tcp`、tokio、bytes、serde，crate 内 `ledger`、`executor`、`device_rpc`、`device_state`、`agent::{archive,llm,rig_rmcp,tools}`、`client::device`。被 `cli`（启动 Hub）与各 hub 子模块（共享 `Inner`、常量）使用。
 
 ### `src/hub/dispatch.rs`
@@ -73,9 +73,8 @@
   - 调度判定：`task_job`（唯一在跑优先，全 held 取最早，多待执行报错）；`conflicts`（同根卡/merge_sources/资源交集）；`runner_host_for_job`（排除 draining）；`eligible`；`waiting_reason(_with_dependency)`——依次判 held、合并来源未结、依赖、无可用宿主/assignee 缺失（`MISSING_ASSIGNEE`）、交互 lane 同会话收口（不设容量上限）、cron 专用槽、任务链/资源冲突、后台槽满。
   - `schedule`：scheduling 防重入→reconcile_running_task_liveness→trace_stale_dependencies→activate_pending→activate_deferred→queue_planned_tasks→循环 launch_eligible（seq 变化重排序；队列写失败只继续 interactive）→刷新等待状态→`alarm_scan`（停住报警）→publish_tasks。周期 tick（30s）也调用 schedule 以触发到期复查；`queued_dispatch_order`。
   - 测试：排序决胜、缺失/删除依赖放行、未成终态依赖阻塞投影、三态依赖等到 Done、等待卡可清依赖。
+  - 到期先无模型探测：非末轮且 `check_tool` 属于 data/mcp.json 已配置的工具时，`activate_deferred` 只把任务加入 `pending_deferred_probes` 并异步调 `rig_rmcp::probe_task_tool`，不先起 job；`finish_deferred_probe` 回同一锁内处理：同 `work_id/tool/args` 续约保留 `probe_fingerprint/last_probe_at_ms`，回执哈希未变只 attempts+1 并把 next_check_at 顺延；首次建基线、发现变化、到次数/截止边界才走原 `wake_deferred` 续跑同一卡；探测报错记 `probe_error` 后 fail-open 交模型复核。指纹字段挂在原 deferred 上（不新增状态/账本），旧账本缺字段就是无基线。
 - 上下游：依赖 `crate::limits`、`crate::ledger::{task,control,task_fold}`、`crate::integrations::cron`（经 load_queue）、`super::jobs::LaunchResult`。被 `mod.rs::start_hub`（load_queue）、dispatch/workspace（update/normalize_resources）、jobs（schedule/eligible/waiting_reason/身份族）、task_pool/runner_seats（槽位计数）广泛调用。
-
-- 到期先无模型探测：非末轮且 `check_tool` 属于 data/mcp.json 已配置的工具时，`activate_deferred` 只把任务加入 `pending_deferred_probes` 并异步调 `rig_rmcp::probe_task_tool`，不先起 job；`finish_deferred_probe` 回同一锁内处理：同 `work_id/tool/args` 续约保留 `probe_fingerprint/last_probe_at_ms`，回执哈希未变只 attempts+1 并把 next_check_at 顺延；首次建基线、发现变化、到次数/截止边界才走原 `wake_deferred` 续跑同一卡；探测报错记 `probe_error` 后 fail-open 交模型复核。指纹字段挂在原 deferred 上（不新增状态/账本），旧账本缺字段就是无基线。
 
 ### `src/hub/types.rs`
 - 职责：Hub 各职责模块共享的数据类型：job 快照与生命周期、派单旗标、进程内事件、席位与上下文，以及「这条 job 算不算有卡/走哪条 lane」的判定函数——是队列分池与单账本口径的类型基础。

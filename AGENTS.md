@@ -36,11 +36,11 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 放共享线协议、帧�
 | 客户端 Hub 地址与回落链 | `src/client/device/hub_config.rs` 负责配置校验、连接候选和口令选择 |
 | 模型、工具、提示词、外部能力 | `src/agent/`、`src/prompts/`、`src/integrations/` |
 
-**只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续收尾，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理。Cron 定义留在集成层，到点交由 Hub 调度普通任务。
+**只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续收尾，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理；`delivery_verdict` 独立于三态，判办成要有结构化证据，缺证据的交付不自动结案。Cron 定义留在集成层，到点交由 Hub 调度普通任务。
 
 **话术不是协议。** 不用固定词句、前缀或关键词推断自然语言意图。自由文本走语义路由；执行、权限和状态以显式命令、结构化数据及真实回执为准。
 
-**执行器外部注入。** 内核不固化执行器 ID、业务逻辑或产品路由。执行器的身份、适用范围与职责由 `~/.rumi/executors/<id>/executor.json` 与 `duty.md` 声明；`local: true` 的清单由 Hub 在本机运行 Rig 回合，其余由在线设备上的 runner／TUI 承接。跨机命令用 `shell ssh`。
+**执行器外部注入。** 内核不固化执行器 ID、业务逻辑或产品路由。执行器的身份、适用范围与职责由 `~/.rumi/executors/<id>/executor.json` 与 `duty.md` 声明；`local: true` 的清单由 Hub 在本机运行 Rig 回合，其余由在线设备上的 runner／TUI 承接。跨机命令用 `shell ssh`。任务卡可带的 `agent_driver`（`dsh`/`copilot`）只是执行端内部执行方式，不是用户管理的执行器。
 
 ## rumi 用法
 
