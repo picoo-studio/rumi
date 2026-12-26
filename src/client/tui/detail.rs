@@ -1807,16 +1807,15 @@ fn build_active_tasks_view(
     let mut pending: Vec<&Task> = Vec::new();
     let mut blocked_tasks: Vec<&Task> = Vec::new();
     let mut doing: Vec<&Task> = Vec::new();
-    let mut warning_total = 0usize;
     for task in &ui.task_records {
         match super::status::classify_background_task(task) {
             Some(super::StatusBadgeKind::Warning) => {
-                warning_total += 1;
+                // warning 只来自两类，每条都必须落入下面两组之一，计数直接由分组长度算出，
+                // 不允许出现「底栏有数、点开清单空」的偏数。
                 match super::status::warning_reason(task) {
                     Some(super::status::WarningReason::Decision) => pending.push(task),
                     Some(super::status::WarningReason::Blocked) => blocked_tasks.push(task),
-                    // 停着且有失败/跳过步骤的卡不再单列分组。
-                    _ => {}
+                    None => {}
                 }
             }
             Some(super::StatusBadgeKind::Error) => anomalies.push(task),
@@ -1824,6 +1823,7 @@ fn build_active_tasks_view(
             None => {}
         }
     }
+    let warning_total = pending.len() + blocked_tasks.len();
 
     let title = match focus {
         super::StatusBadgeKind::Warning => "待拍板与受阻任务".to_string(),
@@ -4621,7 +4621,7 @@ mod tests {
     }
 
     /// 点 warning 同时列出「待拍板任务」「受阻任务」两组；分组标题保持中文；
-    /// 停着且有失败步骤的卡计入 warning 计数但不再单列分组；在跑且有失败步骤的卡归 doing。
+    /// 停着且有失败步骤的卡归 error（异常）；在跑且有失败步骤的卡归 doing。
     #[test]
     fn warning_list_shows_decision_and_blocked_groups() {
         let mut ui = super::super::state::bare("tester");
@@ -4698,9 +4698,9 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>();
-        assert!(summary.contains("warning 3"), "{summary}");
+        assert!(summary.contains("warning 2"), "{summary}");
         assert!(summary.contains("doing 1"), "{summary}");
-        assert!(!summary.contains("error"), "{summary}");
+        assert!(summary.contains("error 1"), "{summary}");
         let text: String = view
             .body
             .iter()
@@ -4717,6 +4717,19 @@ mod tests {
         assert_eq!(text.matches("等你拍板").count(), 1, "只有正式待拍板行标等你拍板：{text}");
         assert!(text.contains("还没办成"), "{text}");
 
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Error);
+        let view = build_view(&ui, 100);
+        assert_eq!(view.title, "异常任务");
+        let text: String = view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("停着等重来"), "{text}");
+        assert!(text.contains("仍有失败步骤"), "{text}");
+        assert!(!text.contains("补生产凭据"), "{text}");
+
         open_active_tasks(&mut ui, super::super::StatusBadgeKind::Doing);
         let view = build_view(&ui, 100);
         assert_eq!(view.title, "在途任务");
@@ -4728,6 +4741,89 @@ mod tests {
             .join("\n");
         assert!(text.contains("在跑且有过失败步骤"), "{text}");
         assert!(!text.contains("补生产凭据"), "{text}");
+    }
+
+    /// 三枚徽标的计数必须和点开后的清单条数一一对应，且 warning 计数 == 待拍板 + 受阻。
+    /// 不允许出现「底栏有数、点开清单空」。
+    #[test]
+    fn active_task_counts_match_listed_items() {
+        fn task_json_extra(id: &str, status: &str) -> serde_json::Value {
+            serde_json::json!({
+                "id": id,
+                "job_id": id,
+                "scope": "room",
+                "from": "mac",
+                "runner": "rumi",
+                "title": id,
+                "status": status,
+                "result": "",
+                "source": "slash",
+                "created_ms": 1,
+                "updated_ms": 2,
+            })
+        }
+        let mut ui = super::super::state::bare("tester");
+        let mut awaited = task_json_extra("card-await", "todo");
+        awaited["await_owner"] = serde_json::json!(true);
+        let mut blocked = task_json_extra("card-blocked", "doing");
+        blocked["blocked"] = serde_json::json!(true);
+        let mut stalled = task_json_extra("card-stalled", "todo");
+        stalled["steps"] = serde_json::json!([
+            {"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}
+        ]);
+        let mut rig_failed = task_json_extra("card-rig", "todo");
+        rig_failed["result"] = serde_json::json!("Rig loop 失败：ProviderResponseError 502");
+        let mut chat = task_json_extra("card-chat", "doing");
+        chat["source"] = serde_json::json!("chat");
+        let records = vec![
+            awaited,
+            blocked,
+            stalled,
+            rig_failed,
+            task_json_extra("card-running", "doing"),
+            task_json_extra("card-done", "done"),
+            chat,
+        ];
+        ui.task_records = records
+            .into_iter()
+            .map(|json| serde_json::from_value(json).expect("卡"))
+            .collect();
+
+        let cases = [
+            (super::super::StatusBadgeKind::Warning, "warning", 2usize),
+            (super::super::StatusBadgeKind::Error, "error", 2usize),
+            (super::super::StatusBadgeKind::Doing, "doing", 1usize),
+        ];
+        for (kind, badge, expected) in cases {
+            open_active_tasks(&mut ui, kind);
+            let view = build_view(&ui, 100);
+            let summary = view
+                .summary
+                .as_ref()
+                .expect("summary")
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            let needle = format!("{badge} ");
+            let at = summary
+                .find(&needle)
+                .unwrap_or_else(|| panic!("缺 {needle}：{summary}"));
+            let count: usize = summary[at + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or_else(|_| panic!("读不出 {needle} 的数：{summary}"));
+            assert_eq!(count, expected, "{badge} 计数：{summary}");
+            let listed = view
+                .body
+                .iter()
+                .flat_map(|row| row.rendered.links.iter().flatten())
+                .filter(|link| link.kind == LinkKind::Task)
+                .count();
+            assert_eq!(count, listed, "{badge} 计数与清单条数不一致：{summary}");
+        }
     }
 
     #[test]

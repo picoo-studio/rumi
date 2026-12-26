@@ -87,15 +87,14 @@ pub(super) fn decision_style(ui: &UiState) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// warning 徽标内部的三类来源，只给右侧清单分组用；底栏不区分。
+/// warning 徽标内部的两类来源，只给右侧清单分组用；底栏不区分。
+/// warning 只表示「需要你」：来源就是这两类，清单也一一对应「待拍板」「受阻」两组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WarningReason {
     /// 卡上有结构化 owner_decision（投影为 await_owner），真正等提出人拍板。
     Decision,
     /// 执行器声明受阻：缺信息、权限或环境。
     Blocked,
-    /// 停在非 doing 且步骤里有失败/跳过，等你决定要不要重来。
-    Stalled,
 }
 
 fn has_failed_or_skipped_step(task: &rumi_core::protocol::Task) -> bool {
@@ -118,18 +117,28 @@ pub(super) fn warning_reason(task: &rumi_core::protocol::Task) -> Option<Warning
         Some(WarningReason::Decision)
     } else if task.blocked {
         Some(WarningReason::Blocked)
-    } else if !is_doing(task) && has_failed_or_skipped_step(task) {
-        Some(WarningReason::Stalled)
     } else {
         None
     }
 }
 
+/// 链路与工具出错字面：失联／进程已不在／客户端断线／未自动排队／rig 失败。
+const ANOMALY_RESULT_HINTS: [&str; 6] = [
+    "执行端失联",
+    "进程已不在",
+    "客户端断线",
+    "未自动排队",
+    "Rig loop 失败",
+    "ProviderResponseError",
+];
+
 /// 分类单个后台任务：供底栏计数与右侧清单共用同一口径，判定顺序固定。
+/// warning 只表示「需要你」，来源只有 await_owner 与 blocked 两类，和右侧清单的
+/// 「待拍板」「受阻」两组一一对应；链路与工具出错一律归 error。
 /// 1) 排除 chat 来源与 done/accepted/cleared；
 /// 2) await_owner → warning；3) blocked → warning；4) 异常信号 → error；
 /// 5) status == doing → doing（在跑优先于「有失败/跳过步骤」）；
-/// 6) 停在非 doing 且步骤里有 Failed/Skipped → warning；7) 其余不出徽标。
+/// 6) 停在非 doing 且步骤里有 Failed/Skipped → error；7) 其余不出徽标。
 pub(super) fn classify_background_task(
     task: &rumi_core::protocol::Task,
 ) -> Option<StatusBadgeKind> {
@@ -144,10 +153,9 @@ pub(super) fn classify_background_task(
     }
     let is_anomaly = task.status == "error"
         || task.status == "failed"
-        || task.result.contains("执行端失联")
-        || task.result.contains("进程已不在")
-        || task.result.contains("客户端断线")
-        || task.result.contains("未自动排队");
+        || ANOMALY_RESULT_HINTS
+            .iter()
+            .any(|hint| task.result.contains(hint));
     if is_anomaly {
         return Some(StatusBadgeKind::Error);
     }
@@ -155,7 +163,7 @@ pub(super) fn classify_background_task(
         return Some(StatusBadgeKind::Doing);
     }
     if has_failed_or_skipped_step(task) {
-        return Some(StatusBadgeKind::Warning);
+        return Some(StatusBadgeKind::Error);
     }
     None
 }
@@ -415,16 +423,16 @@ mod tests {
         );
     }
 
-    /// 停在非 doing 且步骤里有失败/跳过 → warning。
+    /// 停在非 doing 且步骤里有失败/跳过 → error（warning 只表示需要你，不含这一类）。
     #[test]
-    fn stalled_card_with_failed_step_is_warning() {
+    fn stalled_card_with_failed_step_is_error() {
         let mut task = task_json("t-stalled", "todo");
         task["steps"] = serde_json::json!([
             {"n": 1, "title": "补测试", "status": "skipped", "summary": "跳过"}
         ]);
         let task = card(task);
-        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Warning));
-        assert_eq!(warning_reason(&task), Some(WarningReason::Stalled));
+        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Error));
+        assert_eq!(warning_reason(&task), None);
     }
 
     #[test]
@@ -466,6 +474,19 @@ mod tests {
             classify_background_task(&card(task_json("t-failed", "failed"))),
             Some(StatusBadgeKind::Error)
         );
+        // rig 失败字样同样算异常信号。
+        for reason in [
+            "Rig loop 失败：ProviderResponseError 502",
+            "ProviderResponseError 502",
+        ] {
+            let mut rig_failed = task_json("t-rig", "todo");
+            rig_failed["result"] = serde_json::json!(reason);
+            assert_eq!(
+                classify_background_task(&card(rig_failed)),
+                Some(StatusBadgeKind::Error),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
