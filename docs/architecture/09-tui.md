@@ -93,6 +93,7 @@
 - **职责**：底栏/提示栏文案与样式判定：快捷键提示（按面板/模态生成并带可点命中）、背景任务分类与计数、待决/异常状态着色、下一条提示与抑制提示。
 - **关键类型/函数/常量**：`hint_with_hits`、`decision_style`、`classify_background_task`、`background_task_counts`、`shortcuts`。
 - **上下游**：依赖 `state`、`transcript`（TaskIndex）、`paint`；被 `frame.rs`、`progress.rs` 调用。
+- **底栏后台任务徽标**：固定三枚，文案小写英文词加空格加数字，只显示数量大于 0 的，顺序 `warning N` → `error N` → `doing N`；样式分别用 `decision_style`（金色加粗）、错误红加粗、在做色。分类由 `classify_background_task` 统一给出，判定顺序固定：先排除 `chat` 来源与 `done`／`accepted`／`cleared`；`await_owner` → warning；`blocked` → warning；异常信号（`status` 为 `error`／`failed`，或 `result` 含失联／进程已不在／客户端断线／未自动排队）→ error；`status` 为 doing → doing（在跑优先于「步骤里有失败/跳过」）；剩下停在非 doing 且步骤里有 Failed/Skipped → warning；其余不出徽标。计数结构 `BackgroundTaskCounts` 只存 `warning`／`error`／`doing` 三个数。`warning_reason` 给出 warning 内部来源（等你拍板／受阻／停着等重来），只供右侧清单分组用。
 
 ### `src/client/tui/state.rs`
 
@@ -123,6 +124,7 @@
 - **职责**：详情面板与任务/cron/笔记阅读视图：构建并绘制任务卡（目标、步骤、交付、回执、待拍板、复查信息）、cron 详情（只讲触发与运行近况）与笔记正文；面板内导航/前进后退、点击动作分发（跳转卡/笔记、拍板、继续/停止、改派入口、打开链接）；任务列表行的卡片摘要与状态标记。
 - **关键类型/函数/常量**：`MIN_TOTAL_WIDTH = 64`、`Target`、`State`、`ActionKind`；`panel_width`、`open_note`/`open_cron`/`open_task`/`open_active_tasks`、`navigate_*`、`go_back`/`go_forward`、`carry_note`；`build_task_view`/`build_cron_view`（视图构建）；`detail_doc` 渲染结果落到面板。
 - **上下游**：依赖 `detail_doc`（笔记 Markdown 文档渲染）、`markdown`、`paint`、`dictionary`、`state`、`notes`、`transcript`、`rumi_core::protocol`、`ledger::task` 的线协议投影（只读 `Task`）。
+- **在途任务清单**：点哪枚徽标就只列对应分组，分组标题保持中文：点 warning 同时列「待拍板」「受阻」两组，点 error 列「异常」，点 doing 列「在做」；不再有「未办完」分组，停在非 doing 且步骤里有失败/跳过的卡只计入 warning 计数而不单列。
 
 ### `src/client/tui/detail_doc.rs`
 

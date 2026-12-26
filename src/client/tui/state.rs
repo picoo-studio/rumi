@@ -274,14 +274,12 @@ pub(super) struct LinkHit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StatusBadgeKind {
+    /// 需要你处理：等你拍板、受阻、或停着且有失败/跳过步骤。
+    Warning,
+    /// 异常信号：状态 error/failed，或结果里带失联/进程不在/断线/未自动排队。
+    Error,
+    /// 正在跑。
     Doing,
-    /// 真正等提出人拍板：卡上有结构化的 owner_decision（投影为 await_owner）。
-    Decision,
-    /// 执行器声明受阻，尚未结案。
-    Blocked,
-    /// 未结案但已有失败或跳过的步骤。
-    Unfinished,
-    Anomaly,
 }
 
 /// 底栏「在做 N」「异常 M」在屏幕上的可点命中区。

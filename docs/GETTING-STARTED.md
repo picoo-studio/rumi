@@ -507,7 +507,7 @@ Hub（`rumi serve`）、桌面端（`rumi --edit`）、runner（`rumi runner`）
 | 建卡 | `rumi_task create` | 只要求目标正文（`text`）；`assignee` 指定执行器或设备目标；`dispatch` 坐标可选（传了就按账本口径校验）。目标正文缺「改什么／交付物／怎么验收」或标题/目标与在途卡高度相似时，回执返回 `needs_confirm` 提示并列出相似在途卡，同参数加 `confirm=true` 重调才落卡（不硬拒；同事项优先 `action=continue` 续原卡） |
 | 执行 | 认领任务的执行器 | 按任务卡交付并回执；代码任务一任务一 worktree（由 shell 自行创建，Hub 不自动建/回收），改动只落在 worktree 内；收工前把每条 TODO 写回：`completed` 带摘要，或 `no_change` 附理由和依据 |
 | 收尾 | Hub | job 终态只代表本轮执行结束，卡停在 `doing` 等收尾条件：TODO 全了结，或回执结构化声明无事可做（`RUMI_SELFCHECK.no_change`）；满足即直接结案（`done`），不另起推理、不补差续派；未了结的卡可继续、改派或追加要求 |
-| 待拍板 | 提出人 | 执行端失联且自动重试未恢复时卡落 `todo` 并置 `owner_decision`：`stop` 结案，`start`／`resume`／改派／追加要求继续。底栏「待拍板」只统计这种真正等提出人决定的卡；受阻、有失败/跳过步骤的未办完卡另计 |
+| 待拍板 | 提出人 | 执行端失联且自动重试未恢复时卡落 `todo` 并置 `owner_decision`：`stop` 结案，`start`／`resume`／改派／追加要求继续。底栏只出三枚徽标：`warning N`（等你拍板、受阻、停着且步骤里有失败/跳过）、`error N`（异常信号）、`doing N`（在跑，在跑优先于「有失败/跳过步骤」）；数量为 0 的不显示，顺序固定 warning → error → doing |
 
 Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和调度字段。`log/task` 保存任务现状，`log/jobs` 保存执行批次，`hist.json` 保存会话历史；批次查询优先取完整的执行终态，缺行、不完整或有更新的旧历史才参与恢复。旧文件无需迁移。
 

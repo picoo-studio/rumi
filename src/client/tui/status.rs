@@ -80,16 +80,56 @@ pub(super) fn hint_with_hits(
     (line, badges)
 }
 
-/// 待处理类标识样式：待拍板、受阻、未办完共用一条渲染路径，颜色用黄色并加粗。
+/// 待处理类标识样式：warning 用金色加粗。
 pub(super) fn decision_style(ui: &UiState) -> Style {
     Style::default()
         .fg(ui.palette.gold)
         .add_modifier(Modifier::BOLD)
 }
 
-/// 分类单个后台任务：供底栏计数与右侧「在途任务清单」共用同一口径。
-/// 只有卡上带结构化 owner_decision（投影为 await_owner）才算「待拍板」；
-/// 受阻与有失败/跳过步骤的卡另归「受阻」「未办完」，异常关键词不再吞掉明确待拍板。
+/// warning 徽标内部的三类来源，只给右侧清单分组用；底栏不区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WarningReason {
+    /// 卡上有结构化 owner_decision（投影为 await_owner），真正等提出人拍板。
+    Decision,
+    /// 执行器声明受阻：缺信息、权限或环境。
+    Blocked,
+    /// 停在非 doing 且步骤里有失败/跳过，等你决定要不要重来。
+    Stalled,
+}
+
+fn has_failed_or_skipped_step(task: &rumi_core::protocol::Task) -> bool {
+    task.steps.iter().any(|step| {
+        matches!(
+            step.status,
+            rumi_core::protocol::StepStatus::Failed | rumi_core::protocol::StepStatus::Skipped
+        )
+    })
+}
+
+fn is_doing(task: &rumi_core::protocol::Task) -> bool {
+    crate::ledger::task::TaskStatus::from_name(&task.status)
+        == Some(crate::ledger::task::TaskStatus::Doing)
+}
+
+/// warning 内部来源；非 warning 的卡返回 None。
+pub(super) fn warning_reason(task: &rumi_core::protocol::Task) -> Option<WarningReason> {
+    if task.await_owner {
+        Some(WarningReason::Decision)
+    } else if task.blocked {
+        Some(WarningReason::Blocked)
+    } else if !is_doing(task) && has_failed_or_skipped_step(task) {
+        Some(WarningReason::Stalled)
+    } else {
+        None
+    }
+}
+
+/// 分类单个后台任务：供底栏计数与右侧清单共用同一口径，判定顺序固定。
+/// 1) 排除 chat 来源与 done/accepted/cleared；
+/// 2) await_owner → warning；3) blocked → warning；4) 异常信号 → error；
+/// 5) status == doing → doing（在跑优先于「有失败/跳过步骤」）；
+/// 6) 停在非 doing 且步骤里有 Failed/Skipped → warning；7) 其余不出徽标。
 pub(super) fn classify_background_task(
     task: &rumi_core::protocol::Task,
 ) -> Option<StatusBadgeKind> {
@@ -99,8 +139,8 @@ pub(super) fn classify_background_task(
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return None;
     }
-    if task.await_owner {
-        return Some(StatusBadgeKind::Decision);
+    if task.await_owner || task.blocked {
+        return Some(StatusBadgeKind::Warning);
     }
     let is_anomaly = task.status == "error"
         || task.status == "failed"
@@ -109,48 +149,32 @@ pub(super) fn classify_background_task(
         || task.result.contains("客户端断线")
         || task.result.contains("未自动排队");
     if is_anomaly {
-        return Some(StatusBadgeKind::Anomaly);
+        return Some(StatusBadgeKind::Error);
     }
-    if task.blocked {
-        return Some(StatusBadgeKind::Blocked);
+    if is_doing(task) {
+        return Some(StatusBadgeKind::Doing);
     }
-    let unfinished = task.steps.iter().any(|step| {
-        matches!(
-            step.status,
-            rumi_core::protocol::StepStatus::Failed | rumi_core::protocol::StepStatus::Skipped
-        )
-    });
-    if unfinished {
-        return Some(StatusBadgeKind::Unfinished);
+    if has_failed_or_skipped_step(task) {
+        return Some(StatusBadgeKind::Warning);
     }
-    if crate::ledger::task::TaskStatus::from_name(&task.status)
-        == Some(crate::ledger::task::TaskStatus::Doing)
-    {
-        Some(StatusBadgeKind::Doing)
-    } else {
-        None
-    }
+    None
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BackgroundTaskCounts {
+    pub(super) warning: usize,
+    pub(super) error: usize,
     pub(super) doing: usize,
-    pub(super) decision: usize,
-    pub(super) blocked: usize,
-    pub(super) unfinished: usize,
-    pub(super) anomaly: usize,
 }
 
-/// 统计后台任务：在做只按账本状态 doing 计数；todo（含已停止回到待办的卡）与待回执不算在做。
+/// 统计后台任务：只按三枚徽标的口径计数。
 pub(super) fn background_task_counts(ui: &UiState) -> BackgroundTaskCounts {
     let mut counts = BackgroundTaskCounts::default();
     for task in &ui.task_records {
         match classify_background_task(task) {
+            Some(StatusBadgeKind::Warning) => counts.warning += 1,
+            Some(StatusBadgeKind::Error) => counts.error += 1,
             Some(StatusBadgeKind::Doing) => counts.doing += 1,
-            Some(StatusBadgeKind::Decision) => counts.decision += 1,
-            Some(StatusBadgeKind::Blocked) => counts.blocked += 1,
-            Some(StatusBadgeKind::Unfinished) => counts.unfinished += 1,
-            Some(StatusBadgeKind::Anomaly) => counts.anomaly += 1,
             None => {}
         }
     }
@@ -163,12 +187,7 @@ fn append_task_counts(
     line: &mut Line<'static>,
 ) -> Vec<(u16, u16, StatusBadgeKind)> {
     let counts = background_task_counts(ui);
-    if counts.doing == 0
-        && counts.decision == 0
-        && counts.blocked == 0
-        && counts.unfinished == 0
-        && counts.anomaly == 0
-    {
+    if counts.warning == 0 && counts.error == 0 && counts.doing == 0 {
         return Vec::new();
     }
     let mut badges = Vec::new();
@@ -194,41 +213,27 @@ fn append_task_counts(
         used += dot + w;
         need_dot = true;
     };
-    if counts.doing > 0 {
+    if counts.warning > 0 {
         push_badge(
-            format!("在做 {}", counts.doing),
-            Style::default().fg(ui.palette.summary),
-            StatusBadgeKind::Doing,
-        );
-    }
-    if counts.decision > 0 {
-        push_badge(
-            format!("待拍板 {}", counts.decision),
+            format!("warning {}", counts.warning),
             decision_style(ui),
-            StatusBadgeKind::Decision,
+            StatusBadgeKind::Warning,
         );
     }
-    if counts.blocked > 0 {
+    if counts.error > 0 {
         push_badge(
-            format!("受阻 {}", counts.blocked),
-            decision_style(ui),
-            StatusBadgeKind::Blocked,
-        );
-    }
-    if counts.unfinished > 0 {
-        push_badge(
-            format!("未办完 {}", counts.unfinished),
-            decision_style(ui),
-            StatusBadgeKind::Unfinished,
-        );
-    }
-    if counts.anomaly > 0 {
-        push_badge(
-            format!("异常 {}", counts.anomaly),
+            format!("error {}", counts.error),
             Style::default()
                 .fg(ui.palette.err)
                 .add_modifier(Modifier::BOLD),
-            StatusBadgeKind::Anomaly,
+            StatusBadgeKind::Error,
+        );
+    }
+    if counts.doing > 0 {
+        push_badge(
+            format!("doing {}", counts.doing),
+            Style::default().fg(ui.palette.summary),
+            StatusBadgeKind::Doing,
         );
     }
     badges
@@ -287,6 +292,27 @@ pub(super) fn shortcuts(
 mod tests {
     use super::*;
 
+    fn card(json: serde_json::Value) -> rumi_core::protocol::Task {
+        serde_json::from_value(json).expect("卡")
+    }
+
+    fn task_json(id: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "job_id": id,
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": id,
+            "status": status,
+            "result": "",
+            "conclusion": "",
+            "source": "slash",
+            "created_ms": 1,
+            "updated_ms": 2,
+        })
+    }
+
     #[test]
     fn room_hint_omits_notice_shortcuts() {
         let mut ui = super::super::state::bare("mac");
@@ -306,284 +332,161 @@ mod tests {
         assert!(!rendered.contains("^y"), "{rendered}");
     }
 
+    /// 三枚徽标：文案小写英文 + 数字，固定顺序 warning → error → doing，只出数量大于 0 的。
     #[test]
-    fn room_hint_shows_lightweight_doing_and_anomaly_counts() {
+    fn footer_shows_three_badges_in_fixed_order() {
         let mut ui = super::super::state::bare("mac");
-        let make = |id: &str, source: &str, status: &str, await_owner: bool, result: &str| {
-            rumi_core::protocol::Task {
-                id: id.into(),
-                job_id: id.into(),
-                jobs: Vec::new(),
-                scope: rumi_core::protocol::Scope::Room,
-                from: "mac".into(),
-                runner: rumi_core::protocol::RUMI.into(),
-                execution_device: String::new(),
-                context_bytes: None,
-                title: id.into(),
-                status: status.into(),
-                await_owner,
-                blocked: false,
-                result: result.into(),
-                delivery_result: String::new(),
-                conclusion: String::new(),
-                created_ms: 0,
-                updated_ms: 0,
-                priority: 0,
-                resources: Vec::new(),
-                depends_on: Vec::new(),
-                queue_order: 0,
-                todos: Vec::new(),
-                kind: "simple".into(),
-                source: source.into(),
-                cursor: 0,
-                steps: Vec::new(),
-                goal: String::new(),
-                scope_note: String::new(),
-                no_go: Vec::new(),
-                cron: String::new(),
-                external_links: Vec::new(),
-                deferred: None,
-            }
-        };
+        let mut waiting = task_json("t-wait", "todo");
+        waiting["await_owner"] = serde_json::json!(true);
+        let mut lost = task_json("t-lost", "todo");
+        lost["result"] = serde_json::json!("执行端失联；未自动排队");
         ui.task_records = vec![
-            make("t-chat", "chat", "doing", false, ""),
-            make("t-done", "slash", "done", false, "ok"),
-            make("t-stop", "slash", "todo", false, "已停止"),
-            make("t-run1", "slash", "inflight", false, ""),
-            make("t-run2", "slash", "queued", false, ""),
-            make("t-err1", "slash", "todo", false, "执行端失联；未自动排队"),
+            card(task_json("t-run", "doing")),
+            card(lost),
+            card(waiting),
         ];
-        // t-run1 是执行中的卡，算在做；t-run2（queued→todo）、t-stop（todo 已停止）都不算在做。
-        // t-err1 只是带失联原因、没有 owner_decision，归异常，不算待拍板。
+        assert_eq!(
+            background_task_counts(&ui),
+            BackgroundTaskCounts {
+                warning: 1,
+                error: 1,
+                doing: 1,
+            }
+        );
+        let (line, hits) = hint_with_hits(&ui, 120);
+        let rendered = line.to_string();
+        assert!(rendered.contains("warning 1 · error 1 · doing 1"), "{rendered}");
+        assert!(!rendered.contains("未办完"), "{rendered}");
+        assert!(!rendered.contains("待拍板"), "{rendered}");
+        assert_eq!(
+            hits.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(),
+            vec![
+                StatusBadgeKind::Warning,
+                StatusBadgeKind::Error,
+                StatusBadgeKind::Doing
+            ]
+        );
+        // 样式：warning 金色加粗、error 红色加粗、doing 用在做那套颜色。
+        let span = |needle: &str| {
+            line.spans
+                .iter()
+                .find(|span| span.content.contains(needle))
+                .unwrap_or_else(|| panic!("缺徽标 {needle}"))
+                .style
+        };
+        assert_eq!(span("warning").fg, Some(ui.palette.gold));
+        assert!(span("warning").add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span("error").fg, Some(ui.palette.err));
+        assert!(span("error").add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span("doing").fg, Some(ui.palette.summary));
+    }
+
+    /// 数量为 0 的徽标不出现在底栏。
+    #[test]
+    fn zero_count_badges_are_omitted() {
+        let mut ui = super::super::state::bare("mac");
+        ui.task_records = vec![card(task_json("t-run", "doing"))];
+        let (line, hits) = hint_with_hits(&ui, 120);
+        let rendered = line.to_string();
+        assert!(rendered.contains("doing 1"), "{rendered}");
+        assert!(!rendered.contains("warning"), "{rendered}");
+        assert!(!rendered.contains("error"), "{rendered}");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].2, StatusBadgeKind::Doing);
+    }
+
+    /// 回归：在跑的卡即使步骤里有失败步骤，也计 doing，不再算 warning。
+    #[test]
+    fn running_card_with_failed_step_counts_as_doing() {
+        let mut task = task_json("t-run-failed-step", "doing");
+        task["steps"] = serde_json::json!([
+            {"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}
+        ]);
+        let task = card(task);
+        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Doing));
+        let mut ui = super::super::state::bare("mac");
+        ui.task_records = vec![task];
         assert_eq!(
             background_task_counts(&ui),
             BackgroundTaskCounts {
                 doing: 1,
-                anomaly: 1,
                 ..Default::default()
             }
         );
-        let (line, hits) = hint_with_hits(&ui, 80);
-        let rendered = line.to_string();
-        assert!(rendered.contains("在做 1"), "{rendered}");
-        assert!(rendered.contains("异常 1"), "{rendered}");
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].2, StatusBadgeKind::Doing);
-        assert_eq!(hits[1].2, StatusBadgeKind::Anomaly);
-        assert!(hits[0].1 >= 4 && hits[1].1 >= 4);
     }
 
-
+    /// 停在非 doing 且步骤里有失败/跳过 → warning。
     #[test]
-    fn blocked_background_task_is_not_a_waiting_decision() {
-        let blocked: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t-blocked",
-            "job_id": "t-blocked",
-            "scope": "room",
-            "from": "mac",
-            "runner": "rumi",
-            "title": "等待生产凭据",
-            "status": "doing",
-            "blocked": true,
-            "result": "受阻",
-            "conclusion": "受阻：缺少生产接口凭据",
-            "source": "slash",
-            "created_ms": 1_796_562_000_000u64,
-            "updated_ms": 1_796_562_012_000u64,
-        }))
-        .expect("卡");
-        assert_eq!(classify_background_task(&blocked), Some(StatusBadgeKind::Blocked));
+    fn stalled_card_with_failed_step_is_warning() {
+        let mut task = task_json("t-stalled", "todo");
+        task["steps"] = serde_json::json!([
+            {"n": 1, "title": "补测试", "status": "skipped", "summary": "跳过"}
+        ]);
+        let task = card(task);
+        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Warning));
+        assert_eq!(warning_reason(&task), Some(WarningReason::Stalled));
     }
 
     #[test]
-    fn unfinished_failed_step_card_is_not_a_waiting_decision() {
-        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t-failed-step",
-            "job_id": "t-failed-step",
-            "scope": "room",
-            "from": "mac",
-            "runner": "rumi",
-            "title": "测试未通过",
-            "status": "doing",
-            "result": "仍有失败步骤",
-            "source": "slash",
-            "steps": [{"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}],
-            "created_ms": 1_796_562_000_000u64,
-            "updated_ms": 1_796_562_012_000u64,
-        }))
-        .expect("卡");
-        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Unfinished));
+    fn awaiting_owner_and_blocked_both_fold_into_warning() {
+        let mut waiting = task_json("t-wait", "todo");
+        waiting["await_owner"] = serde_json::json!(true);
+        let waiting = card(waiting);
+        assert_eq!(classify_background_task(&waiting), Some(StatusBadgeKind::Warning));
+        assert_eq!(warning_reason(&waiting), Some(WarningReason::Decision));
+
+        let mut blocked = task_json("t-blocked", "doing");
+        blocked["blocked"] = serde_json::json!(true);
+        blocked["result"] = serde_json::json!("受阻");
+        let blocked = card(blocked);
+        assert_eq!(classify_background_task(&blocked), Some(StatusBadgeKind::Warning));
+        assert_eq!(warning_reason(&blocked), Some(WarningReason::Blocked));
     }
 
-    /// 正式待拍板（owner_decision → await_owner）优先于失联/未自动排队等异常关键词，
-    /// 即使结果里带这些词、或有失败步骤，也只归「待拍板」。
+    /// 待拍板与受阻优先于异常关键词。
     #[test]
-    fn explicit_owner_decision_wins_over_anomaly_and_unfinished_signals() {
-        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t-lost-wait",
-            "job_id": "t-lost-wait",
-            "scope": "room",
-            "from": "mac",
-            "runner": "rumi",
-            "title": "等你决定是否继续",
-            "status": "todo",
-            "await_owner": true,
-            "blocked": true,
-            "result": "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑",
-            "source": "slash",
-            "steps": [{"n": 1, "title": "续跑", "status": "failed", "summary": "失联"}],
-            "created_ms": 1_796_562_000_000u64,
-            "updated_ms": 1_796_562_012_000u64,
-        }))
-        .expect("卡");
-        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Decision));
-        let mut ui = super::super::state::bare("mac");
-        ui.task_records = vec![task];
-        let counts = background_task_counts(&ui);
+    fn warning_wins_over_error_signals() {
+        let mut task = task_json("t-lost-wait", "todo");
+        task["await_owner"] = serde_json::json!(true);
+        task["blocked"] = serde_json::json!(true);
+        task["result"] = serde_json::json!("执行端失联；未自动排队");
+        let task = card(task);
+        assert_eq!(classify_background_task(&task), Some(StatusBadgeKind::Warning));
+    }
+
+    #[test]
+    fn anomaly_signals_are_error() {
+        let mut lost = task_json("t-lost", "todo");
+        lost["result"] = serde_json::json!("执行端失联；未自动排队");
         assert_eq!(
-            counts,
-            BackgroundTaskCounts {
-                decision: 1,
-                ..Default::default()
-            },
-            "真正等提出人决定的卡不进异常、受阻或未办完"
+            classify_background_task(&card(lost)),
+            Some(StatusBadgeKind::Error)
         );
-    }
-
-    /// 受阻与未办完各有自己的徽标，不再冒充待拍板。
-    #[test]
-    fn blocked_and_unfinished_have_their_own_badges() {
-        let mut ui = super::super::state::bare("mac");
-        let blocked: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t-blocked",
-            "job_id": "t-blocked",
-            "scope": "room",
-            "from": "mac",
-            "runner": "rumi",
-            "title": "等待生产凭据",
-            "status": "doing",
-            "blocked": true,
-            "result": "受阻",
-            "source": "slash",
-            "created_ms": 1,
-            "updated_ms": 2,
-        }))
-        .expect("受阻卡");
-        let unfinished: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t-failed-step",
-            "job_id": "t-failed-step",
-            "scope": "room",
-            "from": "mac",
-            "runner": "rumi",
-            "title": "测试未通过",
-            "status": "doing",
-            "result": "仍有失败步骤",
-            "source": "slash",
-            "steps": [{"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}],
-            "created_ms": 1,
-            "updated_ms": 2,
-        }))
-        .expect("未办完卡");
-        ui.task_records = vec![blocked, unfinished];
-        let counts = background_task_counts(&ui);
-        assert_eq!(counts.decision, 0);
-        assert_eq!(counts.blocked, 1);
-        assert_eq!(counts.unfinished, 1);
-        assert_eq!(counts.anomaly, 0);
-        let (line, hits) = hint_with_hits(&ui, 120);
-        let rendered = line.to_string();
-        assert!(rendered.contains("受阻 1"), "{rendered}");
-        assert!(rendered.contains("未办完 1"), "{rendered}");
-        assert!(!rendered.contains("待拍板"), "{rendered}");
         assert_eq!(
-            hits.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(),
-            vec![StatusBadgeKind::Blocked, StatusBadgeKind::Unfinished]
+            classify_background_task(&card(task_json("t-failed", "failed"))),
+            Some(StatusBadgeKind::Error)
         );
     }
 
     #[test]
-    fn awaiting_decision_badge_is_gold_and_clickable() {
-        let mut ui = super::super::state::bare("mac");
-        let pending: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
-            "id": "t-wait1",
-            "job_id": "t-wait1",
-            "scope": "room",
-            "from": "mac",
-            "runner": "rumi",
-            "title": "等你定方案",
-            "status": "todo",
-            "await_owner": true,
-            "result": "需要你确认两个方案",
-            "source": "slash",
-            "created_ms": 1_796_562_000_000u64,
-            "updated_ms": 1_796_562_012_000u64,
-        }))
-        .expect("卡");
-        ui.task_records = vec![pending];
-        assert_eq!(classify_background_task(&ui.task_records[0]), Some(StatusBadgeKind::Decision));
-        assert_eq!(
-            background_task_counts(&ui),
-            BackgroundTaskCounts {
-                decision: 1,
-                ..Default::default()
-            }
-        );
-        let (line, hits) = hint_with_hits(&ui, 80);
-        let rendered = line.to_string();
-        assert!(rendered.contains("待拍板 1"), "{rendered}");
-        assert!(!rendered.contains("异常"), "{rendered}");
-        let span = line
-            .spans
-            .iter()
-            .find(|span| span.content.contains("待拍板"))
-            .expect("待拍板徽标");
-        assert_eq!(span.style.fg, Some(ui.palette.gold));
-        assert!(span.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].2, StatusBadgeKind::Decision);
+    fn chat_and_settled_cards_are_excluded() {
+        let mut chat = task_json("t-chat", "doing");
+        chat["source"] = serde_json::json!("chat");
+        assert_eq!(classify_background_task(&card(chat)), None);
+        for status in ["done", "accepted", "cleared"] {
+            assert_eq!(classify_background_task(&card(task_json("t", status))), None);
+        }
     }
 
     #[test]
     fn stopped_card_falls_out_of_doing_count() {
         let mut ui = super::super::state::bare("mac");
-        let task = |id: &str, status: &str, result: &str| rumi_core::protocol::Task {
-            id: id.into(),
-            job_id: id.into(),
-            jobs: Vec::new(),
-            scope: rumi_core::protocol::Scope::Room,
-            from: "mac".into(),
-            runner: rumi_core::protocol::RUMI.into(),
-            execution_device: String::new(),
-            context_bytes: None,
-            title: id.into(),
-            status: status.into(),
-            await_owner: false,
-            blocked: false,
-            result: result.into(),
-            delivery_result: String::new(),
-            conclusion: String::new(),
-            created_ms: 0,
-            updated_ms: 0,
-            priority: 0,
-            resources: Vec::new(),
-            depends_on: Vec::new(),
-            queue_order: 0,
-            todos: Vec::new(),
-            kind: "simple".into(),
-            source: "slash".into(),
-            cursor: 0,
-            steps: Vec::new(),
-            goal: String::new(),
-            scope_note: String::new(),
-            no_go: Vec::new(),
-            cron: String::new(),
-            deferred: None,
-            external_links: Vec::new(),
-        };
+        let mut stopped = task_json("stopped", "todo");
+        stopped["result"] = serde_json::json!(rumi_core::protocol::STOPPED);
         ui.task_records = vec![
-            task("stopped", "todo", rumi_core::protocol::STOPPED),
-            task("queued", "queued", "排队：等待调度派发"),
-            task("running", "doing", ""),
+            card(stopped),
+            card(task_json("queued", "queued")),
+            card(task_json("running", "doing")),
         ];
         assert_eq!(
             background_task_counts(&ui),
