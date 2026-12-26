@@ -616,12 +616,35 @@ pub(crate) async fn run(
     run_with_task_turn_limit(opts, tx, cancel, config, RIG_MAX_TURNS).await
 }
 
+/// 网关入口使用：同一轮共享一份真实遥测，结束由 `record_gateway_outcome` 并进 timing。
+pub(crate) async fn run_observed(
+    opts: &Opts,
+    tx: &mpsc::Sender<Ev>,
+    cancel: &mut watch::Receiver<bool>,
+    config: &ChatConfig,
+    metrics: Arc<super::rig_hook::TurnMetrics>,
+) -> Result<String, String> {
+    run_with_task_turn_limit_inner(opts, tx, cancel, config, RIG_MAX_TURNS, metrics).await
+}
+
 async fn run_with_task_turn_limit(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
     cancel: &mut watch::Receiver<bool>,
     config: &ChatConfig,
     task_turn_limit: usize,
+) -> Result<String, String> {
+    let metrics = Arc::new(super::rig_hook::TurnMetrics::default());
+    run_with_task_turn_limit_inner(opts, tx, cancel, config, task_turn_limit, metrics).await
+}
+
+async fn run_with_task_turn_limit_inner(
+    opts: &Opts,
+    tx: &mpsc::Sender<Ev>,
+    cancel: &mut watch::Receiver<bool>,
+    config: &ChatConfig,
+    task_turn_limit: usize,
+    metrics: Arc<super::rig_hook::TurnMetrics>,
 ) -> Result<String, String> {
     let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
@@ -670,8 +693,18 @@ async fn run_with_task_turn_limit(
     let shell_timeout = ShellTimeoutSettings::from_config(config);
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
-    let ckpt_dir = data.map(checkpoint_dir);
     let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
+    // 挂自动复查的长期卡走有界线程，不再叠一份覆盖许多旧轮次的压缩摘要；
+    // 否则旧 checkpoint 会把刚裁掉的上下文重新带回每次例行复查。
+    let deferred_history = data
+        .zip(thread_task.as_deref())
+        .and_then(|(dir, id)| crate::ledger::task::load(dir, id))
+        .is_some_and(|record| record.deferred.is_some());
+    let ckpt_dir = if deferred_history {
+        None
+    } else {
+        data.map(checkpoint_dir)
+    };
     // MCP discovery may wait on child-process handshakes or remote servers; overlap
     // it with loading/decoding this conversation's durable history.
     let rmcp_future = async {
@@ -769,6 +802,7 @@ async fn run_with_task_turn_limit(
         tools_future,
         checkpoint_future
     );
+    metrics.record_history(&turns);
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
@@ -878,7 +912,8 @@ async fn run_with_task_turn_limit(
             handoff_batch.clone(),
             session_progress,
             Some(Arc::clone(&turn_progress)),
-        );
+        )
+        .with_metrics(Arc::clone(&metrics));
         // 长工具调用期间由后台节拍补事实进度；守卫随本轮 run 结束自动取消。
         let _tool_heartbeat = observability.spawn_heartbeat();
         let mut builder = AgentBuilder::new(model.clone())

@@ -46,6 +46,7 @@
 - 上下游：依赖 `rig_agent`/`rig_core`（外部 crate）、`rumi-runtime`（一次性模型调用）、`super::inbox`/`rig_inbox`（追问）、`rig_memory`（plan_context/compact/checkpoint/溢出判定）、`rig_hook`（ObservabilityHook/HandoffBatch/HANDOFF_STOP）、`rig_rmcp`（MCP 装载）、`model_gateway::ChatConfig`、`tools::advertised_rig_for_session`、`task_thread`、`prompts::system/runtime`、`security::perm`、`presentation::final_text`、`followup::YIELD_STOP_PREFIX`、`rumi_core::protocol::{ExecutionState, STOPPED}`。被 `src/agent/llm.rs` 使用（调 run 与 OneShotGateway）。旧 `rig_hook` 调 `complete_short` 生成思考短语已随短推理补全移除。
 
 ### `src/agent/rig_hook.rs`
+- 每轮真实遥测：`TurnMetrics` 汇总本次网关回合内所有模型调用的 `model_calls / usage_reported_calls / input_tokens / output_tokens / cached_input_tokens / reasoning_tokens`，以及 `tool_calls / failed_tool_calls / history_turns / history_chars`。`ObservabilityHook::with_metrics` 从 Rig completion usage 与工具 outcome 累加；`rig_loop::run_observed` 接收共享实例，`llm.rs::record_gateway_outcome` 并入同一 `--- timing`。模型未上报 usage 时只在 `usage_reported_calls=0` 时不写 token 字段，不伪造 0；工具/历史/调用数始终有值。
 - 职责：Rig 循环与 Rumi 房间事件之间的薄 UI 适配层（`AgentHook` 实现）：把手动派发/结果转成 `Ev` 活动事件、维护 handoff 批次、为交互会话做流式思考节流，并为长时间未返回的工具调用补事实型进度心跳；同时包含上下文预算钩子与任务线轮次提示钩子。详细的轮次遥测/用量/失败签名日志已删除，不再维护第二套可观测性存储（运行时由 Rig 提供，持久归档仍由 `archive.rs` 负责）。
 - 关键类型/函数/常量：
   - `HANDOFF_STOP = "rumi-session-handoff"`；`TOOL_TARGET_MAX_CHARS = 80`；`TURN_PROGRESS_MAX_CHARS = 60`；`TOOL_PROGRESS_FIRST_SECS = 15`、`TOOL_PROGRESS_REPEAT_SECS = 60`；`HandoffBatch`（ids/requested/needs_reply/require_reply）；`TurnProgress`（记录本轮最近进展供短回执复用）；`TurnBudgetHook`（任务线每轮把 `task_turn_note(turn, limit)` 拼进本轮 preamble 做轮次提示，并 `fetch_max` 累计已用轮次）；`Pending { started, kind: Completion|Tool }` 仅保留耗时/轮次；`ToolHeartbeatGuard`（Drop 时 abort 后台心跳任务，不跨回合泄漏）。
@@ -101,6 +102,7 @@
 - 上下游：use `crate::agent::model_gateway::ChatConfig`。调用方：`agent/tools/mod.rs`（shell 工具执行时限）、`client/tui`（展示/设置）。
 
 ### `src/agent/task_thread.rs`
+- 自动复查有界线程：`load_turns` 对 `record.deferred.is_some()` 的卡只保留最近 4 条来源会话、原始任务卡（上限 6000 字）与最近 8 轮（每条上限 1600 字、尾窗总量上限 12000 字），中间省略以一条 `deferred#omitted` 说明；完整历史仍在账本/日志，需要时按卡查询。`rig_loop` 对这类卡不加载旧 checkpoint（`ckpt_dir=None`），避免旧压缩摘要把裁掉的上下文带回每轮。
 - 职责：任务线——每个任务自己的一条上下文，只由任务卡、该任务的执行过程、结果和追问组成；不读房间聊天、不读其他任务。执行与追问都从这里取历史。另提供后台 lane 的 job 级会话键（上下文由派发文本自带，近乎空白起步）。
 - 关键类型/函数/常量：`KEY_PREFIX = "task-"`；`RESULT_CLIP: usize = 6_000`（单条执行结果进任务线的上限）；`TOOL_BATCH: usize = 12`（连续工具记录合并一条最多保留 12 条，超出记「前 N 条省略」）；`BACKGROUND_PREFIX = "bg-"`（空 job 用 `bg-anonymous`）。`key(task_id)`/`background_key(job_id)`/`task_of_key`；压缩检查点按这些键单独存，不与聊天共用。
   - `load_turns(data, task_id, asker, current_job)`：读 `ledger::task::load`（卡快照）＋`read_log_text`（任务日志），逐行 `ReplayEvent::parse`（先按 `deny_unknown_fields` 严格解析借用字段，失败回退 Value 宽松解析兼容旧日志多余字段/类型），坏行记 `log_err` 跳过。

@@ -111,6 +111,40 @@ fn transient_upstream_failure(full: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// 自动复查的例行结果：结论与上次落盘相同，或明确说本轮没有新进展。
+/// 只收敛“仍在等/读数一致”的重复播报；有实质变化、决定、受阻或收尾仍照常通知。
+fn routine_conclusion_repeats(previous: &str, current: &str) -> bool {
+    fn normalize(text: &str) -> String {
+        text.chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let current = normalize(current);
+    if current.is_empty() {
+        return false;
+    }
+    let previous = normalize(previous);
+    if !previous.is_empty() && previous == current {
+        return true;
+    }
+    const NO_PROGRESS: &[&str] = &[
+        "和上轮一致",
+        "与上轮一致",
+        "和上次一致",
+        "与上次一致",
+        "读数与上一轮一致",
+        "进展和刚才一致",
+        "整体没有变化",
+        "没有新变化",
+        "暂无新变化",
+        "没有新进展",
+        "暂未新进展",
+        "状态与之前一致",
+    ];
+    NO_PROGRESS.iter().any(|cue| current.contains(&normalize(cue)))
+}
+
 /// 在历史里找到同 id 的发言，标成 `assign` 并写上卡号；返回重投需要的字段。
 fn retag_in<'a, I>(
     items: I,
@@ -1616,8 +1650,15 @@ impl Inner {
         flags.resources = resources;
         flags.depends_on = depends_on;
         flags.create_card = create_card;
+        let code_dispatch = dispatch.as_ref().is_some_and(|spec| {
+            spec.output.reference.trim_start().starts_with("worktree:")
+        });
         flags.create_spec = dispatch;
-        flags.agent_driver = agent_driver;
+        flags.agent_driver = agent_driver.or_else(|| {
+            create_card
+                .then(|| super::agent_routing::route_for_new_card(&self.data, &text, code_dispatch))
+                .flatten()
+        });
         flags.origin = origin;
         flags.edit = !chat && self.edit_granted(who, runner);
         let scope = Scope::Room;
@@ -3171,6 +3212,15 @@ impl Inner {
             self.settle_cron_job(job, phase, &text);
             return phase;
         }
+        let routine_prior = if phase == Phase::Done && !job.chat {
+            crate::ledger::task::owner(&self.data, &job.id)
+                .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
+                .and_then(|id| crate::ledger::task::load(&self.data, &id))
+                .map(|record| record.conclusion)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let record = self.archive_card(
             job,
             crate::ledger::phase_name(phase),
@@ -3216,6 +3266,19 @@ impl Inner {
         {
             lane = Some(true);
             tag = rumi_core::protocol::TAG_RESULT_WAKE.to_string();
+        }
+        let routine_silent = phase == Phase::Done
+            && !job.chat
+            && !wake_reports
+            // 只收敛定时到期复查；用户追问/续办即使结论相同也必须回话。
+            && job.text.contains("【到期复查｜异步委派】")
+            && record.as_ref().is_some_and(|record| {
+                record.deferred.is_some()
+                    && routine_conclusion_repeats(&routine_prior, &record.conclusion)
+            });
+        if routine_silent {
+            lane = Some(true);
+            tag = rumi_core::protocol::TAG_ROUTINE.to_string();
         }
         // 用户停止且停止确认已回给对话：终态「已停止」不再进对话，一次停止只留确认那一条。
         // 线上仍推这一帧，客户端据此收掉进行中的气泡、停止跟踪。
@@ -4010,6 +4073,26 @@ mod tests {
             "交接测试失败：断言不成立",
         ] {
             assert!(!transient_upstream_failure(raw), "确定性错误不能自动重试：{raw}");
+        }
+    }
+
+    #[test]
+    fn routine_notice_only_suppresses_repeated_or_unchanged_progress() {
+        for (previous, current) in [
+            ("未关闭仍是 9 条。", "未关闭仍是 9 条。"),
+            ("未关闭仍是 9 条。", "未关闭仍是 9 条"),
+            ("批量线在跑。", "和上轮一致：批量线仍在跑，没有新变化。"),
+            ("批量线在跑。", "读数与上一轮一致，票据线已收口。"),
+        ] {
+            assert!(routine_conclusion_repeats(previous, current), "应静默：{current}");
+        }
+        for (previous, current) in [
+            ("未关闭仍是 9 条。", "未关闭降到 8 条。"),
+            ("批量线在跑。", "票据线无变化，但批量线刚关掉两条。"),
+            ("未关闭仍是 9 条。", "有 1 条要你决定：历史转台单是否补打。"),
+            ("未关闭仍是 9 条。", ""),
+        ] {
+            assert!(!routine_conclusion_repeats(previous, current), "有变化/决定/空结论不能误吞：{current}");
         }
     }
 

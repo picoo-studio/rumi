@@ -310,7 +310,10 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
             // 卡收尾的系统结论行已由唤醒轮接手汇报：不画进对话。
             // 若这张 job 还挂着进行中的气泡，一并撤掉，别留在那里。
-            if tag == rumi_core::protocol::TAG_RESULT_WAKE {
+            if matches!(
+                tag.as_str(),
+                rumi_core::protocol::TAG_RESULT_WAKE | rumi_core::protocol::TAG_ROUTINE
+            ) {
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
                     b.kind == Kind::Llm
                         && b.job_id.as_deref() == Some(job_id.as_str())

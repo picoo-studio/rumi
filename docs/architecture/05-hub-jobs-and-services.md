@@ -6,6 +6,7 @@
 
 > 现状口径：三态＋TODO 直接收尾（`maybe_finalize`→`settle_done`），失联三态去向、写侧收口与升卡入口按现行代码。历史遗留、现行代码不读写：旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路与 `not_executed_report`/`check_not_executed`/`answer_task`/`withdraw_task_answer` 待决作答已移除。
 ### `src/hub/jobs.rs`
+- 例行通知收敛：`emit_terminal_as` 在归档前读取同卡旧 `conclusion`；自动复查完成且 `record.deferred` 仍在、结论与上次相同（规范化比较）或明确“和上轮一致/没有新变化”时，使用 `lane=Some(true)` 并把 `tag` 记为 `TAG_ROUTINE`。不写 `hist.json`/`log/chat` 的可见消息；`record_origin_terminal` 跳过 routine，断线补送也不重放；TUI `net_apply` 收到 routine 只收进行中气泡不绘制。实质变化、决定、受阻、收尾（`wake_reports`）仍照常通知；有界线程/首轮快答/自动重试与它独立。
 
 - 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机可执行端 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与直接收尾（finalize；TODO 全了结或回执声明无事可做即 `settle_done`）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
 

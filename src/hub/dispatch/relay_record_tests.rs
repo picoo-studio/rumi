@@ -4896,6 +4896,58 @@ fn transient_upstream_502_retries_same_task_twice_then_reports_error() {
 }
 
 #[test]
+fn routine_unchanged_deferred_result_stays_out_of_room_but_changed_result_notifies() {
+    use crate::ledger::task::{self, TaskStatus};
+    for (current, expect_room, scheduled) in [
+        ("未关闭仍是 9 条。", false, true),
+        ("未关闭降到 8 条。", true, true),
+        ("未关闭仍是 9 条。", true, false),
+    ] {
+        let mut inner = scratch_inner("routine-room-quiet");
+        let created = create(&mut inner, "自动复查通知收敛", None);
+        let id = created["task_id"].as_str().unwrap().to_string();
+        let mut rec = task::load(&inner.data, &id).unwrap();
+        rec.status = TaskStatus::Doing;
+        rec.runner = "rumi".into();
+        rec.source.from = "smc".into();
+        rec.conclusion = "未关闭仍是 9 条。".into();
+        if rec.jobs.is_empty() {
+            rec.jobs.push(id.clone());
+        }
+        task::save(&inner.data, &rec).unwrap();
+        inner
+            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+                task_id: id.clone(),
+                deferred: Some(deferred_input("notice-work", 900, Some(5))),
+                from: "smc".into(),
+            })
+            .unwrap();
+        let before_room = inner.room.len();
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.host = "rumi".into();
+        job.life = Life::Inflight;
+        if scheduled {
+            job.text = "【到期复查｜异步委派】\n本次只做自动复查。".into();
+        }
+        let result = format!(
+            "本轮只读复核。\nRUMI_CONCLUSION {{\"text\":\"{current}\"}}"
+        );
+        inner.finish_inflight("rumi", &id, Phase::Done, result);
+        let added_messages = inner.room.len().saturating_sub(before_room);
+        if expect_room {
+            assert!(added_messages >= 1, "结论变化或用户追问必须照常回应：{current} scheduled={scheduled}");
+        } else {
+            assert_eq!(added_messages, 0, "结论相同的例行复查不再发新进展：{current}");
+            assert!(!inner.room.iter().any(|item| matches!(
+                item,
+                Hist::Prog { tag, .. } if tag == rumi_core::protocol::TAG_ROUTINE
+            )), "例行结果只留在任务卡，不写房间历史");
+        }
+        let _ = std::fs::remove_dir_all(&inner.data);
+    }
+}
+
+#[test]
 fn task_defer_wire_request_round_trips_generic_deferred() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("deferred-wire");

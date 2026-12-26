@@ -17,6 +17,11 @@ const KEY_PREFIX: &str = "task-";
 const RESULT_CLIP: usize = 6_000;
 /// 连续工具记录合并成一条时最多保留的条数。
 const TOOL_BATCH: usize = 12;
+/// 挂着自动复查的长期卡只回放有界窗口：原始卡片 + 最近结论，不再每轮重读全部历史。
+const DEFERRED_HISTORY_KEEP_TURNS: usize = 8;
+const DEFERRED_HISTORY_TURN_CHARS: usize = 1_600;
+const DEFERRED_HISTORY_TOTAL_CHARS: usize = 12_000;
+const DEFERRED_ORIGIN_KEEP_TURNS: usize = 4;
 
 /// 任务线的记忆键；压缩检查点也按它单独存，不和聊天共用。
 pub(crate) fn key(task_id: &str) -> String {
@@ -79,14 +84,66 @@ pub(crate) fn load_turns(
         &record.source.anchor_job,
         record.created_ms,
     );
-    turns.extend(build(
+    let task_turns = build(
         &record,
         &logs,
         |ids| crate::ledger::job_results(data, ids),
         asker,
         current_job,
-    ));
+    );
+    if record.deferred.is_some() {
+        if turns.len() > DEFERRED_ORIGIN_KEEP_TURNS {
+            turns.drain(..turns.len() - DEFERRED_ORIGIN_KEEP_TURNS);
+        }
+        turns.extend(compact_deferred_turns(task_turns));
+    } else {
+        turns.extend(task_turns);
+    }
     turns
+}
+
+/// 自动复查线程的有界上下文：保留原始任务卡与最近几轮，单条与总字符数都有上限。
+/// 旧结论仍在任务账本和日志里，需要时可按卡号查；每轮不再重放几十轮的原始正文。
+fn compact_deferred_turns(turns: Vec<HistoryTurn>) -> Vec<HistoryTurn> {
+    if turns.len() <= 2 {
+        return turns;
+    }
+    let mut iter = turns.into_iter();
+    let Some(mut first) = iter.next() else {
+        return Vec::new();
+    };
+    first.text = crate::clip_head(&first.text, DEFERRED_HISTORY_TOTAL_CHARS / 2);
+    let mut total = first.text.chars().count();
+    let mut tail: VecDeque<HistoryTurn> = VecDeque::new();
+    let mut omitted = 0usize;
+    for mut turn in iter.collect::<Vec<_>>().into_iter().rev() {
+        if tail.len() >= DEFERRED_HISTORY_KEEP_TURNS {
+            omitted += 1;
+            continue;
+        }
+        turn.text = crate::clip_head(&turn.text, DEFERRED_HISTORY_TURN_CHARS);
+        let cost = turn.text.chars().count();
+        if !tail.is_empty() && total + cost > DEFERRED_HISTORY_TOTAL_CHARS {
+            omitted += 1;
+            continue;
+        }
+        total += cost;
+        tail.push_front(turn);
+    }
+    let mut out = vec![first];
+    if omitted > 0 {
+        out.push(HistoryTurn {
+            id: "deferred#omitted".into(),
+            from: RUMI.into(),
+            text: format!(
+                "（自动复查只回放最近 {} 轮；更早的 {omitted} 轮已省略，完整记录仍在本任务账本里，需要时按任务卡日期查。）",
+                tail.len()
+            ),
+            ..Default::default()
+        });
+    }
+    out.extend(tail);
+    out
 }
 
 #[derive(Deserialize)]
@@ -543,4 +600,27 @@ mod tests {
         assert!(turns[0].id.starts_with("origin#"));
         assert!(texts.last().unwrap().contains("任务卡 1a28abc1234-1"));
     }
+
+    #[test]
+    fn deferred_history_keeps_original_card_and_recent_bounded_turns() {
+        let turns: Vec<HistoryTurn> = (0..122)
+            .map(|index| HistoryTurn {
+                id: format!("turn-{index}"),
+                from: if index % 2 == 0 { "owner" } else { RUMI }.into(),
+                text: format!("第 {index} 轮：{}", "状态和证据".repeat(700)),
+                ..Default::default()
+            })
+            .collect();
+        let before: usize = turns.iter().map(|turn| turn.text.chars().count()).sum();
+        let kept = compact_deferred_turns(turns);
+        let after: usize = kept.iter().map(|turn| turn.text.chars().count()).sum();
+        assert!(before > 70_000, "baseline {before}");
+        assert!(after <= 12_500, "bounded {after}");
+        assert_eq!(kept[0].id, "turn-0", "原始任务卡保留");
+        assert_eq!(kept[1].id, "deferred#omitted");
+        assert!(kept.iter().any(|turn| turn.id == "turn-121"));
+        assert!(kept.iter().all(|turn| turn.text.chars().count() <= 6_100));
+        assert!(kept.iter().any(|turn| turn.text.contains("更早的")));
+    }
+
 }

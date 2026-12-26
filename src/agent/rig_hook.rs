@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +15,11 @@ use rig_core::message::{
     AssistantContent, Message, Text, ToolResult, ToolResultContent, UserContent,
 };
 use rig_core::tool::ToolOutput;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::agent::llm::Ev;
-use crate::agent::rig_memory::message_tokens;
+use crate::agent::rig_memory::{message_tokens, HistoryTurn};
 use crate::presentation::split_reasoning;
 use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
@@ -33,6 +33,51 @@ const TOOL_TARGET_MAX_CHARS: usize = 80;
 pub(super) const TOOL_PROGRESS_FIRST_SECS: u64 = 15;
 pub(super) const TOOL_PROGRESS_REPEAT_SECS: u64 = 60;
 const TOOL_PROGRESS_TICK_SECS: u64 = 5;
+
+/// 每轮真实可观测数据：供 `--- timing` 写入，不再只有外层墙钟。
+/// 所有模型调用（含同一任务的多次推理/工具循环）都累加到这一份共享计数。
+#[derive(Default)]
+pub(crate) struct TurnMetrics {
+    model_calls: AtomicU64,
+    usage_reported_calls: AtomicU64,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+    cached_input_tokens: AtomicU64,
+    reasoning_tokens: AtomicU64,
+    tool_calls: AtomicU64,
+    failed_tool_calls: AtomicU64,
+    history_turns: AtomicU64,
+    history_chars: AtomicU64,
+}
+
+impl TurnMetrics {
+    pub(crate) fn record_history(&self, turns: &[HistoryTurn]) {
+        self.history_turns
+            .store(turns.len() as u64, Ordering::Relaxed);
+        let chars: usize = turns.iter().map(|turn| turn.text.chars().count()).sum();
+        self.history_chars.store(chars as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
+        let reported = load(&self.usage_reported_calls);
+        let mut value = json!({
+            "model_calls": load(&self.model_calls),
+            "tool_calls": load(&self.tool_calls),
+            "failed_tool_calls": load(&self.failed_tool_calls),
+            "history_turns": load(&self.history_turns),
+            "history_chars": load(&self.history_chars),
+        });
+        if reported > 0 {
+            value["usage_reported_calls"] = json!(reported);
+            value["input_tokens"] = json!(load(&self.input_tokens));
+            value["output_tokens"] = json!(load(&self.output_tokens));
+            value["cached_input_tokens"] = json!(load(&self.cached_input_tokens));
+            value["reasoning_tokens"] = json!(load(&self.reasoning_tokens));
+        }
+        value
+    }
+}
 
 struct Pending {
     started: Instant,
@@ -144,6 +189,8 @@ pub(super) struct ObservabilityHook {
     completed_tools: Arc<AtomicUsize>,
     /// 最近一次发长工具进度心跳的时刻。
     last_tool_progress: Arc<Mutex<Option<Instant>>>,
+    /// 真实模型 usage / 工具计数；测试可不挂。
+    metrics: Option<Arc<TurnMetrics>>,
 }
 
 /// 后台心跳任务的生命周期守卫：离开当前回合作用域就取消，不跨回合泄漏。
@@ -174,7 +221,13 @@ impl ObservabilityHook {
             reasoning_emit: Arc::new(Mutex::new(None)),
             completed_tools: Arc::new(AtomicUsize::new(0)),
             last_tool_progress: Arc::new(Mutex::new(None)),
+            metrics: None,
         }
+    }
+
+    pub(super) fn with_metrics(mut self, metrics: Arc<TurnMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// 给后台心跳任务一份共享同一组在飞工具状态的句柄。句柄持有期间任务才存在。
@@ -189,6 +242,7 @@ impl ObservabilityHook {
             reasoning_emit: Arc::clone(&self.reasoning_emit),
             completed_tools: Arc::clone(&self.completed_tools),
             last_tool_progress: Arc::clone(&self.last_tool_progress),
+            metrics: self.metrics.clone(),
         };
         let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(TOOL_PROGRESS_TICK_SECS));
@@ -341,6 +395,33 @@ impl AgentHook for ObservabilityHook {
             .map(|pending| pending.started.elapsed().as_millis() as u64)
             .unwrap_or(0);
         let turn = pending.as_ref().map(|pending| pending.turn()).unwrap_or(event.turn);
+        if let Some(metrics) = &self.metrics {
+            match event.kind {
+                EffectKind::Completion { .. } => {
+                    metrics.model_calls.fetch_add(1, Ordering::Relaxed);
+                    if let Some(response) = event.completion() {
+                        metrics.usage_reported_calls.fetch_add(1, Ordering::Relaxed);
+                        let usage = &response.usage;
+                        if let Some(value) = usage.input_tokens {
+                            metrics.input_tokens.fetch_add(value, Ordering::Relaxed);
+                        }
+                        if let Some(value) = usage.output_tokens {
+                            metrics.output_tokens.fetch_add(value, Ordering::Relaxed);
+                        }
+                        if let Some(value) = usage.cached_input_tokens {
+                            metrics.cached_input_tokens.fetch_add(value, Ordering::Relaxed);
+                        }
+                        if let Some(value) = usage.reasoning_tokens {
+                            metrics.reasoning_tokens.fetch_add(value, Ordering::Relaxed);
+                        }
+                    }
+                }
+                EffectKind::ToolCall { .. } => {
+                    metrics.tool_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
 
         match event.kind {
             EffectKind::ToolCall { name, args } => {
@@ -351,6 +432,11 @@ impl AgentHook for ObservabilityHook {
                 self.completed_tools.fetch_add(1, Ordering::Relaxed);
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
+                if failed {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.failed_tool_calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 let parsed_args = serde_json::from_str::<Value>(args);
                 let parsed = parsed_args.as_ref();
                 let output = event.tool_result().map(|result| result.output());
@@ -980,6 +1066,34 @@ mod tests {
             ContextBudgetHook::new(1_000_000, 20_000, 100_000, 512).trim_at_tokens,
             100_000
         );
+    }
+
+    #[test]
+    fn turn_metrics_snapshot_reports_real_counters_and_omits_unreported_usage() {
+        let metrics = TurnMetrics::default();
+        metrics.record_history(&[
+            HistoryTurn { id: "a".into(), text: "状态与证据".into(), ..Default::default() },
+            HistoryTurn { id: "b".into(), text: "最近结论".into(), ..Default::default() },
+        ]);
+        metrics.model_calls.fetch_add(2, Ordering::Relaxed);
+        metrics.tool_calls.fetch_add(3, Ordering::Relaxed);
+        metrics.failed_tool_calls.fetch_add(1, Ordering::Relaxed);
+        let raw = metrics.snapshot();
+        assert_eq!(raw["history_turns"], 2);
+        assert_eq!(raw["history_chars"], 9);
+        assert_eq!(raw["model_calls"], 2);
+        assert_eq!(raw["tool_calls"], 3);
+        assert!(raw.get("input_tokens").is_none(), "模型未上报时不能伪造成 0 token");
+
+        metrics.usage_reported_calls.fetch_add(1, Ordering::Relaxed);
+        metrics.input_tokens.fetch_add(1200, Ordering::Relaxed);
+        metrics.output_tokens.fetch_add(80, Ordering::Relaxed);
+        metrics.cached_input_tokens.fetch_add(900, Ordering::Relaxed);
+        let reported = metrics.snapshot();
+        assert_eq!(reported["usage_reported_calls"], 1);
+        assert_eq!(reported["input_tokens"], 1200);
+        assert_eq!(reported["output_tokens"], 80);
+        assert_eq!(reported["cached_input_tokens"], 900);
     }
 
     #[test]

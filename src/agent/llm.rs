@@ -420,7 +420,7 @@ async fn run_gateway_turn(
     }
     if cancelled {
         let result = Err(STOPPED.into());
-        record_gateway_outcome(opts, &result, started, None);
+        record_gateway_outcome(opts, &result, started, None, None);
         return result;
     }
     let (lane, model) = if crate::agent::tools::is_session_lane(opts.kind) {
@@ -438,8 +438,9 @@ async fn run_gateway_turn(
         );
     }
     let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
-    let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
-    record_gateway_outcome(opts, &result, started, Some("rig"));
+    let metrics = std::sync::Arc::new(crate::agent::rig_hook::TurnMetrics::default());
+    let result = crate::agent::rig_loop::run_observed(opts, tx, cancel, &config, std::sync::Arc::clone(&metrics)).await;
+    record_gateway_outcome(opts, &result, started, Some("rig"), Some(&metrics));
     result
 }
 
@@ -448,6 +449,7 @@ fn record_gateway_outcome(
     result: &Result<String, String>,
     started: Instant,
     loop_runtime: Option<&str>,
+    metrics: Option<&crate::agent::rig_hook::TurnMetrics>,
 ) {
     let Some(rec) = &opts.rec else {
         return;
@@ -466,6 +468,13 @@ fn record_gateway_outcome(
     });
     if let Some(runtime) = loop_runtime {
         timing["loop_runtime"] = json!(runtime);
+    }
+    if let Some(metrics) = metrics {
+        if let Some(values) = metrics.snapshot().as_object() {
+            for (key, value) in values {
+                timing[key] = value.clone();
+            }
+        }
     }
     rec.section("timing", &timing.to_string());
 }

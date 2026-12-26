@@ -21,6 +21,7 @@
 - 上下游：依赖 `rumi_core::protocol`/`wire`/`tcp`、tokio、bytes、serde，crate 内 `ledger`、`executor`、`device_rpc`、`device_state`、`agent::{archive,llm,rig_rmcp,tools}`、`client::device`。被 `cli`（启动 Hub）与各 hub 子模块（共享 `Inner`、常量）使用。
 
 ### `src/hub/dispatch.rs`
+- 可选外部 Agent 分流（`src/hub/agent_routing.rs`）：仅新建卡时读取 `{data}/runtime/config/agent-routing.json`（兼容 data 根）的 `{"code":"dsh"|"copilot"}`；显式 `agent_driver` 优先，缺省/配置缺失/非法/未知驱动一律关闭。只有 `dispatch.output.reference` 为 `worktree:` 或确定性代码改造信号才把 `AgentDriverSpec{name,cwd:""}` 写入作业并随建卡持久化，后续续跑/deferred 继承；聊天、状态快答、自动复查、业务会话推进不自动转外部 Agent。
 - 职责：Hub 消息路由中枢：`on_client` 处理房间连接全部 ClientMsg（Say/Dm/Task/Plan/TaskEvent/Retry/订阅等；历史遗留、现行代码不读写：旧 Mull/LoopIntents/ReviewLoopIntent 变体保留线上兼容、一律回「琢磨已退役」），`on_dispatch` 处理静默连接（只许派单/建卡/工作区 RPC），`dispatch` 是 `rumi send`/Assign 的派单入口；同时承载追问注入、runner 心跳、全文分片回放、执行器选择（@mention/设备/身份能力提示与回落）与断线重放。
 - 关键类型/函数/常量（按功能块）：
   - 常量：`TURN_CHUNK_ACTION = "turn_chunk"`；`RUNNER_HEARTBEAT_ACTION = "job_heartbeat"`。`TurnChunkMeta`（seq/source/done）。

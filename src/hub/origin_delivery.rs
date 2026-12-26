@@ -204,6 +204,10 @@ impl Inner {
         else {
             return;
         };
+        if tag == rumi_core::protocol::TAG_ROUTINE {
+            // 例行无变化只留在任务卡与作业日志里，断线补送也不该重放成新进展。
+            return;
+        }
         let asker = asker.trim();
         if asker.is_empty() || !matches!(phase, Phase::Done | Phase::Error) {
             return;
