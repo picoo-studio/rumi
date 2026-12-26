@@ -48,30 +48,20 @@ const RIG_MAX_CONSECUTIVE_MALFORMED_TURNS: usize = 4;
 /// by side; writes, shell and undeclared tools still wait for earlier calls.
 const RIG_TOOL_CONCURRENCY: usize = 4;
 
-/// 交互线（`Lane::Session`，含 `chat` 房间对话与 `foreground`）单轮预算。
-///
-/// 交互线 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算。
-/// 超限只结束当前这一轮，是否成为任务是主模型显式工具调用的事，不由预算代决定；
-/// 收口回话走一次短推理，说本轮真有的进展，给不出就如实说明没有确认结论。
-const SESSION_MAX_TURNS: usize = 20;
-const SESSION_MAX_SECS: u64 = 300;
-const SESSION_BUDGET_FALLBACK: &str =
-    "这一轮目前没查到能确认的结果，卡在还没拿到够下结论的事实；可以让我接着从这一步查，或把范围再说具体一点。";
-/// 收口短推理自己的时限：给得出就说进展，给不出就如实回落。
-const SESSION_BUDGET_SHORT_REPLY_SECS: u64 = 20;
-/// 收口回话不该出现的内部说法；命中即算不可用，回落固定文案。
-const SESSION_BUDGET_BANNED: [&str; 4] = ["rumi_task", "预算", "任务", "卡"];
-/// 收口短推理的系统提示：只要一句给用户的话，不要内部说法、不复述问题。
-const SESSION_BUDGET_SHORT_SYSTEM: &str =
-    "你在跟用户对话，这一轮时间到了，先回用户一句，剩下的接着做。只说你这一轮真的查到或做到的事\
-     和接下来要做什么，一到两句话的大白话；不复述用户的问题；\
-     不提任务、卡、编号、预算这类内部说法，不预告要多久。";
-
 /// 中途权限不足把事接过去后回给用户的一句：按用户这句话与去向生成，不重复固定句。
 const SESSION_HANDOFF_SHORT_SYSTEM: &str =
     "你刚把用户交办的事接过去继续做，先回用户一句自然的大白话。结合用户刚才这句话，     说明你接下来会把哪件事做完、会接着哪件推进；一到两句话；不复述用户的问题；     不提任务、卡、编号、预算这类内部说法；不承诺完成时间。";
 /// 接手回执短推理自己的时限：拿不到一句自然回话就用带用户请求摘要的回落句。
 const SESSION_HANDOFF_SHORT_SECS: u64 = 8;
+/// 会话轮建卡让位后回给用户的那句：只承接本轮进展与后续去向。
+const SESSION_HANDOFF_BATCH_SHORT_SYSTEM: &str =
+    "你刚把用户交办的事接过去了，先回用户一句自然的大白话。只说你这一轮真的查到或做到的事\
+     和接下来会接着哪里推进，一到两句话；不复述用户的问题；\
+     不提任务、卡、编号、预算这类内部说法，不预告要多久。";
+/// 让位回执短推理自己的时限：给得出就说进展，给不出就按事实回落。
+const SESSION_HANDOFF_BATCH_SHORT_SECS: u64 = 20;
+/// 回执短推理不该出现的内部说法；命中即算不可用，回落固定文案。
+const SESSION_HANDOFF_BANNED: [&str; 4] = ["rumi_task", "预算", "任务", "卡"];
 
 /// 把用户原话压成可复述的短摘要（回落句用），去掉句尾标点。
 fn prompt_brief(prompt: &str) -> String {
@@ -107,55 +97,31 @@ fn handoff_short_fallback(brief: &str, progress: Option<&str>) -> String {
     }
 }
 
-/// 超限收口的固定文案（短推理不可用时才用）：有本轮进展就先说这一轮做到哪里，
-/// 再说后续去向；不出现任务号与内部术语。没进展时直说没查到、卡在哪，
-/// 转出去了就带上用户这件事的摘要，不再全员同一句。
-fn session_budget_message(progress: Option<&str>, handed_off: bool, brief: &str) -> String {
-    if handed_off {
-        return handoff_short_fallback(brief, progress);
-    }
-    let Some(progress) = progress.map(trim_progress).filter(|text| !text.is_empty()) else {
-        return SESSION_BUDGET_FALLBACK.into();
-    };
-    format!("{progress}。这一轮先停在这里，剩下的可以让我继续。")
-}
-
-/// 单轮预算只由交互线本身决定，不按具体渠道写死。
-fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
-    (Lane::for_turn(kind) == Lane::Session).then_some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
-}
-
-/// 收口短推理的输入：用户的问题、本轮真有的进展、剩下的交给谁。
+/// 让位回执短推理的输入：用户的问题、本轮真有的进展、后续去向。
 /// 系统提示由 Rig 的 preamble 单独传，这里只构造 user 正文。
-fn session_budget_short_messages(prompt: &str, progress: Option<&str>, handed_off: bool) -> String {
+fn session_handoff_batch_messages(prompt: &str, progress: Option<&str>) -> String {
     let question = crate::clip_head(prompt.trim(), 400);
     let done = progress
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or("目前没查到能确认的结果，卡在还没拿到够下结论的事实");
-    let ending = if handed_off {
-        "剩下的已经接手继续做，有结果就送到这里。"
-    } else {
-        "这一轮先停在这里，等用户决定是否继续。"
-    };
-    format!("用户的问题：{question}\n这一轮已经做到的：{done}\n后续：{ending}")
+    format!("用户的问题：{question}\n这一轮已经做到的：{done}\n后续：剩下的已经接手继续做，有结果就送到这里。")
 }
 
-/// 收口前的短推理：一次短模型调用，把本轮真有的进展说成一句给用户的话。
+/// 让位前的短推理：一次短模型调用，把本轮真有的进展与去向说成一句给用户的话。
 /// 超时、失败、空话或带内部说法都算给不出来，返回 None 由调用方回落诚实说明。
-async fn session_budget_short_reply(
+async fn session_handoff_batch_reply(
     config: &ChatConfig,
     opts: &Opts,
     progress: Option<&str>,
-    handed_off: bool,
 ) -> Option<String> {
-    let content = session_budget_short_messages(&opts.prompt, progress, handed_off);
+    let content = session_handoff_batch_messages(&opts.prompt, progress);
     let gateway = OneShotGateway::load(crate::data_dir(), config).ok()?;
     let reply = tokio::time::timeout(
-        Duration::from_secs(SESSION_BUDGET_SHORT_REPLY_SECS),
+        Duration::from_secs(SESSION_HANDOFF_BATCH_SHORT_SECS),
         gateway.complete_limited(
             config,
-            SESSION_BUDGET_SHORT_SYSTEM,
+            SESSION_HANDOFF_BATCH_SHORT_SYSTEM,
             rig_core::message::Message::user(content),
             4096,
         ),
@@ -164,27 +130,12 @@ async fn session_budget_short_reply(
     .ok()?
     .ok()?;
     let text = final_text(reply);
-    if text.is_empty() || SESSION_BUDGET_BANNED.iter().any(|word| text.contains(word)) {
+    if text.is_empty() || SESSION_HANDOFF_BANNED.iter().any(|word| text.contains(word)) {
         return None;
     }
     warn_reply_style(&text);
     Some(text)
 }
-
-async fn session_budget_reply(
-    opts: &Opts,
-    config: &ChatConfig,
-    tx: &mpsc::Sender<Ev>,
-    progress: Option<String>,
-) -> Result<String, String> {
-    let fallback = session_budget_message(progress.as_deref(), false, &opts.prompt);
-    let text = session_budget_short_reply(config, opts, progress.as_deref(), false)
-        .await
-        .unwrap_or(fallback);
-    let _ = tx.send(Ev::Replace(text.clone())).await;
-    Ok(text)
-}
-
 
 /// 任务卡上已了结与未了结的事项，用于到线收尾时如实说明「还差什么」。
 #[derive(Default)]
@@ -351,7 +302,7 @@ async fn session_handoff_receipt(config: &ChatConfig, opts: &Opts) -> String {
     };
     let text = final_text(reply);
     let text = text.trim();
-    if text.is_empty() || SESSION_BUDGET_BANNED.iter().any(|word| text.contains(word)) {
+    if text.is_empty() || SESSION_HANDOFF_BANNED.iter().any(|word| text.contains(word)) {
         fallback
     } else {
         warn_reply_style(text);
@@ -584,7 +535,6 @@ async fn run_with_task_turn_limit_inner(
         opts.history_key.clone()
     };
     let lane = Lane::for_turn(opts.kind);
-    let session_budget = session_turn_budget(opts.kind);
     // 任务线硬轮次上限：外层重跑（MCP 激活 / 压缩重试）共用同一份已用轮次。
     let task_turn_cap = (lane == Lane::Task).then_some(task_turn_limit);
     let task_turns_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -854,12 +804,11 @@ async fn run_with_task_turn_limit_inner(
         // The hook itself stops repeated identical feedback; the large Rig
         // budget only replaces the old outer-loop retry ceiling for distinct
         // recoverable invalid tool calls.
-        let max_turns = match (session_budget, task_turn_cap) {
-            (Some((turns, _)), _) => turns,
-            (None, Some(limit)) => limit.saturating_sub(
+        let max_turns = match task_turn_cap {
+            Some(limit) => limit.saturating_sub(
                 task_turns_used.load(std::sync::atomic::Ordering::Relaxed),
             ).max(1),
-            (None, None) => RIG_MAX_TURNS,
+            None => RIG_MAX_TURNS,
         };
         let mut run = agent
             .prompt(opts.prompt.as_str())
@@ -876,33 +825,11 @@ async fn run_with_task_turn_limit_inner(
         let (drive, events) = run.run_channel();
         drop(events);
         let drive = Box::pin(drive);
-        let result = if let Some((_, max_secs)) = session_budget {
-            tokio::select! {
-                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
-                    return Err(STOPPED.into());
-                }
-                result = tokio::time::timeout(Duration::from_secs(max_secs), drive) => {
-                    match result {
-                        Ok(result) => result,
-                        Err(_) => {
-                            return session_budget_reply(
-                                opts,
-                                config,
-                                tx,
-                                turn_progress.latest(),
-                            )
-                            .await
-                        }
-                    }
-                }
+        let result = tokio::select! {
+            _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                return Err(STOPPED.into());
             }
-        } else {
-            tokio::select! {
-                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
-                    return Err(STOPPED.into());
-                }
-                result = drive => result,
-            }
+            result = drive => result,
         };
         // run 已结束，先停心跳，避免收口短推理/失败整理期间还报旧的「仍在执行」。
         drop(_tool_heartbeat);
@@ -919,15 +846,6 @@ async fn run_with_task_turn_limit_inner(
                 return Ok(answer);
             }
             Err(error) => {
-                if session_budget.is_some() && matches!(error, PromptError::MaxTurns { .. }) {
-                    return session_budget_reply(
-                        opts,
-                        config,
-                        tx,
-                        turn_progress.latest(),
-                    )
-                    .await;
-                }
                 if let Some(limit) = task_turn_cap {
                     if matches!(error, PromptError::MaxTurns { .. }) {
                         return task_turn_limit_reply(
@@ -961,14 +879,9 @@ async fn run_with_task_turn_limit_inner(
                     // 卡已建好转出去了，回用户那句也走短推理；回落句带上用户这件事与本轮进展，
                     // 不用「已经接手继续处理」这种零信息固定句。
                     let progress = turn_progress.latest();
-                    let receipt = session_budget_short_reply(
-                        config,
-                        opts,
-                        progress.as_deref(),
-                        true,
-                    )
-                    .await
-                    .unwrap_or_else(|| handoff_short_fallback(&opts.prompt, progress.as_deref()));
+                    let receipt = session_handoff_batch_reply(config, opts, progress.as_deref())
+                        .await
+                        .unwrap_or_else(|| handoff_short_fallback(&opts.prompt, progress.as_deref()));
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
@@ -1590,56 +1503,35 @@ mod tests {
     }
 
     #[test]
-    fn session_budget_message_carries_actual_progress_and_no_internal_terms() {
-        let first = session_budget_message(Some("查清了轮次上限在 rig_loop.rs"), false, "帮我看下超限那句回话");
-        let second = session_budget_message(Some("跑通了相关单测"), true, "把导出改成 CSV");
-        assert_ne!(first, second);
-        assert!(first.contains("查清了轮次上限在 rig_loop.rs"), "{first}");
-        assert!(second.contains("跑通了相关单测"), "{second}");
-        assert!(second.contains("把导出改成 CSV"), "{second}");
-        for text in [
-            &first,
-            &second,
-            &session_budget_message(None, false, "帮我看下超限那句回话"),
-            &session_budget_message(None, true, "把导出改成 CSV"),
-        ] {
+    fn handoff_fallback_carries_actual_progress_and_no_internal_terms() {
+        let with_progress = handoff_short_fallback("把导出改成 CSV", Some("跑通了相关单测"));
+        assert!(with_progress.contains("跑通了相关单测"), "{with_progress}");
+        assert!(with_progress.contains("把导出改成 CSV"), "{with_progress}");
+        let without_progress = handoff_short_fallback("把导出改成 CSV", None);
+        assert!(without_progress.contains("把导出改成 CSV"), "{without_progress}");
+        for text in [&with_progress, &without_progress] {
             for banned in ["rumi_task", "预算", "任务", "{id}", "后台"] {
                 assert!(!text.contains(banned), "{banned} in {text}");
             }
             // 「卡在」是真人话，不算内部术语；剩下的「卡」才算。
             assert!(!text.replace("卡在", "").contains('卡'), "{text}");
         }
-        // 没转出去又没进展：直说没查到、卡在哪；转出去了：带上用户这件事的摘要。
-        assert_eq!(
-            session_budget_message(None, false, "帮我看下超限那句回话"),
-            SESSION_BUDGET_FALLBACK
-        );
-        assert!(SESSION_BUDGET_FALLBACK.contains("没查到"), "{SESSION_BUDGET_FALLBACK}");
-        assert!(SESSION_BUDGET_FALLBACK.contains("卡在"), "{SESSION_BUDGET_FALLBACK}");
-        let handed = session_budget_message(None, true, "把导出改成 CSV");
-        assert!(handed.contains("把导出改成 CSV"), "{handed}");
-        assert!(handed.contains("已经接过去了"), "{handed}");
         // 没有用户原话与进展时也不说「已经接手继续处理」这类零信息固定句。
-        let bare = session_budget_message(None, true, "");
+        let bare = handoff_short_fallback("", None);
         assert!(!bare.contains("已经接手继续处理"), "{bare}");
         assert!(bare.contains("没查到") && bare.contains("卡在"), "{bare}");
-        let local = session_budget_message(Some("定位到两个相关文件。"), false, "帮我看下日志");
-        assert!(local.contains("定位到两个相关文件"), "{local}");
-        assert!(!local.contains("。.") && !local.contains("。。"), "{local}");
     }
 
     #[test]
-    fn session_budget_short_messages_carry_question_and_progress() {
-        let content = session_budget_short_messages("帮我看下超限那句回话", Some("查到了 rig_loop.rs"), false);
+    fn session_handoff_batch_messages_carry_question_and_progress() {
+        let content = session_handoff_batch_messages("帮我看下超限那句回话", Some("查到了 rig_loop.rs"));
         assert!(content.contains("帮我看下超限那句回话"), "{content}");
         assert!(content.contains("查到了 rig_loop.rs"), "{content}");
-        assert!(content.contains("等用户决定是否继续"), "{content}");
-        let handed = session_budget_short_messages("把这批文档校准完", Some("改完了三篇"), true);
-        assert!(handed.contains("已经接手继续做"), "{handed}");
-        let local = session_budget_short_messages("问一句", None, false);
+        assert!(content.contains("剩下的已经接手继续做"), "{content}");
+        let local = session_handoff_batch_messages("问一句", None);
         assert!(local.contains("目前没查到能确认的结果"), "{local}");
         assert!(local.contains("卡在"), "{local}");
-        assert!(local.contains("等用户决定是否继续"), "{local}");
+        assert!(local.contains("剩下的已经接手继续做"), "{local}");
     }
 
     #[test]
@@ -1653,339 +1545,83 @@ mod tests {
         assert!(bare.contains("没查到") && bare.contains("卡在"), "{bare}");
     }
 
-    #[test]
-    fn session_budget_is_decided_by_lane_not_channel() {
-        assert_eq!(
-            session_turn_budget("chat"),
-            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
-        );
-        assert_eq!(
-            session_turn_budget("foreground"),
-            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
-        );
-        assert_eq!(session_turn_budget("task"), None);
-        assert_eq!(session_turn_budget("cron"), None);
-    }
-
+    /// 会话线（chat / foreground）没有 20 轮单轮预算：连续多轮工具调用后仍照常给出最终答复。
     #[tokio::test]
-    async fn chat_kind_closes_at_session_turn_budget_with_natural_fallback() {
-        let data =
-            std::env::temp_dir().join(format!("rumi-chat-budget-{}", rumi_core::protocol::nid()));
-        std::fs::create_dir(&data).unwrap();
-        let key = data.join("llm.key");
-        std::fs::write(&key, "fixture-key").unwrap();
+    async fn chat_and_foreground_kinds_run_past_the_old_session_turn_budget() {
+        const ROUNDS: usize = 24;
+        for kind in ["chat", "foreground"] {
+            let data = std::env::temp_dir().join(format!(
+                "rumi-session-no-budget-{kind}-{}",
+                rumi_core::protocol::nid()
+            ));
+            std::fs::create_dir(&data).unwrap();
+            let key = data.join("llm.key");
+            std::fs::write(&key, "fixture-key").unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let index = Arc::new(AtomicUsize::new(0));
-        let served = Arc::clone(&index);
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |body: axum::body::Bytes| {
-                let served = Arc::clone(&served);
-                async move {
-                    // 收口短推理走非流式 JSON；这里让它失败，验的是回落固定文案。
-                    if !String::from_utf8_lossy(&body).contains("\"stream\":true") {
-                        return axum::response::Response::builder()
-                            .status(500)
-                            .body(axum::body::Body::from("fixture short reply failure"))
-                            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let index = Arc::new(AtomicUsize::new(0));
+            let served = Arc::clone(&index);
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |body: axum::body::Bytes| {
+                    let served = Arc::clone(&served);
+                    async move {
+                        if !String::from_utf8_lossy(&body).contains("\"stream\":true") {
+                            return axum::response::Response::builder()
+                                .status(500)
+                                .body(axum::body::Body::from(
+                                    "session turn must not ask for a budget close reply",
+                                ))
+                                .unwrap();
+                        }
+                        let round = served.fetch_add(1, Ordering::Relaxed);
+                        let choice = if round < ROUNDS {
+                            tool_call("rumi_cron", json!({"action":"list"}))
+                        } else {
+                            answer("kept going past twenty rounds")
+                        };
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(sse_reply(&choice)))
+                            .unwrap()
                     }
-                    let round = served.fetch_add(1, Ordering::Relaxed);
-                    let choice = if round < SESSION_MAX_TURNS {
-                        tool_call("rumi_cron", json!({"action":"list"}))
-                    } else {
-                        answer("fixture should not reach this round")
-                    };
-                    axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from(sse_reply(&choice)))
-                        .unwrap()
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let config =
-            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
-        let mut opts = Opts::for_test();
-        opts.kind = "chat".into();
-        opts.prompt = "keep going until the session budget closes the turn".into();
-        opts.allow_tools = true;
-        opts.source_role = "hub".into();
-        let (tx, mut events) = mpsc::channel(256);
-        let (_stop, mut stop) = watch::channel(false);
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
-                .await
-                .expect("chat budget replay timed out");
-        server.abort();
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let config =
+                serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+            let mut opts = Opts::for_test();
+            opts.kind = kind.into();
+            opts.prompt = "keep going past the old session turn budget".into();
+            opts.allow_tools = true;
+            opts.source_role = "hub".into();
+            let (tx, mut events) = mpsc::channel(256);
+            let (_stop, mut stop) = watch::channel(false);
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind} replay timed out"));
+            server.abort();
 
-        // 只数流式轮次；收口短推理那次非流式请求不计在内。
-        assert_eq!(index.load(Ordering::Relaxed), SESSION_MAX_TURNS);
-        let expected = session_budget_message(
-            Some("已管理定时 list"),
-            false,
-            "keep going until the session budget closes the turn",
-        );
-        assert_eq!(outcome.as_deref(), Ok(expected.as_str()));
-        assert!(!SESSION_BUDGET_FALLBACK.contains("rumi_task"));
-        assert!(!SESSION_BUDGET_FALLBACK.contains("预算"));
-        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text == &expected)));
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    /// 超限收口拿本轮助手正文里的进展，而不是固定句式。
-    #[tokio::test]
-    async fn chat_budget_closes_with_the_progress_this_turn_made() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-chat-budget-progress-{}",
-            rumi_core::protocol::nid()
-        ));
-        std::fs::create_dir(&data).unwrap();
-        let key = data.join("llm.key");
-        std::fs::write(&key, "fixture-key").unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move || async move {
-                let choice = answer_with_tool(
-                    "已查清轮次上限在 rig_loop.rs 里",
-                    "rumi_cron",
-                    json!({"action": "list"}),
-                );
-                axum::response::Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from(sse_reply(&choice)))
-                    .unwrap()
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let config =
-            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
-        let mut opts = Opts::for_test();
-        opts.kind = "chat".into();
-        opts.prompt = "keep going until the session budget closes the turn".into();
-        opts.allow_tools = true;
-        opts.source_role = "hub".into();
-        let (tx, mut events) = mpsc::channel(256);
-        let (_stop, mut stop) = watch::channel(false);
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
-                .await
-                .expect("chat budget progress replay timed out");
-        server.abort();
-
-        let reply = outcome.as_deref().expect("budget close should still reply");
-        assert!(reply.contains("已查清轮次上限在 rig_loop.rs 里"), "{reply}");
-        assert_ne!(reply, SESSION_BUDGET_FALLBACK);
-        for banned in ["rumi_task", "预算", "卡", "任务"] {
-            assert!(!reply.contains(banned), "{banned} in {reply}");
+            assert_eq!(index.load(Ordering::Relaxed), ROUNDS + 1, "{kind}");
+            assert_eq!(
+                outcome.as_deref().ok(),
+                Some("kept going past twenty rounds"),
+                "{kind}"
+            );
+            let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert!(
+                events.iter().any(
+                    |event| matches!(event, Ev::Replace(text) if text == "kept going past twenty rounds")
+                ),
+                "{kind}"
+            );
+            std::fs::remove_dir_all(data).unwrap();
         }
-        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text == reply)));
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    /// 超限收口走一次短推理：把用户问题和本轮进展交给模型，回用户一句人话。
-    #[tokio::test]
-    async fn chat_budget_closes_with_a_short_reasoned_reply() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-chat-budget-short-{}",
-            rumi_core::protocol::nid()
-        ));
-        std::fs::create_dir(&data).unwrap();
-        let key = data.join("llm.key");
-        std::fs::write(&key, "fixture-key").unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let short_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen = Arc::clone(&short_bodies);
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |body: axum::body::Bytes| {
-                let seen = Arc::clone(&seen);
-                async move {
-                    let body = String::from_utf8_lossy(&body).into_owned();
-                    if !body.contains("\"stream\":true") {
-                        seen.lock().unwrap().push(body);
-                        let reply = json!({"id":"fixture","object":"chat.completion","created":1,"model":"mock",
-                            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
-                            "content":"已经查清轮次上限的位置，剩下的我接着做完。"}}]});
-                        return axum::response::Response::builder()
-                            .header("content-type", "application/json")
-                            .body(axum::body::Body::from(reply.to_string()))
-                            .unwrap();
-                    }
-                    let choice = answer_with_tool(
-                        "已查清轮次上限在 rig_loop.rs 里",
-                        "rumi_task",
-                        json!({"action": "list"}),
-                    );
-                    axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from(sse_reply(&choice)))
-                        .unwrap()
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let config =
-            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
-        let mut opts = Opts::for_test();
-        opts.kind = "chat".into();
-        opts.prompt = "keep going until the session budget closes the turn".into();
-        opts.allow_tools = true;
-        opts.source_role = "hub".into();
-        let (tx, mut events) = mpsc::channel(256);
-        let (_stop, mut stop) = watch::channel(false);
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
-                .await
-                .expect("chat budget short reply replay timed out");
-        server.abort();
-
-        let reply = outcome
-            .as_deref()
-            .expect("short reply should close the turn");
-        assert_eq!(reply, "已经查清轮次上限的位置，剩下的我接着做完。");
-        let bodies = short_bodies.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 1);
-        assert!(
-            bodies[0].contains("已查清轮次上限在 rig_loop.rs 里"),
-            "{}",
-            bodies[0]
-        );
-        assert!(
-            bodies[0].contains("keep going until the session budget closes the turn"),
-            "{}",
-            bodies[0]
-        );
-        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text == reply)));
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn chat_budget_does_not_create_a_background_task() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-chat-budget-handoff-{}",
-            rumi_core::protocol::nid()
-        ));
-        std::fs::create_dir(&data).unwrap();
-        let key = data.join("llm.key");
-        std::fs::write(&key, "fixture-key").unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let index = Arc::new(AtomicUsize::new(0));
-        let served = Arc::clone(&index);
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |body: axum::body::Bytes| {
-                let served = Arc::clone(&served);
-                async move {
-                    let raw = String::from_utf8_lossy(&body);
-                    if !raw.contains("\"stream\":true") {
-                        return axum::response::Response::builder()
-                            .status(500)
-                            .body(axum::body::Body::from("fixture short reply failure"))
-                            .unwrap();
-                    }
-                    let round = served.fetch_add(1, Ordering::Relaxed);
-                    let choice = if round < SESSION_MAX_TURNS {
-                        tool_call("rumi_cron", json!({"action":"list"}))
-                    } else {
-                        answer("fixture should not reach this round")
-                    };
-                    axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from(sse_reply(&choice)))
-                        .unwrap()
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let config =
-            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
-        let prompt = "把这件事从头到尾查清楚并修好";
-        let captured = Arc::new(std::sync::Mutex::new(None));
-        let seen = Arc::clone(&captured);
-        let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock()
-            .lock()
-            .await;
-        crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
-            if let crate::agent::tools::task::TaskToolRequest::Create {
-                text, from, origin, agent_driver, ..
-            } = &request
-            {
-                *seen.lock().unwrap() = Some((
-                    text.clone(),
-                    from.clone(),
-                    origin.session.clone(),
-                    origin.anchor_job.clone(),
-                    agent_driver.clone(),
-                ));
-            }
-            Ok(json!({
-                "phase": "created",
-                "task_id": "card-auto-1",
-                "runner": "rumi"
-            }))
-        }));
-        let mut opts = Opts::for_test();
-        opts.kind = "chat".into();
-        opts.prompt = prompt.into();
-        opts.allow_tools = true;
-        opts.source_role = "hub".into();
-        opts.history_key = "room".into();
-        opts.source_job_id = Some("job-1".into());
-        opts.asker = "u1".into();
-        let (tx, mut events) = mpsc::channel(256);
-        let (_stop, mut stop) = watch::channel(false);
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
-                .await
-                .expect("chat budget handoff replay timed out");
-        crate::agent::tools::task::clear_hub_dispatch();
-        server.abort();
-
-        let reply = outcome.as_deref().expect("budget close should reply");
-        assert!(!reply.contains("card-auto-1"), "{reply}");
-        assert!(!reply.contains("预算") && !reply.contains("rumi_task"), "{reply}");
-        assert!(!reply.contains("任务") && !reply.contains("卡") && !reply.contains("后台"), "{reply}");
-        assert_eq!(
-            reply,
-            session_budget_message(Some("已管理定时 list"), false, "把这件事从头到尾查清楚并修好")
-        );
-        let captured = captured.lock().unwrap().clone();
-        assert!(captured.is_none(), "预算耗尽不应自动建卡：{captured:?}");
-        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Ev::Replace(text) if text == reply)));
-        std::fs::remove_dir_all(data).unwrap();
     }
 
     /// 中途出口：会话轮里点了会话线没授权的工具，当轮建卡交接，不等轮次／时间上限。
@@ -2562,21 +2198,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&notes);
     }
 
-    /// 任务线默认硬上限 128 轮；会话线 20 轮 / 300 秒预算未动。
+    /// 任务线默认硬上限 128 轮；会话线没有单轮轮次／时间预算，也不受任务线预算约束。
     #[test]
-    fn task_turn_limit_defaults_to_128_and_session_budget_is_unchanged() {
+    fn task_turn_limit_defaults_to_128_and_session_has_no_turn_budget() {
         assert_eq!(RIG_MAX_TURNS, 128);
-        assert_eq!(session_turn_budget("task"), None);
-        assert_eq!(session_turn_budget("cron"), None);
-        assert_eq!(
-            session_turn_budget("chat"),
-            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
-        );
-        assert_eq!(
-            session_turn_budget("foreground"),
-            Some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
-        );
-        assert_eq!((SESSION_MAX_TURNS, SESSION_MAX_SECS), (20, 300));
+        assert_eq!(Lane::for_turn("task"), Lane::Task);
+        assert_eq!(Lane::for_turn("cron"), Lane::Task);
+        assert_eq!(Lane::for_turn("chat"), Lane::Session);
+        assert_eq!(Lane::for_turn("foreground"), Lane::Session);
     }
 
     /// 执行器每轮看得到当前第几轮与还剩多少，最后一轮明确要求交阶段结果。
