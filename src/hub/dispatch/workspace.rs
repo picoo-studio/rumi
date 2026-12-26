@@ -58,6 +58,7 @@ impl Inner {
                 depends_on,
                 from,
                 dispatch,
+                agent_driver,
                 origin,
                 decision_scope,
             } => {
@@ -83,6 +84,7 @@ impl Inner {
                     None,
                     false,
                     Some(dispatch),
+                    agent_driver,
                     origin,
                 )? {
                     StartIndependentOutcome::Created {
@@ -295,6 +297,7 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+        agent_driver: Option<rumi_core::protocol::AgentDriverSpec>,
         origin: crate::ledger::task::TaskOrigin,
         decision_scope: String,
         name: &str,
@@ -325,6 +328,7 @@ impl Inner {
             None,
             false,
             Some(dispatch),
+            agent_driver,
             origin,
         )? {
             StartIndependentOutcome::Created { task_id, .. } => {

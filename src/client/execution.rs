@@ -34,6 +34,7 @@ pub(super) struct JobReq {
     continue_request: Option<Result<ContinueRequest, String>>,
     pub(super) execution_device: String,
     pub(super) execution_role: String,
+    pub(super) agent_driver: Option<rumi_core::protocol::AgentDriverSpec>,
 }
 
 impl JobReq {
@@ -53,6 +54,7 @@ impl JobReq {
             task,
             foreground,
             cron,
+            agent_driver,
         } = msg
         else {
             return None;
@@ -100,11 +102,21 @@ impl JobReq {
             continue_request,
             execution_device: String::new(),
             execution_role: String::new(),
+            agent_driver,
         })
     }
 
-    fn task_context(&self) -> Option<&Value> {
+    pub(super) fn task_context(&self) -> Option<&Value> {
         self.context_state.as_deref()?.as_ref().ok()
+    }
+
+    /// 外部驱动看到的任务正文；手动续跑请求要先展开成真实提示，不能把线协议当正文。
+    pub(super) fn driver_task_text(&self) -> String {
+        self.continue_request
+            .as_ref()
+            .and_then(|request| request.as_ref().ok())
+            .map(ContinueRequest::prompt)
+            .unwrap_or_else(|| self.text.trim().to_string())
     }
 
     pub(super) fn context_task_id(&self) -> Option<&str> {
@@ -128,7 +140,10 @@ pub(crate) async fn run_from_server_job(
     req.execution_role = "hub".into();
     let rumi = req.rumi;
     let cwd = crate::agent::llm::cwd();
-    if rumi {
+    if let Some(spec) = req.agent_driver.clone() {
+        let result = crate::client::external_agent::run(&req, &spec, &net, cancel, cwd).await;
+        finish(&net, &req, result).await;
+    } else if rumi {
         run_rumi(
             req,
             net,
@@ -162,6 +177,11 @@ pub(super) async fn run_plain(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
+    if let Some(spec) = job.agent_driver.clone() {
+        let result = crate::client::external_agent::run(&job, &spec, &net, cancel, cwd).await;
+        finish(&net, &job, result).await;
+        return;
+    }
     if run_manual_continue(&job, &net, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
@@ -205,6 +225,11 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
+    if let Some(spec) = job.agent_driver.clone() {
+        let result = crate::client::external_agent::run(&job, &spec, &net, cancel, cwd).await;
+        finish(&net, &job, result).await;
+        return;
+    }
     if run_manual_continue(&job, &net, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
@@ -579,7 +604,7 @@ fn attach_session(opts: &mut Opts, job: &JobReq) {
 }
 
 /// 这个 job 属于哪个任务。聊天和前台对话不算任务。
-fn job_task_id(job: &JobReq) -> Option<String> {
+pub(super) fn job_task_id(job: &JobReq) -> Option<String> {
     if job.chat || job.foreground {
         return None;
     }

@@ -328,6 +328,7 @@ impl Inner {
             flags.rumi = pending.rumi;
             flags.submission_id = pending.submission_id.clone();
             flags.goal = Some(record.goal.clone());
+            flags.agent_driver = record.agent_driver.clone();
             flags.task = true;
             flags.managed = crate::ledger::query(
                 &self.data,
@@ -426,6 +427,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
             flags.goal = Some(record.goal.clone());
+            flags.agent_driver = record.agent_driver.clone();
             flags.priority = record.priority;
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();
@@ -529,6 +531,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
             flags.goal = Some(record.goal.clone());
+            flags.agent_driver = record.agent_driver.clone();
             flags.priority = record.priority;
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();

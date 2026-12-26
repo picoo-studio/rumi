@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 pub(crate) mod device;
 pub(crate) mod execution;
+pub(crate) mod external_agent;
 pub(crate) mod handshake;
 pub(crate) mod mention;
 mod run_log;

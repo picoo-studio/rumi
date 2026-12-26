@@ -3,7 +3,7 @@
 本组覆盖 `src/client/` 下除 TUI 外的模块：客户端模块入口与登录名（mod）、无头执行端 runner 及其共享执行引擎 execution、登录握手 handshake、Hub 地址候选链与口令选择（device/hub_config）、设备标签与设备侧配置（device）、静默派发通道（`rumi send`）、@ 提及解析（mention）、运行日志（run_log）、主题配色（theme）。它们共同构成「Hub 之外的另一半」：runner 以 `agent=true` 入会领 `ServerMsg::Job`，用 execution 驱动 LLM，把进度（Prog）与工具事件（TaskEvent）经 TCP 回传 Hub；send 则用 `rumi_core::client::Client` 的静默连接派发任务并盯回执。所有连接超时、退避、心跳常量都在本组实测列出。HTTP/Webhook 静默入口、artifact_receipt 与 term_uri 已移除。
 
 ### `src/client/mod.rs`
-- 职责：client 模块根，声明子模块（device、execution、handshake、mention、run_log、runner、send、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
+- 职责：client 模块根，声明子模块（device、execution、external_agent、handshake、mention、run_log、runner、send、theme、tui）；管理跨进程共享的登录名文件与客户端启动选项。
 - 关键类型/函数/常量：`saved_name`（读名字文件并经 `rumi_core::protocol::valid_name` 校验）；`name_file`（优先 `RUMI_CONFIG_DIR/name`，否则 `XDG_CONFIG_HOME`（缺省 `~/.config`）`/rumi/name`）；`save_name`（建目录后写入，失败静默）；`ClientOpts`：host/port/token/`host_explicit`（显式 `--host` 时不读写 prefer-hub.json）/name/allow_tools/edit/data。
 - 上下游：依赖 `rumi_core::protocol::valid_name`；被 `src/cli/mod.rs`（构造 ClientOpts、调 runner/send 入口）、`runner.rs`、`tui/` 使用。
 
@@ -32,11 +32,18 @@
 - 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备执行上下文（执行器身份与 duty/rules_scope、卡快照拼 prompt）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。worktree 准备与外部命令执行器分支已移除，工作目录直接取调用方传入的 cwd。
 - 关键类型/函数/常量（按功能块）：
   - `JobReq`：job_id/runner/scope/asker/text/images/transcript/edit/rumi/reissue/voice/chat/task/foreground/cron/queued_ms＋私有 context_state/execution_device/execution_role；duty/rules_scope 在 `prepare_execution_context` 用本机数据目录的 `executor_prompt` 现算。`from_server`：从 transcript 抽出首条 `ledger::context::STATE_FROM`（卡快照）与 `task_ops::CONTINUE_FROM`（续跑请求），首条为准、后续标记不覆盖；`task_context`/`context_task_id` 取卡快照上下文与卡号。
-  - 入口：`run_from_server_job`（Hub 本地执行位用，execution_role="hub"）；`run_plain`/`run_rumi`（直接用调用方传入的 cwd，不再准备 worktree）；`run_manual_continue`（"llm" 走 `llm::resume`，`task_ops::THREAD_KIND` 在任务线新开一轮）；`run_rumi_turn`。
+  - 入口：`run_from_server_job`（Hub 本地执行位用，execution_role="hub"；若 `agent_driver` 存在，先转 `external_agent::run`）；`run_plain`/`run_rumi`（直接用调用方传入的 cwd，不再准备 worktree）；`run_manual_continue`（"llm" 走 `llm::resume`，`task_ops::THREAD_KIND` 在任务线新开一轮）；`run_rumi_turn`。
   - 路由与权限：`resolve_rumi_tool_access`（foreground/chat 随席位；任务需 edit 或 task，edit 但席位不可编辑则报错）；`chat_route`、`light_chat`；`attach_session`（任务走 `task_thread::key`，交互走 `rig_memory::history_key`，后台一 job 一线 `background_key`）；`job_task_id`（续跑请求→卡快照→`ledger::task::owner`）；`job_in_clear`。
   - 驱动与上报：`packed`（Opts 缺省）；`drive`（事件通道容量 32：Execution→Prog、ToolEvent→TaskEvent、Trace 只进 RunLog、Delta/Replace 更新草稿、Status→Thinking、Milestone→Note；voice 非空走 `llm::run_voice`，否则 `llm::run`）；`finish`（Prog Done/Error）；`prog`。
   - 上下文：`prepare_execution_context`（`executor::job_identity` 定执行器身份，`executor::executor_prompt` 取 duty/rules_scope，失败只记日志）；`prepare_task_context`（`ledger::context::assemble` 拼卡快照进 prompt）；`turn_rec_with_relay`。
 - 上下游：依赖 `crate::agent::llm`（`Opts`/`run`/`run_side`/`run_voice`/`resume`/`cwd`/`STARTUP_FAILED`/`EXECUTION_TOOLS_REQUIRED`）、`crate::ledger::run::Ev`、`crate::agent::archive`、`crate::task_ops`、`crate::ledger::{context,task}`、`crate::executor`、`rumi_core::protocol`、同目录 mention/run_log；被 `runner.rs`、`tui/`、`src/hub/jobs.rs`（run_from_server_job）调用。
+
+### `src/client/external_agent.rs`
+- 职责：把外部 Agent 的 JSONL 过程接到 Rumi 现有任务执行流，不新增执行器对象、任务状态或第二本账。`JobReq.agent_driver` 有值时，execution 不走本机 Rig，而运行对应驱动；驱动事件只翻译成现有 `Prog`/`TaskEvent`。
+- 首个驱动 `dsh`：启动 `dsh --profile headless --json`，只在任务工作目录运行，stdin 注入 Rumi 任务上下文与交付/证据要求；`--permission-mode workspace-write --approval-policy never`，Git worktree 时额外授权 common dir。执行环境继承现有环境，驱动不读取/存储模型密钥；DSH headless 禁用交互式凭据库，需在启动 Rumi 的环境中提供 provider 所需凭据（如 `MAGPIE_API_KEY`），缺凭据按错误交付。
+- 中立契约：`DriverEvent::{Session,Progress,ToolStart,ToolEnd,Final}`；DSH 原生事件投影 `session/status/text/tool_call/tool_result/final/error`。tool result 只写 Rumi 可识别的完成/失败结果，工具参数与长结果裁短，不进任务首屏。只有进程退出 0 且 `final.reason.kind=completed` 才返回成功。
+- 续跑：按任务 id 原子保存 `{data}/log/agent-driver/<task-id>.json`（driver/session_id/cwd/updated_ms）；下次 deferred/resume 继续 `--session-id` 同一个外部会话，等待期间不驻留进程。取消时 kill 后等待子进程退出；无 job 心跳风险由执行端现有 heartbeat 周期负责。
+- 扩展边界：Rumi 核心不写 DSH/Copilot 分支。新 Agent 只增加驱动选择、命令构造和 JSONL/ACP 解析器，最终仍翻译为同一个 `DriverEvent`；`AgentDriverSpec` 是内部执行方式，不是用户管理的执行器。
 
 ### `src/client/handshake.rs`
 - 职责：入会握手共用件：带超时的帧写入与 Join→Ok 确认，并把登录失败分成「值得换候选」与「明确被拒」两档，供 runner 与 TUI 重连共用。

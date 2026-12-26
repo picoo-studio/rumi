@@ -274,6 +274,7 @@ impl Inner {
             .cloned()
             .unwrap_or_else(|| record.id.clone());
         flags.goal = Some(record.goal.clone());
+        flags.agent_driver = record.agent_driver.clone();
         flags.priority = record.priority;
         flags.resources = record.resources.clone();
         flags.depends_on = record.depends_on.clone();
@@ -327,6 +328,34 @@ impl Inner {
             &followup_id,
             text,
         );
+        // 外部 Agent 是单次进程，stdin 已关闭，不支持在工具循环中途插话。
+        // 记在待续追问里，等这一轮正常结束后由既有 requeue_followups 接成同卡下一轮。
+        if running && job.agent_driver.is_some() {
+            self.followups
+                .entry(job_id.to_string())
+                .or_default()
+                .push(PendingFollowup {
+                    id: followup_id.clone(),
+                    task_id: task_id.to_string(),
+                    who: who.to_string(),
+                    text: text.to_string(),
+                    chat: false,
+                    runner: job.runner.clone(),
+                    scope: job.scope,
+                });
+            crate::ledger::task::append_log(
+                &self.data,
+                task_id,
+                "followup_route",
+                None,
+                &followup_id,
+                "driver=external deferred=after_current_round",
+            );
+            self.publish_tasks();
+            return Ok(format!(
+                "任务 {task_id} 正在执行，这条追问已记下；外部 Agent 这一轮结束后会接着处理"
+            ));
+        }
         let reply = if running {
             self.followups
                 .entry(job_id.to_string())
@@ -951,6 +980,7 @@ impl Inner {
                 resources,
                 depends_on,
                 dispatch,
+                agent_driver,
                 session,
                 anchor_job,
                 decision_scope,
@@ -962,6 +992,7 @@ impl Inner {
                     resources,
                     depends_on,
                     dispatch,
+                    agent_driver,
                     crate::ledger::task::TaskOrigin {
                         session,
                         anchor_job,

@@ -384,6 +384,8 @@ pub enum ClientMsg {
         depends_on: Vec<String>,
         #[serde(default)]
         dispatch: Option<TaskDispatchSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_driver: Option<AgentDriverSpec>,
         /// 来源会话（对话 lane 记忆键：`room` / `dm-<a>-<b>`）；非对话开卡为空。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
@@ -884,6 +886,9 @@ pub enum ServerMsg {
         /// 定时任务派发的卡：客户端在本地队列等太久要跳过，不跟用户任务堆叠。
         #[serde(default, skip_serializing_if = "is_false")]
         cron: bool,
+        /// 外部 Agent 驱动；缺省时继续走现有 Rumi 执行链。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_driver: Option<AgentDriverSpec>,
     },
     Prog {
         job_id: String,
@@ -1080,6 +1085,16 @@ pub struct TaskStep {
     /// 「不需改动」登记（status=no_change 时携带）：具体理由 + 依据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChangeNote>,
+}
+
+/// 可选外部 Agent 驱动。它只描述一次执行怎么启动，不是执行器对象、任务类型或账本状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentDriverSpec {
+    /// 驱动名；当前只承载 `dsh`，未知驱动在执行端明确拒绝。
+    pub name: String,
+    /// 可选工作目录；为空时沿用执行端任务上下文 cwd。
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -255,6 +255,7 @@ fn same_submission_contract(
     flags: Option<&AskFlags>,
 ) -> bool {
     record.dispatch_spec.as_ref() == flags.and_then(|flags| flags.create_spec.as_ref())
+        && record.agent_driver.as_ref() == flags.and_then(|flags| flags.agent_driver.as_ref())
         && record.depends_on == flags.map_or(&[][..], |flags| flags.depends_on.as_slice())
         && record.resources == flags.map_or(&[][..], |flags| flags.resources.as_slice())
         && flags.is_none_or(|flags| record.priority == flags.priority)
@@ -1320,6 +1321,7 @@ impl Inner {
                         dispatch_id: &job.dispatch_id,
                         goal: Some(&job.goal),
                         create_spec: job.create_spec.as_ref(),
+                        agent_driver: job.agent_driver.as_ref(),
                         origin: Some(&job.origin),
                         ts,
                     },
@@ -1510,6 +1512,7 @@ impl Inner {
         fallback_reason: Option<String>,
         record: bool,
         create: Option<Option<rumi_core::protocol::TaskDispatchSpec>>,
+        agent_driver: Option<rumi_core::protocol::AgentDriverSpec>,
         origin: crate::ledger::task::TaskOrigin,
     ) -> Result<StartIndependentOutcome, String> {
         // 建卡不再要求验收清单与交付坐标：目标＋可选 TODO 即可；dispatch 坐标可选。
@@ -1571,6 +1574,7 @@ impl Inner {
         flags.depends_on = depends_on;
         flags.create_card = create_card;
         flags.create_spec = dispatch;
+        flags.agent_driver = agent_driver;
         flags.origin = origin;
         flags.edit = !chat && self.edit_granted(who, runner);
         let scope = Scope::Room;
@@ -2774,6 +2778,7 @@ impl Inner {
                 cron: flags.cron,
                 submission_id: flags.submission_id,
                 dispatch_id,
+                agent_driver: flags.agent_driver,
                 create_spec: flags.create_spec,
                 origin: flags.origin,
                 accepted_ms: now_ms(),
@@ -3076,6 +3081,7 @@ impl Inner {
                 task,
                 foreground,
                 cron: job.cron,
+                agent_driver: job.agent_driver.clone(),
             }),
         )))
     }

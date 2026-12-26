@@ -2371,6 +2371,7 @@ fn create(inner: &mut Inner, text: &str, _to: Option<String>) -> serde_json::Val
             depends_on: Vec::new(),
             from: "smc".into(),
             dispatch: test_dispatch(),
+            agent_driver: None,
             origin: Default::default(),
             decision_scope: String::new(),
         })
@@ -2743,6 +2744,7 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
             depends_on: Vec::new(),
             from: "smc".into(),
             dispatch: test_dispatch(),
+            agent_driver: None,
             origin: Default::default(),
             decision_scope: String::new(),
         })
@@ -2958,6 +2960,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
                 depends_on,
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                agent_driver: None,
                 origin: Default::default(),
                 decision_scope: String::new(),
             })
@@ -3166,6 +3169,7 @@ async fn silent_create_validates_dispatch_and_persists_the_card() {
             resources: vec![],
             depends_on: vec![],
             dispatch,
+            agent_driver: None,
             session: String::new(),
             anchor_job: String::new(),
             decision_scope: String::new(),
@@ -3360,6 +3364,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
                 depends_on: vec![],
                 from: "smc".into(),
                 dispatch: test_dispatch(),
+                agent_driver: None,
                 origin: Default::default(),
                 decision_scope: String::new(),
             })
@@ -3911,6 +3916,7 @@ async fn unfinished_dependency_blocks_dispatch_until_update_clears_it() {
             depends_on: vec![parent.into()],
             from: "smc".into(),
             dispatch: test_dispatch(),
+            agent_driver: None,
             origin: Default::default(),
             decision_scope: String::new(),
         })
@@ -4059,6 +4065,7 @@ fn tool_create_keeps_different_dispatch_contracts_separate() {
                     },
                     from: "smc".into(),
                     dispatch: Some(spec),
+                    agent_driver: None,
                     origin: Default::default(),
                     decision_scope: String::new(),
                 })
@@ -4096,6 +4103,7 @@ fn manual_talk_still_records_line() {
             Vec::new(),
             None,
             true,
+            None,
             None,
             Default::default(),
         )
@@ -4227,6 +4235,7 @@ fn create_from_session(
             depends_on: Vec::new(),
             from: "smc".into(),
             dispatch: test_dispatch(),
+            agent_driver: None,
             origin,
             decision_scope: String::new(),
         })
@@ -4535,6 +4544,7 @@ fn task_create_pins_active_scoped_decisions_and_reports_refs() {
             depends_on: Vec::new(),
             from: "owner".into(),
             dispatch: test_dispatch(),
+            agent_driver: None,
             origin: Default::default(),
             decision_scope: "餐饮自助餐".into(),
         })
@@ -5109,4 +5119,62 @@ fn origin_terminal_survives_restart_and_dedupes_by_card() {
     );
     assert_eq!(super::super::origin_delivery::pending_count(&data), 0);
     std::fs::remove_dir_all(&data).unwrap();
+}
+
+#[test]
+fn agent_driver_persists_on_task_and_is_reused_for_deferred_wake() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("agent-driver-persist");
+    let receipt = inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+            text: "分析并修改 Rumi 架构：交付 patch，按测试验收".into(),
+            runner: "rumi".into(),
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            from: "smc".into(),
+            dispatch: test_dispatch(),
+            agent_driver: Some(rumi_core::protocol::AgentDriverSpec {
+                name: "dsh".into(),
+                cwd: "/tmp/rumi-driver-worktree".into(),
+            }),
+            origin: Default::default(),
+            decision_scope: String::new(),
+        })
+        .expect("create");
+    let id = receipt["task_id"].as_str().unwrap().to_string();
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_eq!(rec.agent_driver.as_ref().unwrap().name, "dsh");
+    assert_eq!(rec.agent_driver.as_ref().unwrap().cwd, "/tmp/rumi-driver-worktree");
+    assert_eq!(inner.jobs[&id].agent_driver.as_ref().unwrap().name, "dsh");
+
+    let mut rec = rec;
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push(id.clone());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("driver-check", 30, Some(2))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    let mut due = task::load(&inner.data, &id).unwrap();
+    let mut deferred = due.deferred.clone().unwrap();
+    deferred.next_check_at_ms = now_ms().saturating_sub(1);
+    due.deferred = Some(deferred);
+    task::save(&inner.data, &due).unwrap();
+    assert!(inner.activate_deferred(now_ms()));
+    let check = inner
+        .jobs
+        .values()
+        .find(|job| job.text.contains("【到期复查｜异步委派】"))
+        .expect("deferred check job");
+    assert_eq!(check.agent_driver.as_ref().unwrap().name, "dsh");
+    assert_eq!(check.agent_driver.as_ref().unwrap().cwd, "/tmp/rumi-driver-worktree");
+    let _ = std::fs::remove_dir_all(&inner.data);
 }

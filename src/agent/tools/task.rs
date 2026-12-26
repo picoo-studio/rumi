@@ -49,6 +49,7 @@ pub(crate) enum TaskToolRequest {
         depends_on: Vec<String>,
         from: String,
         dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+        agent_driver: Option<rumi_core::protocol::AgentDriverSpec>,
         /// 开卡这一轮所属的来源会话与定位；Hub 记到卡上，任务开场按它回读会话、回程按它投递。
         origin: crate::ledger::task::TaskOrigin,
         /// 建卡时要绑定的项目口径作用域；空则沿用任务已有 project，并始终叠加 global。
@@ -244,6 +245,8 @@ pub(crate) struct TaskArgs {
     #[serde(default)]
     pub(crate) dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(default)]
+    pub(crate) agent_driver: Option<rumi_core::protocol::AgentDriverSpec>,
+    #[serde(default)]
     pub(crate) assignee: Option<String>,
     /// 兼容字段：不在 schema 里下发，只做旧输入解析。
     #[serde(default)]
@@ -321,6 +324,13 @@ impl Task {
                 "handoff":{"type":"boolean","description":prompt::HANDOFF},
                 "await_result":{"type":"boolean","description":prompt::AWAIT_RESULT},
                 "text":{"type":"string"},
+                "agent_driver":{
+                    "type":"object","additionalProperties":false,"properties":{
+                        "name":{"type":"string","enum":["dsh"],"description":"内部外部 Agent 驱动名；缺省继续走现有 Rumi 执行"},
+                        "cwd":{"type":"string","description":"可选执行工作目录；缺省沿用执行端当前任务 cwd"}
+                    },
+                    "required":["name"],"description":"仅 create；选择 DSH 之类的外部 Agent 脚本驱动，不新增执行器或任务状态"
+                },
                 "assignee":{"type":"string","description":prompt::ASSIGNEE},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":prompt::DEPENDS_ON},
                 "decision_scope":{"type":"string","description":prompt::DECISION_SCOPE},
@@ -446,6 +456,7 @@ pub(crate) async fn session_handoff_create(
         depends_on: Vec::new(),
         from: from.trim().to_string(),
         dispatch: None,
+        agent_driver: None,
         origin: origin.clone(),
         decision_scope: String::new(),
     };
@@ -592,6 +603,9 @@ fn prepare_with_origin(
                 }
             }
             let dispatch = optional_dispatch(&args)?;
+            if let Some(driver) = args.agent_driver.as_ref() {
+                validate_agent_driver(driver)?;
+            }
             let runner = resolve_assignee(&args)?;
             if !args.confirm {
                 if let Some(receipt) = create_entry_reminder(data, &text, task_ctx, verb) {
@@ -608,6 +622,7 @@ fn prepare_with_origin(
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                     dispatch,
+                    agent_driver: args.agent_driver.clone(),
                     origin: origin.cloned().unwrap_or_default(),
                     decision_scope: args.decision_scope.clone().unwrap_or_default(),
                 },
@@ -738,6 +753,17 @@ fn prepare_with_origin(
             ))
         }
     }
+}
+
+fn validate_agent_driver(driver: &rumi_core::protocol::AgentDriverSpec) -> Result<(), String> {
+    let name = driver.name.trim();
+    if name != "dsh" {
+        return Err(format!("agent_driver.name 不支持：{name}（当前仅支持 dsh）"));
+    }
+    if driver.cwd.chars().any(char::is_control) || driver.cwd.chars().count() > 4096 {
+        return Err("agent_driver.cwd 非法或过长".into());
+    }
+    Ok(())
 }
 
 /// dispatch 是可选的交付坐标：传了就按核心账本的口径校验，不传也能建卡。
@@ -1353,6 +1379,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             resources,
             depends_on,
             dispatch,
+            agent_driver,
             origin,
             decision_scope,
             ..
@@ -1365,6 +1392,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     resources,
                     depends_on,
                     dispatch,
+                    agent_driver,
                     session: origin.session,
                     anchor_job: origin.anchor_job,
                     decision_scope,
@@ -2200,6 +2228,55 @@ mod tests {
         ] {
             assert!(prepare(&data, &args, None).is_err(), "{args}");
         }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn create_accepts_only_supported_agent_driver_shape() {
+        let data = temp_data("agent-driver-create");
+        let schema = Task::schema_for(Some(&data)).1;
+        let driver = &schema["properties"]["agent_driver"];
+        assert_eq!(driver["properties"]["name"]["enum"], json!(["dsh"]));
+        assert_eq!(driver["required"], json!(["name"]));
+        assert_eq!(driver["additionalProperties"], json!(false));
+
+        let prepared = prepare(
+            &data,
+            &json!({
+                "action":"create",
+                "text":"改 Rumi 架构：交付 patch，按测试验收",
+                "agent_driver":{"name":"dsh","cwd":"/tmp/rumi-worktree"},
+                "confirm":true,
+                "from":"tester"
+            }),
+            None,
+        )
+        .unwrap();
+        match prepared {
+            PreparedTask::Mutate(TaskToolRequest::Create { agent_driver: Some(driver), .. }, _) => {
+                assert_eq!(driver.name, "dsh");
+                assert_eq!(driver.cwd, "/tmp/rumi-worktree");
+            }
+            _ => panic!("create 应保留 agent_driver"),
+        }
+        for args in [
+            json!({"action":"create","text":"x","agent_driver":{"name":"copilot"}}),
+            json!({"action":"create","text":"x","agent_driver":{"name":"dsh","unknown":1}}),
+            json!({"action":"create","text":"x","agent_driver":{"cwd":"/tmp"}}),
+        ] {
+            match args {
+                ref value if value["action"] == "create" => assert!(
+                    value["agent_driver"]["name"] != "dsh" || serde_json::from_value::<TaskArgs>(value.clone()).is_err()
+                ),
+                _ => unreachable!(),
+            }
+            assert!(serde_json::from_value::<TaskArgs>(args.clone()).is_err() || prepare(&data, &args, None).is_err(), "{args}");
+        }
+        assert!(prepare(
+            &data,
+            &json!({"action":"update","task_id":"missing","agent_driver":{"name":"dsh"}}),
+            None,
+        ).is_err());
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

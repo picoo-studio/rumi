@@ -314,6 +314,9 @@ pub struct TaskRecord {
     pub(crate) dispatch_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) dispatch_id: String,
+    /// 内部执行驱动；缺省走 Rumi，不是新执行器或任务状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_driver: Option<rumi_core::protocol::AgentDriverSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) artifact_write: Option<ArtifactWrite>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -406,6 +409,7 @@ impl TaskRecord {
             "receipt": self.receipt_ref(),
             "execution_delivered": self.has_delivery().then_some(&self.delivery_job),
             "self_check": self.self_check,
+            "agent_driver": self.agent_driver,
             // 通用异步复查：存在即表示这张卡在等待外部结果，下一次何时复查；无则 null。
             "deferred": self.deferred,
             // 待提出人拍板（结案或继续）的结构化标记；无则 null。
@@ -909,6 +913,7 @@ pub struct JobEvent<'a> {
     pub submission_id: &'a str,
     pub dispatch_id: &'a str,
     pub create_spec: Option<&'a rumi_core::protocol::TaskDispatchSpec>,
+    pub agent_driver: Option<&'a rumi_core::protocol::AgentDriverSpec>,
     pub origin: Option<&'a TaskOrigin>,
     pub ts: u64,
 }

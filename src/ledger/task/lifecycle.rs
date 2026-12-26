@@ -269,6 +269,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         original_request: ev.text.to_string(),
         dispatch_id: ev.dispatch_id.to_string(),
         dispatch_spec: ev.create_spec.cloned(),
+        agent_driver: ev.agent_driver.cloned(),
         source: TaskSource {
             kind: source_of(ev),
             from: ev.from.to_string(),
