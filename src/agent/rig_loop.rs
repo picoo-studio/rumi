@@ -607,6 +607,7 @@ impl OneShotGateway {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
@@ -627,6 +628,7 @@ pub(crate) async fn run_observed(
     run_with_task_turn_limit_inner(opts, tx, cancel, config, RIG_MAX_TURNS, metrics).await
 }
 
+#[cfg(test)]
 async fn run_with_task_turn_limit(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
