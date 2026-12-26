@@ -594,8 +594,8 @@ pub(crate) async fn handoff(
 /// 判成 reply/inline 时补在开场末尾的一句：说清这一轮的去向与中途出口，不外露给用户。
 pub(crate) fn route_note(route: Route) -> String {
     match route {
-        Route::Reply => "\n\n本轮：直接回答，不建卡；需改仓库或一轮做不完，及时交任务。".to_string(),
-        Route::Inline => "\n\n本轮：只读查证后直接答，不建卡；需改仓库或一轮做不完，交任务。".to_string(),
+        Route::Reply => "\n\n本轮：直接答，不建卡；需改仓库或一轮做不完，及时交任务。".to_string(),
+        Route::Inline => "\n\n本轮：只读查证后答，不建卡；需改仓库或一轮做不完，交任务。".to_string(),
         Route::Handoff | Route::Clarify => String::new(),
     }
 }
@@ -865,9 +865,9 @@ mod tests {
     fn route_note_only_speaks_for_the_two_keep_talking_routes() {
         let reply = route_note(Route::Reply);
         let inline = route_note(Route::Inline);
-        assert!(reply.contains("直接回答") && reply.contains("交任务"), "{reply}");
+        assert!(reply.contains("直接答") && reply.contains("交任务"), "{reply}");
         assert!(inline.contains("只读查证") && inline.contains("交任务"), "{inline}");
-        assert!(reply.len() <= 95 && inline.len() <= 95, "去向短句要留在 1KiB 预算里：{reply:?} / {inline:?}");
+        assert!(reply.len() <= 89 && inline.len() <= 89, "去向短句要留在 1KiB 预算里：{reply:?} / {inline:?}");
         assert!(route_note(Route::Handoff).is_empty());
     }
 

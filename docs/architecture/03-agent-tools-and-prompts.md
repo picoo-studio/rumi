@@ -118,7 +118,7 @@
 
 ### `src/prompts/system.rs`
 - 职责：系统提示词组装中心。`OPENING_MAX_BYTES = 1024`（UTF-8 字节）；`system_prompt` 只拼内置紧凑规则，不读取或注入规则笔记、A/R 目录、技能清单或链接格式文档。`chat`/`foreground` 为 `PREAMBLE_LINE` + `duty_body_in` + `SESSION_RULES` + `PROCESS_EVIDENCE` + 短 `REPLY_STYLE`；`task` 为 `PREAMBLE_LINE` + duty + `TASK_RULES` + 可选的 `task_tool_guide`。自定义 `opts.duty` 或超长配置最终按 UTF-8 字符边界硬截到 1024 字节并写错误日志。笔记与口径通过 `rumi_note list/get` 按需读取；任务专属协议、仓库 AGENTS.md 和交付要求由 task 提示另行追加，不占常驻开场。
-- 关键类型/函数/常量：`PREAMBLE_LINE`＝「你是 rumi。」；`OPENING_MAX_BYTES`；`SESSION_RULES`（授权边界、先自查再问、默认自办、不改仓库代码/文件、交付验收、未验证不称完成、真实进程证据、纠偏才反思）；`TASK_RULES`（执行侧先读仓库 AGENTS.md、缺工具如实说、失败/未验证不写成完成）；`PROCESS_EVIDENCE`；`SELF_CHECK_RULE`；`duty_body_in`（opts.duty→内嵌，非 rumi 空）；`executor_scope`；`sections`；`clip_to_opening`。`ROOM_MENTION`/`room_mention_prompt` 保留三 kind 决策 JSON 与 reply 的短回复口径（≤1024 字节）。
+- 关键类型/函数/常量：`PREAMBLE_LINE`＝「你是 rumi。」；`OPENING_MAX_BYTES`；`SESSION_RULES`（授权边界、先自查再问、默认自办、不改仓库代码/文件、交付验收、未验证不称完成、查现状优先工具与 MCP 且独立只读取数可并发）；`TASK_RULES`（执行侧先读仓库 AGENTS.md、缺工具如实说、失败/未验证不写成完成）；`PROCESS_EVIDENCE`；`SELF_CHECK_RULE`；`duty_body_in`（opts.duty→内嵌，非 rumi 空）；`executor_scope`；`sections`；`clip_to_opening`。`ROOM_MENTION`/`room_mention_prompt` 保留三 kind 决策 JSON 与 reply 的短回复口径（≤1024 字节）。
 - 旧分区已移除：`NOTE_PARA_BLOCK`、`RULE_NOTES_HEADER`/索引块、`SESSION_FOLLOWUP`、`DECISION_DEFAULT_RULE`、`TOOL_ROUTING`、`SESSION_EXIT`、`SESSION_PROGRESS` 不再进入 agent 提示。`TOOL_ROUTING`/`SESSION_EXIT` 的编码转交、默认 driver 与建卡去重由 `agent::session_route`、`agent::tools::task` 和实际工具权限承担。
 - 测试辅助：`compose_prompt` 与 `rule_notes_block` 仅在 `#[cfg(test)]` 下供旧规则读取测试/诊断使用，不参与生产开场。`rule_notes_block` 只返回笔记渲染，不再前挂 PARA 或截断到开场预算。
 
