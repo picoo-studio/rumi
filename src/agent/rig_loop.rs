@@ -739,6 +739,7 @@ async fn run_with_task_turn_limit_inner(
     };
     let mut session_route_note: Option<String> = None;
     let mut session_budget_handoff = false;
+    let mut session_history_need = super::session_route::HistoryNeed::Full;
     if let Some(origin) = session_origin.as_ref() {
         if !opts.prompt.trim().is_empty() {
             match super::session_route::classify(
@@ -770,8 +771,16 @@ async fn run_with_task_turn_limit_inner(
                     let _ = tx.send(Ev::Replace(reply.clone())).await;
                     return Ok(reply);
                 }
+                Some(decision) if decision.direct_reply.is_some() => {
+                    metrics.record_route(&decision);
+                    let reply = decision.direct_reply.expect("matched Some");
+                    crate::presentation::warn_reply_style(&reply);
+                    let _ = tx.send(Ev::Replace(reply.clone())).await;
+                    return Ok(reply);
+                }
                 Some(decision) if decision.intent == super::session_route::Intent::CheckStatus => {
                     metrics.record_route(&decision);
+                    session_history_need = decision.history_need;
                     if let Some(reply) = super::session_route::status_snapshot_reply(
                         data,
                         &decision,
@@ -785,6 +794,7 @@ async fn run_with_task_turn_limit_inner(
                 }
                 Some(decision) => {
                     metrics.record_route(&decision);
+                    session_history_need = decision.history_need;
                     session_budget_handoff =
                         handoff_allowed && decision.route != super::session_route::Route::Reply;
                     session_route_note = Some(super::session_route::route_note(decision.route));
@@ -827,8 +837,9 @@ async fn run_with_task_turn_limit_inner(
         let history_key = history_key.clone();
         let source_job_id = opts.source_job_id.clone();
         let history_peer = opts.history_peer.clone();
+        let history_need = session_history_need;
         async move {
-            tokio::task::spawn_blocking(move || match (data.as_deref(), thread_task.as_deref()) {
+            let turns = tokio::task::spawn_blocking(move || match (data.as_deref(), thread_task.as_deref()) {
                 (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
                     dir,
                     task_id,
@@ -848,7 +859,8 @@ async fn run_with_task_turn_limit_inner(
             .unwrap_or_else(|error| {
                 crate::log_err_here(&format!("会话历史读取任务失败：{error}"));
                 Vec::new()
-            })
+            });
+            super::session_route::trim_history(turns, history_need)
         }
     };
     let prompt_future = {
@@ -2347,6 +2359,34 @@ mod tests {
         fixture.shutdown();
         assert!(reply.contains("归类清楚") || reply.contains("实际修改"), "{reply}");
         assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(fixture.data).unwrap();
+    }
+
+    /// 纯寒暄直达：只调一次路由模型，不进主模型循环、不准备工具/历史。
+    #[tokio::test]
+    async fn social_turn_direct_reply_skips_main_model_loop() {
+        let fixture = session_route_fixture(
+            r#"{"route":"reply","intent":"answer","authorization":"discussion_only","scope":"none","capability":"chat","history_need":"none","direct_reply":"在，你说。","confidence":96,"needs_clarification":false,"reason":"纯寒暄","driver":null}"#,
+            Some("不该进入主模型"),
+        )
+        .await;
+        let opts = session_route_opts("hey");
+        let (tx, mut events) = mpsc::channel(32);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(&opts, &tx, &mut stop, &fixture.config),
+        )
+        .await
+        .expect("direct reply timed out");
+        fixture.shutdown();
+        assert_eq!(outcome.as_deref(), Ok("在，你说。"));
+        assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0, "直达不应进入主模型 Rig loop");
+        let bodies = fixture.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1, "只应有路由一次请求，实际：{bodies:?}");
+        assert!(bodies[0].contains("判首轮去向") && !bodies[0].contains("\"stream\":true"), "{}", bodies[0]);
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(event, Ev::Replace(text) if text == "在，你说。")));
         std::fs::remove_dir_all(fixture.data).unwrap();
     }
 

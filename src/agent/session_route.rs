@@ -140,6 +140,8 @@ const ROUTE_SYSTEM: &str = r#"你是 Rumi 的前置意图路由器，给对话�
   "capability":"chat|read_evidence|run_code|external_coding_agent|business_tool|human_decision",
   "continue":"在办卡号，可选",
   "driver":"dsh|copilot，可选",
+  "history_need":"none|recent|full",
+  "direct_reply":"可选：仅纯寒暄、致谢、确认时给一句直接回复",
   "confidence":0到100的整数,
   "needs_clarification":true|false,
   "reason":"一句内因摘要，不给用户看"
@@ -156,6 +158,7 @@ const ROUTE_SYSTEM: &str = r#"你是 Rumi 的前置意图路由器，给对话�
 - “怎么样”“进展”“现在什么状态”不一定是 check_status；若在追问原因、要求重查、要求修复、要求继续或扩写，则按动作语义路由，不能只看词。
 - 对编码任务，scope=repository_change 且 authorization=authorized_change 时 capability=external_coding_agent。driver 默认 dsh；用户明确点名 Copilot 时 driver=copilot。
 - 正在续办在办卡时，continue 必须照抄最匹配的卡号，不能造号；续办沿用原卡执行方式，driver 留空。
+- history_need 默认 full；需要旧事实、指代或追问承接时用 full，只需最近几轮承接时用 recent。只有 route=reply、intent=answer、authorization=discussion_only/read_only、scope=none、capability=chat、confidence≥75 且无需任何旧上下文的纯寒暄/致谢/确认，才用 none 并给出 direct_reply；其他情况省略 direct_reply。direct_reply 只写自然短句，不写工具、路径、推測或待办。
 - 低于 60 的 confidence 或多个意图互斥、没有可靠目标时，route=clarify。
 - 不得用自然语言关键词表机械判 route；看上下文、承接关系、用户授权和实际工作范围。"#;
 
@@ -208,6 +211,19 @@ pub(crate) enum Route {
     Clarify,
 }
 
+/// 本轮主模型需要的历史上下文范围；只有纯社交直达路径允许 none。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryNeed {
+    None,
+    Recent,
+    Full,
+}
+
+/// recent 模式保留的最近对话条数；完整历史仍在 hist.json，不删不改。
+pub(crate) const RECENT_HISTORY_TURNS: usize = 12;
+/// direct_reply 的硬上限，防止路由模型把它当成长回答通道。
+pub(crate) const DIRECT_REPLY_MAX_CHARS: usize = 120;
+
 /// 首轮路由的结果：去向 + 续办时指名的在办卡。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decision {
@@ -222,6 +238,9 @@ pub(crate) struct Decision {
     pub confidence: u8,
     pub needs_clarification: bool,
     pub reason: String,
+    pub history_need: HistoryNeed,
+    /// 仅纯社交直达用；经 validate_route 严格限定后才能发，不进入主模型循环。
+    pub direct_reply: Option<String>,
 }
 
 impl Decision {
@@ -237,6 +256,8 @@ impl Decision {
             confidence: 100,
             needs_clarification: false,
             reason: "确定性交给后台执行".into(),
+            history_need: HistoryNeed::Full,
+            direct_reply: None,
         }
     }
 
@@ -418,7 +439,45 @@ fn validate_route(decision: &mut Decision, open: &[OpenCard]) -> Option<()> {
     {
         return None;
     }
+    let pure_chat = decision.route == Route::Reply
+        && decision.intent == Intent::Answer
+        && matches!(decision.auth, Authorization::DiscussionOnly | Authorization::ReadOnly)
+        && decision.scope == WorkScope::None
+        && decision.capability == NeededCapability::Chat
+        && decision.confidence >= 75;
+    let direct_ok = pure_chat
+        && decision.history_need == HistoryNeed::None
+        && !decision.needs_clarification
+        && decision.direct_reply.as_ref().is_some_and(|text| {
+            !text.is_empty()
+                && text.chars().count() <= DIRECT_REPLY_MAX_CHARS
+                && !text.chars().any(char::is_control)
+        });
+    if !direct_ok {
+        decision.direct_reply = None;
+        if decision.history_need == HistoryNeed::None {
+            // 只有真正走进直达路径才允许零历史；否则回退完整上下文。
+            decision.history_need = HistoryNeed::Full;
+        }
+    }
+    if decision.history_need == HistoryNeed::Recent
+        && !matches!(decision.route, Route::Reply | Route::Inline)
+    {
+        decision.history_need = HistoryNeed::Full;
+    }
     Some(())
+}
+
+/// 按本轮路由需要裁出送给主模型的历史窗口；不修改落盘历史。
+pub(crate) fn trim_history(turns: Vec<HistoryTurn>, need: HistoryNeed) -> Vec<HistoryTurn> {
+    match need {
+        HistoryNeed::None => Vec::new(),
+        HistoryNeed::Recent => {
+            let skip = turns.len().saturating_sub(RECENT_HISTORY_TURNS);
+            turns.into_iter().skip(skip).collect()
+        }
+        HistoryNeed::Full => turns,
+    }
 }
 
 /// 结构化路由不是信任模型文本，而是白名单解析 + 约束校验后的决定。
@@ -444,6 +503,17 @@ pub(crate) fn parse_route(reply: &str, open: &[OpenCard]) -> Option<Decision> {
     let confidence = value.get("confidence")?.as_u64()?;
     if confidence > 100 { return None; }
     let needs_clarification = value.get("needs_clarification")?.as_bool()?;
+    let history_need = match value.get("history_need").and_then(Value::as_str).map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("none") => HistoryNeed::None,
+        Some("recent") => HistoryNeed::Recent,
+        _ => HistoryNeed::Full,
+    };
+    let direct_reply = value
+        .get("direct_reply")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     let mut decision = Decision {
         route,
         intent: intent_enum(&value)?,
@@ -455,6 +525,8 @@ pub(crate) fn parse_route(reply: &str, open: &[OpenCard]) -> Option<Decision> {
         confidence: confidence as u8,
         needs_clarification,
         reason: value.get("reason").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+        history_need,
+        direct_reply,
     };
     validate_route(&mut decision, open)?;
     Some(decision)
@@ -659,6 +731,76 @@ mod tests {
     }
 
     #[test]
+    fn direct_reply_is_only_for_pure_social_without_history() {
+        let reply = route_json(json!({
+            "route":"reply",
+            "intent":"answer",
+            "authorization":"discussion_only",
+            "scope":"none",
+            "capability":"chat",
+            "history_need":"none",
+            "direct_reply":"在，你说。",
+            "confidence":95
+        }));
+        let decision = parse_route(&reply, &[]).unwrap();
+        assert_eq!(decision.history_need, HistoryNeed::None);
+        assert_eq!(decision.direct_reply.as_deref(), Some("在，你说。"));
+
+        // 需要完整历史时不能直达；direct_reply 被忽略、历史回退 Full。
+        let full = parse_route(
+            &route_json(json!({
+                "route":"reply","intent":"answer","authorization":"discussion_only","scope":"none","capability":"chat",
+                "history_need":"full","direct_reply":"不该出现"
+            })),
+            &[],
+        ).unwrap();
+        assert_eq!(full.history_need, HistoryNeed::Full);
+        assert!(full.direct_reply.is_none());
+
+        // 超长 direct_reply 丢弃，且不允许借此跳过历史。
+        let long = "答".repeat(DIRECT_REPLY_MAX_CHARS + 1);
+        let long = parse_route(
+            &route_json(json!({
+                "route":"reply","intent":"answer","authorization":"discussion_only","scope":"none","capability":"chat",
+                "history_need":"none","direct_reply":long,"confidence":95
+            })),
+            &[],
+        ).unwrap();
+        assert!(long.direct_reply.is_none());
+        assert_eq!(long.history_need, HistoryNeed::Full);
+
+        // 有读写/仓库动作的回合即使伪造 direct_reply 也不走直达。
+        let work = parse_route(
+            &route_json(json!({
+                "route":"reply","intent":"answer","authorization":"authorized_change","scope":"repository_change","capability":"external_coding_agent",
+                "history_need":"none","direct_reply":"不该出现","confidence":95
+            })),
+            &[],
+        ).unwrap();
+        assert!(work.direct_reply.is_none() && work.history_need == HistoryNeed::Full);
+        assert_eq!(work.route, Route::Handoff);
+    }
+
+    #[test]
+    fn history_window_never_mutates_the_full_history() {
+        let turns: Vec<HistoryTurn> = (0..20).map(|i| turn("u1", &format!("第{i}条"))).collect();
+        let recent = trim_history(turns.clone(), HistoryNeed::Recent);
+        assert_eq!(recent.len(), RECENT_HISTORY_TURNS);
+        assert_eq!(recent.first().unwrap().text, "第8条");
+        assert_eq!(recent.last().unwrap().text, "第19条");
+        assert!(trim_history(turns.clone(), HistoryNeed::None).is_empty());
+        assert_eq!(trim_history(turns, HistoryNeed::Full).len(), 20);
+
+        let reply = route_json(json!({
+            "route":"reply","intent":"answer","authorization":"discussion_only","scope":"none","capability":"chat",
+            "history_need":"recent","confidence":95
+        }));
+        let decision = parse_route(&reply, &[]).unwrap();
+        assert_eq!(decision.history_need, HistoryNeed::Recent);
+        assert!(decision.direct_reply.is_none(), "recent 仍需主模型，不走直达");
+    }
+
+    #[test]
     fn structured_check_status_is_the_only_snapshot_fast_path() {
         let status = parse_route(
             &route_json(json!({
@@ -697,6 +839,7 @@ mod tests {
         assert!(system.contains("handoff"));
         assert!(system.contains("\"driver\""), "路由提示要包含执行方式选择：{system}");
         assert!(system.contains("copilot") && system.contains("dsh"), "{system}");
+        assert!(system.contains("history_need") && system.contains("direct_reply"), "{system}");
         let body = messages[1]["content"].as_str().unwrap();
         assert!(body.contains("card-1（doing）：把导出改成 CSV"), "{body}");
         assert!(body.contains("u1：先看看导出在哪"), "{body}");
