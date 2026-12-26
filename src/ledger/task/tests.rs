@@ -1955,3 +1955,96 @@ mod delivery_verdict_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+mod stall_clock {
+    use super::*;
+    use rumi_core::protocol::NoChangeNote;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-stall-{tag}-{}",
+            rumi_core::protocol::nid()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 进展时间只在进展指纹变化时推进：记账、去重、报警这类写不刷新它。
+    #[test]
+    fn progress_clock_only_advances_on_real_progress() {
+        let dir = scratch("progress");
+        let id = "1a2bstall-1";
+        let rec = TaskRecord {
+            id: id.into(),
+            title: "看进展时钟".into(),
+            goal: "跑完并回报".into(),
+            status: TaskStatus::Doing,
+            ..Default::default()
+        };
+        save(&dir, &rec).expect("写卡");
+        let first = load(&dir, id).expect("读卡");
+        assert!(first.last_progress_ms > 0, "首落盘就有进展起点");
+
+        // 只改记账类字段（更新时间、报警去重记录）：进展时间不动。
+        let mut bookkeeping = first.clone();
+        bookkeeping.updated_ms = first.updated_ms + 60_000;
+        bookkeeping.alarms.insert(
+            "no_progress".into(),
+            AlarmMark {
+                last_ms: 1,
+                count: 1,
+                sig: "x".into(),
+            },
+        );
+        save(&dir, &bookkeeping).expect("记账写");
+        let same = load(&dir, id).expect("读卡");
+        assert_eq!(same.last_progress_ms, first.last_progress_ms);
+        assert_eq!(same.alarms.len(), 1);
+
+        // 真的推进（回执变了）：进展时间往前走。
+        let mut moved = same.clone();
+        moved.result = "做完了第一步".into();
+        moved.updated_ms = same.updated_ms + 60_000;
+        save(&dir, &moved).expect("推进写");
+        let advanced = load(&dir, id).expect("读卡");
+        assert!(advanced.last_progress_ms > first.last_progress_ms);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 受阻起点在首次声明受阻时记下，受阻清掉即清空。
+    #[test]
+    fn blocked_since_is_stamped_and_cleared() {
+        let dir = scratch("blocked");
+        let id = "1a2bstall-2";
+        let mut rec = TaskRecord {
+            id: id.into(),
+            title: "受阻时钟".into(),
+            goal: "跑完并回报".into(),
+            status: TaskStatus::Doing,
+            ..Default::default()
+        };
+        save(&dir, &rec).expect("写卡");
+        assert_eq!(load(&dir, id).unwrap().blocked_since_ms, None);
+
+        rec.self_check = Some(DeliverySelfCheck {
+            blocked: Some(NoChangeNote {
+                reason: "缺环境".into(),
+                evidence: "跑不动".into(),
+            }),
+            ..Default::default()
+        });
+        save(&dir, &rec).expect("写受阻");
+        let blocked = load(&dir, id).expect("读卡");
+        let since = blocked.blocked_since_ms.expect("受阻起点");
+        // 再次落盘不刷新起点。
+        save(&dir, &blocked).expect("再写");
+        assert_eq!(load(&dir, id).unwrap().blocked_since_ms, Some(since));
+
+        let mut cleared = load(&dir, id).unwrap();
+        cleared.self_check = None;
+        save(&dir, &cleared).expect("清受阻");
+        assert_eq!(load(&dir, id).unwrap().blocked_since_ms, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

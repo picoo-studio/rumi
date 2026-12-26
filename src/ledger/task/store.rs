@@ -88,8 +88,31 @@ fn save_with_previous(
         // 旧卡/夹具可能没带创建时间；落盘前补齐，保证盘上必有创建时间。
         rec.created_ms = rec.updated_ms.max(rumi_core::protocol::now_ms());
     }
+    stamp_progress(&mut rec);
     check_invariants(&rec, previous.as_ref())?;
     save_snapshot(data, rec, previous)
+}
+
+/// 落盘时统一维护两个时间戳（所有写路径都经这里，调用方无需逐处记得）：
+/// - `last_progress_ms`：只在进展指纹变化时推进——记账、去重、报警这类写不刷新它，
+///   因此「在跑却多久没进展」有真实时钟可用；
+/// - `blocked_since_ms`：首次声明受阻时记下，受阻清掉即清空，供「受阻多久没人解」算时长。
+fn stamp_progress(rec: &mut TaskRecord) {
+    let now = rec.updated_ms.max(rumi_core::protocol::now_ms());
+    let signature = rec.progress_signature();
+    if signature != rec.progress_key {
+        rec.progress_key = signature;
+        rec.last_progress_ms = now;
+    } else if rec.last_progress_ms == 0 {
+        // 旧卡首次落盘：没有指纹可对，至少不能停在 0（0 会被当成“永远没进展”）。
+        rec.last_progress_ms = rec.updated_ms.max(rec.created_ms);
+    }
+    let blocked = !rec.status.is_closed() && super::delivery_declares_blocked(rec);
+    match (blocked, rec.blocked_since_ms) {
+        (true, None) => rec.blocked_since_ms = Some(now),
+        (false, _) => rec.blocked_since_ms = None,
+        (true, Some(_)) => {}
+    }
 }
 
 /// 落盘前不变量，任一不满足即拒绝写入：返回 `InvalidInput` 结构化错误

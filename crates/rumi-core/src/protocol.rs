@@ -1166,6 +1166,9 @@ pub struct Task {
     /// 本轮回执声明受阻；由既有 self_check 派生，仅用于展示，不是新的生命周期状态。
     #[serde(default, skip_serializing_if = "is_false")]
     pub blocked: bool,
+    /// 用户按了暂停：人工暂停不算「上次中断」，也不该报停住。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub delivery_result: String,

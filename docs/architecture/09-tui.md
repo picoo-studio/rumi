@@ -93,7 +93,7 @@
 - **职责**：底栏/提示栏文案与样式判定：快捷键提示（按面板/模态生成并带可点命中）、背景任务分类与计数、待决/异常状态着色、下一条提示与抑制提示。
 - **关键类型/函数/常量**：`hint_with_hits`、`decision_style`、`classify_background_task`、`background_task_counts`、`shortcuts`。
 - **上下游**：依赖 `state`、`transcript`（TaskIndex）、`paint`；被 `frame.rs`、`progress.rs` 调用。
-- **底栏后台任务徽标**：固定三枚，中文词加空格加数字，只显示数量大于 0 的，顺序 `等你决定 N` → `需要看看 N` → `在办 N`；样式分别用 `decision_style`（金色加粗）、错误红加粗、summary 色。分类由 `classify_background_task` 统一给出：先排除 `chat` 来源、`done`／`accepted`／`cleared` 与用户主动停止（`STOPPED`）；`await_owner` → 等你决定；否则受阻 → 需要看看（受阻）；异常信号（`status` 为 `error`／`failed`，或 `result` 含失联／进程已不在／客户端断线／未自动排队／`Rig loop 失败`／`ProviderResponseError`／`ORPHAN_NOTE`）或账本 doing 但已无活跃执行 → 需要看看（上次中断）；`inflight`/`running` 才是有活跃执行；挂着 `deferred` 且无活跃执行的卡是在等自动复查，不算中断、也不因旧 `ORPHAN_NOTE` 或失败/跳过步骤进需要看看；步骤有失败/跳过（非等待自动复查）→ 需要看看（有一步没做成）；其余未结束 → 在办（具体排队中／正在做／会自动复查由详情和清单第二行说明）。`attention_reason` 给出需要看看的三类来源（受阻／有一步没做成／上次中断），`BackgroundTaskCounts` 存 decision／attention／active，计数与右侧清单严格相等。
+- **底栏后台任务徽标**：固定三枚，中文词加空格加数字，只显示数量大于 0 的，顺序 `等你决定 N` → `需要看看 N` → `在办 N`；样式分别用 `decision_style`（金色加粗）、错误红加粗、summary 色。分类由 `classify_background_task` 统一给出：先排除 `chat` 来源、`done`／`accepted`／`cleared`、用户主动停止（`STOPPED`）与人工暂停（`paused`，由账本 `pause_req` 派生，既不算中断也不占徽标）；`await_owner` → 等你决定；否则受阻 → 需要看看（受阻）；异常信号（`status` 为 `error`／`failed`，或 `result` 含失联／进程已不在／客户端断线／未自动排队／`Rig loop 失败`／`ProviderResponseError`／`ORPHAN_NOTE`）或账本 doing 但已无活跃执行 → 需要看看（上次中断）；`inflight`/`running` 才是有活跃执行；挂着 `deferred` 且无活跃执行的卡是在等自动复查，不算中断、也不因旧 `ORPHAN_NOTE` 或失败/跳过步骤进需要看看；人工暂停的卡同样不算中断（`is_interrupted` 先让位于 `paused`）；步骤有失败/跳过（非等待自动复查）→ 需要看看（有一步没做成）；其余未结束 → 在办（具体排队中／正在做／会自动复查由详情和清单第二行说明）。`attention_reason` 给出需要看看的三类来源（受阻／有一步没做成／上次中断），`BackgroundTaskCounts` 存 decision／attention／active，计数与右侧清单严格相等。
 
 ### `src/client/tui/state.rs`
 

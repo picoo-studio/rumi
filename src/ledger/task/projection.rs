@@ -546,6 +546,9 @@ mod tests {
                 probe_fingerprint: None,
                 last_probe_at_ms: None,
                 on_blocked: String::new(),
+                last_dispatch_fail_ms: None,
+                dispatch_fail_since_ms: None,
+                dispatch_fail_streak: 0,
             }),
             ..Default::default()
         };
@@ -829,6 +832,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         status: record.status.as_str().into(),
         await_owner: record.owner_decision.is_some(),
         blocked: record.status != TaskStatus::Done && delivery_declares_blocked(&record),
+        paused: record.pause_req,
         result: crate::clip_ends(&record.result, 2000),
         delivery_result: delivery_preview(&record),
         conclusion: public_task_conclusion(&record),
@@ -1126,6 +1130,7 @@ fn view_in_repo_recs(
             status: row.phase.clone(),
             await_owner: false,
             blocked: false,
+            paused: false,
             result: crate::clip_ends(&row.result, 2000),
             created_ms: row.created_ms,
             updated_ms: row.updated_ms,

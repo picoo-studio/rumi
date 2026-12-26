@@ -352,6 +352,9 @@ mod tests {
                 probe_fingerprint: None,
                 last_probe_at_ms: None,
                 on_blocked: String::new(),
+                last_dispatch_fail_ms: None,
+                dispatch_fail_since_ms: None,
+                dispatch_fail_streak: 0,
             }),
             source: crate::ledger::task::TaskSource {
                 from: "alice".into(),

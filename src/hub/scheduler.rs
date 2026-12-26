@@ -422,9 +422,46 @@ impl Inner {
                 });
                 continue;
             }
-            changed |= self.wake_deferred(&record, deferred, next_attempt, final_round, None, now);
+            let woke = self.wake_deferred(&record, deferred, next_attempt, final_round, None, now);
+            if woke {
+                changed = true;
+            } else {
+                // 以前这里一 return false 就静默 continue：复查到期却一直不跑也没人知道。
+                // 现在把「派不出去」记在卡上，积到一定次数/时长由停住报警报出去。
+                self.note_deferred_dispatch_failure(&record.id, now);
+            }
         }
         changed
+    }
+
+    /// 复查到期却没派出去（执行端不可达 / 入队失败）：记在 `deferred` 上供停住报警判定。
+    fn note_deferred_dispatch_failure(&mut self, task_id: &str, now: u64) {
+        use crate::ledger::task;
+        let Some(mut record) = task::load(&self.data, task_id) else {
+            return;
+        };
+        let Some(mut deferred) = record.deferred.clone() else {
+            return;
+        };
+        let first = deferred.dispatch_fail_streak == 0;
+        deferred.note_dispatch_failure(now);
+        let streak = deferred.dispatch_fail_streak;
+        record.deferred = Some(deferred);
+        record.updated_ms = now;
+        if let Err(error) = task::save(&self.data, &record) {
+            crate::log_err(&self.data, &format!("复查派发失败记账失败 {task_id}：{error}"));
+            return;
+        }
+        if first || streak % 20 == 0 {
+            task::append_log(
+                &self.data,
+                task_id,
+                "deferred_dispatch_failed",
+                None,
+                "",
+                &format!("复查到期派不出去（连续 {streak} 次）"),
+            );
+        }
     }
 
     /// 收到一次无模型探测的结果：只沿同一张卡处理，不新建任务或状态。
@@ -545,6 +582,8 @@ impl Inner {
             } else {
                 current_deferred.attempts = next_attempt;
                 current_deferred.next_check_at_ms = now.saturating_add(current_deferred.interval_ms);
+                // 派发成功就把「一直派不出去」的记录清掉，停住报警随之解除。
+                current_deferred.clear_dispatch_failure();
                 if let Some(at) = probed_at {
                     current_deferred.probe_fingerprint = deferred.probe_fingerprint.clone();
                     current_deferred.last_probe_at_ms = Some(at);
@@ -1144,6 +1183,8 @@ impl Inner {
         for (id, status) in waiting {
             self.update_status(&id, status);
         }
+        // 停住报警扫一遍：这一轮已经派完，谁还没人管、复查还派不出去现在就看得出来了。
+        self.alarm_scan(now_ms());
         self.scheduling = false;
         if self.task_publication_pending.replace(false)
             || changed

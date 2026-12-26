@@ -49,6 +49,19 @@ pub struct DeferredFollowUp {
     pub last_probe_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub on_blocked: String,
+    /// 最近一次「到点复查却派不出去」的时间（Hub 记）；派发成功即清。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dispatch_fail_ms: Option<u64>,
+    /// 这一串派发失败从何时开始（不中断则不清）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_fail_since_ms: Option<u64>,
+    /// 连续派不出去的次数（调度 tick 累加，最多记到 999）。
+    #[serde(default, skip_serializing_if = "dispatch_fail_streak_is_zero")]
+    pub dispatch_fail_streak: u32,
+}
+
+fn dispatch_fail_streak_is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn empty_object() -> Value {
@@ -197,6 +210,10 @@ impl DeferredFollowUpInput {
                 .then(|| prior_same.and_then(|old| old.last_probe_at_ms))
                 .flatten(),
             on_blocked,
+            // 续约就是重新排期：上一轮的派发失败不再算数。
+            last_dispatch_fail_ms: None,
+            dispatch_fail_since_ms: None,
+            dispatch_fail_streak: 0,
         })
     }
 }
@@ -213,6 +230,21 @@ impl DeferredFollowUp {
 
     pub fn max_checks_reached(&self, next_attempt: u32) -> bool {
         self.max_checks > 0 && next_attempt >= self.max_checks
+    }
+
+    /// 复查到期却没派出去（runner 不可用 / assign 失败）：计数+记时，供报警判定，
+    /// 不再像以前那样静默 continue 让事情静在那儿。
+    pub fn note_dispatch_failure(&mut self, now: u64) {
+        self.dispatch_fail_streak = self.dispatch_fail_streak.saturating_add(1).min(999);
+        self.dispatch_fail_since_ms.get_or_insert(now);
+        self.last_dispatch_fail_ms = Some(now);
+    }
+
+    /// 派发成功（或复查本身被替换）：清掉派发失败记录。
+    pub fn clear_dispatch_failure(&mut self) {
+        self.last_dispatch_fail_ms = None;
+        self.dispatch_fail_since_ms = None;
+        self.dispatch_fail_streak = 0;
     }
 }
 
@@ -465,5 +497,60 @@ mod tests {
         settle_done(&mut rec, "收尾：已完成。");
         assert!(rec.deferred.is_none());
         assert_eq!(rec.status, TaskStatus::Done);
+    }
+
+    /// 复查派不出去的失败计数：累加有上限、起点只记第一次、清空归零；
+    /// 落盘往返保留，且这类记账写不推进 `last_progress_ms`；续约重新排期即清掉。
+    #[test]
+    fn dispatch_failure_counter_persists_caps_and_clears() {
+        let dir = scratch("dispatch-fail");
+        save(&dir, &record("card-3")).unwrap();
+        let first = set_deferred(&dir, "card-3", Some(input("SES-1"))).unwrap();
+        assert!(first.deferred.is_some());
+        let mut failed = load(&dir, "card-3").unwrap();
+        let baseline_progress = failed.last_progress_ms;
+        assert!(baseline_progress > 0, "首落盘就有进展起点");
+
+        failed.updated_ms = failed.updated_ms + 60_000;
+        let deferred = failed.deferred.as_mut().unwrap();
+        deferred.note_dispatch_failure(1_000);
+        deferred.note_dispatch_failure(2_000);
+        assert_eq!(deferred.dispatch_fail_streak, 2);
+        assert_eq!(deferred.dispatch_fail_since_ms, Some(1_000), "起点只记第一次");
+        assert_eq!(deferred.last_dispatch_fail_ms, Some(2_000), "最近一次时间跟着走");
+        save(&dir, &failed).unwrap();
+
+        let stored = load(&dir, "card-3").unwrap();
+        let kept = stored.deferred.clone().unwrap();
+        assert_eq!(kept.dispatch_fail_streak, 2, "失败计数要落盘");
+        assert_eq!(kept.dispatch_fail_since_ms, Some(1_000));
+        assert_eq!(kept.last_dispatch_fail_ms, Some(2_000));
+        assert_eq!(
+            stored.last_progress_ms, baseline_progress,
+            "派发失败的记账不能把「多久没进展」的时钟清零"
+        );
+
+        // 同一次登记的续约就是重新排期：上一轮的派发失败不再算数。
+        let renewed = set_deferred(&dir, "card-3", Some(input("SES-1")))
+            .unwrap()
+            .deferred
+            .unwrap();
+        assert_eq!(renewed.dispatch_fail_streak, 0);
+        assert!(renewed.dispatch_fail_since_ms.is_none());
+        assert!(renewed.last_dispatch_fail_ms.is_none());
+
+        // 计数封顶不溢出；清空后三个字段一起归零。
+        let mut capped = input("SES-1").build(now_ms(), None).unwrap();
+        capped.dispatch_fail_streak = 999;
+        capped.note_dispatch_failure(5_000);
+        assert_eq!(capped.dispatch_fail_streak, 999, "上限 999，不溢出");
+        capped.note_dispatch_failure(6_000);
+        assert_eq!(capped.dispatch_fail_streak, 999);
+        assert_eq!(capped.last_dispatch_fail_ms, Some(6_000), "计数封顶也要更新最近时间");
+        capped.clear_dispatch_failure();
+        assert_eq!(capped.dispatch_fail_streak, 0);
+        assert!(capped.dispatch_fail_since_ms.is_none());
+        assert!(capped.last_dispatch_fail_ms.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

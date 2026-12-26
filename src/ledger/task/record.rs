@@ -373,6 +373,31 @@ pub struct TaskRecord {
     pub auto_closed: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// 最近一次真实进展的时间：由落盘时的进展指纹变化触发，记账/去重这类写不刷新。
+    /// 停住判定里的「在跑却多久没进展」拿它算，不再拿会被任意写刷新的 `updated_ms` 猜。
+    #[serde(default)]
+    pub last_progress_ms: u64,
+    /// 首次声明受阻（`self_check.blocked`）的时间；受阻清掉即清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since_ms: Option<u64>,
+    /// 停住报警去重状态：规则号 → 上一次报警（时间/次数/状态签名）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alarms: std::collections::BTreeMap<String, AlarmMark>,
+    /// 上次落盘时的进展指纹（内部比较用）：只有指纹变了才推进 `last_progress_ms`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) progress_key: String,
+}
+
+/// 单张卡某条停住规则的上一次报警记录，只用于去重与升级，不是第二个状态机。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlarmMark {
+    /// 上一次真正发出去的时间。
+    pub last_ms: u64,
+    /// 这条规则累计报过几次。
+    pub count: u32,
+    /// 报警当时的违规状态签名：变了就立刻再报，不用等间隔。
+    pub sig: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +446,47 @@ impl TaskRecord {
             // 交付结果判定（独立于三态）：succeeded / no_change / unfinished / stopped / unknown。
             "verdict": self.delivery_verdict.as_str(),
         })
+    }
+
+    /// 进展指纹：把「推进了这件事」的字段归一成一段文本，落盘时比对。
+    /// 刻意不含 `updated_ms`、`alarms`、`progress_key`、受阻起点、复查派发失败计数——
+    /// 这些写只是记账，不代表有人在推进，不能把「多久没进展」的时钟清零。
+    pub(crate) fn progress_signature(&self) -> String {
+        let deferred = self.deferred.as_ref().map(|d| {
+            (
+                d.work_id.clone(),
+                d.attempts,
+                d.next_check_at_ms,
+                d.deadline_ms,
+                d.last_probe_at_ms,
+            )
+        });
+        let steps: Vec<_> = self
+            .steps
+            .iter()
+            .map(|step| (step.n, step.status, step.summary.clone()))
+            .collect();
+        let payload = serde_json::json!({
+            "status": self.status,
+            "cursor": self.cursor,
+            "steps": steps,
+            "result": self.result,
+            "pending": self.pending.len(),
+            "deferred": deferred,
+            "owner": self.owner_decision.as_ref().map(|owner| owner.raised_ms),
+            "blocked": self
+                .self_check
+                .as_ref()
+                .and_then(|check| check.blocked.as_ref().map(|note| note.reason.clone())),
+            "runner": self.runner,
+            "pause_req": self.pause_req,
+            "deleted": self.deleted,
+            "auto_closed": self.auto_closed,
+            "conclusion": self.conclusion,
+            "delivery": self.delivery_result,
+            "verdict": self.delivery_verdict.as_str(),
+        });
+        crate::sha256_hex(payload.to_string().as_bytes())
     }
 
     /// 是否已退出默认会话活跃视图：已完成、已删除、已归档、自动收口。

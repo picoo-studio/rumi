@@ -143,8 +143,9 @@ pub(super) fn is_waiting_auto_review(task: &rumi_core::protocol::Task) -> bool {
 
 /// 上次中断：异常信号，或账本 doing 但已无活跃执行。
 /// 正常等待自动复查不算中断；旧快照仍可能给这类卡盖着 ORPHAN_NOTE，同样让位于 deferred。
+/// 用户手动暂停不算中断：那是人决定的停，不是出事。
 pub(super) fn is_interrupted(task: &rumi_core::protocol::Task) -> bool {
-    if is_waiting_auto_review(task) {
+    if is_waiting_auto_review(task) || task.paused {
         return false;
     }
     is_anomaly_signal(task) || (is_doing(task) && !is_active_execution(task))
@@ -155,7 +156,10 @@ pub(super) fn attention_reason(
     task: &rumi_core::protocol::Task,
 ) -> Option<AttentionReason> {
     let status = crate::ledger::task::TaskStatus::from_name(&task.status);
-    if matches!(status, Some(crate::ledger::task::TaskStatus::Done)) || task.await_owner {
+    if matches!(status, Some(crate::ledger::task::TaskStatus::Done))
+        || task.await_owner
+        || task.paused
+    {
         return None;
     }
     if task.blocked {
@@ -183,6 +187,7 @@ pub(super) fn classify_background_task(
     }
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared")
         || task.result.trim() == rumi_core::protocol::STOPPED
+        || task.paused
     {
         return None;
     }
@@ -537,6 +542,25 @@ mod tests {
             Some(StatusBadgeKind::Attention)
         );
         assert_eq!(attention_reason(&stale), Some(AttentionReason::Interrupted));
+    }
+
+    /// 人工按了暂停的 doing 卡不算上次中断、不进需要看看、也不占任何徽标。
+    #[test]
+    fn paused_card_is_not_interrupted_and_not_counted() {
+        let mut paused = task_json("t-paused", "doing");
+        paused["paused"] = serde_json::json!(true);
+        let paused = card(paused);
+        assert!(!is_interrupted(&paused), "人工暂停不是出事");
+        assert_eq!(attention_reason(&paused), None);
+        assert_eq!(classify_background_task(&paused), None);
+
+        // 同一张卡不暂停时仍照旧进「需要看看 · 上次中断」。
+        let doing = card(task_json("t-doing", "doing"));
+        assert!(is_interrupted(&doing));
+        assert_eq!(
+            classify_background_task(&doing),
+            Some(StatusBadgeKind::Attention)
+        );
     }
 
     /// 等自动复查的 doing 卡即使带着旧 ORPHAN_NOTE 或失败步骤，也不算上次中断、不进需要看看。

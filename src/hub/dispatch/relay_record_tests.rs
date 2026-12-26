@@ -4635,6 +4635,24 @@ fn cron_save_pins_active_decisions_and_round_job_carries_them() {
 }
 
 
+/// 读当月报警记录分片里的每一行（每条报警一行 JSON）。
+fn alarm_record_lines(data: &std::path::Path) -> Vec<Value> {
+    let dir = data.join("log/alarm");
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(&dir)
+        .expect("报警记录目录")
+        .filter_map(Result::ok)
+    {
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                lines.push(value);
+            }
+        }
+    }
+    lines
+}
+
 fn deferred_input(work: &str, interval_sec: u64, max_checks: Option<u32>) -> crate::ledger::task::DeferredFollowUpInput {
     crate::ledger::task::DeferredFollowUpInput {
         work_id: work.into(),
@@ -4726,6 +4744,219 @@ fn deferred_due_wakes_the_same_task_card_without_adding_a_state() {
         .unwrap();
     assert_eq!(cleared["phase"], json!("deferred_cleared"));
     assert!(task::load(&inner.data, &id).unwrap().deferred.is_none());
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 复查到期却派不出去（执行端不可达）不再静默：卡上留派发失败计数与起点，
+/// 任务日志留一条 `deferred_dispatch_failed`，供停住报警判定。
+#[test]
+fn deferred_dispatch_failure_is_recorded_instead_of_silent() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-dispatch-fail");
+    let created = create(&mut inner, "复查到期却派不出去要留痕", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push("previous-attempt".into());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("work-fail", 30, Some(5))),
+            from: "smc".into(),
+        })
+        .unwrap();
+
+    // 到期了，但执行端此刻不可达：派不出去。
+    let mut saved = task::load(&inner.data, &id).unwrap();
+    let mut due = saved.deferred.clone().expect("deferred saved");
+    due.next_check_at_ms = now_ms().saturating_sub(1);
+    saved.deferred = Some(due);
+    saved.runner = "ghost-runner".into();
+    task::save(&inner.data, &saved).unwrap();
+
+    assert!(!inner.activate_deferred(now_ms()), "派不出去就不算唤醒");
+    let failed = task::load(&inner.data, &id).unwrap();
+    let deferred = failed.deferred.clone().expect("复查还在，不能被丢");
+    assert_eq!(deferred.dispatch_fail_streak, 1);
+    assert!(deferred.dispatch_fail_since_ms.is_some());
+    assert_eq!(deferred.attempts, 0, "派不出去不消耗复查次数");
+    assert!(
+        task::read_log(&inner.data, &id)
+            .iter()
+            .any(|line| line["event"] == "deferred_dispatch_failed"),
+        "任务日志要留一条派发失败"
+    );
+
+    // 下一轮再试还是不行：次数累加，起点不变。
+    let since = deferred.dispatch_fail_since_ms;
+    assert!(!inner.activate_deferred(now_ms()));
+    let again = task::load(&inner.data, &id).unwrap().deferred.unwrap();
+    assert_eq!(again.dispatch_fail_streak, 2);
+    assert_eq!(again.dispatch_fail_since_ms, since);
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 执行端回来后同一次复查能正常派出去：失败计数清零，再次算起。
+#[test]
+fn deferred_dispatch_success_clears_failure_record() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-dispatch-recover");
+    let created = create(&mut inner, "派发恢复后清掉失败计数", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push("previous-attempt".into());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("work-recover", 30, Some(5))),
+            from: "smc".into(),
+        })
+        .unwrap();
+
+    let mut saved = task::load(&inner.data, &id).unwrap();
+    let mut due = saved.deferred.clone().expect("deferred saved");
+    due.next_check_at_ms = now_ms().saturating_sub(1);
+    saved.deferred = Some(due);
+    saved.runner = "ghost-runner".into();
+    task::save(&inner.data, &saved).unwrap();
+    assert!(!inner.activate_deferred(now_ms()), "执行端不可达时派不出去");
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().deferred.unwrap().dispatch_fail_streak,
+        1
+    );
+
+    let mut back = task::load(&inner.data, &id).unwrap();
+    back.runner = "rumi".into();
+    task::save(&inner.data, &back).unwrap();
+    assert!(inner.activate_deferred(now_ms()), "执行端恢复后应该派得出去");
+    let woke = task::load(&inner.data, &id).unwrap();
+    let deferred = woke.deferred.clone().expect("复查还在");
+    assert_eq!(deferred.dispatch_fail_streak, 0, "派发成功就清掉失败计数");
+    assert!(deferred.dispatch_fail_since_ms.is_none());
+    assert!(deferred.last_dispatch_fail_ms.is_none());
+    assert_eq!(deferred.attempts, 1, "成功派出去才消耗复查次数");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 停住报警：真无人管的卡扫一次报一次，同一状态不重复刷，报警记录落盘。
+#[test]
+fn alarm_scan_reports_nobody_once_and_logs_it() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("alarm-scan");
+    let created = create(&mut inner, "没人管的卡要报警", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Todo;
+    inner.jobs.clear();
+    task::save(&inner.data, &rec).unwrap();
+    // 进展时间停在很久以前（直接改字段不会被落盘时钟覆写：进展指纹没变）。
+    let mut stale = task::load(&inner.data, &id).unwrap();
+    stale.last_progress_ms = now_ms().saturating_sub(2 * 60 * 60 * 1000);
+    task::save(&inner.data, &stale).unwrap();
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().last_progress_ms,
+        stale.last_progress_ms
+    );
+
+    inner.alarm_scan(now_ms());
+    let after = task::load(&inner.data, &id).unwrap();
+    let mark = after.alarms.get("nobody").expect("应该命中真无人管");
+    assert_eq!(mark.count, 1);
+    assert!(
+        task::read_log(&inner.data, &id)
+            .iter()
+            .any(|line| line["event"] == "alarm" && line["note"].as_str().unwrap_or_default().contains("rule=nobody")),
+        "任务日志要留一条 alarm"
+    );
+    let note = task::read_log(&inner.data, &id)
+        .into_iter()
+        .find(|line| line["event"] == "alarm")
+        .and_then(|line| line["note"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    assert!(note.contains("recipient=用户"), "未升级时接收人是用户：{note}");
+    let records = alarm_record_lines(&inner.data);
+    assert_eq!(records.len(), 1, "报一次写一行到当月分片");
+    assert_eq!(records[0]["recipient"], json!("用户"));
+    assert_eq!(records[0]["rule"], json!("nobody"));
+    let alarm_dir = inner.data.join("log/alarm");
+    let alarm_files: Vec<_> = std::fs::read_dir(&alarm_dir)
+        .expect("报警记录目录")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(alarm_files.len(), 1, "报一次写一行到当月分片");
+
+    // 立刻再扫：同一状态不重复报。
+    inner.alarm_scan(now_ms());
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().alarms["nobody"].count,
+        1
+    );
+
+    // 卡动了（有新回执）：规则不再成立，去重记录跟着清掉。
+    let mut moved = task::load(&inner.data, &id).unwrap();
+    moved.result = "有新进展".into();
+    task::save(&inner.data, &moved).unwrap();
+    inner.alarm_scan(now_ms());
+    assert!(task::load(&inner.data, &id).unwrap().alarms.is_empty());
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 停住报警的接收角色：过了升级时长就改记「值班（未配置）」，且不假装有人接了。
+#[test]
+fn alarm_escalates_recipient_to_unconfigured_duty() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("alarm-escalate");
+    let created = create(&mut inner, "停太久的卡要升级给值班", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Todo;
+    inner.jobs.clear();
+    task::save(&inner.data, &rec).unwrap();
+    let mut stale = task::load(&inner.data, &id).unwrap();
+    stale.last_progress_ms = now_ms().saturating_sub(25 * 60 * 60 * 1000);
+    task::save(&inner.data, &stale).unwrap();
+
+    inner.alarm_scan(now_ms());
+    let after = task::load(&inner.data, &id).unwrap();
+    assert_eq!(
+        after.alarms.get("nobody").expect("应该命中真无人管").count,
+        1
+    );
+    let note = task::read_log(&inner.data, &id)
+        .into_iter()
+        .find(|line| line["event"] == "alarm")
+        .and_then(|line| line["note"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    assert!(
+        note.contains("recipient=值班（未配置）"),
+        "升级后接收人应记为值班：{note}"
+    );
+    let records = alarm_record_lines(&inner.data);
+    assert_eq!(records.len(), 1, "一次报警写一行报警记录");
+    assert_eq!(records[0]["recipient"], json!("值班（未配置）"));
+    assert_eq!(records[0]["rule"], json!("nobody"));
+    assert_eq!(records[0]["task_id"], json!(id));
+
+    // 同一状态再扫：不重复报，也不多写一行。
+    inner.alarm_scan(now_ms());
+    assert_eq!(alarm_record_lines(&inner.data).len(), 1);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().alarms["nobody"].count,
+        1
+    );
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 

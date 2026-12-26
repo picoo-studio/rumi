@@ -416,6 +416,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
     out.close();
 }
 
+mod alarm;
 mod clear;
 mod agent_routing;
 mod cron;
