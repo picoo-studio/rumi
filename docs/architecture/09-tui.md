@@ -121,8 +121,8 @@
 
 ### `src/client/tui/detail.rs`
 
-- **职责**：详情面板与任务/cron/笔记阅读视图：构建并绘制任务卡（目标、步骤、交付、回执、待拍板、复查信息）、cron 详情（只讲触发与运行近况）与笔记正文；面板内导航/前进后退、点击动作分发（跳转卡/笔记、拍板、继续/停止、改派入口、打开链接）；任务列表行的卡片摘要与状态标记。
-- **关键类型/函数/常量**：`MIN_TOTAL_WIDTH = 64`、`Target`、`State`、`ActionKind`；`panel_width`、`open_note`/`open_cron`/`open_task`/`open_active_tasks`、`navigate_*`、`go_back`/`go_forward`、`carry_note`；`build_task_view`/`build_cron_view`（视图构建）；`detail_doc` 渲染结果落到面板。
+- **职责**：详情面板与任务/cron/笔记阅读视图：构建并绘制任务卡（目标、步骤、交付、回执、待拍板、复查信息；展示时隐藏 `RUMI_SELFCHECK`/`RUMI_CONCLUSION`/`RUMI_COMMIT` 协议块并避免详细经过复读结论，账本原文不改）、cron 详情（只讲触发与运行近况）与笔记正文；面板内导航/前进后退、点击动作分发（跳转卡/笔记、拍板、继续/停止、改派入口、打开链接）；任务列表行的卡片摘要与状态标记。
+- **关键类型/函数/常量**：`MIN_TOTAL_WIDTH = 64`、`Target`、`State`、`ActionKind`；`panel_width`、`open_note`/`open_cron`/`open_task`/`open_active_tasks`、`navigate_*`、`go_back`/`go_forward`、`carry_note`；`build_task_view`/`build_cron_view`（视图构建）、`strip_task_protocol`/`task_display_text`（展示层协议隐藏与结论去重）；`detail_doc` 渲染结果落到面板。
 - **上下游**：依赖 `detail_doc`（笔记 Markdown 文档渲染）、`markdown`、`paint`、`dictionary`、`state`、`notes`、`transcript`、`rumi_core::protocol`、`ledger::task` 的线协议投影（只读 `Task`）。
 - **在途任务清单**：点哪枚徽标就只列对应分组，分组标题保持中文：点 warning 同时列「待拍板」「受阻」两组，点 error 列「异常」，点 doing 列「在做」；不再有「未办完」分组，停在非 doing 且步骤里有失败/跳过的卡只计入 warning 计数而不单列。
 

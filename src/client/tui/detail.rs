@@ -1587,11 +1587,11 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                     );
                 }
             }
-            let summary = task.conclusion.trim();
+            let summary = task_display_conclusion(task.conclusion.trim());
             if !summary.is_empty() {
                 push_indented(
                     &mut rows,
-                    &crate::clip_head(first_line(summary), 120),
+                    &crate::clip_head(first_line(&summary), 120),
                     dim_style(ui),
                     2,
                     width,
@@ -1928,7 +1928,8 @@ fn build_active_tasks_view(
                 }
             }
             if group == "异常" {
-                let reason = first_line(&task.result).to_string();
+                let clean_result = strip_task_protocol(task.result.trim());
+                let reason = first_line(&clean_result).to_string();
                 if !reason.is_empty() {
                     push_meta(reason, Style::default().fg(ui.palette.err));
                 }
@@ -1997,6 +1998,200 @@ fn active_task_elapsed(task: &Task) -> Option<String> {
         }
     }
     None
+}
+
+
+/// 任务卡正文里的机制协议标记：只在展示时隐藏，不改账本里保存的原文。
+const TASK_PROTOCOL_MARKERS: [&str; 3] = ["RUMI_SELFCHECK", "RUMI_CONCLUSION", "RUMI_COMMIT"];
+
+fn earliest_task_protocol(text: &str) -> Option<(usize, usize)> {
+    TASK_PROTOCOL_MARKERS
+        .iter()
+        .filter_map(|marker| text.find(marker).map(|idx| (idx, marker.len())))
+        .min_by_key(|(idx, _)| *idx)
+}
+
+/// 从 `start` 处的开括号找到配对的闭括号末尾（忽略 JSON 字符串里的括号）。
+fn task_protocol_balanced_end(src: &str, start: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in src[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(start + offset + ch.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+fn task_protocol_skip_gap(text: &str, mut at: usize) -> usize {
+    loop {
+        let rest = &text[at..];
+        let skipped = rest.trim_start_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, ':' | '：' | '`')
+        });
+        let next = at + (rest.len() - skipped.len());
+        if next == at {
+            return at;
+        }
+        at = next;
+    }
+}
+
+fn task_protocol_payload_line_end(text: &str, marker_start: usize, marker_len: usize) -> usize {
+    let mut at = marker_start + marker_len;
+    at = task_protocol_skip_gap(text, at);
+    for prefix in ["json", "todos"] {
+        if text[at..].starts_with(prefix) {
+            let after = at + prefix.len();
+            if text[after..].starts_with(|ch: char| {
+                ch.is_whitespace() || matches!(ch, ':' | '：' | '`' | '{' | '[')
+            }) {
+                at = task_protocol_skip_gap(text, after);
+            }
+        }
+    }
+    let payload_end = if text[at..].starts_with('{') {
+        task_protocol_balanced_end(text, at, '{', '}').unwrap_or(text.len())
+    } else if text[at..].starts_with('[') {
+        task_protocol_balanced_end(text, at, '[', ']').unwrap_or(text.len())
+    } else {
+        text[at..]
+            .find('\n')
+            .map(|offset| at + offset)
+            .unwrap_or(text.len())
+    };
+    text[payload_end..]
+        .find('\n')
+        .map(|offset| payload_end + offset + 1)
+        .unwrap_or(text.len())
+}
+
+fn remove_trailing_opening_fence(out: &mut String) -> bool {
+    let trimmed_len = out.trim_end().len();
+    let line_start = out[..trimmed_len].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    let line = out[line_start..trimmed_len].trim();
+    if line == "```" || line == "```json" {
+        out.truncate(line_start);
+        return true;
+    }
+    false
+}
+
+/// 隐藏回显中的 `RUMI_SELFCHECK` / `RUMI_CONCLUSION` / `RUMI_COMMIT` 协议块，保留正文。
+/// 协议原文仍完整保存在账本里，这里只生成给人看的文本。
+fn strip_task_protocol(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((idx, marker_len)) = earliest_task_protocol(rest) {
+        let before = &rest[..idx];
+        let line_start = before.rfind('\n').map(|pos| pos + 1).unwrap_or(0);
+        let prefix = &before[line_start..];
+        let trimmed_prefix = prefix.trim_start();
+        let has_fence_on_marker_line = trimmed_prefix.starts_with("```");
+        let opens_fence_above = if trimmed_prefix.is_empty() {
+            remove_trailing_opening_fence(&mut out)
+        } else {
+            false
+        };
+        if has_fence_on_marker_line || trimmed_prefix.is_empty() {
+            out.push_str(&before[..line_start]);
+        } else {
+            out.push_str(&before[..idx]);
+        }
+        let after = task_protocol_payload_line_end(rest, idx, marker_len);
+        let mut remainder = &rest[after..];
+        if has_fence_on_marker_line || opens_fence_above {
+            let trimmed = remainder.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with("```") {
+                let line_end = trimmed
+                    .find('\n')
+                    .map(|offset| offset + 1)
+                    .unwrap_or(trimmed.len());
+                let closing = trimmed[..line_end].trim();
+                if closing.chars().all(|ch| ch == '`') {
+                    let consumed = remainder.len() - trimmed.len() + line_end;
+                    remainder = &remainder[consumed..];
+                }
+            }
+        }
+        if !out.is_empty()
+            && !out.ends_with('\n')
+            && !remainder.is_empty()
+            && !remainder.starts_with('\n')
+        {
+            out.push('\n');
+        }
+        rest = remainder;
+    }
+    out.push_str(rest);
+    let mut lines: Vec<&str> = Vec::new();
+    let mut previous_blank = false;
+    for line in out.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            if !previous_blank {
+                lines.push("");
+            }
+            previous_blank = true;
+        } else {
+            lines.push(line);
+            previous_blank = false;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn comparable_task_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 结论已经单独显示在顶部；详细经过里若原文又原样写了一遍，展示时去掉重复。
+fn remove_duplicate_task_conclusion(text: &str, conclusion: &str) -> String {
+    let wanted = comparable_task_text(conclusion);
+    if wanted.is_empty() {
+        return text.trim().to_string();
+    }
+    let without_paragraphs = text
+        .split("\n\n")
+        .filter(|paragraph| comparable_task_text(paragraph) != wanted)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    without_paragraphs
+        .lines()
+        .filter(|line| comparable_task_text(line) != wanted)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn task_display_text(text: &str, conclusion: &str) -> String {
+    let stripped = strip_task_protocol(text);
+    remove_duplicate_task_conclusion(&stripped, conclusion)
+}
+
+fn task_display_conclusion(text: &str) -> String {
+    strip_task_protocol(text)
 }
 
 fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
@@ -2116,15 +2311,16 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         }
         if is_failed && has_result {
             push_section_toc(&mut rows, &mut toc, "失败原因", ui, &mut serial);
+            let reason = strip_task_protocol(task.result.trim());
             push_text(
                 &mut rows,
-                task.result.trim(),
+                if reason.is_empty() { "暂无详细原因" } else { reason.as_str() },
                 Style::default().fg(ui.palette.err),
                 width,
             );
         } else if has_delivery || has_result {
             // 首屏只给卡上单独保存的结论；完整交付默认折叠，点开可看全文。
-            let conclusion = task.conclusion.trim();
+            let conclusion = task_display_conclusion(task.conclusion.trim());
             push_section_toc(&mut rows, &mut toc, "结论", ui, &mut serial);
             if conclusion.is_empty() {
                 let note = if task.steps.iter().any(|step| {
@@ -2136,25 +2332,31 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 };
                 push_text(&mut rows, note, dim_style(ui), width);
             } else {
-                push_markdown(ui, &mut rows, conclusion, width);
+                push_markdown(ui, &mut rows, &conclusion, width);
             }
-            let delivery = task.delivery_result.trim();
-            let result = task.result.trim();
-            let near_dup = has_delivery
-                && has_result
-                && crate::ledger::task::result_near_duplicate(result, delivery);
+            // 协议字段只在账本里保留；卡片展示去机制字样，且不把结论在详细经过里复读。
+            let delivery = task_display_text(task.delivery_result.trim(), &conclusion);
+            let result = task_display_text(task.result.trim(), &conclusion);
+            let has_display_delivery = !delivery.is_empty();
+            let has_display_result = !result.is_empty();
+            let near_dup = has_display_delivery
+                && has_display_result
+                && crate::ledger::task::result_near_duplicate(&result, &delivery);
             let mut full = String::new();
-            if has_delivery {
-                full.push_str(delivery);
-            } else if has_result {
-                full.push_str(result);
+            if has_display_delivery {
+                full.push_str(&delivery);
+            } else if has_display_result {
+                full.push_str(&result);
             }
-            let show_result_too = has_delivery && has_result && !near_dup && result != delivery;
+            let show_result_too = has_display_delivery
+                && has_display_result
+                && !near_dup
+                && result != delivery;
             if show_result_too {
                 if !full.is_empty() {
                     full.push_str("\n\n");
                 }
-                full.push_str(result);
+                full.push_str(&result);
             }
             if !full.trim().is_empty() {
                 push_fold_row_toc(
@@ -4716,5 +4918,93 @@ mod tests {
         }
         out.retain(|c| !c.is_whitespace());
         out
+    }
+
+    #[test]
+    fn task_protocol_blocks_are_hidden_but_prose_survives() {
+        let raw = "正文第一段。\n\nRUMI_SELFCHECK {\"todos\":[{\"summary\":\"含 } 的字符串\"}]}（本卡无 steps）\n```RUMI_CONCLUSION\n{\"text\":\"已修复并通过测试\"}\n```\n中间一句。\nRUMI_COMMIT {\"sha\":\"abc1234\",\"message\":\"fix {x}\"}\nRUMI_CONCLUSION: 已修复并通过测试\n\n正文结尾。";
+        let shown = strip_task_protocol(raw);
+        assert!(shown.contains("正文第一段。"), "{shown}");
+        assert!(shown.contains("中间一句。"), "{shown}");
+        assert!(shown.contains("正文结尾。"), "{shown}");
+        for forbidden in ["RUMI_SELFCHECK", "RUMI_CONCLUSION", "RUMI_COMMIT", "abc1234", "含 }", "```"] {
+            assert!(!shown.contains(forbidden), "不应展示 {forbidden}: {shown}");
+        }
+        assert!(!shown.contains("\\n\\n\\n"), "隐藏协议块后不应留下大片空行: {shown:?}");
+    }
+
+    #[test]
+    fn task_display_avoids_repeating_conclusion_in_detail_body() {
+        let conclusion = "已修复并通过测试";
+        let raw = "详细经过第一段。\n\n已修复并通过测试\n\nRUMI_CONCLUSION {\"text\":\"已修复并通过测试\"}";
+        let shown = task_display_text(raw, conclusion);
+        assert_eq!(shown, "详细经过第一段。");
+        // 正文里只是正常提到相近内容，不做无依据的删改。
+        let prose = "核对后确认已修复并通过测试，并补了回归。";
+        assert_eq!(task_display_text(prose, conclusion), prose);
+    }
+
+    #[test]
+    fn task_card_shows_conclusion_once_and_hides_protocol_fields() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-display",
+            "job_id": "job-display",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "修复任务卡展示",
+            "status": "done",
+            "conclusion": "已修复并通过测试",
+            "result": "详细经过正文第一段。\n\n已修复并通过测试\n\nRUMI_SELFCHECK {\"todos\":[{\"n\":1,\"status\":\"completed\"}]}\nRUMI_CONCLUSION {\"text\":\"已修复并通过测试\"}",
+            "created_ms": 1,
+            "updated_ms": 2
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-display", None);
+        ui.detail.receipt_open = true;
+        let view = build_task_view(&ui, "card-display", 100);
+        let text: String = view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text.matches("已修复并通过测试").count(), 1, "{text}");
+        assert!(text.contains("详细经过正文第一段。"), "{text}");
+        assert!(!text.contains("RUMI_SELFCHECK"), "{text}");
+        assert!(!text.contains("RUMI_CONCLUSION"), "{text}");
+        assert!(!text.contains("status"), "{text}");
+    }
+
+    #[test]
+    fn failed_task_detail_hides_protocol_fields_from_reason() {
+        let mut ui = state::bare("tester");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-fail-display",
+            "job_id": "job-fail-display",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "构建失败的任务",
+            "status": "failed",
+            "result": "构建失败：缺少依赖。\nRUMI_SELFCHECK {\"blocked\":{\"reason\":\"构建失败\",\"evidence\":\"cargo build\"}}",
+            "created_ms": 1,
+            "updated_ms": 2
+        }))
+        .expect("task");
+        ui.detail.apply_task_detail(&task);
+        open_task(&mut ui, "card-fail-display", None);
+        let view = build_task_view(&ui, "card-fail-display", 100);
+        let text: String = view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("构建失败：缺少依赖。"), "{text}");
+        assert!(!text.contains("RUMI_SELFCHECK"), "{text}");
+        assert!(!text.contains("cargo build"), "{text}");
     }
 }
