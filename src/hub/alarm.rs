@@ -17,34 +17,30 @@ use crate::ledger::task::{AlarmMark, TaskRecord, TaskStatus};
 
 /// 在跑却无进展多久报第一次。
 pub(super) const NO_PROGRESS_MS: u64 = 30 * 60 * 1000;
-/// 在跑却无进展多久升级到值班。
+/// 在跑却无进展多久升级（升级后仍报用户）。
 pub(super) const NO_PROGRESS_ESCALATE_MS: u64 = 2 * 60 * 60 * 1000;
-/// 在跑却无进展：报给用户后的重复间隔（升级后按值班间隔）。
+/// 在跑却无进展：报给用户后的重复间隔（升级后仍按此间隔报用户）。
 pub(super) const NO_PROGRESS_REGAP_MS: u64 = 2 * 60 * 60 * 1000;
 /// 等你决定多久提醒一次。
 pub(super) const AWAIT_OWNER_MS: u64 = 4 * 60 * 60 * 1000;
-/// 等你决定超过多久升级到值班。
+/// 等你决定超过多久升级（升级后仍报用户）。
 pub(super) const AWAIT_OWNER_ESCALATE_MS: u64 = 24 * 60 * 60 * 1000;
 /// 受阻后先留的自愈时间（刚受阻不算停住）。
 pub(super) const BLOCKED_GRACE_MS: u64 = 10 * 60 * 1000;
-/// 受阻多久升级到值班。
+/// 受阻多久升级（升级后仍报用户）。
 pub(super) const BLOCKED_ESCALATE_MS: u64 = 24 * 60 * 60 * 1000;
 /// 自动复查到期后先留的宽限：正常调度 30 秒一轮，宽限内派不出去不算停住。
 pub(super) const REVIEW_GRACE_MS: u64 = 10 * 60 * 1000;
-/// 自动复查逾期多久升级到值班。
+/// 自动复查逾期多久升级（升级后仍报用户）。
 pub(super) const REVIEW_ESCALATE_MS: u64 = 24 * 60 * 60 * 1000;
 /// 真无人管：刚进入这个状态先留一点时间，别在建卡/派发的那一瞬间误报。
 pub(super) const NOBODY_GRACE_MS: u64 = 5 * 60 * 1000;
-/// 真无人管多久升级到值班。
+/// 真无人管多久升级（升级后仍报用户）。
 pub(super) const NOBODY_ESCALATE_MS: u64 = 24 * 60 * 60 * 1000;
-/// 报给用户后的重复间隔（同一状态不重复刷）。
+/// 报给用户后的重复间隔（同一状态不重复刷；升级后仍报用户，也共用这个间隔）。
 pub(super) const USER_REGAP_MS: u64 = 24 * 60 * 60 * 1000;
-/// 已升级到值班后的重复间隔。
-pub(super) const ON_DUTY_REGAP_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// 值班接收人：现在还没这个角色，先按名字记进报警记录，不假装有人接了。
-pub(super) const ON_DUTY: &str = "值班（未配置）";
-/// 用户本人：报警的默认接收人。
+/// 用户本人：报警的唯一接收人。不设值班角色，超时升级仍报用户。
 pub(super) const USER: &str = "用户";
 
 /// 单张卡判定所需的事实，全部来自账本字段 + 本进程内存里的活 job，不另取数。
@@ -86,7 +82,7 @@ pub(super) struct Hit {
 }
 
 impl Hit {
-    /// 已经该转给值班了。
+    /// 已经过了升级阈值：只用来决定升级后的重复间隔，接收人仍是用户。
     pub(super) fn on_duty(&self) -> bool {
         self.elapsed_ms >= self.escalate_ms
     }
@@ -94,7 +90,7 @@ impl Hit {
     /// 距离上次报警至少隔多久才能再报。
     pub(super) fn regap(&self) -> u64 {
         if self.on_duty() {
-            ON_DUTY_REGAP_MS
+            USER_REGAP_MS
         } else {
             self.regap_ms
         }
@@ -295,8 +291,7 @@ impl super::Inner {
             let mut touched = false;
             if fire {
                 let hit = hit.as_ref().expect("fire 只在有命中时为真");
-                let on_duty = hit.on_duty();
-                self.emit_alarm(&record, hit, on_duty, now);
+                self.emit_alarm(&record, hit, now);
                 let mark = record.alarms.entry(hit.rule.to_string()).or_default();
                 mark.last_ms = now;
                 mark.count = mark.count.saturating_add(1);
@@ -363,8 +358,9 @@ impl super::Inner {
     }
 
     /// 真发一次报警：任务日志一条、报警记录一行、来源会话冒泡一句。
-    fn emit_alarm(&mut self, record: &TaskRecord, hit: &Hit, on_duty: bool, now: u64) {
-        let recipient = if on_duty { ON_DUTY } else { USER };
+    /// 接收人一律是用户本人；升级后仍报用户，不分接收人。
+    fn emit_alarm(&mut self, record: &TaskRecord, hit: &Hit, now: u64) {
+        let recipient = USER;
         crate::ledger::task::append_log(
             &self.data,
             &record.id,
@@ -395,17 +391,10 @@ impl super::Inner {
             .filter(|line| !line.is_empty())
             .unwrap_or(&record.id);
         let title = crate::clip_head(title_raw, 60);
-        let text = if on_duty {
-            format!(
-                "后台任务停住了：{title}（{}）。这事一直没动静，值班现在还接不了报警，我先记在报警记录里。",
-                hit.reason
-            )
-        } else {
-            format!(
-                "后台任务停住了：{title}（{}）。要我接着办就说一声，不要了就说停。",
-                hit.reason
-            )
-        };
+        let text = format!(
+            "后台任务停住了：{title}（{}）。要我接着办就说一声，不要了就说停。",
+            hit.reason
+        );
         let is_cron = record
             .source
             .submission_id
@@ -471,7 +460,7 @@ mod tests {
         f.last_progress_ms = NOW - NO_PROGRESS_ESCALATE_MS - 1;
         let hit = evaluate(&f, NOW).expect("该升级");
         assert!(hit.on_duty());
-        assert_eq!(hit.regap(), ON_DUTY_REGAP_MS);
+        assert_eq!(hit.regap(), USER_REGAP_MS);
 
         f.last_progress_ms = NOW - NO_PROGRESS_MS + 60_000;
         assert!(evaluate(&f, NOW).is_none(), "刚推进过不该报");

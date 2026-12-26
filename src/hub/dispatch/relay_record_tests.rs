@@ -4914,25 +4914,31 @@ fn alarm_scan_reports_nobody_once_and_logs_it() {
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
-/// 停住报警的接收角色：过了升级时长就改记「值班（未配置）」，且不假装有人接了。
+/// 停住报警升级后仍报用户：doing 无进展的卡过了升级阈值，recipient 仍是「用户」，文案不提旧角色。
 #[test]
-fn alarm_escalates_recipient_to_unconfigured_duty() {
+fn alarm_escalated_still_reports_to_user() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("alarm-escalate");
-    let created = create(&mut inner, "停太久的卡要升级给值班", None);
+    let created = create(&mut inner, "在跑无进展的卡超时升级", None);
     let id = created["task_id"].as_str().unwrap().to_string();
     let mut rec = task::load(&inner.data, &id).unwrap();
-    rec.status = TaskStatus::Todo;
-    inner.jobs.clear();
+    rec.status = TaskStatus::Doing;
     task::save(&inner.data, &rec).unwrap();
+    inner.jobs.get_mut(&id).unwrap().life = Life::Inflight;
     let mut stale = task::load(&inner.data, &id).unwrap();
     stale.last_progress_ms = now_ms().saturating_sub(25 * 60 * 60 * 1000);
     task::save(&inner.data, &stale).unwrap();
+    let outbox = Outbox::new();
+    inner.clients.insert("smc".into(), outbox.clone());
 
     inner.alarm_scan(now_ms());
     let after = task::load(&inner.data, &id).unwrap();
     assert_eq!(
-        after.alarms.get("nobody").expect("应该命中真无人管").count,
+        after
+            .alarms
+            .get("no_progress")
+            .expect("应该命中在跑无进展")
+            .count,
         1
     );
     let note = task::read_log(&inner.data, &id)
@@ -4941,20 +4947,36 @@ fn alarm_escalates_recipient_to_unconfigured_duty() {
         .and_then(|line| line["note"].as_str().map(str::to_string))
         .unwrap_or_default();
     assert!(
-        note.contains("recipient=值班（未配置）"),
-        "升级后接收人应记为值班：{note}"
+        note.contains("recipient=用户"),
+        "升级后接收人仍是用户：{note}"
     );
+    // 旧角色称谓不设了（升级仍报用户），用转义避免源码里留下残留字样。
+    let legacy_role = "\u{503c}\u{73ed}";
+    assert!(!note.contains(legacy_role), "任务日志不提旧角色：{note}");
     let records = alarm_record_lines(&inner.data);
     assert_eq!(records.len(), 1, "一次报警写一行报警记录");
-    assert_eq!(records[0]["recipient"], json!("值班（未配置）"));
-    assert_eq!(records[0]["rule"], json!("nobody"));
+    assert_eq!(records[0]["recipient"], json!("用户"));
+    assert_eq!(records[0]["rule"], json!("no_progress"));
     assert_eq!(records[0]["task_id"], json!(id));
+    let frames = std::mem::take(&mut outbox.inner.lock().unwrap().q);
+    let bubble = frames
+        .iter()
+        .filter_map(|item| serde_json::from_slice::<ServerMsg>(&item.frame[4..]).ok())
+        .find_map(|msg| match msg {
+            ServerMsg::Prog { task_id, text, .. } if task_id == id => Some(text),
+            _ => None,
+        })
+        .expect("来源会话应收到一条报警冒泡");
+    assert!(
+        bubble.contains("后台任务停住了") && !bubble.contains(legacy_role),
+        "升级后冒泡文案报给用户、不提旧角色：{bubble}"
+    );
 
     // 同一状态再扫：不重复报，也不多写一行。
     inner.alarm_scan(now_ms());
     assert_eq!(alarm_record_lines(&inner.data).len(), 1);
     assert_eq!(
-        task::load(&inner.data, &id).unwrap().alarms["nobody"].count,
+        task::load(&inner.data, &id).unwrap().alarms["no_progress"].count,
         1
     );
     let _ = std::fs::remove_dir_all(&inner.data);
