@@ -651,24 +651,7 @@ async fn run_with_task_turn_limit_inner(
 ) -> Result<String, String> {
     let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
-    // 纯查进度：直接答工作台已落盘的上次结论，不走“短分类→续办整张卡→模型→工具”。
-    // 这既省一轮昂贵的后台续跑，也避免用户为了看现有状态等几分钟；不冒充实时结果。
-    if opts.kind == "chat"
-        && !opts.card_wake
-        && opts.allow_tools
-        && opts.images.is_empty()
-        && opts.mcp_config.is_none()
-    {
-        let data = crate::data_dir();
-        if let Some(reply) = super::session_route::status_snapshot_reply(
-            data,
-            &opts.prompt,
-            rumi_core::protocol::now_ms(),
-        ) {
-            let _ = tx.send(Ev::Replace(reply.clone())).await;
-            return Ok(reply);
-        }
-    }
+    // 状态快答不再靠当前文字词表；必须先由结构化前置路由判成 check_status。
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
     // Provider construction belongs to rumi-runtime; the loop only builds Rig
@@ -697,6 +680,122 @@ async fn run_with_task_turn_limit_inner(
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
+    // 前置路由只读少量会话历史和卡摘要：在组装模型、system prompt、MCP 和工具 schema
+    // 之前就决定“直接答 / 只读查证 / 交卡 / 澄清”，避免早可结束的请求付完整准备成本。
+    let session_origin = (lane == Lane::Session && handoff_allowed && !opts.card_wake)
+        .then(|| {
+            crate::agent::tools::session_task_origin(
+                &opts.history_key,
+                opts.source_job_id.as_deref(),
+            )
+        })
+        .flatten();
+    let open_cards = if session_origin.is_some() {
+        super::session_route::open_cards(data)
+    } else {
+        Vec::new()
+    };
+    let pre_route_turns = if session_origin.is_some() {
+        let recent_dir = data.map(Path::to_path_buf);
+        let thread_task = thread_task.clone();
+        let asker = opts.asker.clone();
+        let runner = opts.runner.clone();
+        let source_job_id = opts.source_job_id.clone();
+        let history_peer = opts.history_peer.clone();
+        let route_history_key = history_key.clone();
+        tokio::task::spawn_blocking(move || match (recent_dir.as_deref(), thread_task.as_deref()) {
+            (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
+                dir,
+                task_id,
+                &asker,
+                source_job_id.as_deref(),
+            )
+                .into_iter()
+                .rev()
+                .take(super::session_route::RECENT_TURNS)
+                .collect(),
+            (Some(dir), None) if !asker.is_empty() || !route_history_key.is_empty() => load_turns(
+                &dir.join("hist.json"),
+                &route_history_key,
+                &asker,
+                &history_peer,
+                &runner,
+            )
+                .into_iter()
+                .rev()
+                .take(super::session_route::RECENT_TURNS)
+                .collect(),
+            _ => Vec::new(),
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err_here(&format!("会话路由历史读取失败：{error}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    let mut session_route_note: Option<String> = None;
+    let mut session_budget_handoff = false;
+    if let Some(origin) = session_origin.as_ref() {
+        if !opts.prompt.trim().is_empty() {
+            match super::session_route::classify(
+                config,
+                &opts.prompt,
+                &pre_route_turns,
+                &open_cards,
+            )
+            .await
+            {
+                Some(decision) if decision.route == super::session_route::Route::Handoff => {
+                    metrics.record_route(&decision);
+                    session_budget_handoff = handoff_allowed;
+                    if let Some(reply) =
+                        session_route_handoff(config, opts, origin, &decision, &open_cards).await
+                    {
+                        let _ = tx.send(Ev::Replace(reply.clone())).await;
+                        return Ok(reply);
+                    }
+                }
+                Some(decision) if decision.route == super::session_route::Route::Clarify => {
+                    metrics.record_route(&decision);
+                    let missing = if decision.reason.trim().is_empty() {
+                        "你想要我只回答、只读查证，还是实际改动/执行？".to_string()
+                    } else {
+                        decision.reason.clone()
+                    };
+                    let reply = format!("我需要先确认一点：{missing}");
+                    let _ = tx.send(Ev::Replace(reply.clone())).await;
+                    return Ok(reply);
+                }
+                Some(decision) if decision.intent == super::session_route::Intent::CheckStatus => {
+                    metrics.record_route(&decision);
+                    if let Some(reply) = super::session_route::status_snapshot_reply(
+                        data,
+                        &decision,
+                        rumi_core::protocol::now_ms(),
+                    ) {
+                        let _ = tx.send(Ev::Replace(reply.clone())).await;
+                        return Ok(reply);
+                    }
+                    session_budget_handoff = false;
+                    session_route_note = Some(super::session_route::route_note(decision.route));
+                }
+                Some(decision) => {
+                    metrics.record_route(&decision);
+                    session_budget_handoff =
+                        handoff_allowed && decision.route != super::session_route::Route::Reply;
+                    session_route_note = Some(super::session_route::route_note(decision.route));
+                }
+                None => {
+                    metrics.record_route_fallback("invalid_or_unavailable");
+                    let reply = "我没把这句话归类清楚：你想要我只回答、只读查证，还是实际修改/执行？".to_string();
+                    let _ = tx.send(Ev::Replace(reply.clone())).await;
+                    return Ok(reply);
+                }
+            }
+        }
+    }
     // 挂自动复查的长期卡走有界线程，不再叠一份覆盖许多旧轮次的压缩摘要；
     // 否则旧 checkpoint 会把刚裁掉的上下文重新带回每次例行复查。
     let deferred_history = data
@@ -819,45 +918,6 @@ async fn run_with_task_turn_limit_inner(
     }
     for warning in &rmcp.warnings {
         crate::log_err_here(warning);
-    }
-    // 会话线首轮路由：会话第一轮先定去向（回话／就地办完／建卡交出去），
-    // 要动手的事当轮交出去，不让它一路跑到轮次／时间上限才兜底。
-    let session_origin = (lane == Lane::Session && handoff_allowed && !opts.card_wake)
-        .then(|| {
-            crate::agent::tools::session_task_origin(
-                &opts.history_key,
-                opts.source_job_id.as_deref(),
-            )
-        })
-        .flatten();
-    let open_cards = if session_origin.is_some() {
-        super::session_route::open_cards(data)
-    } else {
-        Vec::new()
-    };
-    let mut session_route_note: Option<String> = None;
-    let mut session_budget_handoff = false;
-    if let Some(origin) = session_origin.as_ref() {
-        if !opts.prompt.trim().is_empty() {
-            match super::session_route::classify(config, &opts.prompt, &turns, &open_cards).await
-            {
-                Some(decision) if decision.route == super::session_route::Route::Handoff => {
-                    session_budget_handoff = handoff_allowed;
-                    if let Some(reply) =
-                        session_route_handoff(config, opts, origin, &decision, &open_cards).await
-                    {
-                        let _ = tx.send(Ev::Replace(reply.clone())).await;
-                        return Ok(reply);
-                    }
-                }
-                Some(decision) => {
-                    session_budget_handoff =
-                        handoff_allowed && decision.route != super::session_route::Route::Reply;
-                    session_route_note = Some(super::session_route::route_note(decision.route));
-                }
-                None => {}
-            }
-        }
     }
     // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
     let inbox = Arc::new(RigInbox::for_job(opts.source_job_id.clone()));
@@ -2054,7 +2114,16 @@ mod tests {
             axum::routing::post(move |body: axum::body::Bytes| {
                 let served = Arc::clone(&served);
                 async move {
-                    if !String::from_utf8_lossy(&body).contains("\"stream\":true") {
+                    let raw = String::from_utf8_lossy(&body);
+                    if !raw.contains("\"stream\":true") {
+                        if raw.contains("判首轮去向") {
+                            return axum::response::Response::builder()
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(json!({"id":"fixture","object":"chat.completion","created":1,"model":"mock",
+                                    "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":
+                                    r#"{"route":"inline","intent":"investigate","authorization":"read_only","scope":"read_only","capability":"read_evidence","confidence":90,"needs_clarification":false,"reason":"只读查证"}"#}}]}).to_string()))
+                                .unwrap();
+                        }
                         return axum::response::Response::builder()
                             .status(500)
                             .body(axum::body::Body::from("fixture short reply failure"))
@@ -2139,7 +2208,7 @@ mod tests {
     #[tokio::test]
     async fn session_first_round_hands_a_code_change_to_a_card_without_entering_the_loop() {
         let fixture = session_route_fixture(
-            "{\"route\":\"handoff\",\"driver\":\"dsh\"}",
+            r#"{"route":"handoff","intent":"modify_work","authorization":"authorized_change","scope":"repository_change","capability":"external_coding_agent","driver":"dsh","confidence":95,"needs_clarification":false,"reason":"用户要求修改仓库代码"}"#,
             Some("好的，我接着把导出改成 CSV，完成后把结果送到这里。"),
         )
         .await;
@@ -2205,11 +2274,85 @@ mod tests {
         std::fs::remove_dir_all(fixture.data).unwrap();
     }
 
+    #[tokio::test]
+    async fn coding_change_cannot_fall_through_inline_to_rumi_loop() {
+        let fixture = session_route_fixture(
+            r#"{"route":"inline","intent":"modify_work","authorization":"authorized_change","scope":"repository_change","capability":"external_coding_agent","confidence":94,"needs_clarification":false,"reason":"用户要求改代码和测试"}"#,
+            Some("不该进这里"),
+        )
+        .await;
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&captured);
+        let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
+            if let crate::agent::tools::task::TaskToolRequest::Create { agent_driver, .. } = request {
+                *seen.lock().unwrap() = agent_driver;
+            }
+            Ok(json!({"phase":"created","task_id":"card-coding","runner":"rumi"}))
+        }));
+        let opts = session_route_opts("把账本测试补完并合入");
+        let (tx, _events) = mpsc::channel(32);
+        let (_stop, mut stop) = watch::channel(false);
+        let result = run(&opts, &tx, &mut stop, &fixture.config).await.unwrap();
+        crate::agent::tools::task::clear_hub_dispatch();
+        fixture.shutdown();
+        assert!(!result.is_empty());
+        assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0, "编码任务不能进入 Rumi 工具循环");
+        assert_eq!(
+            captured.lock().unwrap().as_ref().map(|spec: &rumi_core::protocol::AgentDriverSpec| spec.name.as_str()),
+            Some("dsh"),
+        );
+        std::fs::remove_dir_all(fixture.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_copilot_request_is_not_replaced_by_dsh() {
+        let fixture = session_route_fixture(
+            r#"{"route":"handoff","intent":"modify_work","authorization":"authorized_change","scope":"repository_change","capability":"external_coding_agent","driver":"copilot","confidence":98,"needs_clarification":false,"reason":"用户明确点名 Copilot"}"#,
+            Some("已交给 Copilot"),
+        )
+        .await;
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&captured);
+        let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
+            if let crate::agent::tools::task::TaskToolRequest::Create { agent_driver, .. } = request {
+                *seen.lock().unwrap() = agent_driver;
+            }
+            Ok(json!({"phase":"created","task_id":"card-copilot","runner":"rumi"}))
+        }));
+        let opts = session_route_opts("让 Copilot 修这次编译警告并提交");
+        let (tx, _events) = mpsc::channel(32);
+        let (_stop, mut stop) = watch::channel(false);
+        let _ = run(&opts, &tx, &mut stop, &fixture.config).await.unwrap();
+        crate::agent::tools::task::clear_hub_dispatch();
+        fixture.shutdown();
+        assert_eq!(
+            captured.lock().unwrap().as_ref().map(|spec: &rumi_core::protocol::AgentDriverSpec| spec.name.as_str()),
+            Some("copilot"),
+        );
+        assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(fixture.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_route_asks_before_entering_model_loop() {
+        let fixture = session_route_fixture(r#"{"route":"inline","confidence":30}"#, Some("不该进这里")).await;
+        let opts = session_route_opts("给我处理一下");
+        let (tx, _events) = mpsc::channel(16);
+        let (_stop, mut stop) = watch::channel(false);
+        let reply = run(&opts, &tx, &mut stop, &fixture.config).await.unwrap();
+        fixture.shutdown();
+        assert!(reply.contains("归类清楚") || reply.contains("实际修改"), "{reply}");
+        assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(fixture.data).unwrap();
+    }
+
     /// 首轮路由：普通问句判成就地办完，照常答、不建卡，分类过程不外露。
     #[tokio::test]
     async fn session_first_round_answers_a_plain_question_without_creating_a_card() {
         let fixture = session_route_fixture(
-            "{\"route\":\"inline\"}",
+            r#"{"route":"inline","intent":"investigate","authorization":"read_only","scope":"read_only","capability":"read_evidence","confidence":90,"needs_clarification":false,"reason":"当前句可只读查证"}"#,
             Some("导出逻辑在 src/export.rs 里。"),
         )
         .await;
@@ -2253,10 +2396,20 @@ mod tests {
     #[tokio::test]
     async fn session_first_round_continues_the_open_card_instead_of_a_second_card() {
         let fixture = session_route_fixture(
-            "{\"route\":\"handoff\",\"continue\":\"card-open-1\"}",
+            r#"{"route":"handoff","intent":"continue_work","authorization":"authorized_change","scope":"repository_change","capability":"external_coding_agent","continue":"card-open-1","confidence":96,"needs_clarification":false,"reason":"续办已有编码卡"}"#,
             Some("好，我接着把原来那件改完，完成后把结果送回来。"),
         )
         .await;
+        let record = crate::ledger::task::TaskRecord {
+            id: "card-open-1".into(),
+            title: "导出改成 CSV".into(),
+            goal: "改完导出".into(),
+            status: crate::ledger::task::TaskStatus::Doing,
+            ..Default::default()
+        };
+        crate::ledger::task::save(&fixture.data, &record).unwrap();
+        crate::set_data(fixture.data.clone());
+
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = Arc::clone(&asked);
         let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock()
@@ -2302,7 +2455,7 @@ mod tests {
     #[tokio::test]
     async fn session_mid_turn_permission_denial_hands_off_immediately() {
         let fixture = session_route_fixture(
-            "{\"route\":\"inline\"}",
+            r#"{"route":"inline","intent":"investigate","authorization":"read_only","scope":"read_only","capability":"read_evidence","confidence":90,"needs_clarification":false,"reason":"当前句可只读查证"}"#,
             Some("好，我现在就把导出这处改掉，完成后把结果送到这里。"),
         )
         .await;
@@ -2348,7 +2501,7 @@ mod tests {
     #[tokio::test]
     async fn session_budget_fallback_still_closes_a_turn_routed_inline() {
         let fixture = session_route_fixture(
-            "{\"route\":\"inline\"}",
+            r#"{"route":"inline","intent":"investigate","authorization":"read_only","scope":"read_only","capability":"read_evidence","confidence":90,"needs_clarification":false,"reason":"当前句可只读查证"}"#,
             Some("查清了导出在 src/export.rs。"),
         )
         .await;
@@ -2401,7 +2554,7 @@ mod tests {
     /// 问答路由（reply）即使模型在轮内误调了会写入的工具，跑满预算也只收口回话，不自动建卡。
     #[tokio::test]
     async fn reply_route_never_auto_hands_off_on_budget() {
-        let fixture = session_route_fixture("{\"route\":\"reply\"}", Some("查完了，结论如下。")).await;
+        let fixture = session_route_fixture(r#"{"route":"reply","intent":"answer","authorization":"discussion_only","scope":"none","capability":"chat","confidence":95,"needs_clarification":false,"reason":"普通回答"}"#, Some("查完了，结论如下。")).await;
         for _ in 0..SESSION_MAX_TURNS {
             fixture
                 .tools

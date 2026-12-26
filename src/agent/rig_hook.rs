@@ -48,6 +48,7 @@ pub(crate) struct TurnMetrics {
     failed_tool_calls: AtomicU64,
     history_turns: AtomicU64,
     history_chars: AtomicU64,
+    route: std::sync::Mutex<Option<serde_json::Value>>,
 }
 
 impl TurnMetrics {
@@ -56,6 +57,31 @@ impl TurnMetrics {
             .store(turns.len() as u64, Ordering::Relaxed);
         let chars: usize = turns.iter().map(|turn| turn.text.chars().count()).sum();
         self.history_chars.store(chars as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_route_fallback(&self, reason: &str) {
+        *self.route.lock().unwrap() = Some(serde_json::json!({
+            "route": "fallback",
+            "intent": "clarify",
+            "reason": reason,
+            "confidence": 0,
+        }));
+    }
+
+    pub(crate) fn record_route(&self, decision: &super::session_route::Decision) {
+        let value = serde_json::json!({
+            "route": format!("{:?}", decision.route),
+            "intent": format!("{:?}", decision.intent),
+            "authorization": format!("{:?}", decision.auth),
+            "scope": format!("{:?}", decision.scope),
+            "capability": format!("{:?}", decision.capability),
+            "continue": decision.continue_task,
+            "driver": decision.driver.as_ref().map(|driver| driver.name.clone()),
+            "confidence": decision.confidence,
+            "needs_clarification": decision.needs_clarification,
+            "reason": decision.reason,
+        });
+        *self.route.lock().unwrap() = Some(value);
     }
 
     pub(crate) fn snapshot(&self) -> Value {
@@ -68,6 +94,9 @@ impl TurnMetrics {
             "history_turns": load(&self.history_turns),
             "history_chars": load(&self.history_chars),
         });
+        if let Some(route) = self.route.lock().unwrap().clone() {
+            value["route"] = route;
+        }
         if reported > 0 {
             value["usage_reported_calls"] = json!(reported);
             value["input_tokens"] = json!(load(&self.input_tokens));

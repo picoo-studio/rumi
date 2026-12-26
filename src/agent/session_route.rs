@@ -31,34 +31,14 @@ pub(crate) const RECENT_TURN_MAX_CHARS: usize = 240;
 pub(crate) const OPEN_CARDS: usize = 20;
 pub(crate) const OPEN_CARD_TITLE_MAX_CHARS: usize = 60;
 
-/// 纯状态问句才读已落盘快照：不把“继续做/改/发/查/为什么”等动作或诊断请求误当查进度。
-pub(crate) fn is_status_query(prompt: &str) -> bool {
-    let normalized: String = prompt
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|ch| !ch.is_whitespace() && !"，。！？,.!?:：;；、\"'“”‘’（）()".contains(*ch))
-        .collect();
-    if normalized.is_empty() || normalized.chars().count() > 48 {
-        return false;
-    }
-    const STATUS: &[&str] = &[
-        "怎么样", "咋样", "怎样", "还好", "什么情况", "情况如何", "进展", "进度",
-        "卡点", "卡在哪", "需要我", "在干嘛", "在做什么", "忙什么", "怎样了",
-    ];
-    if !STATUS.iter().any(|word| normalized.contains(word)) {
-        return false;
-    }
-    const ACTION: &[&str] = &[
-        "帮我", "继续", "接着", "推进", "催", "改", "发", "去做", "做一下", "处理", "修复",
-        "安排", "停", "启动", "开始", "重跑", "重试", "查一下", "看看", "检查", "分析",
-        "确认", "告诉", "解释", "为什么", "为何", "怎么改", "怎么办", "怎么处理", "怎么回事",
-        "怎么做", "怎么弄", "怎么不", "怎么还", "哪个", "哪些", "是谁", "多久", "什么时候",
-        "能不能", "可以吗", "行吗", "是否", "请", "麻烦", "不要", "别", "记", "写", "删",
-        "提交", "部署", "验证", "测试", "把", "让", "给", "问", "联系", "跟进", "完成",
-        "搞定", "同意", "可以按", "选", "重启", "恢复", "查看", "登录", "授权",
-    ];
-    !ACTION.iter().any(|word| normalized.contains(word))
+/// 快答是否可用不再由文字词表判断；由结构化语义路由返回的 `intent=check_status`
+/// 决定。这里仅定义无自然语言猜测的结构化条件。
+pub(crate) fn can_use_status_snapshot(decision: &Decision) -> bool {
+    decision.intent == Intent::CheckStatus
+        && decision.auth == Authorization::ReadOnly
+        && decision.scope == WorkScope::ReadOnly
+        && !decision.needs_clarification
+        && decision.confidence >= 75
 }
 
 fn human_age(ms: u64) -> String {
@@ -134,10 +114,10 @@ fn snapshot_reply(records: &[task::TaskRecord], now: u64) -> Option<String> {
 /// 不续办整张任务卡，也不伪称实时读数；过期时间会明确给用户看。
 pub(crate) fn status_snapshot_reply(
     data: Option<&Path>,
-    prompt: &str,
+    decision: &Decision,
     now: u64,
 ) -> Option<String> {
-    if !is_status_query(prompt) {
+    if !can_use_status_snapshot(decision) {
         return None;
     }
     let dir = data?;
@@ -149,32 +129,115 @@ pub(crate) fn status_snapshot_reply(
     snapshot_reply(&records, now)
 }
 
-const ROUTE_SYSTEM: &str = "给一轮对话判首轮去向，只回一个 JSON，不写别的：{\"route\":\"reply|inline|handoff\",\"driver\":\"dsh|copilot\",\"continue\":\"在办卡号\"}。\n\
-reply：问句、咨询、确认，不用动手就能答。\n\
-inline：只读查证、清点、核对，这一轮里就办得完。\n\
-handoff：要改代码、要写文件、一轮做不完，或会话线权限办不了，得建卡交给后台做。\n\
-新建 handoff 卡时选择执行方式：要修改仓库里的代码、测试、配置或文档，给 \"driver\":\"dsh\"（默认外部编码 Agent）；用户明确点名 Copilot 时给 \"driver\":\"copilot\"；非编码任务、只查不改、或用户明确要 Rumi 自己做，不给 driver。\n\
-用户这句话是在续办在办卡里的同一件事（接着做、补要求、催进展）时，route 仍选 handoff，并多给 \"continue\": \"在办卡号\"；续办沿用原卡的执行方式，不用给 driver。没有在办卡就别给这个字段。拿不准选 inline。";
+const ROUTE_SYSTEM: &str = r#"你是 Rumi 的前置意图路由器，给对话判首轮去向。只输出一个 JSON 对象，不写任何解释文字。
+
+先判断用户当前这句话真正要什么，再给出以下字段：
+{
+  "route":"reply|inline|handoff|clarify",
+  "intent":"answer|check_status|investigate|continue_work|create_work|modify_work|stop_work|clarify",
+  "authorization":"read_only|authorized_change|discussion_only|needs_confirmation",
+  "scope":"none|read_only|repository_change|business_operation|note_or_document|follow_up",
+  "capability":"chat|read_evidence|run_code|external_coding_agent|business_tool|human_decision",
+  "continue":"在办卡号，可选",
+  "driver":"dsh|copilot，可选",
+  "confidence":0到100的整数,
+  "needs_clarification":true|false,
+  "reason":"一句内因摘要，不给用户看"
+}
+
+路由规则：
+- route=reply：只回答、确认、讨论，不需要取新证据或操作系统。
+- route=inline：只读查证、清点、读状态，当前一轮能完成。
+- route=handoff：需要改代码、改测试、改文档/配置、后台长任务、外部异步跟进、用户明确交办。
+- route=clarify：只有范围不可逆、目标不清或必须由用户确认；一次只问缺失的一点。
+
+授权与语义：
+- discussion_only 是讨论方向，不是开工授权；authorized_change 只在用户明确要求改/做/提交/部署/继续推进时。
+- “怎么样”“进展”“现在什么状态”不一定是 check_status；若在追问原因、要求重查、要求修复、要求继续或扩写，则按动作语义路由，不能只看词。
+- 对编码任务，scope=repository_change 且 authorization=authorized_change 时 capability=external_coding_agent。driver 默认 dsh；用户明确点名 Copilot 时 driver=copilot。
+- 正在续办在办卡时，continue 必须照抄最匹配的卡号，不能造号；续办沿用原卡执行方式，driver 留空。
+- 低于 60 的 confidence 或多个意图互斥、没有可靠目标时，route=clarify。
+- 不得用自然语言关键词表机械判 route；看上下文、承接关系、用户授权和实际工作范围。"#;
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Intent {
+    Answer,
+    CheckStatus,
+    Investigate,
+    ContinueWork,
+    CreateWork,
+    ModifyWork,
+    StopWork,
+    Clarify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Authorization {
+    ReadOnly,
+    AuthorizedChange,
+    DiscussionOnly,
+    NeedsConfirmation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkScope {
+    None,
+    ReadOnly,
+    RepositoryChange,
+    BusinessOperation,
+    NoteOrDocument,
+    FollowUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NeededCapability {
+    Chat,
+    ReadEvidence,
+    RunCode,
+    ExternalCodingAgent,
+    BusinessTool,
+    HumanDecision,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
     Reply,
     Inline,
     Handoff,
+    Clarify,
 }
 
 /// 首轮路由的结果：去向 + 续办时指名的在办卡。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decision {
     pub route: Route,
+    pub intent: Intent,
+    pub auth: Authorization,
+    pub scope: WorkScope,
+    pub capability: NeededCapability,
     pub continue_task: Option<String>,
     /// 新建 handoff 卡时选用的外部编码 Agent；续办已有卡沿用原卡配置。
     pub driver: Option<rumi_core::protocol::AgentDriverSpec>,
+    pub confidence: u8,
+    pub needs_clarification: bool,
+    pub reason: String,
 }
 
 impl Decision {
     pub(crate) fn handoff(continue_task: Option<String>) -> Self {
-        Self { route: Route::Handoff, continue_task, driver: None }
+        Self {
+            route: Route::Handoff,
+            intent: Intent::CreateWork,
+            auth: Authorization::AuthorizedChange,
+            scope: WorkScope::RepositoryChange,
+            capability: NeededCapability::ExternalCodingAgent,
+            continue_task,
+            driver: None,
+            confidence: 100,
+            needs_clarification: false,
+            reason: "确定性交给后台执行".into(),
+        }
     }
 
     pub(crate) fn with_driver(mut self, driver: Option<rumi_core::protocol::AgentDriverSpec>) -> Self {
@@ -249,7 +312,7 @@ pub(crate) fn route_messages(prompt: &str, recent: &[HistoryTurn], open: &[OpenC
             text.push('\n');
         }
     }
-    text.push_str("\n用户这句话：\n");
+    text.push_str("\n已知结构化事实：\n- 在办卡数量、卡号和标题见上方；只准从其中选 continue。\n- 本次是会话 lane，没有自动授权写代码；只有用户当前语义明确要求执行时 authorization 才是 authorized_change。\n- 外部编码驱动可用：dsh、copilot。\n\n用户这句话：\n");
     text.push_str(&clip_chars(prompt.trim(), PROMPT_MAX_CHARS));
     json!([
         {"role": "system", "content": ROUTE_SYSTEM},
@@ -258,35 +321,143 @@ pub(crate) fn route_messages(prompt: &str, recent: &[HistoryTurn], open: &[OpenC
 }
 
 /// 解析短分类的回话：取第一个 JSON 对象，认 route 三选一与可选的在办卡号。
-pub(crate) fn parse_route(reply: &str) -> Option<Decision> {
+fn route_enum(value: &Value) -> Option<Route> {
+    match value.get("route")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "reply" => Some(Route::Reply),
+        "inline" => Some(Route::Inline),
+        "handoff" => Some(Route::Handoff),
+        "clarify" => Some(Route::Clarify),
+        _ => None,
+    }
+}
+
+fn intent_enum(value: &Value) -> Option<Intent> {
+    match value.get("intent")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "answer" => Some(Intent::Answer),
+        "check_status" => Some(Intent::CheckStatus),
+        "investigate" => Some(Intent::Investigate),
+        "continue_work" => Some(Intent::ContinueWork),
+        "create_work" => Some(Intent::CreateWork),
+        "modify_work" => Some(Intent::ModifyWork),
+        "stop_work" => Some(Intent::StopWork),
+        "clarify" => Some(Intent::Clarify),
+        _ => None,
+    }
+}
+
+fn auth_enum(value: &Value) -> Option<Authorization> {
+    match value.get("authorization")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "read_only" => Some(Authorization::ReadOnly),
+        "authorized_change" => Some(Authorization::AuthorizedChange),
+        "discussion_only" => Some(Authorization::DiscussionOnly),
+        "needs_confirmation" => Some(Authorization::NeedsConfirmation),
+        _ => None,
+    }
+}
+
+fn scope_enum(value: &Value) -> Option<WorkScope> {
+    match value.get("scope")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(WorkScope::None),
+        "read_only" => Some(WorkScope::ReadOnly),
+        "repository_change" => Some(WorkScope::RepositoryChange),
+        "business_operation" => Some(WorkScope::BusinessOperation),
+        "note_or_document" => Some(WorkScope::NoteOrDocument),
+        "follow_up" => Some(WorkScope::FollowUp),
+        _ => None,
+    }
+}
+
+fn capability_enum(value: &Value) -> Option<NeededCapability> {
+    match value.get("capability")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "chat" => Some(NeededCapability::Chat),
+        "read_evidence" => Some(NeededCapability::ReadEvidence),
+        "run_code" => Some(NeededCapability::RunCode),
+        "external_coding_agent" => Some(NeededCapability::ExternalCodingAgent),
+        "business_tool" => Some(NeededCapability::BusinessTool),
+        "human_decision" => Some(NeededCapability::HumanDecision),
+        _ => None,
+    }
+}
+
+fn validate_route(decision: &mut Decision, open: &[OpenCard]) -> Option<()> {
+    if decision.confidence < 60 {
+        return None;
+    }
+    if decision.needs_clarification || decision.route == Route::Clarify {
+        decision.route = Route::Clarify;
+        decision.intent = Intent::Clarify;
+        decision.capability = NeededCapability::HumanDecision;
+        decision.driver = None;
+        return Some(());
+    }
+    if matches!(decision.scope, WorkScope::RepositoryChange)
+        && decision.auth == Authorization::AuthorizedChange
+    {
+        decision.route = Route::Handoff;
+        if decision.capability != NeededCapability::ExternalCodingAgent {
+            return None;
+        }
+        if decision.driver.is_none() {
+            decision.driver = Some(rumi_core::protocol::AgentDriverSpec {
+                name: "dsh".into(),
+                cwd: String::new(),
+            });
+        }
+    }
+    if decision.route != Route::Handoff {
+        decision.driver = None;
+    }
+    if let Some(id) = decision.continue_task.as_deref() {
+        if !open.iter().any(|card| card.id == id) {
+            return None;
+        }
+        decision.driver = None; // 续办沿用原卡驱动。
+    }
+    if decision.auth == Authorization::DiscussionOnly
+        && matches!(decision.route, Route::Handoff | Route::Inline)
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// 结构化路由不是信任模型文本，而是白名单解析 + 约束校验后的决定。
+pub(crate) fn parse_route(reply: &str, open: &[OpenCard]) -> Option<Decision> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
     if end < start {
         return None;
     }
     let value: Value = serde_json::from_str(reply.get(start..=end)?).ok()?;
-    let route = match value.get("route")?.as_str()?.trim().to_ascii_lowercase().as_str() {
-        "reply" => Route::Reply,
-        "inline" => Route::Inline,
-        "handoff" => Route::Handoff,
-        _ => return None,
-    };
+    let route = route_enum(&value)?;
     let continue_task = ["continue", "continue_task", "task_id"]
         .iter()
         .filter_map(|key| value.get(*key).and_then(Value::as_str))
         .map(str::trim)
         .find(|id| !id.is_empty())
         .map(str::to_owned);
-    let driver = if route == Route::Handoff {
-        match value.get("driver").and_then(Value::as_str).map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("dsh") => Some(rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() }),
-            Some("copilot") => Some(rumi_core::protocol::AgentDriverSpec { name: "copilot".into(), cwd: String::new() }),
-            _ => None,
-        }
-    } else {
-        None
+    let driver = match value.get("driver").and_then(Value::as_str).map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("dsh") => Some(rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() }),
+        Some("copilot") => Some(rumi_core::protocol::AgentDriverSpec { name: "copilot".into(), cwd: String::new() }),
+        _ => None,
     };
-    Some(Decision { route, continue_task, driver })
+    let confidence = value.get("confidence")?.as_u64()?;
+    if confidence > 100 { return None; }
+    let needs_clarification = value.get("needs_clarification")?.as_bool()?;
+    let mut decision = Decision {
+        route,
+        intent: intent_enum(&value)?,
+        auth: auth_enum(&value)?,
+        scope: scope_enum(&value)?,
+        capability: capability_enum(&value)?,
+        continue_task,
+        driver,
+        confidence: confidence as u8,
+        needs_clarification,
+        reason: value.get("reason").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+    };
+    validate_route(&mut decision, open)?;
+    Some(decision)
 }
 
 /// 跑一次首轮分类：超时、失败、回话解析不出来都返回 None，调用方按原路走。
@@ -316,7 +487,7 @@ pub(crate) async fn classify(
     .await
     .ok()?
     .ok()?;
-    parse_route(&reply)
+    parse_route(&reply, open)
 }
 
 /// 判成 handoff 后把这件事交出去：在办卡里认得出就续办那张，否则按当前会话轮建卡。
@@ -353,7 +524,7 @@ pub(crate) fn route_note(route: Route) -> String {
     match route {
         Route::Reply => "\n\n【首轮去向】这一轮判为直接回话：直接答，不建卡；中途发现要改代码或一轮做不完，当轮建卡交出去。".to_string(),
         Route::Inline => "\n\n【首轮去向】这一轮判为就地办完：只读查证后直接答，不建卡；中途发现要改代码或一轮做不完，当轮建卡交出去。".to_string(),
-        Route::Handoff => String::new(),
+        Route::Handoff | Route::Clarify => String::new(),
     }
 }
 
@@ -385,66 +556,134 @@ mod tests {
         OpenCard { id: id.into(), status: "doing".into(), title: "把导出改成 CSV".into() }
     }
 
-    #[test]
-    fn parse_route_reads_the_three_routes_and_the_continue_card() {
-        assert_eq!(
-            parse_route("{\"route\":\"reply\"}"),
-            Some(Decision { route: Route::Reply, continue_task: None, driver: None })
-        );
-        assert_eq!(
-            parse_route("```json\n{\"route\": \"Inline\"}\n```"),
-            Some(Decision { route: Route::Inline, continue_task: None, driver: None })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"handoff\",\"continue\":\"card-1\"}"),
-            Some(Decision { route: Route::Handoff, continue_task: Some("card-1".into()), driver: None })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"handoff\",\"continue_task\":\" card-2 \"}"),
-            Some(Decision { route: Route::Handoff, continue_task: Some("card-2".into()), driver: None })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"handoff\"}"),
-            Some(Decision { route: Route::Handoff, continue_task: None, driver: None })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"handoff\",\"driver\":\"DSH\"}"),
-            Some(Decision {
-                route: Route::Handoff,
-                continue_task: None,
-                driver: Some(rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() }),
-            })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"handoff\",\"driver\":\"copilot\"}"),
-            Some(Decision {
-                route: Route::Handoff,
-                continue_task: None,
-                driver: Some(rumi_core::protocol::AgentDriverSpec { name: "copilot".into(), cwd: String::new() }),
-            })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"handoff\",\"driver\":\"unknown\"}"),
-            Some(Decision { route: Route::Handoff, continue_task: None, driver: None })
-        );
-        assert_eq!(
-            parse_route("{\"route\":\"inline\",\"driver\":\"dsh\"}"),
-            Some(Decision { route: Route::Inline, continue_task: None, driver: None })
-        );
+    fn route_json(extra: serde_json::Value) -> String {
+        let mut value = json!({
+            "route":"inline",
+            "intent":"investigate",
+            "authorization":"read_only",
+            "scope":"read_only",
+            "capability":"read_evidence",
+            "confidence":90,
+            "needs_clarification":false,
+            "reason":"需要只读查证"
+        });
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        value.to_string()
     }
 
     #[test]
-    fn parse_route_rejects_anything_that_is_not_a_route() {
+    fn parse_route_reads_structured_intent_and_constraints() {
+        let reply = route_json(json!({}));
+        let decision = parse_route(&reply, &[]).expect("inline decision");
+        assert_eq!(decision.route, Route::Inline);
+        assert_eq!(decision.intent, Intent::Investigate);
+        assert_eq!(decision.auth, Authorization::ReadOnly);
+        assert_eq!(decision.scope, WorkScope::ReadOnly);
+        assert_eq!(decision.capability, NeededCapability::ReadEvidence);
+        assert!(!decision.needs_clarification);
+        assert_eq!(decision.confidence, 90);
+
+        let dsh = parse_route(
+            &route_json(json!({
+                "route":"handoff",
+                "intent":"modify_work",
+                "authorization":"authorized_change",
+                "scope":"repository_change",
+                "capability":"external_coding_agent",
+                "driver":"dsh"
+            })),
+            &[],
+        ).unwrap();
+        assert_eq!(dsh.route, Route::Handoff);
+        assert_eq!(dsh.intent, Intent::ModifyWork);
+        assert_eq!(dsh.driver.as_ref().unwrap().name, "dsh");
+
+        let copilot = parse_route(
+            &route_json(json!({
+                "route":"handoff",
+                "intent":"modify_work",
+                "authorization":"authorized_change",
+                "scope":"repository_change",
+                "capability":"external_coding_agent",
+                "driver":"COPILOT"
+            })),
+            &[],
+        ).unwrap();
+        assert_eq!(copilot.driver.as_ref().unwrap().name, "copilot");
+
+        let continued = parse_route(
+            &route_json(json!({"route":"handoff","intent":"continue_work","continue":"card-1"})),
+            &[open_card("card-1")],
+        ).unwrap();
+        assert_eq!(continued.continue_task.as_deref(), Some("card-1"));
+        assert!(continued.driver.is_none(), "续办沿用原卡，不重选 driver");
+    }
+
+    #[test]
+    fn parse_route_rejects_invalid_or_low_confidence_constraints() {
         for reply in [
-            "",
-            "好的，知道了",
-            "{\"route\":\"task\"}",
-            "{\"route\":1}",
-            "{\"route\":\"reply\"",
-            "{\"continue\":\"card-1\"}",
+            "".to_string(),
+            "好的，知道了".to_string(),
+            route_json(json!({"route":"task"})),
+            route_json(json!({"intent":"unknown"})),
+            route_json(json!({"confidence":59})),
+            route_json(json!({"confidence":101})),
+            route_json(json!({"authorization":"discussion_only","route":"handoff"})),
+            route_json(json!({"continue":"not-open"})),
+            route_json(json!({
+                "route":"handoff",
+                "authorization":"authorized_change",
+                "scope":"repository_change",
+                "capability":"read_evidence"
+            })),
         ] {
-            assert_eq!(parse_route(reply), None, "{reply}");
+            assert_eq!(parse_route(&reply, &[]), None, "{reply}");
         }
+    }
+
+    #[test]
+    fn repository_change_hardens_to_external_agent() {
+        let decision = parse_route(
+            &route_json(json!({
+                "route":"inline",
+                "intent":"modify_work",
+                "authorization":"authorized_change",
+                "scope":"repository_change",
+                "capability":"external_coding_agent"
+            })),
+            &[],
+        ).expect("authorized repo change must harden to handoff");
+        assert_eq!(decision.route, Route::Handoff);
+        assert_eq!(decision.capability, NeededCapability::ExternalCodingAgent);
+        assert_eq!(decision.driver.as_ref().map(|d| d.name.as_str()), Some("dsh"));
+    }
+
+    #[test]
+    fn structured_check_status_is_the_only_snapshot_fast_path() {
+        let status = parse_route(
+            &route_json(json!({
+                "route":"inline",
+                "intent":"check_status",
+                "authorization":"read_only",
+                "scope":"read_only",
+                "capability":"read_evidence",
+                "confidence":95
+            })),
+            &[],
+        ).unwrap();
+        assert!(can_use_status_snapshot(&status));
+
+        let asks_to_fix = parse_route(
+            &route_json(json!({
+                "route":"handoff",
+                "intent":"modify_work",
+                "authorization":"authorized_change",
+                "scope":"repository_change",
+                "capability":"external_coding_agent"
+            })),
+            &[],
+        ).unwrap();
+        assert!(!can_use_status_snapshot(&asks_to_fix));
     }
 
     #[test]
@@ -608,29 +847,6 @@ mod tests {
     }
 
     #[test]
-    fn status_fast_path_only_accepts_plain_progress_questions() {
-        for prompt in [
-            "目前进展怎么样",
-            "怎么样了 目前这个事情 有卡点么 需要我么",
-            "你咋样了",
-            "还在忙什么呀",
-            "现在情况如何？",
-        ] {
-            assert!(is_status_query(prompt), "应走快答：{prompt}");
-        }
-        for prompt in [
-            "目前的事情，需要我催你才能继续么",
-            "剩下的问题，都能改么",
-            "继续推进一下",
-            "帮我看看为什么卡住了",
-            "把设计会话的进展同步给 smc",
-            "怎么样了之后记得通知我",
-        ] {
-            assert!(!is_status_query(prompt), "动作或诊断不能走快答：{prompt}");
-        }
-    }
-
-    #[test]
     fn status_fast_path_reads_last_recorded_conclusion_not_live_work() {
         let now = 1_800_000_000_000u64;
         let mut rec = task::TaskRecord {
@@ -658,6 +874,18 @@ mod tests {
             dispatch_fail_since_ms: None,
             dispatch_fail_streak: 0,
         });
+        let decision = parse_route(
+            &route_json(json!({
+                "route":"inline",
+                "intent":"check_status",
+                "authorization":"read_only",
+                "scope":"read_only",
+                "capability":"read_evidence",
+                "confidence":95
+            })),
+            &[],
+        ).unwrap();
+        assert!(can_use_status_snapshot(&decision));
         let reply = snapshot_reply(&[rec], now).expect("active doing card gives snapshot");
         assert!(reply.contains("票据与批量两线跟进"));
         assert!(reply.contains("票据线已收口"));
