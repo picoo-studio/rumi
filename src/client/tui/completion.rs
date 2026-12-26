@@ -563,7 +563,7 @@ mod tests {
         ui.input = "/".into();
         ui.cursor = 1;
         let list = shows(&hits(&ui));
-        for command in ["/reconnect"] {
+        for command in ["/reconnect", "/paste"] {
             assert!(list.iter().any(|entry| entry == command), "{command}");
         }
         assert!(!list.iter().any(|entry| entry == "/executor"));

@@ -25,7 +25,9 @@ pub(super) fn command_down() -> bool {
         // SGR mouse reports omit Cmd. Query the local modifier at event capture time.
         // Remote terminals must use their own reported modifiers (or Ctrl).
         if std::env::var_os("SSH_CONNECTION").is_none() {
-            return unsafe { CGEventSourceFlagsState(1) & (1 << 20) != 0 };
+            // HID 状态与组合会话状态在不同系统版本上并不总是同拍；任一看到 Command 就算按住。
+            let flags = unsafe { CGEventSourceFlagsState(0) | CGEventSourceFlagsState(1) };
+            return flags & (1 << 20) != 0;
         }
     }
     false
@@ -48,7 +50,8 @@ pub(super) fn v_key_down() -> bool {
         }
         // kCGEventSourceStateHIDSystemState = 0：读硬件键状态，不依赖终端怎么翻译按键。
         if std::env::var_os("SSH_CONNECTION").is_none() {
-            return unsafe { CGEventSourceKeyState(0, 9) != 0 };
+            // 合成会话状态在部分系统能读到硬件态漏掉的短暂按下；两个来源取或。
+            return unsafe { CGEventSourceKeyState(0, 9) != 0 || CGEventSourceKeyState(1, 9) != 0 };
         }
     }
     false

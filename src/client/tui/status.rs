@@ -72,7 +72,7 @@ pub(super) fn hint_with_hits(
     } else if ui.name.is_empty() && !ui.busy {
         actions.extend([("/name", "起名"), ("tab", "本机名")]);
     } else if link.is_none() {
-        actions.extend([("/", "命令")]);
+        actions.extend([("/", "命令"), ("ctrl+v", "贴图")]);
     }
     // 详情面板的复制走面板内快捷键与鼠标拖选，底栏不再挂「复制详情」提示。
     let mut line = shortcuts(ui, cols, &labels, &actions);
@@ -359,7 +359,7 @@ mod tests {
         ui.notice_open.insert(1);
         ui.notice_focus = Some(1);
 
-        assert_eq!(hint_with_hits(&ui, 80).0.to_string(), " / 命令");
+        assert_eq!(hint_with_hits(&ui, 80).0.to_string(), " / 命令 · ctrl+v 贴图");
     }
 
     #[test]

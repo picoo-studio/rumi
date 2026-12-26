@@ -10,6 +10,7 @@ pub(super) enum Command {
     Reconnect,
     Stop,
     Tools,
+    Paste,
     Clear,
     Decision,
     Restart,
@@ -33,6 +34,12 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         Command::Tools,
         &["tools", "debug"],
         "切换对话里的工具详情与派单过程显示",
+        false,
+    ),
+    (
+        Command::Paste,
+        &["paste"],
+        "把剪贴板里的截图贴进输入框",
         false,
     ),
     (Command::Clear, &["clear"], "清空当前会话", false),
@@ -242,6 +249,10 @@ pub(super) fn handle_cmd(
                 } else {
                     "已隐藏工具详情与派单过程".into()
                 };
+            }
+            Command::Paste => {
+                // Apple Terminal 对纯图片剪贴板可能吞掉 Cmd+V；显式命令不依赖键盘钩子。
+                super::input::apply_paste(ui, super::clipboard::read());
             }
             Command::Clear => match net_tx {
                 Some(tx) if !ui.name.is_empty() => {
@@ -524,6 +535,18 @@ mod tests {
         };
         let payload = outbound::compose_say(&intent);
         queue_chat(ui, &intent, &payload, net)
+    }
+
+    #[test]
+    fn paste_command_is_registered_as_a_reliable_image_entry() {
+        assert!(matches!(Command::parse("paste"), Some(Command::Paste)));
+        let entry = COMMANDS
+            .iter()
+            .find(|(command, _, _, _)| matches!(command, Command::Paste))
+            .expect("paste command entry");
+        assert_eq!(entry.1, &["paste"]);
+        assert!(entry.2.contains("截图"));
+        assert!(!entry.3, "不需要参数");
     }
 
     #[test]

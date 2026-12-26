@@ -1061,14 +1061,18 @@ impl LocalPaste {
             self.consumed = false;
             return false;
         }
-        if self.held {
+        // V 按下和 Cmd 标志并非同一时刻采样可见：先看到 V、下一拍才看到 Cmd 是常态。
+        // 这里只按「本次 V 是否已处理」防重，不再一看到裸 V 就永久放弃整次按键。
+        if self.consumed {
             return false;
         }
         self.held = true;
-        if !cmd_down || self.consumed || !frontmost_ok() || has_text() {
+        if !cmd_down {
             return false;
         }
-        true
+        // 本次按下已有归属（原生粘贴或前台不是终端）：继续保持 consumed，直到松键。
+        self.consumed = true;
+        frontmost_ok() && !has_text()
     }
 }
 
@@ -1078,7 +1082,8 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
     // 本机自检要抓住一次快速的 Cmd+V 点按（按下到松开常常不足 200ms），采样周期缩到 40ms；
     // poll 有事件立刻返回，这只影响空闲唤醒频率，不增按键时延。
     let poll_wait = if local_paste {
-        Duration::from_millis(40)
+        // 快速点按可能只持续几十毫秒；20ms 仍远低于可感知延迟，又能多抓到一次按下沿。
+        Duration::from_millis(20)
     } else {
         Duration::from_millis(200)
     };
@@ -1282,10 +1287,15 @@ mod tests {
         // 同一次按下里剪贴板变成无文字也不补贴：这次按下已经交给 Terminal。
         assert!(!step(&mut check, true, true, false));
 
-        // 没带 Cmd 的 V 只是打字；同一次按下里后加 Cmd 也不触发。
+        // HID 采样可能先看到 V、下一拍才看到 Command；同一次按下里补上 Cmd 仍要触发一次。
         let mut check = LocalPaste::default();
         assert!(!step(&mut check, true, false, false));
-        assert!(!step(&mut check, true, true, false));
+        assert!(step(&mut check, true, true, false), "V 先到、Cmd 后到仍要抓住这次粘贴");
+        assert!(!step(&mut check, true, true, false), "同一按只触发一次");
+        // 裸按 V 直到松键都没有 Cmd：只是打字。
+        let mut check = LocalPaste::default();
+        assert!(!step(&mut check, true, false, false));
+        assert!(!step(&mut check, true, false, false));
         assert!(!step(&mut check, false, false, false));
         assert!(step(&mut check, true, true, false));
 
