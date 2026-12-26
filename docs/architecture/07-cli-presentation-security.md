@@ -54,9 +54,9 @@
 - 上下游：依赖 `pulldown_cmark`；被 `client/tui/markdown.rs`、`presentation/table.rs`（测试）等渲染路径使用；产物链接经 `links::dict_link_from_dest` 分类。
 
 ### `src/presentation/reply.rs`
-- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 是注入提示词的中文输出约定（先结论、一段说清、不铺过程与路径、不附核实行；描述任务进展只用「在办／等你决定／已结束」，具体情况用排队中／正在做／会自动复查／受阻／有一步没做成／上次中断，不出现任务卡、轮次、交接、收尾、结案、回执、待拍板等内部或旧状态词；附详情用事情名称作链接标题，不写裸编号）；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
-- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词、裸卡号与裸定时编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。测试覆盖缓冲复用、未闭合块、扫描命中与链接/URL 豁免。
-- 上下游：经 `presentation/mod.rs` re-export；被 `agent/rig_loop.rs`（聊天回复与短回执出口）与 `prompts/system.rs`（REPLY_STYLE 进系统提示）使用。
+- 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 只保留一句常驻风格（「回复先给结果和下一步，用自然中文。」），不再把禁用词表和状态映射塞进提示；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
+- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`（扫描用内部词表，与提示词解耦）、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词、裸卡号与裸定时编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。状态词映射由 TUI/展示层负责。
+- 上下游：经 `presentation/mod.rs` re-export；被 `agent/rig_loop.rs`（聊天回复与短回执出口）与 `prompts/system.rs`（短 REPLY_STYLE 进常驻提示）使用。
 
 ### `src/presentation/table.rs`
 - 职责：把工具返回的结构化 JSON 按 `TableIntent`（rows 路径 + 标题 + 列映射）渲染成 Markdown 表格：字节预算内逐字写入，单元格字面转义（控制字符换空格、ASCII 标点加 `\`），超预算或列全不匹配返回 None 走原始文本回落。

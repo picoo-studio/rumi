@@ -77,7 +77,7 @@ src/（rumi 应用）
 | `log/decision/decisions.json` | **项目决策与口径账**：稳定 ID、版本、作用域、状态与替代关系的结构化记录；与任务状态、自由笔记分开 | ledger/decision.rs |
 | `log/cron/<id>.json`、`log/cron/runs/<id>.jsonl` | cron 定义与运行记录 | integrations/cron/、hub/cron.rs |
 | `log/room-results/` | 房间长回复/查询回执分页结果 | hub/room_result.rs |
-| `notes/` | 笔记 Markdown。默认 `Rule-` 全文注入、`A-` 只注入 summary 目录；`R-`/`P-`/`Archive-` 默认不注入。口径由 `rumi.config.json` 的 `rules.inject` 决定；单篇硬上限 32KB | agent/tools/note.rs、agent/rule_notes.rs |
+| `notes/` | 笔记 Markdown，`rumi_note` 按需读写；不再自动注入 agent 常驻提示，旧 `rules.inject` 仅兼容保留。单篇硬上限 32KB | agent/tools/note.rs、agent/rule_notes.rs |
 | `memory/checkpoints/<key>.json` | 上下文压缩检查点；键 room／dm-a-b／task-<id>／bg-<job> | agent/rig_memory.rs |
 | `mcp.json`、`log/mcp/` | 会话 MCP 配置与 stdio MCP stderr 日志 | agent/rig_rmcp.rs |
 | `executors/<id>/` | 执行器清单 `executor.json`、职责正文 `duty.md`、usage；**设备持有，不跨设备同步** | executor.rs 及各客户端 |
@@ -119,8 +119,8 @@ src/（rumi 应用）
 - **只写一本账**：任务卡快照 `log/task` 是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史。`TaskStatus` 只有 todo/doing/done，区分执行结束与任务结案；`delivery_verdict`（交付结果判定）独立于三态，不新增状态机。重复终帧幂等；改派换 `dispatch_id` 使旧回执整体失效。项目已拍板的目标、规则和指标定义单独存 `log/decision`，只由用户显式确认生效/替代/撤销；任务卡与 cron 只钉住 `id@revision` 快照并在开场注入，不把口径复制回任务状态机。外部 Agent 会话侧车只存 session/cwd，报警只存去重标记与记录，都不是第二本账。
 - **话术不是协议**：不用固定词句、前缀或关键词推断自然语言意图；执行、权限和状态以显式命令、结构化数据及真实回执为准。旧的自由文本完成声明替换逻辑已移除（`attach_receipt_status` 只透传原文，回归测试 `hub::dispatch::relay_record_tests` 断言对话里不出现人工附加的核实标记）；完成与否只按 `RUMI_SELFCHECK` 等结构化回执和 TODO 写回落账，交付结果按证据门禁（提交、交付物/写文件事件或 self_check 证据）判定。
 - **执行器外部注入**：内核不固化执行器 ID、业务逻辑或产品路由；执行器由设备持有并上报，Hub 只保留在线投影与路由。`AgentDriverSpec` 是任务内部执行方式（`dsh`/`copilot`），不是用户管理的执行器；厂商差异收在 `client/external_agent.rs`。
-- **对外只说三词**：TUI 任务列表、卡片详情、cron 关联摘要与会话通知统一主状态「在办／等你决定／已结束」，第二行情况词只留「排队中／正在做／会自动复查／受阻／有一步没做成／上次中断」；`REPLY_STYLE` 同步禁用内部术语与旧状态词。账本三态仍是唯一生命周期，对外词只是呈现口径。
-- **prompts 三层划界**：协议层（冻结：决策 JSON、交付/回执拼装、`RUMI_COMMIT`/`RUMI_SELFCHECK` 契约）／内核策略与口径层（`PROCESS_EVIDENCE`、`REPLY_STYLE` 引用、runtime/tools 描述）／数据层（duty、usage、链接规则、规则笔记、cron 内容、`prompts` 配置等，运行期可调）。详见分册 03。
+- **对外只说三词**：TUI 任务列表、卡片详情、cron 关联摘要与会话通知统一主状态「在办／等你决定／已结束」，第二行情况词只留「排队中／正在做／会自动复查／受阻／有一步没做成／上次中断」；`REPLY_STYLE` 只保留「先结果、自然中文」；内部术语、裸编号由 `warn_reply_style` 出口扫描提示，状态词由展示层负责。账本三态仍是唯一生命周期，对外词只是呈现口径。
+- **prompts 三层划界**：协议层（冻结：决策 JSON、交付/回执拼装、`RUMI_COMMIT`/`RUMI_SELFCHECK` 契约）／内核策略与口径层（`PROCESS_EVIDENCE`、`REPLY_STYLE` 引用、runtime/tools 描述）／数据层（duty、usage、链接规则、cron 内容、`prompts` 配置等，运行期可调）；规则笔记改为按需读取。详见分册 03。
 - **权限与隐私**：身份判据三分（显示归属／控制权限／回执等待）；SessionUpdate/终帧 details 只到请求者或主人；日志脱敏，密钥值绝不外泄。
 - **退役路径不复活**：旧会话命令、promote_task、self_heal、旧复核队列、retired adapter 一律拒绝或暂停，保留历史不重放。
 

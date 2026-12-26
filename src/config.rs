@@ -36,8 +36,8 @@ pub(crate) const PERMISSIONS: (&str, Option<&str>) = ("permissions", None);
 pub(crate) const PREFER_HUB: (&str, Option<&str>) = ("prefer_hub", Some("prefer-hub.json"));
 pub(crate) const RUNTIME: (&str, Option<&str>) = ("runtime", Some("llm.json"));
 pub(crate) const TOOL_ROOTS: (&str, Option<&str>) = ("tool_roots", None);
-/// 笔记前缀的注入口径（`rules.inject`）。没有旧文件映射；节缺失或非法时由
-/// `agent::rule_notes` 整表回退内建缺省，不让升级或笔误把开场规则清空。
+/// 笔记前缀的旧注入口径（`rules.inject`）；仅为兼容旧配置保留，不再进入 agent 开场。
+#[allow(dead_code)]
 pub(crate) const RULES: (&str, Option<&str>) = ("rules", None);
 /// 可调提示词文案（`prompts` 节，字段见 `prompts::texts::PromptTexts`）。没有旧文件
 /// 映射；节缺失或非法时由 `prompts::texts` 整表回退内建缺省，不做逐条兜底。

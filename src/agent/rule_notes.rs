@@ -1,6 +1,9 @@
 //! 开场提示从磁盘现读规则笔记：注入哪些前缀、全文还是目录，由 `rumi.config.json`
 //! 的 `rules.inject` 决定；节缺失或非法时整表回退内建缺省（`Rule-` 全文，`A-` 目录）。
 
+// 旧的规则笔记注入/渲染工具保留给诊断和测试；agent 常驻开场不再调用。
+#![allow(dead_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -8,13 +11,12 @@ use serde::Deserialize;
 
 use crate::note_name;
 
-const HEADER: &str = crate::prompts::system::RULE_NOTES_HEADER;
-const HINT: &str = crate::prompts::system::RULE_NOTES_HINT;
-const INDEX_HEADER: &str = crate::prompts::system::RULE_INDEX_HEADER;
-const INDEX_HINT: &str = crate::prompts::system::RULE_INDEX_HINT;
+const HEADER: &str = "## 规则笔记\n";
+const HINT: &str = "细节用 rumi_note 读全文。\n";
+const INDEX_HEADER: &str = "## 常驻口径目录\n";
+const INDEX_HINT: &str = "索引不是口径，动手前用 rumi_note get 读全文。\n";
 const SUMMARY_MAX_CHARS: usize = 80;
-/// 目录条目缺手写 `summary:` 时退回正文首句的截句长度：比 80 短，给开场 8KiB 预算里
-/// task lane 的工具指引段腾位（手写 summary 整句照抄，不受此限）。
+/// 旧目录渲染缺手写 `summary:` 时退回正文首句的截句长度；仅用于诊断和测试，不进入 agent 开场。
 const FALLBACK_SUMMARY_MAX_CHARS: usize = 55;
 
 /// 一条前缀的注入形态：全文进规则块，摘要进目录块。

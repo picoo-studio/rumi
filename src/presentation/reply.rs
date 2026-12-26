@@ -1,4 +1,4 @@
-pub(crate) const REPLY_STYLE: &str = "先说结果和下一步，再给必要细节。不寒暄、不复述问题、不重复总结。用自然中文说事情：不出现任务卡、轮次、交接、收尾、结案、回执、待拍板、等你拍板、自动跟进中、还没办成、还没办完这类内部词或旧状态词，也不原样吐出 JSON 或协议字段名。描述一件事的进展只用「在办 / 等你决定 / 已结束」，具体情况说排队中、正在做、会自动复查、受阻、有一步没做成、上次中断。需要附详情时，用事情本身的名称做链接标题，不写裸编号。一段能说完不拆条，不铺过程、路径、函数名；不在文末附核实行。能一轮做完就直接做，做完再说；需要用户决定时，把问题和选项说清。";
+pub(crate) const REPLY_STYLE: &str = "回复先给结果和下一步，用自然中文。";
 
 /// 回复口径扫描用的内部词表；与 `REPLY_STYLE` 的禁用词保持一致。
 pub(crate) const REPLY_BANNED_TERMS: &[&str] = &[
@@ -110,19 +110,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reply_style_puts_outcome_first_and_bans_internal_terms() {
-        assert!(REPLY_STYLE.contains("先说结果和下一步"));
+    fn reply_style_is_short_and_scanner_owns_banned_terms() {
+        assert!(REPLY_STYLE.contains("结果") && REPLY_STYLE.contains("自然中文"));
+        assert!(REPLY_STYLE.len() < 80, "风格句应保持短：{}", REPLY_STYLE.len());
+        assert!(!REPLY_STYLE.contains("rumi-task:"));
         for word in [
             "任务卡", "轮次", "交接", "收尾", "结案", "回执", "待拍板", "自动跟进中", "还没办成", "还没办完",
         ] {
-            assert!(REPLY_STYLE.contains(word), "缺少内部词约束：{word}");
+            assert!(REPLY_BANNED_TERMS.contains(&word), "扫描词表缺内部词：{word}");
         }
         for word in ["在办", "等你决定", "已结束", "会自动复查", "受阻", "有一步没做成", "上次中断"] {
-            assert!(REPLY_STYLE.contains(word), "缺少对外状态词：{word}");
+            assert!(!REPLY_STYLE.contains(word), "状态词由展示层负责，不再塞进提示：{word}");
         }
-        assert!(REPLY_STYLE.contains("不写裸编号"));
-        assert!(!REPLY_STYLE.contains("rumi-task:"));
-        assert!(!REPLY_STYLE.contains("没有新进展就只调用工具"), "会话进展句只在运行时追加一次");
     }
 
     #[test]
@@ -136,11 +135,11 @@ mod tests {
     }
 
     #[test]
-    fn reply_banned_terms_stay_in_sync_with_reply_style() {
-        for term in REPLY_BANNED_TERMS {
-            assert!(REPLY_STYLE.contains(term), "回复口径缺少内部词约束：{term}");
-        }
-        assert!(REPLY_STYLE.contains("不在文末附核实行"));
+    fn reply_scanner_terms_are_not_duplicated_into_prompt_style() {
+        let hits = reply_style_hits("这件事已收尾，回执已写");
+        assert!(hits.iter().any(|hit| hit.contains("收尾")));
+        assert!(hits.iter().any(|hit| hit.contains("回执")));
+        assert!(!REPLY_STYLE.contains("收尾") && !REPLY_STYLE.contains("回执"));
     }
 
     #[test]

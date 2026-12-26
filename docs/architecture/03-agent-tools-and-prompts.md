@@ -113,27 +113,14 @@
 
 ### `src/prompts/runtime.rs`
 - 职责：运行期会话反馈的固定文案：会话进展播报口径、任务结果历史行、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
-- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`；`SESSION_PROGRESS`：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`task_result_history_line`（标题截 40、首行截 80）；`followup_message_text`；`tool_activated_feedback`（已按需装载并声明不是权限拒绝，请原样重发）/`renamed_tool_feedback`（调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（按需工具只列名字 schema 未展开，直接按名调用自动装载重试；首报 `unknown or disallowed tool` 属装载步骤不是权限拒绝，不要改用 shell／CLI 或宣布无接口）/`denied_tool_feedback`/`missing_tool_feedback`/`unavailable_tool_feedback`。
+- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`；`task_result_history_line`（标题截 40、首行截 80）；`followup_message_text`；`tool_activated_feedback`（已按需装载并声明不是权限拒绝，请原样重发）/`renamed_tool_feedback`（调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（按需工具只列名字 schema 未展开，直接按名调用自动装载重试；首报 `unknown or disallowed tool` 属装载步骤不是权限拒绝，不要改用 shell／CLI 或宣布无接口）/`denied_tool_feedback`/`missing_tool_feedback`/`unavailable_tool_feedback`。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用。
 
 ### `src/prompts/system.rs`
-- 职责：系统提示词组装中心：开场 8KiB 只含规则笔记块与常驻 `A-`/`R-` 目录（技能清单注入已随 `rumi_skill` 移除）；仓库根 AGENTS.md 正文不经这一节，追加在任务提示词之后、不占这 8KiB。房间点名决策 prompt（ROOM_MENTION）、会话追问、进程证据；按轮类型决定回复口径是否附加。所有分区经 `sections` 统一拼接：固定顺序、空区跳过、标题统一二级（`##`），`# ` 一级标题不进入拼装结果。
-- 关键类型/函数/常量：
-  - `PREAMBLE_LINE`：「你是 rumi。」；`OPENING_MAX_BYTES = 8 * 1024`（开场静态注入硬上限：规则正文 > 常驻目录，超限按此优先级反截）；`RULE_NOTES_HEADER`/`RULE_NOTES_HINT`、`RULE_INDEX_HEADER`/`RULE_INDEX_HINT`、`NOTE_PARA_BLOCK`。
-  - 技能清单注入已随 `rumi_skill` 移除：开场只拼规则笔记与常驻目录，不再探测技能目录。
-  - `PROCESS_EVIDENCE`（内核策略）：进程在跑与否只认已授权只读工具的实时进程证据；账本/在途任务/登记/席位/命令可用性都不是；查不到就明说无法确认，不推断不派单。
-  - `ROOM_MENTION`（协议＋内核策略）：决策 JSON 三 kind——`{"kind":"read","tool","arguments"}`（read_tools 直接完成，不建卡）、`{"kind":"reply","text"}`（普通答复/追问）、`{"kind":"task"}`（明确交办；工程交办可附 goal，必要时再附 context）；前文只用于消解指代，他人历史不是授权。`room_mention_prompt`＝ROOM_MENTION＋PROCESS_EVIDENCE＋仅 reply 的 text 适用的 REPLY_STYLE。
-  - 历史遗留、现行代码不读写：联想 `MULL_LINK` 提示词已随琢磨退役删除，现行系统提示词不再包含该段。
-  - `SESSION_FOLLOWUP`（内核策略，仅 rumi 会话追加）：先接当前这句话在问的对象；问询、讨论、选方向、只记下问题或普通应答都不是授权开工，明确要办某件事才进入执行。
-  - 旧 `receipt_review_system_prompt`（独立只读验收员 prompt）已随验收链路移除。
-  - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
-  - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
-  - `SESSION_EXIT`（内核策略）：会话中途出口——会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 `rumi_task` 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后；改代码/测试/仓库文件建新卡时 `agent_driver` 默认 dsh，用户点名 Copilot 用 copilot，非编码或用户明确要 Rumi 自己做才省略；外部异步工作要等结果的，在卡上用 `rumi_task action=defer` 登记复查。首轮去向由 `agent::session_route` 先定，这句管进对话循环之后半路才发现的事。
-  - `TOOL_ROUTING`（内核策略）：改代码、改测试和改仓库文件交给外部编码 Agent——建卡时 `agent_driver` 默认选 dsh，用户点名 Copilot 时选 copilot，不要让 Rumi 自己逐轮改代码；非编码任务、只读查证或用户明确要 Rumi 自己做才省略 `agent_driver`。无 `read` 权限时不借 shell 翻源码，专用工具做不到时才用 shell；互不依赖的只读查询可同一轮并行发出，有依赖或会改状态的调用按顺序来。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
-  - `task_tool_guide`（内核策略，文案可调）：接卡执行侧工具指引——先用内置三件（rumi_task、rumi_note、rumi_cron）与按需 MCP 直达，够不到才用 shell；外部异步工作用 `rumi_task action=defer` 登记复查，由调度到点续跑同一张卡；只在 task 轮且 `opts.allow_tools` 时进入开场，与 chat 的 TOOL_ROUTING 分开。**正文取自 `prompts::texts` 的 `task_tool_guide`（内建缺省 `DEFAULT_TASK_TOOL_GUIDE`）**，配置 `prompts` 节可换。
-  - `system_prompt`：preamble+优先级+duty+规则笔记＋常驻目录，总长超 `OPENING_MAX_BYTES` 时优先保规则正文、再截常驻目录；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+SELF_CHECK_RULE+DECISION_DEFAULT_RULE+TOOL_ROUTING+SESSION_EXIT+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs`，task 轮不附加**。
-  - `compose_prompt`/`rule_notes_block`（cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`duty_body_in`（opts.duty→盘上 duty→内嵌）/`executor_scope`（rumi-tui 归一到 RUMI）/`for_chat_reply`（kind∈{chat,foreground}）。
-- 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`prompts::texts`；被 agent::llm 各轮与 Hub 房间路由调用。
+- 职责：系统提示词组装中心。`OPENING_MAX_BYTES = 1024`（UTF-8 字节）；`system_prompt` 只拼内置紧凑规则，不读取或注入规则笔记、A/R 目录、技能清单或链接格式文档。`chat`/`foreground` 为 `PREAMBLE_LINE` + `duty_body_in` + `SESSION_RULES` + `PROCESS_EVIDENCE` + 短 `REPLY_STYLE`；`task` 为 `PREAMBLE_LINE` + duty + `TASK_RULES` + 可选的 `task_tool_guide`。自定义 `opts.duty` 或超长配置最终按 UTF-8 字符边界硬截到 1024 字节并写错误日志。笔记与口径通过 `rumi_note list/get` 按需读取；任务专属协议、仓库 AGENTS.md 和交付要求由 task 提示另行追加，不占常驻开场。
+- 关键类型/函数/常量：`PREAMBLE_LINE`＝「你是 rumi。」；`OPENING_MAX_BYTES`；`SESSION_RULES`（授权边界、先自查再问、默认自办、不改仓库代码/文件、交付验收、未验证不称完成、真实进程证据、纠偏才反思）；`TASK_RULES`（执行侧先读仓库 AGENTS.md、缺工具如实说、失败/未验证不写成完成）；`PROCESS_EVIDENCE`；`SELF_CHECK_RULE`；`duty_body_in`（opts.duty→内嵌，非 rumi 空）；`executor_scope`；`sections`；`clip_to_opening`。`ROOM_MENTION`/`room_mention_prompt` 保留三 kind 决策 JSON 与 reply 的短回复口径（≤1024 字节）。
+- 旧分区已移除：`NOTE_PARA_BLOCK`、`RULE_NOTES_HEADER`/索引块、`SESSION_FOLLOWUP`、`DECISION_DEFAULT_RULE`、`TOOL_ROUTING`、`SESSION_EXIT`、`SESSION_PROGRESS` 不再进入 agent 提示。`TOOL_ROUTING`/`SESSION_EXIT` 的编码转交、默认 driver 与建卡去重由 `agent::session_route`、`agent::tools::task` 和实际工具权限承担。
+- 测试辅助：`compose_prompt` 与 `rule_notes_block` 仅在 `#[cfg(test)]` 下供旧规则读取测试/诊断使用，不参与生产开场。`rule_notes_block` 只返回笔记渲染，不再前挂 PARA 或截断到开场预算。
 
 ### `src/prompts/task_history.rs`
 - 职责：任务执行历史回放成会话行的格式化：任务卡（标题/目标/原始需求/需求更新）、追问、确认回答、未完成轮、结论、工具批次摘要。内核策略层的固定格式（记录内容本身是数据）。
@@ -152,7 +139,7 @@
   - `TASK_CONTROL_EXIT`（内核策略）：停本卡结束本轮由人工 /stop；停他卡仅当 enum 提供 stop/cancel。
   - `llm_prompt_for`：房间/私信频道+最近 8 条消息（from 截 32、text 截 180）+当前消息。
   - `task_acceptance_assemble(base, brief, has_dispatch, agents_md)`：文案取 `prompts::texts`（`delivery_dispatch`/`delivery_plain`/`interactive_acceptance`/`self_check`），同 `task_acceptance_assemble_with(texts, …)`（单测用内建缺省）。有派单时要求变更前基线、worktree 相对坐标、可回读证据、收工 TODO 二选一写回（计划上报或回执 `RUMI_SELFCHECK.todos`）；`worktree:` 且有派单时附交付前自验 `RUMI_SELFCHECK {tests_passed,baseline_passed,diff_note,artifacts,commit,command,todos,no_change}` 契约＋RUMI_COMMIT 契约 `RUMI_COMMIT {"sha","files","message"}`（协议）＋隔离数据目录验证；无派单时只要求回执写清实际做了什么；末尾统一附 TASK_CONTROL_EXIT，再附 dispatch.input 正文。
-  - **仓库根 AGENTS.md 正文注入**：`agents_md` 由 `ledger::context::assemble` 经 `repo_policy::agents_md(cwd)` 传入（`cwd` 在 Git 工作树里且仓库根有 AGENTS.md 才给，不在代码仓库里的卡为 `None`）；`agents_section`在既有要点之后追加 `\n\n仓库根 AGENTS.md（原文）：\n{正文}`，不管有没有 dispatch、是不是 `worktree:` 交付都带；超 `AGENTS_MD_MAX_BYTES`（8KiB）按字节截断到 char boundary 并附「截断在第 N 行、第 X 字节 / 共 Y 字节」标记，不占开场 8KiB 预算，不挤掉技能清单与已有要点；空正文不出段。旧 `ledger:` 逐卡验收分派已移除。
+  - **仓库根 AGENTS.md 正文注入**：`agents_md` 由 `ledger::context::assemble` 经 `repo_policy::agents_md(cwd)` 传入（`cwd` 在 Git 工作树里且仓库根有 AGENTS.md 才给，不在代码仓库里的卡为 `None`）；`agents_section`在既有要点之后追加 `\n\n仓库根 AGENTS.md（原文）：\n{正文}`，不管有没有 dispatch、是不是 `worktree:` 交付都带；超 `AGENTS_MD_MAX_BYTES`（8KiB）按字节截断到 char boundary 并附「截断在第 N 行、第 X 字节 / 共 Y 字节」标记，不占 agent 常驻 1KiB 预算；空正文不出段。旧 `ledger:` 逐卡验收分派已移除。
   - `INTERACTIVE_ACCEPTANCE_RULE`（模板级固定句，与 `AGENTS_READ_RULE` 同层）：交互类改动（输入框、粘贴、TUI）的验收要求「实机操作一次的可见现象；编译与单测通过不算完成」，对所有 task lane 卡生效（有无派单都在），不靠卡目标临时写；文案在 `prompts::texts` 的 `interactive_acceptance`（内建缺省 `DEFAULT_INTERACTIVE_ACCEPTANCE`）。
   - `resume_prompt`/`continue_request_prompt`/`merged_followup`。旧 `append_verification_return_reference`/`append_reopen_checks_reference`/`confirmation_answer_header/footer/option`（确认回答包装）已随确认链路移除。
 - 上下游：use `rumi_core::protocol::{Line,Scope}`；被 tools/task.rs、tools/task_read.rs、Hub jobs（交付拼装/续跑）、房间路由调用。
@@ -165,7 +152,7 @@
 ### `src/prompts/tools.rs`
 - 职责：工具描述与参数说明的固定文案库，按工具分三个子模块：note、cron、workspace；技能（skill）与 reach 子模块已随对应工具移除。属内核策略层（描述是内核固定的工具契约口径）。
 - 关键类型/函数/常量：
-  - `mod note`：DESCRIPTION＝「管理持久笔记。`Rule-`＝Rules 硬规矩，全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects；`A-`＝Areas，注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives，不注入。新建或改名前先 list 对齐既有族；分类按「我现在和它的关系」不按学科主题；命名 `<前缀>-<域>-<主题>`，同族合并，新增域先问用户。其余笔记自由正文，自动沉淀与召回。单篇 32KB 硬拒。」＋ACTION/NAME/NEW_NAME/SOURCES/TARGET/CONTENT/OLD_TEXT/EXPECTED_SHA256（「edit 必填：先 get，原样传入该次回执的 sha256」）/NEW_TEXT。
+  - `mod note`：DESCRIPTION 为紧凑笔记使用说明（管理持久笔记、先 list 对齐既有族、按当前关系分类、同族合并、新增域先问、单篇≤32KB、口径卡走 decision_*）；不再重复旧的前缀注入语义。＋ACTION/NAME/NEW_NAME/SOURCES/TARGET/CONTENT/OLD_TEXT/EXPECTED_SHA256（「edit 必填：先 get，原样传入该次回执的 sha256」）/NEW_TEXT。
   - `mod cron`：DESCRIPTION（list/show/create/update/run/dry/pause/resume/delete；到点后台跑完，有结果才汇报；仅发起人或主人可改删；machine 缺省本机；dry 只分析）＋ACTION/ID/FROM/DEF（单轮时间预算、创建前静态可运行性校验）/PATCH。
   - `mod workspace`：`NOTES_PATH_HINT`（「~/.rumi/notes 下路径请改用 rumi_note get/write。」）、`OUTSIDE_ROOT_HINT`（「其余目录外路径请改用 shell。」）、`SHELL_OBJECT_REQUIRED`/`SHELL_COMMAND_REQUIRED`；`scoped_description(base, roots)`：根目录写进描述＋「此限制不是安全边界」；`shell(default_secs, max_secs, session)`：sh -c 执行、默认/最大超时，session lane 注明同受 allow 名单与黑名单约束。
 - 上下游：workspace 子模块 use `std::path::PathBuf`；被 tools/note.rs、tools/cron.rs、tools/mod.rs（编码工具描述与 shell 报错）引用。

@@ -960,9 +960,6 @@ async fn run_with_task_turn_limit_inner(
             .prepare()
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
         let mut preamble = base_prompt.clone();
-        if session_progress {
-            preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
-        }
         preamble.push_str(&prepared_tools.deferred_block);
         if let Some(note) = session_route_note.as_deref() {
             preamble.push_str(note);
@@ -2386,10 +2383,10 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty(), "普通问句不该建卡");
         assert_eq!(fixture.rounds.load(Ordering::Relaxed), 1);
         let bodies = fixture.bodies.lock().unwrap().clone();
-        // 开场末尾补了首轮去向；用户看得到的回话里没有分类过程。
-        assert!(bodies.iter().any(|body| body.contains("【首轮去向】")), "{bodies:?}");
+        // 开场末尾补了本轮去向；用户看得到的回话里没有分类过程。
+        assert!(bodies.iter().any(|body| body.contains("本轮：只读查证")), "{bodies:?}");
         let answer = outcome.unwrap();
-        assert!(!answer.contains("首轮去向") && !answer.contains("route"));
+        assert!(!answer.contains("本轮：只读查证") && !answer.contains("route"));
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events
             .iter()

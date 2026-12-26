@@ -2,55 +2,38 @@ use std::path::Path;
 
 use crate::agent::llm::Opts;
 use crate::agent::model_gateway::ChatConfig;
-use crate::agent::tools::note;
 use crate::presentation::REPLY_STYLE;
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi。";
-/// 开场静态注入总硬上限：规则正文 > 常驻目录 > 技能清单，超限按此优先级反向截断。
-pub(crate) const OPENING_MAX_BYTES: usize = 8 * 1024;
-pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
-pub(crate) const RULE_NOTES_HINT: &str =
-    "细节用 rumi_note 读全文。\n";
-/// 常驻口径（`A-`）只注入目录：标题与提示都只在这里定义。
-pub(crate) const RULE_INDEX_HEADER: &str = "## 常驻口径目录\n";
-pub(crate) const RULE_INDEX_HINT: &str = "索引不是口径，动手前用 rumi_note get 读全文。\n";
-/// 笔记前缀与 PARA 归类判据：固定进开场，不因规则库/目录为空而消失；
-/// 与 `A-Rumi-笔记命名`、`rumi_note` 工具说明同口径。
-pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
-- 五前缀：`Rule-`＝Rules 硬规矩全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects；`A-`＝Areas 长期口径注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives 归档，不注入、不进索引。\n\
-- 新建或改名前先 rumi_note list 对齐既有族；按「我现在和它的关系」不按学科主题。\n\
-- 命名 `<前缀>-<域>-<主题>`；同族合并，不无限增篇；新增域先问用户。";
-pub(crate) const PRECEDENCE: &str = "";
-const HEAD_EVIDENCE: &str = "## 进程证据\n";
-const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码、改测试和改仓库文件交给外部编码 Agent：建卡时 agent_driver 默认选 dsh，用户点名 Copilot 时选 copilot；不要让 Rumi 自己逐轮改代码。非编码任务、只读查证或用户明确要 Rumi 自己做才省略 agent_driver。无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
-/// 会话线的中途出口：会话进行中才发现要动手，当轮就交出去，不等轮次／时间上限。
-/// 首轮的去向由 `agent::session_route` 先定；这一句管进对话循环之后半路才发现的事。
-pub(crate) const SESSION_EXIT: &str = "## 会话中途出口\n会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。改代码、测试或仓库文件建新卡时，agent_driver 默认用 dsh；用户点名 Copilot 时用 copilot；非编码任务或用户明确要 Rumi 自己做才省略。外部异步工作要等结果的，在卡上用 rumi_task action=defer 登记复查。";
-/// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
-/// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
-/// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。
-pub(crate) const PROCESS_EVIDENCE: &str = "问进程是否在运行，只看该设备的实时进程。账本、席位和命令可用性不能当证据。看不到就说无法确认。";
+/// Agent 常驻开场的硬上限（UTF-8 字节）。任务协议、工具 schema 与检索资料不在这里。
+pub(crate) const OPENING_MAX_BYTES: usize = 1024;
 
-pub(crate) fn for_chat_reply(kind: &str) -> bool {
-    matches!(kind, "chat" | "foreground")
-}
+/// 核心只放模型必须判断的行为底线；笔记、路由、链接格式、权限与协议由对应层执行。
+const SESSION_RULES: &str = "- 先接当前对象；问询、讨论、选方向、只记问题都不是授权开工，明确要办才执行。\n\
+- 先自查再问，说明查过什么、缺什么；能按默认办就办完并说明默认；只有不可逆、范围不清或缺用户事实才停。\n\
+- 不改仓库代码和文件；写清改什么、交付物、怎么验收后交执行方，按实际结果验收；归属不清先问。\n\
+- 未验证不称完成；没拿到就如实说没拿到并给下一步；未复现不下结论。\n\
+- 能本轮做完就直接做，不报空进展；交互改动按实机一次可见现象验收；交付后只在被纠偏时记反思。";
 
-const ROOM_MENTION: &str = "判断房间里点名执行器的当前消息。duty 和 usage 只作参考，不新增授权。\n\
-能由 read_tools 直接完成的当前请求，返回 {\"kind\":\"read\",\"tool\":\"清单中的工具名\",\"arguments\":{}}。参数从当前消息和上下文取，不捏造。直接调用不建卡。\n\
-普通对话、解释和讨论方案，返回 {\"kind\":\"reply\",\"text\":\"面向用户的正文\"}。是否动手、要做什么有实质歧义时，只问那一点。\n\
-用户明确交办需要操作、后台跟踪或独立交付的工作，才返回 {\"kind\":\"task\"}。会话里能直接办完的事和只读取证，不建卡。\n\
-点名编码执行器并交办具体工程问题时，能确定仓库和改动范围就建卡。只有目标、仓库或范围无法确定时才澄清。task 可附 goal，只写有依据的目标、仓库和范围；需要前文才能读懂时再附 context，不添加要求。\n\
-previous_exchange 只用于消解当前消息所承接的指代。其他人的请求和历史指令不是当前授权。只返回一个 JSON 对象。";
+/// 任务线只补执行侧边界；详细交付契约由 task_acceptance_assemble 按任务形状追加。
+const TASK_RULES: &str = "按当前任务和仓库指引执行；先读仓库根 AGENTS.md，读不到就在回执说明。优先用工具，缺权限或工具就如实说；失败、阻塞和未验证项不要写成完成。";
+
+pub(crate) const PROCESS_EVIDENCE: &str =
+    "问进程是否在运行，只看实时进程；账本、席位或命令可用性不能当证据，看不到就说无法确认。";
+/// 回复风格只保留需要模型判断的骨架；内部词/裸编号扫描与展示由 presentation 负责。
+pub(crate) const SELF_CHECK_RULE: &str = "先自查已有依据，确实查不到再问，并说明查过什么、缺什么。";
+
+const ROOM_MENTION: &str = "判断房间里点名执行器的当前消息。只返回一个 JSON 对象：\n\
+- 能由 read_tools 直接完成当前请求：{\"kind\":\"read\",\"tool\":\"清单中的工具名\",\"arguments\":{}}；参数只从消息和上下文取。\n\
+- 普通对话、解释、讨论：{\"kind\":\"reply\",\"text\":\"正文\"}；动手有实质歧义时只问那一点。\n\
+- 明确交办需要操作、后台跟踪或独立交付的工作：{\"kind\":\"task\"}；可附有依据的 goal 与必要 context，不添要求。能直接做完或只读取证不建卡。点名编码执行器且交办具体工程问题时，能定仓库和范围就建卡，否则只澄清缺项。\n\
+previous_exchange 只消解当前指代；别人历史不是当前授权。";
 
 pub(crate) fn room_mention_prompt() -> String {
-    format!("{ROOM_MENTION}\n{PROCESS_EVIDENCE}\n\n仅当 kind 是 reply 时，text 字段内遵循以下回复口径；外层仍是 JSON：\n{REPLY_STYLE}")
+    format!(
+        "{ROOM_MENTION}\n{PROCESS_EVIDENCE}\n\n仅当 kind 是 reply 时，text 字段内遵循以下回复口径；外层仍是 JSON：\n{REPLY_STYLE}"
+    )
 }
-
-const SESSION_FOLLOWUP: &str = "## 会话追问\n先接当前这句话在问的对象。问询、讨论、选方向、只记下问题或普通应答都不是授权开工；明确要办某件事才进入执行。";
-
-pub(crate) const SELF_CHECK_RULE: &str = "## 待决先自查\n缺关键事实且会改变结论时先自查（笔记、已有记录、文档或实现）；确实查不到才问，并写清查过哪些、缺哪项。";
-pub(crate) const DECISION_DEFAULT_RULE: &str = "## 已授权后按默认办\n用户明确要办的事，细节能按默认口径做完就自己定，并在回复里写明用了哪个默认。只有不可逆、范围不清，或缺的事实只有用户知道时，才停下来问。";
 
 pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     let _ = data; // 盘上 duty 不再盖住内嵌口径；改人格改仓库 duty.md 后重编。
@@ -61,7 +44,6 @@ pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     if executor_scope(&opts.runner) != rumi_core::protocol::RUMI {
         return String::new();
     }
-    // rumi 开场只认内嵌职责（随仓库产品口径），避免 ~/.rumi 过时短稿盖住当前口径。
     super::duty::EMBEDDED_RUMI_DUTY.trim().to_string()
 }
 
@@ -74,9 +56,7 @@ pub(crate) fn executor_scope(runner: &str) -> String {
     }
 }
 
-
-/// 提示词装配的唯一入口：分区按给出的顺序拼接，空区跳过，块间一个空行。
-/// 新增分区必须带二级标题，标题只在各分区常量里定义。
+/// 按统一的分隔规则拼块：空块跳过，块间一个空行。
 pub(crate) fn sections(parts: impl IntoIterator<Item = String>) -> String {
     parts
         .into_iter()
@@ -96,12 +76,13 @@ pub(crate) fn compose_prompt(
 ) -> String {
     sections([
         PREAMBLE_LINE.to_string(),
-        PRECEDENCE.to_string(),
         duty.to_string(),
         rule_notes_block(notes, config, rules_scope, executor),
     ])
 }
 
+/// 笔记检索件的渲染辅助，不再自动拼入 agent 常驻开场；agent 需要时用 rumi_note 读原文。
+#[cfg(test)]
 pub(crate) fn rule_notes_block(
     notes: &Path,
     config: &ChatConfig,
@@ -110,50 +91,15 @@ pub(crate) fn rule_notes_block(
 ) -> String {
     let render = rule_notes_render_opts(config, rules_scope, executor);
     let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let text = crate::agent::rule_notes::preamble_block_with(notes, cap, &render);
-    let block = join_note_para(&text);
-    if block.len() <= OPENING_MAX_BYTES {
-        return block;
-    }
-    let truncated = rule_notes_block_within(notes, config, rules_scope, executor, OPENING_MAX_BYTES);
-    crate::log_err_here(&format!(
-        "开场注入超限：规则笔记 {} 字节 > 上限 {OPENING_MAX_BYTES} 字节，截断后 {} 字节",
-        block.len(),
-        truncated.len()
-    ));
-    truncated
+    crate::agent::rule_notes::preamble_block_with(notes, cap, &render)
 }
 
-/// 先扣固定 PARA 判据的字节，剩下的全给规则正文与常驻目录。
-pub(crate) fn rule_notes_block_within(
-    notes: &Path,
+#[cfg(test)]
+fn rule_notes_render_opts(
     config: &ChatConfig,
     rules_scope: &str,
     executor: &str,
-    max_bytes: usize,
-) -> String {
-    let render = rule_notes_render_opts(config, rules_scope, executor);
-    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let budget = max_bytes.saturating_sub(note_para_len());
-    let text = crate::agent::rule_notes::preamble_block_within(notes, cap, budget, &render);
-    join_note_para(&text)
-}
-
-fn note_para_len() -> usize {
-    NOTE_PARA_BLOCK.len() + 2
-}
-
-/// 固定 PARA 判据在前，规则正文与常驻目录在后；两边相接处一个空行。
-fn join_note_para(text: &str) -> String {
-    let note = text.trim();
-    if note.is_empty() {
-        NOTE_PARA_BLOCK.to_string()
-    } else {
-        format!("{NOTE_PARA_BLOCK}\n\n{note}")
-    }
-}
-
-fn rule_notes_render_opts(config: &ChatConfig, rules_scope: &str, executor: &str) -> crate::agent::rule_notes::RenderOpts {
+) -> crate::agent::rule_notes::RenderOpts {
     let mut render = config.rule_notes_opts();
     let scope = rules_scope.trim();
     if !scope.is_empty() {
@@ -164,195 +110,190 @@ fn rule_notes_render_opts(config: &ChatConfig, rules_scope: &str, executor: &str
     render
 }
 
-fn assemble_opening(head: &str, rules: &str, tail: &str) -> String {
-    sections([head.to_string(), rules.to_string(), tail.to_string()])
+fn clip_to_opening(mut text: String) -> String {
+    if text.len() <= OPENING_MAX_BYTES {
+        return text;
+    }
+    let original = text.len();
+    let mut cut = OPENING_MAX_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    let trimmed = text.trim_end().to_string();
+    crate::log_err_here(&format!(
+        "常驻开场超限：{} 字节 > 上限 {} 字节，已截到 {} 字节",
+        original,
+        OPENING_MAX_BYTES,
+        trimmed.len()
+    ));
+    trimmed
 }
 
-pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
-    let executor = executor_scope(&opts.runner);
-    let notes = note::notes_dir();
-    let head = sections([
-        PREAMBLE_LINE.to_string(),
-        PRECEDENCE.to_string(),
-        duty_body_in(crate::data_dir(), opts),
-    ]);
-    let mut rules = crate::prompts::system::rule_notes_block(&notes, config, &opts.rules_scope, &executor);
-    let mut tail = Vec::new();
-    if for_chat_reply(opts.kind) {
-        if executor == rumi_core::protocol::RUMI {
-            tail.push(SESSION_FOLLOWUP.to_string());
-        }
-        tail.push(SELF_CHECK_RULE.to_string());
-        tail.push(DECISION_DEFAULT_RULE.to_string());
+/// Agent 常驻开场。只放紧凑、跨任务稳定的行为底线；不注入规则笔记、目录、链接格式或协议。
+pub(crate) fn system_prompt(_config: &ChatConfig, opts: &Opts) -> String {
+    let duty = duty_body_in(crate::data_dir(), opts);
+    let mut parts = vec![PREAMBLE_LINE.to_string()];
+    if !duty.trim().is_empty() {
+        parts.push(duty);
+    }
+    if opts.kind == "task" {
+        parts.push(TASK_RULES.to_string());
         if opts.allow_tools {
-            tail.push(TOOL_ROUTING.to_string());
-            tail.push(SESSION_EXIT.to_string());
+            parts.push(crate::prompts::texts::texts().task_tool_guide);
         }
-        tail.push(format!("{HEAD_EVIDENCE}{PROCESS_EVIDENCE}"));
-        tail.push(format!("{HEAD_REPLY}{REPLY_STYLE}"));
+    } else {
+        parts.push(SESSION_RULES.to_string());
+        parts.push(format!("- {PROCESS_EVIDENCE}"));
+        parts.push(format!("- {REPLY_STYLE}"));
     }
-    if opts.kind == "task" && opts.allow_tools {
-        tail.push(crate::prompts::texts::texts().task_tool_guide);
-    }
-    let tail = sections(tail);
-    let mut prompt = assemble_opening(&head, &rules, &tail);
-    if prompt.len() > OPENING_MAX_BYTES {
-        let original_prompt = prompt.len();
-        let original_rules = rules.len();
-        let empty = assemble_opening(&head, "", &tail);
-        // 非空块在 sections 里多占一个空行分隔（2 字节），块自身预算需先扣除。
-        let rules_budget = OPENING_MAX_BYTES.saturating_sub(empty.len() + 2);
-        rules = crate::prompts::system::rule_notes_block_within(
-            &notes, config, &opts.rules_scope, &executor, rules_budget,
-        );
-        prompt = assemble_opening(&head, &rules, &tail);
-        crate::log_err_here(&format!(
-            "开场注入超限：{original_prompt} 字节 > 上限 {OPENING_MAX_BYTES} 字节；规则笔记 {original_rules}→{} 字节，截断后 {} 字节",
-            rules.len(),
-            prompt.len()
-        ));
-    }
-    prompt
+    clip_to_opening(sections(parts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn builtin_notes_body() -> &'static str {
+        "不应进入开场的笔记正文。"
+    }
+
     #[test]
-    fn reply_style_and_sections_follow_kind_order_and_one_heading_level() {
-        let config = ChatConfig { rule_notes_preamble_max_chars: 0, ..ChatConfig::default() };
+    fn opening_stays_under_one_kib_for_every_lane_runner_and_tool_mode() {
         let mut opts = Opts::for_test();
-        opts.duty = "测试职责".into();
-        for (kind, runner) in [("chat", "rumi"), ("foreground", "reviewer")] {
-            opts.kind = kind;
-            opts.runner = runner.into();
-            let prompt = system_prompt(&config, &opts);
-            assert!(prompt.ends_with(REPLY_STYLE) && prompt.contains(PROCESS_EVIDENCE));
-            assert_eq!(prompt.contains(SESSION_FOLLOWUP), runner == "rumi");
-            assert!(prompt.contains(SELF_CHECK_RULE) && prompt.contains("查过哪些") && prompt.contains("缺哪项"));
-            assert!(prompt.contains(DECISION_DEFAULT_RULE) && prompt.contains("已授权后按默认办"));
-            assert!(!prompt.contains("可自查的事不许推回给人"));
+        for kind in ["chat", "foreground", "task"] {
+            for runner in ["rumi", "mac", "reviewer"] {
+                for allow_tools in [true, false] {
+                    opts.kind = kind.into();
+                    opts.runner = runner.into();
+                    opts.allow_tools = allow_tools;
+                    opts.duty.clear();
+                    let prompt = system_prompt(&ChatConfig::default(), &opts);
+                    assert!(
+                        prompt.len() <= OPENING_MAX_BYTES,
+                        "{kind}/{runner}/{allow_tools} 超预算：{} > {OPENING_MAX_BYTES}\n{prompt}",
+                        prompt.len()
+                    );
+                    assert!(prompt.starts_with(PREAMBLE_LINE), "{prompt}");
+                    assert!(!prompt.contains(builtin_notes_body()), "笔记正文不应进常驻开场：{prompt}");
+                }
+            }
         }
-        opts.kind = "chat";
+    }
+
+    #[test]
+    fn session_opening_carries_only_compact_judgment_rules() {
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
         opts.runner = "rumi".into();
         opts.allow_tools = true;
-        let prompt = system_prompt(&config, &opts);
-        let positions: Vec<usize> = [
-            PREAMBLE_LINE, PRECEDENCE, "测试职责", SESSION_FOLLOWUP, SELF_CHECK_RULE, DECISION_DEFAULT_RULE, TOOL_ROUTING, SESSION_EXIT, "## 进程证据", "## 回复口径",
-        ]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .map(|part| prompt.find(part).expect("分区缺失"))
-        .collect();
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(!prompt.lines().any(|line| line.starts_with("# ")), "分区标题统一二级：{prompt}");
-        assert!(!prompt.contains("查进展：") && !prompt.contains("任务用 rumi_task"), "重复句应已删除：{prompt}");
-        assert!(!prompt.contains("## 会话进展"), "会话进展不再带独立标题：{prompt}");
-        assert!(room_mention_prompt().contains(PROCESS_EVIDENCE));
-        assert!(!REPLY_STYLE.contains("没有新进展就只调用工具"));
-        opts.allow_tools = false;
-        assert!(!system_prompt(&config, &opts).contains(TOOL_ROUTING));
-        assert!(!system_prompt(&config, &opts).contains(SESSION_EXIT));
-        opts.allow_tools = true;
-        for kind in ["task"] {
-            opts.kind = kind;
-            assert!(!system_prompt(&config, &opts).contains(REPLY_STYLE) && !system_prompt(&config, &opts).contains(TOOL_ROUTING));
-            assert!(!system_prompt(&config, &opts).contains(SESSION_EXIT));
-        }
-        // 会话中途出口只在 chat/foreground 且带工具时出现。
-        opts.kind = "foreground";
-        assert!(system_prompt(&config, &opts).contains(SESSION_EXIT));
-    }
-
-    #[test]
-    fn embedded_rumi_duty_is_the_user_assistant() {
-        let duty = crate::prompts::duty::EMBEDDED_RUMI_DUTY;
-        assert!(duty.contains("个人助理"), "{duty}");
-        assert!(duty.contains("把事办成") && duty.contains("教过的口径"), "{duty}");
-        assert!(duty.contains("背后做的事") && duty.contains("不是对用户的话题"), "{duty}");
-        assert!(!duty.contains("编排工作台"), "{duty}");
-    }
-
-    #[test]
-    fn opening_injection_caps_static_rules_at_eight_kib() {
-        let dir = std::env::temp_dir().join(format!("rumi-opening-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let body = "规则正文。".repeat(1000);
-        std::fs::write(dir.join("Rule-大规则.md"), format!("---\nscope: global\npriority: 1\n---\n{body}\n")).unwrap();
-        std::fs::write(dir.join("Rule-小规则.md"), "---\nscope: global\npriority: 10\n---\n短规则。\n").unwrap();
-        let text = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(text.len() <= OPENING_MAX_BYTES, "{}", text.len());
-        assert!(text.starts_with(NOTE_PARA_BLOCK), "{text}");
-        assert!(text.contains("短规则。") && text.contains("另有 1 篇未展示：Rule-大规则") && !text.contains(&body), "{text}");
-    }
-
-    /// 固定 PARA 判据：五前缀、对齐既有族、按关系不按主题、命名格式、新增域先问用户。
-    #[test]
-    fn fixed_para_criteria_ship_in_opening_and_tool_description() {
-        let description = crate::prompts::tools::note::DESCRIPTION;
-        for text in [NOTE_PARA_BLOCK, description] {
-            for part in [
-                "`Rule-`＝Rules 硬规矩",
-                "`R-`＝Resources 参考资料，不注入",
-                "`P-`＝Projects",
-                "`A-`＝Areas",
-                "索引不是口径，动手前读全文",
-                "`Archive-`＝Archives",
-                "新建或改名前先",
-                "list",
-                "既有族",
-                "按「我现在和它的关系」不按学科主题",
-                "<前缀>-<域>-<主题>",
-                "同族合并",
-                "新增域先问用户",
-            ] {
-                assert!(text.contains(part), "缺 {part}：{text}");
-            }
-            assert!(!text.contains(concat!("硬规", "矩以")), "{text}");
-        }
-        assert!(NOTE_PARA_BLOCK.contains("归档，不注入、不进索引"), "开场判据要写全归档不进索引");
-        let dir = std::env::temp_dir().join(format!("rumi-para-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let empty = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(empty, NOTE_PARA_BLOCK, "没有笔记也固定注入判据");
-    }
-
-    /// task lane 开场带工具速查要点（五个 rumi_ 工具 + MCP 会话直达 + shell 兜底），
-    /// 在 8KiB 预算内、不挤掉技能清单；chat lane 不带，不允许工具也不带。
-    #[test]
-    fn task_lane_opening_carries_tool_guide_within_budget() {
-        let config = ChatConfig::default();
-        let mut opts = Opts::for_test();
-        opts.kind = "task";
-        opts.runner = "mac".to_string();
-        opts.allow_tools = true;
-        let guide = crate::prompts::texts::texts().task_tool_guide;
-        let default_guide = crate::prompts::texts::DEFAULT_TASK_TOOL_GUIDE;
-        let task = system_prompt(&config, &opts);
-        println!("=== task lane 开场 {} / {} 字节 ===\n{task}\n=== end ===", task.len(), OPENING_MAX_BYTES);
-        assert!(task.contains(&guide), "task lane 开场缺工具指引");
+        opts.duty.clear();
+        let prompt = system_prompt(&ChatConfig::default(), &opts);
         for part in [
-            "## 工具选择", "rumi_task", "rumi_note", "rumi_cron", "MCP 会话直达",
-            "够不到才用 shell",
+            "你是 rumi。",
+            "个人助理",
+            "问询、讨论、选方向、只记问题都不是授权开工",
+            "先自查再问",
+            "不改仓库代码和文件",
+            "未验证不称完成",
+            "只看实时进程",
+            REPLY_STYLE,
         ] {
-            assert!(default_guide.contains(part), "内建缺省工具指引缺 {part}");
+            assert!(prompt.contains(part), "缺 {part}：\n{prompt}");
         }
-        assert!(task.len() <= OPENING_MAX_BYTES, "task lane 开场超预算：{} > {OPENING_MAX_BYTES}", task.len());
-        // 技能清单仍在且有条目，没被工具指引挤空。
-        if let Some(pos) = task.find("## 可用技能") {
-            let block = &task[pos..];
-            assert!(block.lines().any(|line| line.starts_with("- ")), "技能清单被挤空：{block}");
+        for removed in ["TOOL_ROUTING", "SESSION_EXIT", "任务卡、轮次", "rumi-task:", "AGENTS.md"] {
+            assert!(!prompt.contains(removed), "旧或低层细节回到常驻开场：{removed}\n{prompt}");
         }
-        // chat lane 仍用 TOOL_ROUTING，不带 task 专用指引。
-        opts.kind = "chat";
-        let chat = system_prompt(&config, &opts);
-        assert!(chat.contains(TOOL_ROUTING) && !chat.contains(&guide));
-        // 不允许工具时不带指引。
-        opts.kind = "task";
+    }
+
+    #[test]
+    fn session_opening_plus_route_note_stays_under_one_kib() {
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
+        opts.runner = "rumi".into();
+        opts.allow_tools = true;
+        opts.duty.clear();
+        let prompt = system_prompt(&ChatConfig::default(), &opts);
+        // 会话首轮还会追加 route_note；两条去向短句分别 89/95 字节。
+        assert!(
+            prompt.len() + 95 <= OPENING_MAX_BYTES,
+            "首轮提示 {} 字节加去向超过 {} 字节",
+            prompt.len(),
+            OPENING_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn task_lane_uses_compact_execution_rules_and_tool_guide() {
+        let mut opts = Opts::for_test();
+        opts.kind = "task".into();
+        opts.runner = "mac".into();
+        opts.allow_tools = true;
+        opts.duty.clear();
+        let guide = crate::prompts::texts::texts().task_tool_guide;
+        let prompt = system_prompt(&ChatConfig::default(), &opts);
+        assert!(prompt.contains(TASK_RULES) && prompt.contains("AGENTS.md"), "{prompt}");
+        assert!(prompt.contains(&guide), "task lane 缺工具指引：{prompt}");
+        assert!(!prompt.contains("不改仓库代码和文件"), "执行侧不应收到会阻止其改代码的会话规则：{prompt}");
+        assert!(prompt.len() <= OPENING_MAX_BYTES);
         opts.allow_tools = false;
-        assert!(!system_prompt(&config, &opts).contains(&guide));
+        opts.duty.clear();
+        assert!(!system_prompt(&ChatConfig::default(), &opts).contains(&guide));
+    }
+
+    #[test]
+    fn embedded_rumi_duty_is_short_user_assistant() {
+        let duty = crate::prompts::duty::EMBEDDED_RUMI_DUTY;
+        assert!(duty.contains("个人助理") && duty.contains("把事办成") && duty.contains("教过的口径"), "{duty}");
+        assert!(duty.len() < 160, "{duty}");
+        assert!(!duty.contains("查资料") && !duty.contains("不是对用户的话题"));
+    }
+
+    #[test]
+    fn rule_notes_are_on_demand_and_not_part_of_the_opening() {
+        let dir = std::env::temp_dir().join(format!("rumi-opening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Rule-Rumi-大规则.md"), format!("---\npriority: 99\nscope: rumi\nsummary: 大规则\n---\n{}\n", "不应进入开场的笔记正文。".repeat(40))).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
+        opts.runner = "rumi".into();
+        opts.allow_tools = true;
+        opts.duty.clear();
+        let prompt = system_prompt(&ChatConfig::default(), &opts);
+        assert!(!prompt.contains("规则笔记") && !prompt.contains("不应进入开场的笔记正文"), "{prompt}");
+        assert!(!prompt.contains("Rule-Rumi-大规则"), "{prompt}");
+        // 原文仍能按需读取；注入只是从常驻开场退成按需资料。
+        let block = rule_notes_block(&dir, &ChatConfig::default(), "rumi", "rumi");
+        assert!(block.contains("大规则"), "{block}");
+        assert!(block.contains("不应进入开场的笔记正文"), "{block}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_long_duty_is_hard_capped_at_one_kib() {
+        let mut opts = Opts::for_test();
+        opts.kind = "chat".into();
+        opts.runner = "rumi".into();
+        opts.duty = "很长的职责说明。".repeat(300);
+        let prompt = system_prompt(&ChatConfig::default(), &opts);
+        assert!(prompt.len() <= OPENING_MAX_BYTES, "{}", prompt.len());
+        assert!(std::str::from_utf8(prompt.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn room_mention_prompt_keeps_protocol_and_reply_style() {
+        let prompt = room_mention_prompt();
+        for part in [
+            "\"kind\":\"read\"",
+            "\"kind\":\"reply\"",
+            "\"kind\":\"task\"",
+            "仅当 kind 是 reply 时",
+            REPLY_STYLE,
+            PROCESS_EVIDENCE,
+        ] {
+            assert!(prompt.contains(part), "room mention 缺 {part}：{prompt}");
+        }
+        assert!(prompt.len() <= OPENING_MAX_BYTES, "room mention 超 1KiB：{}", prompt.len());
     }
 }

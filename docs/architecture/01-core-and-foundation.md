@@ -103,7 +103,7 @@
 - 上下游：无外部依赖；调用方：`src/ledger/task/record.rs`、`src/task_ops.rs`。
 
 ### `src/note_name.rs`
-- 职责：笔记名前缀形状与归档判定：前缀须为 ASCII 字母 + `-` + 非空主题；`Archive-` 识别为归档。`is_rule` 识别 `R-`，只为旧规则的排序与词典展示保留；当前哪些前缀注入由 `rules.inject` 决定（缺省 `Rule-` 全文、`A-` 目录）。
+- 职责：笔记名前缀形状与归档判定：前缀须为 ASCII 字母 + `-` + 非空主题；`Archive-` 识别为归档。`is_rule` 识别 `R-`，只为旧规则的排序与词典展示保留；规则笔记不再自动注入 agent 开场，旧 `rules.inject` 仅兼容保留。
 - 关键类型/函数/常量：`PREFIX_SEP: char = '-'`；`stem`（剥 `.md`）、`prefix_badge`、`is_rule`（前缀忽略大小写等于 "R"）、`is_archived`（等于 "Archive"）。
 - 上下游：无外部依赖；调用方：`src/agent/tools/note.rs`、`src/client/tui/notes.rs`。
 

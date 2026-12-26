@@ -60,7 +60,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 历史遗留、现行代码不读写：琢磨（mulling）已退役。`rumi-core` 仍保留 `ruminate`/`rumination_result` 等线上变体与解析往返测试，仅作旧客户端兼容；Hub 收到 `ClientMsg::Mull` 一律回「琢磨已退役」，不再检索或生成产物。
 
-`src/prompts/` 按协议／内核策略／数据三层划界，各层归属与逐文件职责见 [03-agent-tools-and-prompts](architecture/03-agent-tools-and-prompts.md)。**协议**层（决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`））冻结，改动须跑全工作区测试并保持解析兼容；历史遗留、现行代码不读写：旧验收 JSON 数组、`not_executed`、`task_statuses`、联想 `MULL_LINK` 已移除。**数据**层（执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、规则笔记、技能清单、cron 卡内容）运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
+`src/prompts/` 按协议／内核策略／数据三层划界，各层归属与逐文件职责见 [03-agent-tools-and-prompts](architecture/03-agent-tools-and-prompts.md)。**协议**层（决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`））冻结，改动须跑全工作区测试并保持解析兼容；历史遗留、现行代码不读写：旧验收 JSON 数组、`not_executed`、`task_statuses`、联想 `MULL_LINK` 已移除。**数据**层（执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、cron 卡内容；规则笔记按需读取，不再自动注入 agent 常驻提示）运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
 
 带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 的身份是**执行历史**（不是活跃索引）：只要卡片快照仍在原处，它的 job 行就保留，软删除与自动收口都不触发回收；唯一的自动回收路径是归档清理把文件搬走并校验摘录（`archive_moved`）。它同时为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
 

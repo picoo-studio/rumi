@@ -1,5 +1,5 @@
 pub(crate) mod note {
-    pub(crate) const DESCRIPTION: &str = "管理持久笔记。`Rule-`＝Rules 硬规矩，全文注入；`R-`＝Resources 参考资料，不注入；`P-`＝Projects；`A-`＝Areas，注入 summary 作索引（索引不是口径，动手前读全文）；`Archive-`＝Archives，不注入。新建或改名前先 list 对齐既有族；分类按「我现在和它的关系」不按学科主题；命名 `<前缀>-<域>-<主题>`，同族合并，新增域先问用户。其余笔记自由正文，自动沉淀与召回。单篇 32KB 硬拒。项目口径卡走 decision_list/decision_show/decision_propose；草案须用户显式 /口径 确认才生效。";
+    pub(crate) const DESCRIPTION: &str = "管理持久笔记（write/edit/rename/merge/delete/list/get）；新建或改名前先 list 对齐既有族，按当前关系分类，同族合并，新增域先问用户；单篇≤32KB。项目口径卡用 decision_*，草案须用户显式 /口径 确认。";
     pub(crate) const ACTION: &str = "操作类型";
     pub(crate) const NAME: &str = "笔记名";
     pub(crate) const NEW_NAME: &str = "重命名后的笔记名";

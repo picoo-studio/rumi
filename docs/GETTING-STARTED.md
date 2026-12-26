@@ -426,18 +426,18 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 | 字段 | 缺省 | 管什么 |
 |---|---|---|
-| `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
-| `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
-| `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
-| `rule_notes_scope` | 空 ＝ 用执行器名 | 实例未设 `rules_scope` 时使用的规则范围 |
+| `rule_notes_preamble_max_chars` | 5600 | 旧规则笔记渲染上限，仅兼容保留；不再影响 agent 常驻提示 |
+| `rule_notes_preamble_mode` | `full` | 旧规则笔记渲染模式，仅兼容保留 |
+| `rule_notes_section_lead_max_chars` | 0 | 旧大纲渲染参数，仅兼容保留 |
+| `rule_notes_scope` | 空 | 旧规则笔记 scope 参数，仅兼容保留 |
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600 | shell 工具超时上限 |
 
 来源：`src/config.rs`、`src/agent/shell_timeout.rs`。日志上限与任务卡字数提醒字段已移除；日志回收用 `scripts/log-retention.sh`（见维护手册）。
 
-规则笔记按 `rules.inject` 列出的前缀决定注入形态：缺省 `Rule-` 全文注入、`A-` 只把 summary 放进常驻目录；`R-`、`P-`、`Archive-` 默认不注入。对列入注入表的篇，只注入当前执行器匹配的笔记和显式全局项：用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名中的域推导），用 `scope: global` 标记所有执行器共用；无法判断归属的旧笔记不自动注入，仍可查询和阅读。
+Agent 常驻提示由内核内置的紧凑规则生成，系统提示硬上限 `OPENING_MAX_BYTES = 1024` 字节；规则笔记、口径目录、技能清单不再自动拼进开场。笔记通过 `rumi_note list/get` 按需读取，`Rule-/A-/P-/R-/Archive-` 只是笔记归类前缀，不再表示自动注入层级。旧的 `rules.inject`、`rule_notes_preamble_*` 仅为兼容保留，不再影响 agent 常驻提示。
 
-**座位的常驻口径有两个来源**：执行器所在设备的 `executors/<id>/duty.md`（职责正文，设备入会时随执行器摘要上报给 Hub，每轮前置注入）和按 `rules.inject` 注入且 scope 匹配的规则/口径笔记。`id` 是本轮执行器名，房间座位名就是它（`mac`、`dws`），不一定是 `rumi`——文件名推导出的 scope 是 `rumi` 的笔记（如 `Rule-Rumi-xxx`）对 `mac` 座位不生效，除非 frontmatter 写了 `scope: global` 或包含 `mac`。duty 只读文件、不需要 `executor.json`（`src/executor/duty.rs` 的 `load`／`executor_prompt`），执行器由设备持有、Hub 只在内存保存上报表。两者都没有时这个座位没有任何常驻口径，每次都要现查身份与手册，轮次自然多。外部 CLI 的固定配方放 duty（例如设备上的 `executors/dws/duty.md`），长期结论与事项才写笔记。
+**座位的职责文本**来自显式 `opts.duty`，或 Rumi 内嵌的短职责；其他执行器的盘上 `duty.md` 仍由执行器侧读取，不因此自动注入规则笔记。外部 CLI 的固定配方放 duty，长期结论与事项才写笔记。
 
 **`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs`）。
 
@@ -468,7 +468,7 @@ history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
 
 - **整表生效**：写了 `prompts` 就要写全六条；缺字段、空串、多写字段都算非法，非法时整表回退内建缺省并在日志提示一次，不做逐条回填。
 - 机器协议（`RUMI_SELFCHECK`、`RUMI_COMMIT` 的 JSON 形状，以及 `RUMI_CONCLUSION`、`TASK_CONTROL_EXIT`）留在代码里，不进配置。
-- 同层的 `rules.inject`（笔记哪些前缀全文注入、哪些只给目录）见 §4.7；那节缺省是 `Rule-` 全文＋`A-` 目录。
+- 同层的旧 `rules.inject` 仅兼容保留，不再参与 agent 常驻提示；笔记按需读取，见 §4.7。
 
 ### 3.10 每节怎么验
 
@@ -592,11 +592,11 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 - 历史遗留、现行代码不读写：旧 Mulling 页、`Ctrl+R` 词云与 Loop 意图已随琢磨退役移除；旧 `ruminations/` 文件保留但不再生成或读取。
 - `rumi_note` 是**笔记与长期规则的唯一入口**，根固定 `{data}/notes/`，不越出笔记目录。
 - 不要写进执行器身份的短字段或 `executors/<id>/duty.md`（那是执行器提示词本体，不是笔记）。
-- 五类前缀：`Rule-`（硬规矩，全文注入）、`R-`（参考资料，不注入）、`P-`（项目）、`A-`（长期口径，注入 summary 作索引）、`Archive-`（归档，不注入）。
-- 注入哪些前缀、全文还是目录，由 `{data}/rumi.config.json` 的 `rules.inject`（`[{"prefix":"…","mode":"full|summary"}]`）决定，缺省 `Rule-` 全文＋`A-` 目录；要调注入口径改配置，不改代码。
+- 五类前缀只是笔记归类：`Rule-` 硬规矩、`R-` 参考资料、`P-` 项目、`A-` 长期口径、`Archive-` 归档；都不再自动注入 agent 常驻开场，需要时用 `rumi_note list/get` 读取。
+- 旧 `rules.inject`（全文/目录）仅作兼容保留，不再改变系统提示；旧 `rule_notes_preamble_*` 字段同理。
 - `edit` 成功回执带 `bytes` 与 `sha256`；失败回执（版本冲突／原文未找到／出现多次／缺 `expected_sha256`）一律带当前字节数、`sha256` 与**目标区首行**（命中处所在行，未命中时取最相近行），用来分清「被别的执行器改掉」与「自己抄错原文」。
 - 整篇搬进 `notes/Archive-*/` 的笔记，`get` 会回退到归档目录返回正文并标 `archived`／`archived_in`／`hint`（「已归档于 <路径>」）；同名多份只报位置，不替调用方猜。归档目录只读，`edit`／`rename`／`delete` 不动归档目录。
-- 单篇硬上限 32KB（超过即拒），篇数硬上限 500；规则笔记注入另受 `rule_notes_preamble_max_chars` 上限约束。
+- 单篇硬上限 32KB（超过即拒），篇数硬上限 500；笔记读取不再受开场注入预算约束。
 
 ### 4.8 旧任务迁移
 

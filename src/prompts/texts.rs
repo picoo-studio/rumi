@@ -11,24 +11,25 @@ use serde::Deserialize;
 
 /// 接卡侧内置工具速查（开场 task 轮的一段）。
 pub(crate) const DEFAULT_TASK_TOOL_GUIDE: &str =
-    "## 工具选择\n先用内置工具与 MCP 会话直达：rumi_task（任务卡）、rumi_note（笔记）、rumi_cron（定时）；够不到才用 shell。优先 read/shell，少用 grep/sed 切片；摸底一轮并发 2–3 个独立取数（可同轮发出）。\n异步外部工作（已受理、结果要再查）用 rumi_task action=defer 登记复查，到点由调度续跑同一张卡，不靠用户催。";
+    "## 工具选择\n先用 rumi_task、rumi_note、rumi_cron 与 MCP；够不到才用 shell。可一轮并发取数，不重复读。外部异步工作用 rumi_task action=defer 登记复查。";
 /// 交互类改动（输入框、粘贴、TUI）的验收固定句。
 pub(crate) const DEFAULT_INTERACTIVE_ACCEPTANCE: &str =
-    "交互类改动（输入框、粘贴、TUI）的验收要求实机操作一次的可见现象；编译与单测通过不算完成。";
+    "交互类改动（输入框、粘贴、TUI）按实机一次可见现象验收；编译和单测不算完成。";
 /// 执行侧取数与验收环境口径（一轮多取、本机验收摩擦）：任务线交付固定段，模板级都会带。
-pub(crate) const TASK_EXEC_ENV_GUIDE: &str = "## 取数与验收环境\n- 一轮多取：摸底阶段每轮并发发 2–3 个互相独立的取数（read/shell 可同轮发出），不要一轮只 grep 一条、看一段、再 grep 一条；优先用 read/shell，少用 grep/sed 切片。\n- 本机约束：sleep 被禁、后台进程会被清；不要动 main 与共享 target；并行卡会改 main。\n- 临时 hub/runner 的起停用现成命令，不要现搭：`scripts/tmp-hub.sh -- <命令>`（隔离 data 目录起 hub+runner，跑完自动收掉；命令里可用 $RUMI_DATA、$RUMI_TMP_HUB_PORT、$RUMI_TMP_HUB_TOKEN）。";
+pub(crate) const TASK_EXEC_ENV_GUIDE: &str =
+    "## 执行环境\n- 摸底一轮并发 2–3 个独立取数，优先用 read/shell，少用 grep/sed 切片。\n- sleep 被禁、后台进程会被清；不动 main 与共享 target（并行卡会改 main）。\n- 临时 hub/runner 用 scripts/tmp-hub.sh -- <命令>（提供 RUMI_DATA、RUMI_TMP_HUB_PORT、RUMI_TMP_HUB_TOKEN）。";
 /// 交付格式（带 dispatch 的卡）：基线与回执、TODO 写回。
 pub(crate) const DEFAULT_DELIVERY_DISPATCH: &str =
-    "涉及改写或删除，先留变更前基线。交付坐标 worktree: 后的路径相对本卡 worktree。回执写清实际交付物。收工前把本轮每条 TODO 如实写回：completed 并带摘要，failed 或 skipped 并带具体原因，或 no_change 并附理由和依据。失败、阻塞、跳过不要写成 completed 或 no_change；受阻时在 RUMI_SELFCHECK 写 blocked（reason/evidence），它们都不会自动结案。只在回执里说无改动、TODO 留空，不算了结。收工前写在 RUMI_SELFCHECK 的 todos 里，按 n 或 title 匹配已有步骤，不新建、不删除。";
+    "改写或删除先留基线；交付坐标相对本卡 worktree，回执写清实际产物。收工前按实回写每条 TODO：completed/failed/skipped/no_change 并附摘要或原因；受阻写 blocked(reason/evidence)，不得写成完成。TODO 写回 RUMI_SELFCHECK.todos，按 n 或 title 匹配，不增删步骤。";
 /// 交付格式（无 dispatch 的卡）。
 pub(crate) const DEFAULT_DELIVERY_PLAIN: &str =
-    "回执写清实际做了什么、结果如何；卡住就把原因一行写进结果或 TODO 备注，不新增结构化字段。";
+    "回执写清实际做了什么、结果如何；卡住把原因写进结果或 TODO，不新增字段。";
 /// 自检句（`RUMI_SELFCHECK`／`RUMI_COMMIT` 协议骨架之前的那句）。
 pub(crate) const DEFAULT_SELF_CHECK: &str =
-    "交付前核对交付物在盘上且与目标一致。不要启动 Rumi TUI 或重启工作区 Hub。";
+    "交付前核对产物在盘且与目标一致；不要启动 Rumi TUI 或重启工作区 Hub。";
 /// 新建任务缺三要素（或撞在途卡）时的提示模板，`{verb}` 与 `{reasons}` 由调用方替换。
 pub(crate) const DEFAULT_CREATE_REMINDER: &str =
-    "未落卡（{verb}）：{reasons}。同事项优先改用 action=continue task_id=<在途卡号> 续到原卡；确认仍要新建，同参数加 confirm=true 重调一次即落卡。";
+    "未落卡（{verb}）：{reasons}。同一件事优先 action=continue 到在途卡；确认要新建同参数加 confirm=true 重跑。";
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]

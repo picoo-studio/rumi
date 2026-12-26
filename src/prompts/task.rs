@@ -73,7 +73,8 @@ pub(crate) const HANDOFF_CONTINUATION: &str =
     "\n\n按原目标、已有结果和本轮补充，把未完成的部分交给合适的执行器继续，不从头重跑。";
 
 
-pub(crate) const TASK_CONTROL_EXIT: &str = "刹车出口：要停本卡，结束本轮即可，由人工 /stop <卡号> 处理；要停其他卡，仅当 rumi_task 的 action enum 提供 stop/cancel 时才用，未提供就如实说明并交回人工。";
+pub(crate) const TASK_CONTROL_EXIT: &str =
+    "刹车：停本卡结束本轮，由人工 /stop <卡号> 处理；停其他卡仅当 rumi_task 提供 stop/cancel，否则如实交回人工。";
 
 pub(crate) fn llm_prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) -> String {
     let mut out = String::new();
@@ -116,14 +117,16 @@ fn executor_prompt_keeps_the_latest_eight_messages_in_order() {
     );
 }
 
-const CONCLUSION_LINE: &str = "另起一行输出给用户看的结果：RUMI_CONCLUSION {\"text\":\"一两句说清办成了什么，或还有什么没办成、卡在哪里；不用任务卡、轮次、收尾、回执等内部词，不写路径、哈希、进程号和执行过程\"}。完整交付仍写在回执正文里。";
+const CONCLUSION_LINE: &str =
+    "另起一行输出 RUMI_CONCLUSION {\"text\":\"一两句说清结果或卡在哪；不用内部词、路径、哈希、进程号和执行过程\"}；完整交付写回执正文。";
 
 /// 仓库卡无论目标文本怎么写，正文都固定带上这条；不靠每张卡临时拼。
-const AGENTS_READ_RULE: &str = "动手前先读仓库根目录 `AGENTS.md`（模块归属、状态权威「只写一本账」、「话术不是协议」、验证命令、docs 准入），读不到就在回执里说明。";
+const AGENTS_READ_RULE: &str =
+    "动手前先读仓库根目录 AGENTS.md；读不到就在回执说明。";
 
 /// 仓库根 AGENTS.md 正文注入块：标题与截断上限。正文取 `repo_policy::agents_md`，
 /// 不涉及代码仓库的卡（没有该文件）为空；超长按字节截断并标出截断位置，
-/// 追加在既有要点之后，不占用开场 8KiB 预算（技能清单与已有要点不被挤掉）。
+/// 追加在既有要点之后，不占用 agent 常驻 1KiB 预算。
 const AGENTS_MD_HEADER: &str = "仓库根 AGENTS.md（原文）：";
 pub(crate) const AGENTS_MD_MAX_BYTES: usize = 8 * 1024;
 
@@ -159,7 +162,7 @@ pub(crate) fn task_acceptance_assemble_with(
         format!(
             "\n{AGENTS_READ_RULE}{}\n{}",
             texts.self_check,
-            r#"另起一行输出 RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线通过数,"diff_note":"改后与基线差异","artifacts":["交付物相对路径"],"commit":"交付commit","command":"可复跑验证命令","todos":[{"n":步骤号,"status":"completed|failed|skipped|no_change","summary":"实际结果、失败或跳过理由","no_change":{"reason":"具体理由","evidence":"依据"}}],"blocked":{"reason":"受阻原因","evidence":"依据"}}。有实际提交时，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。"#
+            r#"另起一行输出 RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线数,"diff_note":"改后差异","artifacts":["交付物相对路径"],"commit":"交付提交哈希","command":"可复跑验证命令","todos":[{"n":步骤号,"status":"completed|failed|skipped|no_change","summary":"实际结果、失败或跳过理由","no_change":{"reason":"具体理由","evidence":"依据"}}],"blocked":{"reason":"受阻原因","evidence":"依据"}}。有提交时另起一行 RUMI_COMMIT {"sha":"提交哈希","files":["仓库相对路径"],"message":"提交说明"}。"#
         )
     } else {
         String::new()
@@ -277,7 +280,7 @@ fn task_prompt_requires_self_check_before_asking() {
     let brief = serde_json::json!({"dispatch": null, "input_body": ""});
     let prompt = task_acceptance_assemble_with(&builtin_texts(), "基础", &brief, false, None);
     assert!(prompt.contains(SELF_CHECK_RULE));
-    assert!(prompt.contains("查过哪些") && prompt.contains("缺哪项"));
+    assert!(SELF_CHECK_RULE.contains("自查") && SELF_CHECK_RULE.contains("查过什么") && SELF_CHECK_RULE.contains("缺什么"));
     let dispatch = serde_json::json!({"dispatch": {"output": {"reference": "worktree:out.txt"}}});
     let with_dispatch = task_acceptance_assemble_with(&builtin_texts(), "基础", &dispatch, true, None);
     assert!(with_dispatch.contains(SELF_CHECK_RULE));
@@ -289,7 +292,7 @@ fn worktree_dispatch_prompt_requires_reading_agents_md() {
     let dispatch = serde_json::json!({"dispatch": {"output": {"reference": "worktree:out.txt"}}});
     let with_dispatch = task_acceptance_assemble_with(&builtin_texts(), "基础", &dispatch, true, None);
     assert!(with_dispatch.contains("AGENTS.md"));
-    assert!(with_dispatch.contains("读不到就在回执里说明"));
+    assert!(with_dispatch.contains("读不到就在回执说明"));
     let brief = serde_json::json!({"dispatch": null, "input_body": ""});
     let without_dispatch = task_acceptance_assemble_with(&builtin_texts(), "基础", &brief, false, None);
     assert!(!without_dispatch.contains("AGENTS.md"));
@@ -307,11 +310,11 @@ fn interactive_changes_require_real_machine_check_in_task_prompt() {
     ] {
         let prompt = task_acceptance_assemble_with(&builtin_texts(), "基础", &brief, has_dispatch, None);
         assert!(prompt.contains(fixed), "{prompt}");
-        assert!(prompt.contains("实机操作一次的可见现象") && prompt.contains("编译与单测通过不算完成"));
+        assert!(prompt.contains("按实机一次可见现象验收") && prompt.contains("编译和单测不算完成"));
     }
 }
 
-/// 验收证据：打印 task lane 实际拼装全文，逐条核对三点都在，并给开场字节数（上限 8KiB）。
+/// 验收证据：打印 task lane 实际拼装全文，逐条核对工具/环境/交互验收都在，并核对开场 1KiB 预算。
 #[cfg(test)]
 #[test]
 fn task_lane_prompt_prints_full_text_and_checks_three_fixes() {
@@ -331,25 +334,23 @@ fn task_lane_prompt_prints_full_text_and_checks_three_fixes() {
         opening.len(),
         crate::prompts::system::OPENING_MAX_BYTES,
     );
-    // (1) 内置工具速查要点进 task lane 开场，未超 8KiB、技能清单仍在。
+    // (1) task lane 开场在 1KiB 内，保留精简工具指引；不再注入笔记前缀/规则目录。
     assert!(opening.contains(&crate::prompts::texts::texts().task_tool_guide));
-    for part in ["rumi_task", "rumi_note", "rumi_cron", "MCP 会话直达", "够不到才用 shell"] {
+    for part in ["rumi_task", "rumi_note", "rumi_cron", "MCP", "够不到才用 shell"] {
         assert!(prompt.contains(part), "缺 {part}");
     }
     assert!(opening.len() <= crate::prompts::system::OPENING_MAX_BYTES);
-    // (2) Archive- 按现行口径：开场判据写明不注入、不进索引（工具说明同口径见 system 测）。
-    assert!(prompt.contains("`Archive-`＝Archives 归档，不注入、不进索引。"));
+    // (2) 笔记前缀/目录不再占据 task 开场；需要笔记时走 rumi_note 按需读取。
+    assert!(!opening.contains("Rule-`＝Rules") && !opening.contains("常驻口径目录"));
     // (3) 交互类改动验收固定句。
-    assert!(prompt.contains(
-        "交互类改动（输入框、粘贴、TUI）的验收要求实机操作一次的可见现象；编译与单测通过不算完成。"
-    ));
+    assert!(prompt.contains(crate::prompts::texts::DEFAULT_INTERACTIVE_ACCEPTANCE));
     // (4) B/C 口径：一轮多取与验收环境摩擦确实进任务线提示词（不是只写在文档里）。
     for part in [
-        "每轮并发发 2–3 个互相独立的取数",
+        "摸底一轮并发 2–3 个独立取数",
         "优先用 read/shell，少用 grep/sed 切片",
         "sleep 被禁",
         "后台进程会被清",
-        "不要动 main 与共享 target",
+        "不动 main 与共享 target",
         "并行卡会改 main",
         "scripts/tmp-hub.sh -- <命令>",
     ] {
@@ -399,7 +400,7 @@ fn long_agents_md_is_truncated_with_a_marker_without_squeezing_existing_points()
     assert!(prompt.contains("请直接读仓库根 AGENTS.md"));
     let section_start = prompt.find("仓库根 AGENTS.md（原文）：").unwrap();
     let section_end = prompt[section_start..]
-        .find("\n另起一行输出给用户看的结果")
+        .find("\n另起一行输出 RUMI_CONCLUSION")
         .map(|offset| section_start + offset)
         .unwrap();
     let section = &prompt[section_start..section_end];
