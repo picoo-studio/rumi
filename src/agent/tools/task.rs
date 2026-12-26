@@ -326,10 +326,10 @@ impl Task {
                 "text":{"type":"string"},
                 "agent_driver":{
                     "type":"object","additionalProperties":false,"properties":{
-                        "name":{"type":"string","enum":["dsh"],"description":"内部外部 Agent 驱动名；缺省继续走现有 Rumi 执行"},
+                        "name":{"type":"string","enum":["dsh","copilot"],"description":"内部外部 Agent 驱动名；缺省继续走现有 Rumi 执行"},
                         "cwd":{"type":"string","description":"可选执行工作目录；缺省沿用执行端当前任务 cwd"}
                     },
-                    "required":["name"],"description":"仅 create；选择 DSH 之类的外部 Agent 脚本驱动，不新增执行器或任务状态"
+                    "required":["name"],"description":"仅 create；选择 DSH/Copilot 之类的外部 Agent 脚本驱动，不新增执行器或任务状态"
                 },
                 "assignee":{"type":"string","description":prompt::ASSIGNEE},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":prompt::DEPENDS_ON},
@@ -757,8 +757,8 @@ fn prepare_with_origin(
 
 fn validate_agent_driver(driver: &rumi_core::protocol::AgentDriverSpec) -> Result<(), String> {
     let name = driver.name.trim();
-    if name != "dsh" {
-        return Err(format!("agent_driver.name 不支持：{name}（当前仅支持 dsh）"));
+    if !matches!(name, "dsh" | "copilot") {
+        return Err(format!("agent_driver.name 不支持：{name}（当前支持 dsh、copilot）"));
     }
     if driver.cwd.chars().any(char::is_control) || driver.cwd.chars().count() > 4096 {
         return Err("agent_driver.cwd 非法或过长".into());
@@ -2236,7 +2236,7 @@ mod tests {
         let data = temp_data("agent-driver-create");
         let schema = Task::schema_for(Some(&data)).1;
         let driver = &schema["properties"]["agent_driver"];
-        assert_eq!(driver["properties"]["name"]["enum"], json!(["dsh"]));
+        assert_eq!(driver["properties"]["name"]["enum"], json!(["dsh", "copilot"]));
         assert_eq!(driver["required"], json!(["name"]));
         assert_eq!(driver["additionalProperties"], json!(false));
 
@@ -2260,13 +2260,14 @@ mod tests {
             _ => panic!("create 应保留 agent_driver"),
         }
         for args in [
-            json!({"action":"create","text":"x","agent_driver":{"name":"copilot"}}),
+            json!({"action":"create","text":"x","agent_driver":{"name":"unknown-agent"}}),
             json!({"action":"create","text":"x","agent_driver":{"name":"dsh","unknown":1}}),
             json!({"action":"create","text":"x","agent_driver":{"cwd":"/tmp"}}),
         ] {
             match args {
                 ref value if value["action"] == "create" => assert!(
-                    value["agent_driver"]["name"] != "dsh" || serde_json::from_value::<TaskArgs>(value.clone()).is_err()
+                    !matches!(value["agent_driver"]["name"].as_str(), Some("dsh" | "copilot"))
+                        || serde_json::from_value::<TaskArgs>(value.clone()).is_err()
                 ),
                 _ => unreachable!(),
             }

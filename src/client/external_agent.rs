@@ -19,6 +19,7 @@ use rumi_core::protocol::{AgentDriverSpec, ClientMsg, Phase};
 use super::execution::{job_task_id, prog, JobReq};
 
 const DSH_BIN_ENV: &str = "RUMI_DSH_BIN";
+const COPILOT_BIN_ENV: &str = "RUMI_COPILOT_BIN";
 const DRIVER_DIR: &str = "log/agent-driver";
 const MAX_STDERR: usize = 16 * 1024;
 
@@ -36,6 +37,9 @@ RUMI_SELFCHECK {"tests_passed":实测通过数,"baseline_passed":实测基线通
 pub(super) enum DriverEvent {
     Session { id: String },
     Progress { phase: Phase, text: String },
+    /// Copilot emits committed assistant messages over several internal turns;
+    /// the last non-empty one is the delivered answer, not a final frame yet.
+    Answer { text: String },
     ToolStart { id: String, name: String, target: String },
     ToolEnd {
         id: String,
@@ -45,7 +49,11 @@ pub(super) enum DriverEvent {
         elapsed_ms: Option<u64>,
         error: Option<String>,
     },
+    /// DSH carries the final answer in its terminal event.
     Final { text: String, completed: bool },
+    /// Copilot carries the exit status in `result`; the answer is the last
+    /// `assistant.message` seen before it.
+    Result { exit_code: Option<i64>, session_id: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -120,7 +128,32 @@ fn event_result(success: bool, elapsed_ms: Option<u64>) -> String {
     elapsed_ms.map_or_else(|| base.to_string(), |ms| format!("{base}（{ms}ms）"))
 }
 
+/// Copilot's `arguments` field is a stringified mapping (e.g. `{'path': '...'}`)
+/// rather than a JSON object. Pull the few target keys we display; when it is
+/// already JSON, parse it normally.
 fn tool_target_from_args(tool: &str, args: &Value) -> String {
+    if let Some(raw) = args.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+            if parsed.is_object() {
+                return tool_target_from_args(tool, &parsed);
+            }
+        }
+        for key in ["command", "cmd", "path", "file_path", "filename"] {
+            for marker in [format!("'{key}': '"), format!("'{key}': \""), format!("\"{key}\": \""), format!("\"{key}\": '")] {
+                if let Some(rest) = raw.split_once(&marker).map(|(_, rest)| rest) {
+                    let quote = marker.chars().last().unwrap_or('\'');
+                    if let Some(value) = rest.split_once(quote).map(|(value, _)| value) {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            return value.lines().next().unwrap_or(value).to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let single = raw.lines().next().unwrap_or(raw).trim();
+        return if single.is_empty() { tool.to_string() } else { crate::clip_head(single, 96) };
+    }
     if let Some(command) = args.get("command").or_else(|| args.get("cmd")).and_then(Value::as_str) {
         return command.lines().next().unwrap_or(command).to_string();
     }
@@ -313,6 +346,81 @@ pub(super) fn parse_dsh_line(line: &str) -> Result<Option<Vec<DriverEvent>>, Str
     })
 }
 
+fn copilot_error_text(value: &Value) -> Option<String> {
+    let error = value.get("error")?;
+    if error.is_null() {
+        return None;
+    }
+    if let Some(text) = error.as_str() {
+        return (!text.trim().is_empty()).then(|| text.to_string());
+    }
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| Some(error.to_string()))
+}
+
+/// Parse one Copilot CLI `--output-format json` line into neutral events.
+/// Copilot emits a lot of session telemetry; unknown event types are ignored.
+pub(super) fn parse_copilot_line(line: &str) -> Result<Option<Vec<DriverEvent>>, String> {
+    let value: Value = serde_json::from_str(line)
+        .map_err(|error| format!("Copilot 事件不是有效 JSON：{error}"))?;
+    let ty = value.get("type").and_then(Value::as_str).unwrap_or_default();
+    let data = value.get("data").cloned().unwrap_or(Value::Null);
+    let string = |names: &[&str]| string_field(&data, names);
+    Ok(match ty {
+        "session.start" => {
+            let id = string(&["sessionId", "session_id"]);
+            (!id.is_empty()).then(|| vec![DriverEvent::Session { id }])
+        }
+        "assistant.turn_start" => Some(vec![DriverEvent::Progress {
+            phase: Phase::Note,
+            text: "Copilot 正在处理".to_string(),
+        }]),
+        "assistant.message" => {
+            let text = string(&["content"]);
+            (!text.trim().is_empty()).then(|| vec![DriverEvent::Answer { text }])
+        }
+        "tool.execution_start" => {
+            let name = string(&["toolName", "tool", "name"]);
+            let id = string(&["toolCallId", "callId", "id"]);
+            let args = data.get("arguments").cloned().unwrap_or(Value::Null);
+            (!name.trim().is_empty()).then(|| vec![DriverEvent::ToolStart {
+                id,
+                target: tool_target_from_args(&name, &args),
+                name,
+            }])
+        }
+        "tool.execution_complete" => {
+            let id = string(&["toolCallId", "callId", "id"]);
+            let error = copilot_error_text(&data);
+            let success = data.get("success").and_then(Value::as_bool).unwrap_or(false)
+                && error.is_none();
+            Some(vec![DriverEvent::ToolEnd {
+                id,
+                name: String::new(),
+                target: String::new(),
+                success,
+                elapsed_ms: data.get("duration_ms").or_else(|| data.get("elapsed_ms")).and_then(Value::as_u64),
+                error,
+            }])
+        }
+        "result" => {
+            let exit_code = value.get("exitCode").and_then(Value::as_i64);
+            let session_id = string_field(&value, &["sessionId", "session_id"]);
+            Some(vec![DriverEvent::Result { exit_code, session_id }])
+        }
+        "error" | "session.error" => Some(vec![DriverEvent::Final {
+            text: copilot_error_text(&data)
+                .or_else(|| copilot_error_text(&value))
+                .unwrap_or_else(|| "Copilot 运行失败".into()),
+            completed: false,
+        }]),
+        _ => None,
+    })
+}
+
 struct LiveTools {
     started: HashMap<String, (Instant, String, String)>,
 }
@@ -362,12 +470,21 @@ fn dsh_command() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("dsh"))
 }
 
-fn build_dsh_command(
-    spec: &AgentDriverSpec,
-    cwd: &Path,
-    state: Option<&DriverState>,
-    task: &str,
-) -> Command {
+fn copilot_command() -> PathBuf {
+    std::env::var_os(COPILOT_BIN_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("copilot"))
+}
+
+fn configure_driver_process(command: &mut Command, cwd: &Path) {
+    command
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
+fn build_dsh_command(cwd: &Path, state: Option<&DriverState>) -> Command {
     let mut command = Command::new(dsh_command());
     command
         .arg("--profile")
@@ -376,16 +493,37 @@ fn build_dsh_command(
         .arg("--permission-mode")
         .arg("workspace-write")
         .arg("--approval-policy")
-        .arg("never")
-        .current_dir(cwd);
+        .arg("never");
     if let Some(session) = state.map(|s| s.session_id.as_str()).filter(|s| !s.trim().is_empty()) {
         command.arg("--session-id").arg(session);
     }
     if let Some(git_dir) = git_common_dir(cwd) {
         command.arg("--add-dir").arg(git_dir);
     }
-    command.arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let _ = (spec, task);
+    configure_driver_process(&mut command, cwd);
+    command.arg("-");
+    command
+}
+
+fn build_copilot_command(cwd: &Path, state: Option<&DriverState>) -> Command {
+    let mut command = Command::new(copilot_command());
+    command
+        .arg("--output-format")
+        .arg("json")
+        .arg("--no-ask-user")
+        // Explicit grants mirror Rumi's local workspace-write posture. No
+        // --allow-all-tools / --allow-all-paths / --allow-all-urls here:
+        // MCP, URL and outside-workspace requests still need explicit policy.
+        .arg("--allow-tool=read")
+        .arg("--allow-tool=write")
+        .arg("--allow-tool=shell");
+    if let Some(session) = state.map(|s| s.session_id.as_str()).filter(|s| !s.trim().is_empty()) {
+        command.arg("--session-id").arg(session);
+    }
+    if let Some(git_dir) = git_common_dir(cwd) {
+        command.arg("--add-dir").arg(git_dir);
+    }
+    configure_driver_process(&mut command, cwd);
     command
 }
 
@@ -414,12 +552,30 @@ async fn collect_stderr<R: AsyncRead + Unpin>(reader: R) -> String {
     crate::clip_ends(&out, MAX_STDERR)
 }
 
-async fn write_task_stdin(child: &mut tokio::process::Child, prompt: &str) -> Result<(), String> {
-    let mut stdin = child.stdin.take().ok_or("DSH 子进程缺少 stdin")?;
+async fn write_task_stdin(
+    child: &mut tokio::process::Child,
+    prompt: &str,
+    label: &str,
+) -> Result<(), String> {
+    let mut stdin = child.stdin.take().ok_or_else(|| format!("{label} 子进程缺少 stdin"))?;
     use tokio::io::AsyncWriteExt;
-    stdin.write_all(prompt.as_bytes()).await.map_err(|e| format!("写 DSH 任务输入失败：{e}"))?;
-    stdin.shutdown().await.map_err(|e| format!("关闭 DSH stdin 失败：{e}"))?;
+    stdin
+        .write_all(prompt.as_bytes())
+        .await
+        .map_err(|error| format!("写 {label} 任务输入失败：{error}"))?;
+    stdin
+        .shutdown()
+        .await
+        .map_err(|error| format!("关闭 {label} stdin 失败：{error}"))?;
     Ok(())
+}
+
+fn driver_label(name: &str) -> Option<&'static str> {
+    match name {
+        "dsh" => Some("DSH"),
+        "copilot" => Some("Copilot"),
+        _ => None,
+    }
 }
 
 pub(super) async fn run(
@@ -429,15 +585,22 @@ pub(super) async fn run(
     mut cancel: watch::Receiver<bool>,
     cwd: PathBuf,
 ) -> Result<String, String> {
-    if spec.name.trim() != "dsh" {
+    let driver = spec.name.trim();
+    let Some(label) = driver_label(driver) else {
         return Err(format!("未知外部 Agent 驱动：{}", spec.name));
-    }
+    };
     if *cancel.borrow() {
         return Err(rumi_core::protocol::STOPPED.into());
     }
     let data = crate::data_dir().ok_or("外部 Agent 驱动缺少 Rumi data 目录")?;
     let task_id = job_task_id(job).ok_or("外部 Agent 驱动只支持任务 job")?;
     let prior = load_state(data, &task_id);
+    if let Some(prior) = prior.as_ref().filter(|state| state.driver != driver) {
+        return Err(format!(
+            "任务上次由外部驱动 {} 执行，当前配置是 {}；不能替换它的会话",
+            prior.driver, driver
+        ));
+    }
     let cwd = execution_cwd(spec, &cwd, prior.as_ref());
     let cwd = cwd.canonicalize().map_err(|e| format!("外部 Agent 工作目录不可用 {cwd:?}：{e}"))?;
     let lead = if prior.is_some() {
@@ -457,20 +620,25 @@ pub(super) async fn run(
         "{lead}\n\n工作要求：只在当前工作目录内修改；只做真实执行和交付，任务状态由 Rumi 记录。\n\n{RECEIPT_CONTRACT}\n\n实际任务：\n{}{context}",
         job.driver_task_text()
     );
-    let _ = net.send(prog(job, Phase::Thinking, "正在启动 DSH 执行".into())).await;
-    let mut command = build_dsh_command(spec, &cwd, prior.as_ref(), &prompt);
-    let mut child = command.spawn().map_err(|e| format!("启动 DSH 驱动失败：{e}"))?;
-    if let Err(error) = write_task_stdin(&mut child, &prompt).await {
+    let _ = net.send(prog(job, Phase::Thinking, format!("正在启动 {label} 执行"))).await;
+    let mut command = match driver {
+        "dsh" => build_dsh_command(&cwd, prior.as_ref()),
+        "copilot" => build_copilot_command(&cwd, prior.as_ref()),
+        _ => unreachable!("driver_label already validated the driver"),
+    };
+    let mut child = command.spawn().map_err(|e| format!("启动 {label} 驱动失败：{e}"))?;
+    if let Err(error) = write_task_stdin(&mut child, &prompt, label).await {
         let _ = child.kill().await;
         let _ = child.wait().await;
         return Err(error);
     }
-    let stdout = child.stdout.take().ok_or("DSH 子进程缺少 stdout")?;
-    let stderr = child.stderr.take().ok_or("DSH 子进程缺少 stderr")?;
+    let stdout = child.stdout.take().ok_or_else(|| format!("{label} 子进程缺少 stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| format!("{label} 子进程缺少 stderr"))?;
     let stderr_task = tokio::spawn(collect_stderr(stderr));
     let mut lines = BufReader::new(stdout).lines();
     let mut live_tools = LiveTools::new();
     let mut session_id = prior.as_ref().map(|s| s.session_id.clone()).unwrap_or_default();
+    let mut last_answer = String::new();
     let mut final_text = String::new();
     let mut final_completed = false;
     loop {
@@ -483,8 +651,13 @@ pub(super) async fn run(
                 }
             }
             line = lines.next_line() => {
-                let Some(line) = line.map_err(|e| format!("读取 DSH stdout 失败：{e}"))? else { break; };
-                let events = match parse_dsh_line(&line) {
+                let Some(line) = line.map_err(|e| format!("读取 {label} stdout 失败：{e}"))? else { break; };
+                let parsed = match driver {
+                    "dsh" => parse_dsh_line(&line),
+                    "copilot" => parse_copilot_line(&line),
+                    _ => unreachable!(),
+                };
+                let events = match parsed {
                     Ok(Some(events)) => events,
                     Ok(None) => continue,
                     Err(error) => {
@@ -496,20 +669,27 @@ pub(super) async fn run(
                     match event {
                         DriverEvent::Session { id } => {
                             session_id = id.clone();
-                            let state = DriverState {
-                                driver: "dsh".into(),
-                                session_id: id.clone(),
+                            save_state(data, &task_id, &DriverState {
+                                driver: driver.to_string(),
+                                session_id: id,
                                 cwd: cwd.to_string_lossy().into_owned(),
                                 updated_ms: rumi_core::protocol::now_ms(),
-                            };
-                            save_state(data, &task_id, &state)?;
+                            })?;
                         }
                         DriverEvent::Progress { phase, text } => {
                             let _ = net.send(prog(job, phase, text)).await;
                         }
+                        DriverEvent::Answer { text } => {
+                            last_answer = text.clone();
+                            let _ = net.send(prog(job, Phase::Note, text)).await;
+                        }
                         DriverEvent::ToolStart { id, name, target } => {
                             let (name, target) = live_tools.start(id, name, target);
-                            let _ = net.send(prog(job, Phase::Note, format!("DSH 调用 {}：{}", name, safe_target(&name, &target)))).await;
+                            let _ = net.send(prog(
+                                job,
+                                Phase::Note,
+                                format!("{label} 调用 {}：{}", name, safe_target(&name, &target)),
+                            )).await;
                         }
                         DriverEvent::ToolEnd { id, name, target, success, elapsed_ms, error } => {
                             let (name, target, elapsed_ms) = live_tools.finish(&id, name, target, elapsed_ms);
@@ -519,12 +699,12 @@ pub(super) async fn run(
                                 let _ = net.send(prog(
                                     job,
                                     Phase::Note,
-                                    format!("DSH 工具 {} 失败：{}", name, crate::clip_head(&error, 240)),
+                                    format!("{label} 工具 {} 失败：{}", name, crate::clip_head(&error, 240)),
                                 )).await;
                             }
                             let _ = net.send(ClientMsg::TaskEvent {
                                 job_id: job.job_id.clone(),
-                                action: safe_action("DSH", &name),
+                                action: safe_action(label, &name),
                                 target,
                                 result,
                             }).await;
@@ -533,26 +713,47 @@ pub(super) async fn run(
                             final_text = text;
                             final_completed = completed;
                         }
+                        DriverEvent::Result { exit_code, session_id: result_session } => {
+                            if !result_session.trim().is_empty() {
+                                session_id = result_session.clone();
+                                save_state(data, &task_id, &DriverState {
+                                    driver: driver.to_string(),
+                                    session_id: result_session,
+                                    cwd: cwd.to_string_lossy().into_owned(),
+                                    updated_ms: rumi_core::protocol::now_ms(),
+                                })?;
+                            }
+                            final_text = last_answer.clone();
+                            final_completed = exit_code == Some(0);
+                        }
                     }
                 }
             }
         }
     }
-    let status = child.wait().await.map_err(|e| format!("等待 DSH 子进程失败：{e}"))?;
+    let status = child.wait().await.map_err(|e| format!("等待 {label} 子进程失败：{e}"))?;
     let stderr = stderr_task.await.unwrap_or_default();
     if !status.success() || !final_completed {
-        let detail = if !stderr.trim().is_empty() { stderr } else { final_text.clone() };
+        let detail = if !stderr.trim().is_empty() {
+            stderr
+        } else if !final_text.trim().is_empty() {
+            final_text.clone()
+        } else if !last_answer.trim().is_empty() {
+            last_answer.clone()
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "DSH 执行未完成：{}",
+            "{label} 执行未完成：{}",
             if detail.trim().is_empty() { "未收到完成回执".into() } else { crate::clip_head(&detail, 2000) }
         ));
     }
     if final_text.trim().is_empty() {
-        return Err("DSH 执行完成但没有返回最终交付文本".into());
+        return Err(format!("{label} 执行完成但没有返回最终交付文本"));
     }
     if !session_id.is_empty() {
         save_state(data, &task_id, &DriverState {
-            driver: "dsh".into(),
+            driver: driver.to_string(),
             session_id,
             cwd: cwd.to_string_lossy().into_owned(),
             updated_ms: rumi_core::protocol::now_ms(),
@@ -560,7 +761,6 @@ pub(super) async fn run(
     }
     Ok(final_text)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +784,40 @@ mod tests {
         assert_eq!(event_result(true, Some(42)), "完成（42ms）");
         assert_eq!(event_result(false, None), "失败");
         assert_eq!(safe_target("bash", "a\n\n b"), "a · b");
+    }
+
+    #[test]
+    fn parses_copilot_jsonl_events_and_python_style_tool_args() {
+        let session = parse_copilot_line(r#"{"type":"session.start","data":{"sessionId":"copilot-1"}}"#).unwrap().unwrap();
+        assert!(matches!(&session[0], DriverEvent::Session { id } if id == "copilot-1"));
+        let start = parse_copilot_line(r#"{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"view","arguments":"{'path': '/tmp/probe.txt'}"}}"#).unwrap().unwrap();
+        assert!(matches!(&start[0], DriverEvent::ToolStart { id, name, target } if id == "c1" && name == "view" && target == "/tmp/probe.txt"), "{start:?}");
+        let shell = parse_copilot_line(r#"{"type":"tool.execution_start","data":{"toolCallId":"c2","toolName":"bash","arguments":"{'command': 'cargo test --locked --lib', 'description': 'Run tests'}"}}"#).unwrap().unwrap();
+        assert!(matches!(&shell[0], DriverEvent::ToolStart { target, .. } if target == "cargo test --locked --lib"), "{shell:?}");
+        let done = parse_copilot_line(r#"{"type":"tool.execution_complete","data":{"toolCallId":"c1","success":false,"error":"denied"}}"#).unwrap().unwrap();
+        assert!(matches!(&done[0], DriverEvent::ToolEnd { id, success: false, error: Some(error), .. } if id == "c1" && error == "denied"));
+        let msg = parse_copilot_line(r#"{"type":"assistant.message","data":{"content":"答案"}}"#).unwrap().unwrap();
+        assert!(matches!(&msg[0], DriverEvent::Answer { text } if text == "答案"));
+        let result = parse_copilot_line(r#"{"type":"result","sessionId":"copilot-1","exitCode":0}"#).unwrap().unwrap();
+        assert!(matches!(&result[0], DriverEvent::Result { exit_code: Some(0), session_id } if session_id == "copilot-1"));
+        let ignored = parse_copilot_line(r#"{"type":"assistant.reasoning_delta","data":{"deltaContent":"x"}}"#).unwrap();
+        assert!(ignored.is_none());
+    }
+
+    #[test]
+    fn copilot_command_grants_workspace_tools_and_resumes_session() {
+        let state = DriverState {
+            driver: "copilot".into(),
+            session_id: "copilot-session-1".into(),
+            cwd: "/tmp".into(),
+            updated_ms: 0,
+        };
+        let command = build_copilot_command(Path::new("/tmp"), Some(&state));
+        let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        for expected in ["--output-format", "json", "--no-ask-user", "--allow-tool=read", "--allow-tool=write", "--allow-tool=shell", "--session-id", "copilot-session-1"] {
+            assert!(args.iter().any(|arg| arg == expected), "missing {expected}: {args:?}");
+        }
+        assert!(!args.iter().any(|arg| arg.starts_with("--allow-all")), "{args:?}");
     }
 }
 
@@ -832,6 +1066,87 @@ exit 1"#,
     }
 
     #[tokio::test]
+    async fn copilot_process_maps_streamed_tools_messages_and_session() {
+        let _guard = process_test_lock().lock().unwrap();
+        let dir = temp("copilot-process");
+        let workdir = dir.join("repo");
+        std::fs::create_dir(&workdir).unwrap();
+        let bin = write_fake_dsh(
+            &dir,
+            r#"cat <<'JSON'
+{"type":"session.start","data":{"sessionId":"copilot-session-1"}}
+{"type":"assistant.turn_start","data":{"turnId":"0"}}
+{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"view","arguments":"{'path': '/tmp/probe.txt'}"}}
+{"type":"tool.execution_complete","data":{"toolCallId":"c1","success":true,"result":"probe result"}}
+{"type":"assistant.message","data":{"content":"Copilot 读到结果"}}
+{"type":"result","sessionId":"copilot-session-1","exitCode":0}
+JSON"#,
+        );
+        std::env::set_var(COPILOT_BIN_ENV, &bin);
+        std::env::remove_var(DSH_BIN_ENV);
+        crate::set_data(dir.join("data"));
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let spec = AgentDriverSpec { name: "copilot".into(), cwd: workdir.to_string_lossy().into_owned() };
+        let result = run(&job("task-copilot-1"), &spec, &tx, cancel_rx, workdir.clone())
+            .await
+            .expect("copilot driver succeeds");
+        assert_eq!(result, "Copilot 读到结果");
+        let state = load_state(crate::data_dir().unwrap(), "task-copilot-1").expect("state");
+        assert_eq!(state.driver, "copilot");
+        assert_eq!(state.session_id, "copilot-session-1");
+        let mut saw_tool = false;
+        let mut label_progress = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ClientMsg::Prog { phase: Phase::Note, text, .. } => {
+                    if text.contains("Copilot 调用 view") { label_progress = true; }
+                    assert!(!text.contains("DSH"), "Copilot 事件不应带 DSH 字样：{text}");
+                }
+                ClientMsg::TaskEvent { action, target, result, .. } if action == "view" => {
+                    saw_tool = target.contains("probe.txt") && result.starts_with("完成");
+                }
+                ClientMsg::TaskEvent { action, .. } if action == "llm_session" => {
+                    panic!("Copilot 会话不能伪装成 Rumi llm_session 链接");
+                }
+                _ => {}
+            }
+        }
+        assert!(label_progress, "应输出 Copilot 工具进度");
+        assert!(saw_tool, "Copilot tool.execution_* 应映射成 Rumi TaskEvent");
+        std::env::remove_var(COPILOT_BIN_ENV);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn copilot_nonzero_result_exit_is_an_execution_error() {
+        let _guard = process_test_lock().lock().unwrap();
+        let dir = temp("copilot-error");
+        let workdir = dir.join("repo");
+        std::fs::create_dir(&workdir).unwrap();
+        let bin = write_fake_dsh(
+            &dir,
+            r#"cat <<'JSON'
+{"type":"session.start","data":{"sessionId":"copilot-session-error"}}
+{"type":"assistant.message","data":{"content":"部分回答但没有完成"}}
+{"type":"result","sessionId":"copilot-session-error","exitCode":1}
+JSON"#,
+        );
+        std::env::set_var(COPILOT_BIN_ENV, &bin);
+        std::env::remove_var(DSH_BIN_ENV);
+        crate::set_data(dir.join("data"));
+        let (tx, _rx) = mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let spec = AgentDriverSpec { name: "copilot".into(), cwd: workdir.to_string_lossy().into_owned() };
+        let error = run(&job("task-copilot-error"), &spec, &tx, cancel_rx, workdir)
+            .await
+            .expect_err("result.exitCode != 0 must fail");
+        assert!(error.contains("Copilot 执行未完成"), "{error}");
+        std::env::remove_var(COPILOT_BIN_ENV);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     #[ignore = "requires signed-in DSH credentials in the launch environment"]
     async fn real_dsh_driver_streams_tool_and_persists_session() {
         let _guard = process_test_lock().lock().unwrap();
@@ -876,6 +1191,75 @@ exit 1"#,
         }
         assert!(saw_progress, "真实 DSH 事件应进入任务进度");
         assert!(saw_tool, "真实 DSH 工具调用应落成 Rumi 工具事件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires signed-in GitHub Copilot CLI"]
+    async fn real_copilot_driver_streams_tools_and_resumes_same_session() {
+        let _guard = process_test_lock().lock().unwrap();
+        let dir = temp("real-copilot");
+        let workdir = dir.join("repo");
+        std::fs::create_dir(&workdir).unwrap();
+        std::fs::write(workdir.join("probe.txt"), "COPILOT_RUMI_LIVE_PROBE_9247\n").unwrap();
+        crate::set_data(dir.join("data"));
+        std::env::remove_var(COPILOT_BIN_ENV);
+        std::env::remove_var(DSH_BIN_ENV);
+        let spec = AgentDriverSpec {
+            name: "copilot".into(),
+            cwd: workdir.to_string_lossy().into_owned(),
+        };
+        let (tx, mut rx) = mpsc::channel(128);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let req = job_with_text(
+            "task-real-copilot",
+            "用工具读取当前目录 probe.txt 的内容，然后只回答文件中的字符串；不要修改任何文件。",
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(240),
+            run(&req, &spec, &tx, cancel_rx, workdir.clone()),
+        )
+        .await
+        .expect("real Copilot run timed out")
+        .expect("real Copilot driver failed");
+        assert!(result.contains("COPILOT_RUMI_LIVE_PROBE_9247"), "{result}");
+        let first_state = load_state(crate::data_dir().unwrap(), "task-real-copilot").expect("state");
+        assert_eq!(first_state.driver, "copilot");
+        assert!(!first_state.session_id.is_empty());
+        let mut saw_tool = false;
+        let mut saw_progress = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ClientMsg::Prog { phase: Phase::Note, text, .. } if text.contains("Copilot") => saw_progress = true,
+                ClientMsg::TaskEvent { action, result, .. }
+                    if matches!(action.as_str(), "view" | "read") && result.starts_with("完成") =>
+                {
+                    saw_tool = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_progress, "真实 Copilot 事件应进入任务进度");
+        assert!(saw_tool, "真实 Copilot 工具调用应落成 Rumi 工具事件");
+
+        // Second round on the same Rumi task must continue the Copilot session.
+        let (tx2, mut rx2) = mpsc::channel(128);
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let req2 = job_with_text(
+            "task-real-copilot",
+            "只读回答：上一轮你读到的字符串是什么？仍不要修改任何文件，回答里保留原字符串。",
+        );
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(240),
+            run(&req2, &spec, &tx2, cancel_rx2, workdir.clone()),
+        )
+        .await
+        .expect("real Copilot resume timed out")
+        .expect("real Copilot resume failed");
+        assert!(second.contains("COPILOT_RUMI_LIVE_PROBE_9247"), "{second}");
+        let second_state = load_state(crate::data_dir().unwrap(), "task-real-copilot").expect("state");
+        assert_eq!(second_state.session_id, first_state.session_id, "续跑必须沿用同一 Copilot 会话");
+        while rx2.try_recv().is_ok() {}
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

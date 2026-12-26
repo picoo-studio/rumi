@@ -40,10 +40,11 @@
 
 ### `src/client/external_agent.rs`
 - 职责：把外部 Agent 的 JSONL 过程接到 Rumi 现有任务执行流，不新增执行器对象、任务状态或第二本账。`JobReq.agent_driver` 有值时，execution 不走本机 Rig，而运行对应驱动；驱动事件只翻译成现有 `Prog`/`TaskEvent`。
-- 首个驱动 `dsh`：启动 `dsh --profile headless --json`，只在任务工作目录运行，stdin 注入 Rumi 任务上下文与交付/证据要求；`--permission-mode workspace-write --approval-policy never`，Git worktree 时额外授权 common dir。执行环境继承现有环境，驱动不读取/存储模型密钥；DSH headless 禁用交互式凭据库，需在启动 Rumi 的环境中提供 provider 所需凭据（如 `MAGPIE_API_KEY`），缺凭据按错误交付。
-- 中立契约：`DriverEvent::{Session,Progress,ToolStart,ToolEnd,Final}`；DSH 原生事件投影 `session/status/text/tool_call/tool_result/final/error`。tool result 只写 Rumi 可识别的完成/失败结果，工具参数与长结果裁短，不进任务首屏。只有进程退出 0 且 `final.reason.kind=completed` 才返回成功。
+- 驱动按 `AgentDriverSpec.name` 分派。`dsh`：启动 `dsh --profile headless --json`，`--permission-mode workspace-write --approval-policy never`，stdin 注入 Rumi 任务上下文与交付/证据要求；Git worktree 时额外授权 common dir。DSH headless 禁用交互式凭据库，使用启动环境或 DSH 自身的 `$DSH_HOME/.env` 回退，缺凭据按错误交付。`copilot`：运行 GitHub Copilot CLI `--output-format json --no-ask-user` 并从 stdin 读任务；只显式授予 `read`/`write`/`shell`（不开 allow-all 工具/路径/URL），Git worktree 授权 common dir；按 session 侧车传 `--session-id` 续同一会话。执行环境继承现有环境，驱动不读取/存储模型密钥。
+- Copilot 事件映射：`session.start`→会话侧车；`assistant.message`→已提交回答/进度，`result` 的 `exitCode` 与最后一条非空回答共同决定完成；`tool.execution_start/complete`→现有工具进度与 `TaskEvent`（Copilot 的 arguments/result 常是字符串化映射，取 path/command 做短摘要）。未知遥测事件忽略；解析器用于 `RUMI_COPILOT_BIN` 指定的入口，默认 `copilot`。
+- 中立契约：`DriverEvent::{Session,Progress,Answer,ToolStart,ToolEnd,Final,Result}`；DSH 原生事件投影 `session/status/text/tool_call/tool_result/final/error`，Copilot 投影 `session.start/assistant.message/tool.execution_*/result`。tool result 只写 Rumi 可识别的完成/失败结果，工具参数与长结果裁短，不进任务首屏。DSH 要求进程退出 0 且 `final.reason.kind=completed`；Copilot 要求进程退出 0 且 `result.exitCode=0`。
 - 续跑：按任务 id 原子保存 `{data}/log/agent-driver/<task-id>.json`（driver/session_id/cwd/updated_ms）；下次 deferred/resume 继续 `--session-id` 同一个外部会话，等待期间不驻留进程。取消时 kill 后等待子进程退出；无 job 心跳风险由执行端现有 heartbeat 周期负责。
-- 扩展边界：Rumi 核心不写 DSH/Copilot 分支。新 Agent 只增加驱动选择、命令构造和 JSONL/ACP 解析器，最终仍翻译为同一个 `DriverEvent`；`AgentDriverSpec` 是内部执行方式，不是用户管理的执行器。
+- 扩展边界：调度、账本、TUI 核心不写 DSH/Copilot 分支；厂商差异只在外层 `external_agent` 驱动模块内。新 Agent 只增加驱动选择、命令构造和 JSONL/ACP 解析器，最终仍翻译为同一个 `DriverEvent`；`AgentDriverSpec` 是内部执行方式，不是用户管理的执行器。
 
 ### `src/client/handshake.rs`
 - 职责：入会握手共用件：带超时的帧写入与 Join→Ok 确认，并把登录失败分成「值得换候选」与「明确被拒」两档，供 runner 与 TUI 重连共用。
