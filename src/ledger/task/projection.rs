@@ -512,6 +512,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// 列表/推送投影也要从快照带出 deferred：等待自动复查的 doing 卡不能丢掉等待信息。
+    #[test]
+    fn list_projection_carries_deferred_from_record() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-card-deferred-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::nid()
+        ));
+        let card = TaskRecord {
+            id: "deferred-card".into(),
+            title: "等自动复查".into(),
+            goal: "等自动复查".into(),
+            scope: "room".into(),
+            dispatch_id: "job-deferred".into(),
+            source: TaskSource {
+                from: "owner".into(),
+                ..Default::default()
+            },
+            status: TaskStatus::Doing,
+            result: "已登记自动复查".into(),
+            deferred: Some(crate::ledger::task::DeferredFollowUp {
+                work_id: "w1".into(),
+                check_tool: "status".into(),
+                check_args: serde_json::json!({}),
+                done_when: "构建完成".into(),
+                result_hint: String::new(),
+                next_check_at_ms: 9_999_999_999_999,
+                interval_ms: 1_800_000,
+                deadline_ms: None,
+                max_checks: 5,
+                attempts: 1,
+                on_blocked: String::new(),
+            }),
+            ..Default::default()
+        };
+        save(&data, &card).unwrap();
+        ledger::persist_meta(
+            &data,
+            "job-deferred",
+            "owner",
+            "runner",
+            "doing",
+            "等自动复查",
+            "已登记自动复查",
+            1,
+            "",
+            "task",
+            "room",
+            "",
+        );
+        let rows = ledger::query(
+            &data,
+            &ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let board = view(&data, &rows, "owner");
+        let listed = board
+            .iter()
+            .find(|task| task.id == "deferred-card")
+            .expect("列表投影应包含等自动复查的卡");
+        let deferred = listed
+            .deferred
+            .as_ref()
+            .expect("列表投影要带出 deferred 等待信息");
+        assert_eq!(deferred.next_check_at_ms, 9_999_999_999_999);
+        assert_eq!(deferred.interval_ms, 1_800_000);
+        assert_eq!(deferred.attempts, 1);
+        assert_eq!(deferred.max_checks, 5);
+        assert_eq!(deferred.done_when, "构建完成");
+        let selected = std::collections::HashMap::from([(card.id.as_str(), &card)]);
+        let packed = view_in_repo(&data, &rows, None, Some(&selected), |_| true);
+        let [via_packed] = packed.as_slice() else {
+            panic!("expected one packed card, built {}", packed.len());
+        };
+        assert!(
+            via_packed.deferred.is_some(),
+            "推送用的单卡投影同样要带出 deferred"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn single_card_projection_keeps_its_latest_job_without_building_other_cards() {
         let data =
@@ -765,17 +848,23 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         cron: cron_of(&record.source.submission_id)
             .unwrap_or_default()
             .to_string(),
-        deferred: record.deferred.as_ref().map(|deferred| {
-            rumi_core::protocol::TaskDeferredView {
-                next_check_at_ms: deferred.next_check_at_ms,
-                interval_ms: deferred.interval_ms,
-                deadline_ms: deferred.deadline_ms,
-                max_checks: deferred.max_checks,
-                attempts: deferred.attempts,
-                done_when: deferred.done_when.clone(),
-            }
-        }),
+        deferred: deferred_view(&record),
     }
+}
+
+/// 卡片记录的只读 deferred 摘要。详情与列表快照共用同一映射，
+/// 列表不能把「正在等自动复查」的等待信息丢掉。
+fn deferred_view(record: &TaskRecord) -> Option<rumi_core::protocol::TaskDeferredView> {
+    record.deferred.as_ref().map(|deferred| {
+        rumi_core::protocol::TaskDeferredView {
+            next_check_at_ms: deferred.next_check_at_ms,
+            interval_ms: deferred.interval_ms,
+            deadline_ms: deferred.deadline_ms,
+            max_checks: deferred.max_checks,
+            attempts: deferred.attempts,
+            done_when: deferred.done_when.clone(),
+        }
+    })
 }
 
 fn delivery_preview(record: &TaskRecord) -> String {
@@ -971,6 +1060,7 @@ fn view_in_repo_recs(
             task.depends_on = rec.depends_on.clone();
             // 快照即写侧投影：旧链卡与续派卡都直接回读落盘状态。
             task.status = rec.status.as_str().into();
+            task.deferred = deferred_view(rec);
             if !legacy {
                 task.runner.clone_from(&rec.runner);
                 task.result = crate::clip_ends(&rec.result, 2000);

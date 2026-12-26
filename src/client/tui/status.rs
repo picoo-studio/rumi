@@ -130,15 +130,24 @@ const ANOMALY_RESULT_HINTS: [&str; 6] = [
 pub(super) fn is_anomaly_signal(task: &rumi_core::protocol::Task) -> bool {
     task.status == "error"
         || task.status == "failed"
+        || task.result.contains(crate::ledger::task::ORPHAN_NOTE)
         || ANOMALY_RESULT_HINTS
             .iter()
             .any(|hint| task.result.contains(hint))
 }
 
-/// 上次中断：异常信号，或账本 doing 但已无活跃执行（正常等待自动复查不算中断）。
+/// 挂着自动复查（deferred）的 doing 卡、当前没有活跃执行：在等 Hub 到点续跑，不是中断。
+pub(super) fn is_waiting_auto_review(task: &rumi_core::protocol::Task) -> bool {
+    task.deferred.is_some() && is_doing(task) && !is_active_execution(task)
+}
+
+/// 上次中断：异常信号，或账本 doing 但已无活跃执行。
+/// 正常等待自动复查不算中断；旧快照仍可能给这类卡盖着 ORPHAN_NOTE，同样让位于 deferred。
 pub(super) fn is_interrupted(task: &rumi_core::protocol::Task) -> bool {
-    is_anomaly_signal(task)
-        || (is_doing(task) && !is_active_execution(task) && task.deferred.is_none())
+    if is_waiting_auto_review(task) {
+        return false;
+    }
+    is_anomaly_signal(task) || (is_doing(task) && !is_active_execution(task))
 }
 
 /// 「需要看看」的具体原因；等你决定与已结束不算；不在需要看看的返回 None。
@@ -155,7 +164,7 @@ pub(super) fn attention_reason(
     if is_interrupted(task) {
         return Some(AttentionReason::Interrupted);
     }
-    if has_failed_or_skipped_step(task) {
+    if !is_waiting_auto_review(task) && has_failed_or_skipped_step(task) {
         return Some(AttentionReason::Incomplete);
     }
     None
@@ -528,6 +537,36 @@ mod tests {
             Some(StatusBadgeKind::Attention)
         );
         assert_eq!(attention_reason(&stale), Some(AttentionReason::Interrupted));
+    }
+
+    /// 等自动复查的 doing 卡即使带着旧 ORPHAN_NOTE 或失败步骤，也不算上次中断、不进需要看看。
+    #[test]
+    fn waiting_auto_review_is_not_interrupted() {
+        let mut waiting = task_json("t-review-orphan", "doing");
+        waiting["deferred"] = serde_json::json!({
+            "next_check_at_ms": 10,
+            "interval_ms": 1000,
+            "attempts": 1
+        });
+        waiting["result"] = serde_json::json!(crate::ledger::task::ORPHAN_NOTE);
+        waiting["steps"] = serde_json::json!([{"n": 1, "title": "一步", "status": "failed"}]);
+        let waiting = card(waiting);
+        assert!(!is_interrupted(&waiting));
+        assert_eq!(
+            classify_background_task(&waiting),
+            Some(StatusBadgeKind::Active)
+        );
+
+        // 没挂 deferred 的孤儿卡维持进「需要看看 · 上次中断」。
+        let mut orphan = task_json("t-orphan", "doing");
+        orphan["result"] = serde_json::json!(crate::ledger::task::ORPHAN_NOTE);
+        let orphan = card(orphan);
+        assert!(is_interrupted(&orphan));
+        assert_eq!(attention_reason(&orphan), Some(AttentionReason::Interrupted));
+        assert_eq!(
+            classify_background_task(&orphan),
+            Some(StatusBadgeKind::Attention)
+        );
     }
 
     #[test]

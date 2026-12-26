@@ -93,7 +93,7 @@
 - **职责**：底栏/提示栏文案与样式判定：快捷键提示（按面板/模态生成并带可点命中）、背景任务分类与计数、待决/异常状态着色、下一条提示与抑制提示。
 - **关键类型/函数/常量**：`hint_with_hits`、`decision_style`、`classify_background_task`、`background_task_counts`、`shortcuts`。
 - **上下游**：依赖 `state`、`transcript`（TaskIndex）、`paint`；被 `frame.rs`、`progress.rs` 调用。
-- **底栏后台任务徽标**：固定三枚，中文词加空格加数字，只显示数量大于 0 的，顺序 `等你决定 N` → `需要看看 N` → `在办 N`；样式分别用 `decision_style`（金色加粗）、错误红加粗、summary 色。分类由 `classify_background_task` 统一给出：先排除 `chat` 来源、`done`／`accepted`／`cleared` 与用户主动停止（`STOPPED`）；`await_owner` → 等你决定；否则受阻 → 需要看看（受阻）；异常信号（`status` 为 `error`／`failed`，或 `result` 含失联／进程已不在／客户端断线／未自动排队／`Rig loop 失败`／`ProviderResponseError`）或账本 doing 但已无活跃执行 → 需要看看（上次中断）；`inflight`/`running` 才是有活跃执行，正常 `deferred` 等待不算中断；步骤有失败/跳过 → 需要看看（有一步没做成）；其余未结束 → 在办（具体排队中／正在做／会自动复查由详情和清单第二行说明）。`attention_reason` 给出需要看看的三类来源（受阻／有一步没做成／上次中断），`BackgroundTaskCounts` 存 decision／attention／active，计数与右侧清单严格相等。
+- **底栏后台任务徽标**：固定三枚，中文词加空格加数字，只显示数量大于 0 的，顺序 `等你决定 N` → `需要看看 N` → `在办 N`；样式分别用 `decision_style`（金色加粗）、错误红加粗、summary 色。分类由 `classify_background_task` 统一给出：先排除 `chat` 来源、`done`／`accepted`／`cleared` 与用户主动停止（`STOPPED`）；`await_owner` → 等你决定；否则受阻 → 需要看看（受阻）；异常信号（`status` 为 `error`／`failed`，或 `result` 含失联／进程已不在／客户端断线／未自动排队／`Rig loop 失败`／`ProviderResponseError`／`ORPHAN_NOTE`）或账本 doing 但已无活跃执行 → 需要看看（上次中断）；`inflight`/`running` 才是有活跃执行；挂着 `deferred` 且无活跃执行的卡是在等自动复查，不算中断、也不因旧 `ORPHAN_NOTE` 或失败/跳过步骤进需要看看；步骤有失败/跳过（非等待自动复查）→ 需要看看（有一步没做成）；其余未结束 → 在办（具体排队中／正在做／会自动复查由详情和清单第二行说明）。`attention_reason` 给出需要看看的三类来源（受阻／有一步没做成／上次中断），`BackgroundTaskCounts` 存 decision／attention／active，计数与右侧清单严格相等。
 
 ### `src/client/tui/state.rs`
 
@@ -124,7 +124,7 @@
 - **职责**：详情面板与任务/cron/笔记阅读视图：构建并绘制任务卡（目标、步骤、交付、回执、等你决定、复查信息；展示时隐藏 `RUMI_SELFCHECK`/`RUMI_CONCLUSION`/`RUMI_COMMIT` 协议块并避免详细经过复读结论，账本原文不改）、cron 详情（只讲触发与运行近况）与笔记正文；面板内导航/前进后退、点击动作分发（跳转卡/笔记、决定、继续/停止、改派入口、打开链接）；任务列表行的卡片摘要与状态标记。
 - **关键类型/函数/常量**：`MIN_TOTAL_WIDTH = 64`、`Target`、`State`、`ActionKind`；`panel_width`、`open_note`/`open_cron`/`open_task`/`open_active_tasks`、`navigate_*`、`go_back`/`go_forward`、`carry_note`；`build_task_view`/`build_cron_view`（视图构建）、`strip_task_protocol`/`task_display_text`（展示层协议隐藏与结论去重）；`detail_doc` 渲染结果落到面板。
 - **上下游**：依赖 `detail_doc`（笔记 Markdown 文档渲染）、`markdown`、`paint`、`dictionary`、`state`、`notes`、`transcript`、`rumi_core::protocol`、`ledger::task` 的线协议投影（只读 `Task`）。
-- **任务清单**：点哪枚徽标只列对应桶。等你决定只列 `await_owner` 的卡；需要看看按「受阻」「有一步没做成」「上次中断」三组全部列出；在办只列无需额外关注的未结束卡，第二行写排队中／正在做／会自动复查。主状态只有「在办／等你决定／已结束」；第二行情况词只有「排队中／正在做／会自动复查／受阻／有一步没做成／上次中断」；账本 done 对外是已结束，未知原始状态不露英文，统一归在办。
+- **任务清单**：点哪枚徽标只列对应桶。等你决定只列 `await_owner` 的卡；需要看看按「受阻」「有一步没做成」「上次中断」三组全部列出；在办只列无需额外关注的未结束卡（含挂 `deferred` 的等待卡，即使保留失败/跳过步骤），第二行写排队中／正在做／会自动复查。主状态只有「在办／等你决定／已结束」；第二行情况词只有「排队中／正在做／会自动复查／受阻／有一步没做成／上次中断」；账本 done 对外是已结束，未知原始状态不露英文，统一归在办。
 
 ### `src/client/tui/detail_doc.rs`
 

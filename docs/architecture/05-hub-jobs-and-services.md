@@ -89,7 +89,7 @@
 | `TASK_SNAPSHOT_GAP = 5s` | 整表任务快照最小推送间隔：发出后歇 5s，期间只保留最新一份，最终态必发 |
 | `TaskJobView` | 单 job 的投影字段（runner/device/priority/resources/waiting/queue_order） |
 | `TaskPublication` | 快照上下文：数据目录、person、Outbox、packed、jobs/active 映射、TaskPool |
-| `TaskPublication::message` | ledger 全量视图 + 在途覆盖（inflight/queue_order/waiting）+ `pause_orphan` + `apply_missing_assignee`；packed 时 `slim_ended_detail` 后经 `pack_tasks` 压缩，失败回落未压缩 `Tasks` |
+| `TaskPublication::message` | ledger 全量视图（列表投影同样带出 `deferred` 等待信息）+ 在途覆盖（inflight/queue_order/waiting）+ `pause_orphan`（挂 `deferred` 的等待卡不算孤卡，不盖 `ORPHAN_NOTE`）+ `apply_missing_assignee`；packed 时 `slim_ended_detail` 后经 `pack_tasks` 压缩，失败回落未压缩 `Tasks` |
 | `ended_status`/`slim_ended_detail` | 结案卡（status=="done"）列表只留摘要，详情按需 `TaskDetail` 再拉 |
 | `TaskJobView.waiting`/`queue_order` | 排队位置与等待原因由调度侧（`scheduler::waiting_reason`）提供；排队/孤儿标注在快照里归一 |
 | `apply_missing_assignee` | 执行者已归档的卡补 `MISSING_ASSIGNEE` 标记；结案卡不动、已带标记不重复追加 |

@@ -330,6 +330,34 @@ mod tests {
             ..Default::default()
         };
         crate::ledger::task::save(&data, &stopped).unwrap();
+        let waiting = crate::ledger::task::TaskRecord {
+            id: "deferred-card".into(),
+            title: "等自动复查的卡".into(),
+            goal: "等自动复查的卡".into(),
+            scope: "room".into(),
+            dispatch_id: "deferred-job".into(),
+            status: crate::ledger::task::TaskStatus::Doing,
+            result: "上一轮的结论".into(),
+            deferred: Some(crate::ledger::task::DeferredFollowUp {
+                work_id: "w1".into(),
+                check_tool: "status".into(),
+                check_args: serde_json::json!({}),
+                done_when: "构建完成".into(),
+                result_hint: String::new(),
+                next_check_at_ms: 9_999_999_999_999,
+                interval_ms: 1_800_000,
+                deadline_ms: None,
+                max_checks: 5,
+                attempts: 1,
+                on_blocked: String::new(),
+            }),
+            source: crate::ledger::task::TaskSource {
+                from: "alice".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::ledger::task::save(&data, &waiting).unwrap();
         let mut jobs = HashMap::new();
         jobs.insert(
             "live-job".to_string(),
@@ -373,6 +401,15 @@ mod tests {
         let orphan = tasks.iter().find(|task| task.id == "orphan-card").unwrap();
         assert_eq!(orphan.status, "doing");
         assert_eq!(orphan.result, crate::ledger::task::ORPHAN_NOTE);
+
+        // 挂着自动复查的 doing 卡不是孤卡：不盖 ORPHAN_NOTE，等待信息原样带出。
+        let waiting = tasks
+            .iter()
+            .find(|task| task.id == "deferred-card")
+            .unwrap();
+        assert_eq!(waiting.status, "doing");
+        assert_eq!(waiting.result, "上一轮的结论");
+        assert!(waiting.deferred.is_some(), "快照要带出 deferred 等待信息");
 
         // 停止后回到待办的卡：没活 job 也不会被孤卡投影抬成 doing。
         let stopped = tasks.iter().find(|task| task.id == "stopped-card").unwrap();

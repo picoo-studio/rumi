@@ -375,6 +375,18 @@ fn stop_clears_dispatch_and_receipt_marks() {
     assert!(!crate::ledger::task::pause_orphan(&mut task, false));
     assert_eq!(task.status, "todo");
     assert_eq!(task.result, rumi_core::protocol::STOPPED);
+    // 挂着自动复查的 doing 孤卡正在等下次自动续跑，不能被盖成 ORPHAN_NOTE。
+    let mut waiting: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+        "id": id, "job_id": id, "scope": "room", "from": "smc", "runner": "mac/rumi",
+        "title": "等自动复查的卡", "status": "doing", "result": "上一轮结论",
+        "deferred": {"next_check_at_ms": 9999, "interval_ms": 1000, "attempts": 1},
+        "updated_ms": 1
+    }))
+    .unwrap();
+    assert!(!crate::ledger::task::pause_orphan(&mut waiting, false));
+    assert_eq!(waiting.status, "doing");
+    assert_eq!(waiting.result, "上一轮结论");
+    assert!(waiting.deferred.is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
