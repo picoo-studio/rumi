@@ -167,7 +167,7 @@
 - **职责**：剪贴板读写：文本与图片（`arboard`）、PNG 编码与落盘到数据目录下的附件目录，供粘贴入输入框。
 - **关键类型/函数/常量**：`Content`；`dir(data)`、`save(dir, png)`、`has_text`、`read`、`encode_png`。
 - **上下游**：依赖 `arboard`、`image`；被 `input.rs`、`attachments.rs` 调用。
-- **贴图可靠入口**：`Ctrl+V` 直接走剪贴板读图；`/paste` 由命令层主动读剪贴板，不依赖 HID/辅助功能权限；底栏空闲提示 `ctrl+v 贴图`。Apple Terminal 的 `Cmd+V` 纯图片仍由 `LocalPaste` 每 20ms 采样兜底：V 与 Command 分两拍到达也要在同一次按住内触发一次，原生粘贴事件已接管或剪贴板有文字时不重复贴。
+- **贴图可靠入口**：`Ctrl+V` 直接走剪贴板读图；`/paste` 由命令层主动读剪贴板，不依赖 HID/辅助功能权限。Apple Terminal 的 `Cmd+V` 纯图片仍由 `LocalPaste` 每 20ms 采样兜底：V 与 Command 分两拍到达也要在同一次按住内触发一次，原生粘贴事件已接管或剪贴板有文字时不重复贴。
 
 ### `src/client/tui/composer.rs`
 
