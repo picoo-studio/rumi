@@ -88,17 +88,18 @@
 
 | 名称 | 用途 |
 | --- | --- |
-| `TASK_SNAPSHOT_GAP = 5s` | 整表任务快照最小推送间隔：发出后歇 5s，期间只保留最新一份，最终态必发 |
+| `TASK_SNAPSHOT_GAP = 5s` | 整表任务快照最小推送间隔：发出后歇 5s，期间只保留最新一份，最终态必发；回合表（`submission_links`）一变就不等满间隔 |
+| `submission_links` | 快照里的「提交号 → 这一轮 job」对应表。客户端靠它把发出的一条消息认到 job 上再收工作行；纯对话直达一秒内就问完答完，整轮都落在间隔里就永远收不到这条对应 |
 | `TaskJobView` | 单 job 的投影字段（runner/device/priority/resources/waiting/queue_order） |
 | `TaskPublication` | 快照上下文：数据目录、person、Outbox、packed、jobs/active 映射、TaskPool |
 | `TaskPublication::message` | ledger 全量视图（列表投影同样带出 `deferred` 等待信息）+ 在途覆盖（inflight/queue_order/waiting）+ `pause_orphan`（挂 `deferred` 的等待卡不算孤卡，不盖 `ORPHAN_NOTE`）+ `apply_missing_assignee`；packed 时 `slim_ended_detail` 后经 `pack_tasks` 压缩，失败回落未压缩 `Tasks` |
 | `ended_status`/`slim_ended_detail` | 结案卡（status=="done"）列表只留摘要，详情按需 `TaskDetail` 再拉 |
 | `TaskJobView.waiting`/`queue_order` | 排队位置与等待原因由调度侧（`scheduler::waiting_reason`）提供；排队/孤儿标注在快照里归一 |
 | `apply_missing_assignee` | 执行者已归档的卡补 `MISSING_ASSIGNEE` 标记；结案卡不动、已带标记不重复追加 |
-| `queue_task_publication` | 按 Outbox 连接唯一 id 合并快照（OnceLock 全局槽表，不用 Arc 指针以免分配器复用串槽）、`deliver_if_changed` 去重、发出后歇 `TASK_SNAPSHOT_GAP`、连接已关立即退槽、空转 75ms；PublicationGuard 在 runtime 关闭时清理合并槽 |
+| `queue_task_publication` | 按 Outbox 连接唯一 id 合并快照（OnceLock 全局槽表，不用 Arc 指针以免分配器复用串槽）、`deliver_if_changed` 去重、发出后歇 `TASK_SNAPSHOT_GAP`（歇的 75ms 轮询里发现待发快照的回合表变了就立刻发）、连接已关立即退槽、空转 75ms；PublicationGuard 在 runtime 关闭时清理合并槽 |
 | `publish_now` | 无 tokio runtime 时的同步发布路径：直接编码投递，不走合并节流 |
 
-- 测试：packed 快照瘦身只留开放卡详情、排队标记提取、缺失执行者标记只作用于归档执行者、message 在途覆盖与孤儿暂停、合并槽每客户端只留最新快照、旧连接关闭不拖住新连接首份快照。
+- 测试：packed 快照瘦身只留开放卡详情、排队标记提取、缺失执行者标记只作用于归档执行者、message 在途覆盖与孤儿暂停、合并槽每客户端只留最新快照、旧连接关闭不拖住新连接首份快照、新提交的回合表不等满 `TASK_SNAPSHOT_GAP`。
 
 #### 上下游
 

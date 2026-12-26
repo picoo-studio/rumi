@@ -7,7 +7,19 @@ use super::*;
 
 /// 整表任务快照的最小推送间隔。快照即便瘦身过也有几百 KB，逐条进度都推一次会把
 /// 广域上行占满，对话只能排在后面。期间只保留最新一份，最终态必发。
+/// 间隔只压进度类变化；回合表（提交号 → job）一变就立刻发，见 `submission_links`。
 const TASK_SNAPSHOT_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 快照里的回合表：非空的提交号 → 它这一轮的 job。
+/// 客户端（TUI）只能靠这条对应把用户发出的那条消息认到 job 上，进而收掉工作行；
+/// 纯对话直达一秒内就答完，若整轮都落在最小推送间隔里，客户端一份带它的快照都收不到。
+fn submission_links(pool: &rumi_core::protocol::TaskPool) -> Vec<(String, String)> {
+    pool.turns
+        .iter()
+        .filter(|turn| !turn.submission_id.is_empty())
+        .map(|turn| (turn.job_id.clone(), turn.submission_id.clone()))
+        .collect()
+}
 
 pub(super) struct TaskJobView {
     pub(super) runner: String,
@@ -178,6 +190,7 @@ pub(super) fn queue_task_publication(snapshot: TaskPublication) {
         loop {
             let snapshot = { slot.lock().unwrap().take() };
             if let Some(snapshot) = snapshot {
+                let links = submission_links(&snapshot.pool);
                 let out = snapshot.out.clone();
                 let sent = tokio::task::spawn_blocking(move || match snapshot.message() {
                     Ok(message) => match deliver_if_changed(&snapshot.out, &message) {
@@ -200,8 +213,20 @@ pub(super) fn queue_task_publication(snapshot: TaskPublication) {
                     break;
                 }
                 // 没变化的那份不占带宽，也就不必等；真发出去一份再按间隔歇。
+                // 歇只压进度：回合表一变（新提交认到 job 上、这一轮收尾）就立刻发下一份。
                 if sent {
-                    tokio::time::sleep(TASK_SNAPSHOT_GAP).await;
+                    let deadline = tokio::time::Instant::now() + TASK_SNAPSHOT_GAP;
+                    loop {
+                        let urgent = slot
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|next| submission_links(&next.pool) != links);
+                        if urgent || tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                    }
                     if out.is_closed() {
                         pending.lock().unwrap().remove(&key);
                         break;
@@ -520,6 +545,66 @@ mod tests {
         })
         .await
         .expect("新连接应 promptly 收到任务快照");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_submission_turn_skips_the_snapshot_gap() {
+        let data = std::env::temp_dir().join(format!("rumi-publication-turn-link-{}", nid()));
+        crate::ledger::persist_meta(
+            &data, "card", "alice", "mac/rumi", "queued", "卡", "", 100, "", "task", "room", "",
+        );
+        let out = Outbox::new();
+        let snapshot = |turns: Vec<rumi_core::protocol::LiveTurn>| TaskPublication {
+            data: data.clone(),
+            person: "alice".into(),
+            out: out.clone(),
+            packed: false,
+            jobs: HashMap::new(),
+            active: HashMap::new(),
+            pool: rumi_core::protocol::TaskPool {
+                slots: Vec::new(),
+                devices: Vec::new(),
+                queued: 0,
+                turns,
+            },
+        };
+        let wait = |want: usize| {
+            let out = out.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        if out.inner.lock().unwrap().q.len() >= want {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            }
+        };
+        // 先送一份没有回合的快照，发布器随后进入最小推送间隔。
+        queue_task_publication(snapshot(Vec::new()));
+        wait(1).await.expect("首份快照要发出去");
+        // 纯对话一秒内就问完答完：这条「提交号 → 这一轮」的对应不能等满间隔。
+        // 快照槽只留最新一份，所以直接看排进去的那份带没带上这条对应。
+        queue_task_publication(snapshot(vec![rumi_core::protocol::LiveTurn {
+            job_id: "1a2b-7".into(),
+            submission_id: "chat-v1-1-ff".into(),
+        }]));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let linked = out.inner.lock().unwrap().q.iter().any(|item| {
+                    String::from_utf8_lossy(&item.frame).contains("chat-v1-1-ff")
+                });
+                if linked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("新提交的回合表要立刻发出去，不能等满间隔");
         std::fs::remove_dir_all(data).unwrap();
     }
 }
