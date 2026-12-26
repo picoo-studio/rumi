@@ -326,7 +326,7 @@ impl Task {
                 "text":{"type":"string"},
                 "agent_driver":{
                     "type":"object","additionalProperties":false,"properties":{
-                        "name":{"type":"string","enum":["dsh","copilot"],"description":"内部外部 Agent 驱动名；缺省继续走现有 Rumi 执行"},
+                        "name":{"type":"string","enum":["dsh","copilot"],"description":"外部编码 Agent 驱动名；改代码/测试/仓库文件默认用 dsh，用户点名 Copilot 用 copilot，非编码任务或用户明确要 Rumi 自己做才省略"},
                         "cwd":{"type":"string","description":"可选执行工作目录；缺省沿用执行端当前任务 cwd"}
                     },
                     "required":["name"],"description":"仅 create；选择 DSH/Copilot 之类的外部 Agent 脚本驱动，不新增执行器或任务状态"
@@ -439,6 +439,7 @@ pub(crate) async fn session_handoff_create(
     text: &str,
     from: &str,
     origin: &crate::ledger::task::TaskOrigin,
+    driver: Option<&rumi_core::protocol::AgentDriverSpec>,
 ) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -456,7 +457,7 @@ pub(crate) async fn session_handoff_create(
         depends_on: Vec::new(),
         from: from.trim().to_string(),
         dispatch: None,
-        agent_driver: None,
+        agent_driver: driver.cloned(),
         origin: origin.clone(),
         decision_scope: String::new(),
     };

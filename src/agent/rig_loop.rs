@@ -187,6 +187,7 @@ async fn session_budget_takeover(
                 &opts.prompt,
                 &opts.asker,
                 &origin,
+                None,
             )
             .await
             {
@@ -1126,7 +1127,11 @@ async fn run_with_task_turn_limit_inner(
                     let denied_here = crate::agent::tools::tool_exists_in_system(tool_name)
                         && !crate::security::perm::load(crate::data_dir(), lane).allow(tool_name);
                     if denied_here {
-                        let decision = super::session_route::Decision::handoff(None);
+                        // 会话线权限不够被迫中途交卡：能交给外部编码 Agent 的就别让
+                        // Rumi 自己再烧一轮任务线；用户点名 Copilot 的首轮路由会在前面生效。
+                        let decision = super::session_route::Decision::handoff(None).with_driver(Some(
+                            rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() },
+                        ));
                         if let Some(reply) =
                             session_route_handoff(config, opts, origin, &decision, &open_cards).await
                         {
@@ -2079,7 +2084,7 @@ mod tests {
             .await;
         crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
             if let crate::agent::tools::task::TaskToolRequest::Create {
-                text, from, origin, ..
+                text, from, origin, agent_driver, ..
             } = &request
             {
                 *seen.lock().unwrap() = Some((
@@ -2087,6 +2092,7 @@ mod tests {
                     from.clone(),
                     origin.session.clone(),
                     origin.anchor_job.clone(),
+                    agent_driver.clone(),
                 ));
             }
             Ok(json!({
@@ -2133,7 +2139,7 @@ mod tests {
     #[tokio::test]
     async fn session_first_round_hands_a_code_change_to_a_card_without_entering_the_loop() {
         let fixture = session_route_fixture(
-            "{\"route\":\"handoff\"}",
+            "{\"route\":\"handoff\",\"driver\":\"dsh\"}",
             Some("好的，我接着把导出改成 CSV，完成后把结果送到这里。"),
         )
         .await;
@@ -2144,7 +2150,7 @@ mod tests {
             .await;
         crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
             if let crate::agent::tools::task::TaskToolRequest::Create {
-                text, from, origin, ..
+                text, from, origin, agent_driver, ..
             } = &request
             {
                 *seen.lock().unwrap() = Some((
@@ -2152,6 +2158,7 @@ mod tests {
                     from.clone(),
                     origin.session.clone(),
                     origin.anchor_job.clone(),
+                    agent_driver.clone(),
                 ));
             }
             Ok(json!({"phase":"created","task_id":"card-route-1","runner":"rumi"}))
@@ -2179,7 +2186,13 @@ mod tests {
         let captured = captured.lock().unwrap().clone().expect("create request");
         assert_eq!(
             captured,
-            (opts.prompt.clone(), "u1".into(), "room".into(), "job-1".into())
+            (
+                opts.prompt.clone(),
+                "u1".into(),
+                "room".into(),
+                "job-1".into(),
+                Some(rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() }),
+            )
         );
         // 进不了对话循环：一条流式请求都没有，只有首轮分类那一次。
         assert_eq!(fixture.rounds.load(Ordering::Relaxed), 0);

@@ -149,11 +149,12 @@ pub(crate) fn status_snapshot_reply(
     snapshot_reply(&records, now)
 }
 
-const ROUTE_SYSTEM: &str = "给一轮对话判首轮去向，只回一个 JSON，不写别的：{\"route\":\"reply|inline|handoff\"}。\n\
+const ROUTE_SYSTEM: &str = "给一轮对话判首轮去向，只回一个 JSON，不写别的：{\"route\":\"reply|inline|handoff\",\"driver\":\"dsh|copilot\",\"continue\":\"在办卡号\"}。\n\
 reply：问句、咨询、确认，不用动手就能答。\n\
 inline：只读查证、清点、核对，这一轮里就办得完。\n\
 handoff：要改代码、要写文件、一轮做不完，或会话线权限办不了，得建卡交给后台做。\n\
-用户这句话是在续办在办卡里的同一件事（接着做、补要求、催进展）时，route 仍选 handoff，并多给 \"continue\": \"在办卡号\"；没有在办卡就别给这个字段。拿不准选 inline。";
+新建 handoff 卡时选择执行方式：要修改仓库里的代码、测试、配置或文档，给 \"driver\":\"dsh\"（默认外部编码 Agent）；用户明确点名 Copilot 时给 \"driver\":\"copilot\"；非编码任务、只查不改、或用户明确要 Rumi 自己做，不给 driver。\n\
+用户这句话是在续办在办卡里的同一件事（接着做、补要求、催进展）时，route 仍选 handoff，并多给 \"continue\": \"在办卡号\"；续办沿用原卡的执行方式，不用给 driver。没有在办卡就别给这个字段。拿不准选 inline。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -167,11 +168,18 @@ pub(crate) enum Route {
 pub(crate) struct Decision {
     pub route: Route,
     pub continue_task: Option<String>,
+    /// 新建 handoff 卡时选用的外部编码 Agent；续办已有卡沿用原卡配置。
+    pub driver: Option<rumi_core::protocol::AgentDriverSpec>,
 }
 
 impl Decision {
     pub(crate) fn handoff(continue_task: Option<String>) -> Self {
-        Self { route: Route::Handoff, continue_task }
+        Self { route: Route::Handoff, continue_task, driver: None }
+    }
+
+    pub(crate) fn with_driver(mut self, driver: Option<rumi_core::protocol::AgentDriverSpec>) -> Self {
+        self.driver = driver;
+        self
     }
 }
 
@@ -269,7 +277,16 @@ pub(crate) fn parse_route(reply: &str) -> Option<Decision> {
         .map(str::trim)
         .find(|id| !id.is_empty())
         .map(str::to_owned);
-    Some(Decision { route, continue_task })
+    let driver = if route == Route::Handoff {
+        match value.get("driver").and_then(Value::as_str).map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("dsh") => Some(rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() }),
+            Some("copilot") => Some(rumi_core::protocol::AgentDriverSpec { name: "copilot".into(), cwd: String::new() }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Some(Decision { route, continue_task, driver })
 }
 
 /// 跑一次首轮分类：超时、失败、回话解析不出来都返回 None，调用方按原路走。
@@ -321,7 +338,13 @@ pub(crate) async fn handoff(
             }
         }
     }
-    let id = crate::agent::tools::task::session_handoff_create(prompt, asker, origin).await?;
+    let id = crate::agent::tools::task::session_handoff_create(
+        prompt,
+        asker,
+        origin,
+        decision.driver.as_ref(),
+    )
+    .await?;
     Ok(Handoff::Created(id))
 }
 
@@ -366,23 +389,47 @@ mod tests {
     fn parse_route_reads_the_three_routes_and_the_continue_card() {
         assert_eq!(
             parse_route("{\"route\":\"reply\"}"),
-            Some(Decision { route: Route::Reply, continue_task: None })
+            Some(Decision { route: Route::Reply, continue_task: None, driver: None })
         );
         assert_eq!(
             parse_route("```json\n{\"route\": \"Inline\"}\n```"),
-            Some(Decision { route: Route::Inline, continue_task: None })
+            Some(Decision { route: Route::Inline, continue_task: None, driver: None })
         );
         assert_eq!(
             parse_route("{\"route\":\"handoff\",\"continue\":\"card-1\"}"),
-            Some(Decision { route: Route::Handoff, continue_task: Some("card-1".into()) })
+            Some(Decision { route: Route::Handoff, continue_task: Some("card-1".into()), driver: None })
         );
         assert_eq!(
             parse_route("{\"route\":\"handoff\",\"continue_task\":\" card-2 \"}"),
-            Some(Decision { route: Route::Handoff, continue_task: Some("card-2".into()) })
+            Some(Decision { route: Route::Handoff, continue_task: Some("card-2".into()), driver: None })
         );
         assert_eq!(
             parse_route("{\"route\":\"handoff\"}"),
-            Some(Decision { route: Route::Handoff, continue_task: None })
+            Some(Decision { route: Route::Handoff, continue_task: None, driver: None })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"handoff\",\"driver\":\"DSH\"}"),
+            Some(Decision {
+                route: Route::Handoff,
+                continue_task: None,
+                driver: Some(rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() }),
+            })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"handoff\",\"driver\":\"copilot\"}"),
+            Some(Decision {
+                route: Route::Handoff,
+                continue_task: None,
+                driver: Some(rumi_core::protocol::AgentDriverSpec { name: "copilot".into(), cwd: String::new() }),
+            })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"handoff\",\"driver\":\"unknown\"}"),
+            Some(Decision { route: Route::Handoff, continue_task: None, driver: None })
+        );
+        assert_eq!(
+            parse_route("{\"route\":\"inline\",\"driver\":\"dsh\"}"),
+            Some(Decision { route: Route::Inline, continue_task: None, driver: None })
         );
     }
 
@@ -407,7 +454,10 @@ mod tests {
             &[turn("u1", "先看看导出在哪"), turn("rumi", "在 src/export.rs")],
             &[open_card("card-1")],
         );
-        assert!(messages[0]["content"].as_str().unwrap().contains("handoff"));
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("handoff"));
+        assert!(system.contains("\"driver\""), "路由提示要包含执行方式选择：{system}");
+        assert!(system.contains("copilot") && system.contains("dsh"), "{system}");
         let body = messages[1]["content"].as_str().unwrap();
         assert!(body.contains("card-1（doing）：把导出改成 CSV"), "{body}");
         assert!(body.contains("u1：先看看导出在哪"), "{body}");
@@ -533,6 +583,28 @@ mod tests {
         crate::agent::tools::task::clear_hub_dispatch();
         assert_eq!(done, Handoff::Created("card-new".into()));
         assert_eq!(*seen.lock().unwrap(), vec!["create".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn handoff_passes_selected_driver_to_new_card() {
+        let _guard = crate::agent::tools::task::hub_dispatch_test_lock().lock().await;
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = std::sync::Arc::clone(&captured);
+        crate::agent::tools::task::install_hub_dispatch(std::sync::Arc::new(move |request| {
+            if let crate::agent::tools::task::TaskToolRequest::Create { agent_driver, .. } = &request {
+                *seen.lock().unwrap() = Some(agent_driver.clone());
+            }
+            Ok(json!({"phase": "created", "task_id": "card-new", "runner": "rumi"}))
+        }));
+        let origin = TaskOrigin { session: "room".into(), anchor_job: "job-1".into() };
+        let selected = rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() };
+        let decision = Decision::handoff(None).with_driver(Some(selected.clone()));
+        let done = handoff("帮我改一下导出", "u1", &origin, &decision, &[])
+            .await
+            .expect("建卡应成功");
+        crate::agent::tools::task::clear_hub_dispatch();
+        assert_eq!(done, Handoff::Created("card-new".into()));
+        assert_eq!(*captured.lock().unwrap(), Some(Some(selected)));
     }
 
     #[test]

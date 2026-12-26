@@ -23,10 +23,10 @@ pub(crate) const NOTE_PARA_BLOCK: &str = "## 笔记前缀与 PARA 归类\n\
 pub(crate) const PRECEDENCE: &str = "";
 const HEAD_EVIDENCE: &str = "## 进程证据\n";
 const HEAD_REPLY: &str = "## 回复口径\n";
-pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码与排障验证交给执行器；无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
+pub(crate) const TOOL_ROUTING: &str = "## 工具选择\n改代码、改测试和改仓库文件交给外部编码 Agent：建卡时 agent_driver 默认选 dsh，用户点名 Copilot 时选 copilot；不要让 Rumi 自己逐轮改代码。非编码任务、只读查证或用户明确要 Rumi 自己做才省略 agent_driver。无 read 权限时不借 shell 翻源码，专用工具做不到时才用 shell。互不依赖的只读查询可同一轮并行发出；有依赖或会改状态的调用按顺序来。";
 /// 会话线的中途出口：会话进行中才发现要动手，当轮就交出去，不等轮次／时间上限。
 /// 首轮的去向由 `agent::session_route` 先定；这一句管进对话循环之后半路才发现的事。
-pub(crate) const SESSION_EXIT: &str = "## 会话中途出口\n会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。外部异步工作要等结果的，在卡上用 rumi_task action=defer 登记复查。";
+pub(crate) const SESSION_EXIT: &str = "## 会话中途出口\n会话进行中才发现要改代码、要写文件或一轮做不完，当轮就用 rumi_task 建卡交出去（已有在办卡就续办到那张），不自己动手，不等最后。改代码、测试或仓库文件建新卡时，agent_driver 默认用 dsh；用户点名 Copilot 时用 copilot；非编码任务或用户明确要 Rumi 自己做才省略。外部异步工作要等结果的，在卡上用 rumi_task action=defer 登记复查。";
 /// 接卡执行侧（task lane）的工具指引：五个内置工具与按需 MCP 先用，shell 兜底。
 /// 只进 task lane 开场；在开场 8KiB 预算内腾位后注入（见 NOTE_PARA_BLOCK、rule_notes 兜底摘要）。
 /// 文案可调，内建缺省在 `prompts::texts::DEFAULT_TASK_TOOL_GUIDE`。

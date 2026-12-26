@@ -617,7 +617,7 @@ pub(super) async fn run(
         String::new()
     };
     let prompt = format!(
-        "{lead}\n\n工作要求：只在当前工作目录内修改；只做真实执行和交付，任务状态由 Rumi 记录。\n\n{RECEIPT_CONTRACT}\n\n实际任务：\n{}{context}",
+        "{lead}\n\n工作要求：只在当前工作目录内修改；只做真实执行和交付，任务状态由 Rumi 记录。动手改代码、测试或仓库文件前，先读当前工作目录的 AGENTS.md 和 docs/ARCHITECTURE.md（以及相关分册；项目使用其他架构文档时读对应文档），确认边界、落点和约定，再开始改；不要跳过实际验证。\n\n{RECEIPT_CONTRACT}\n\n实际任务：\n{}{context}",
         job.driver_task_text()
     );
     let _ = net.send(prog(job, Phase::Thinking, format!("正在启动 {label} 执行"))).await;
