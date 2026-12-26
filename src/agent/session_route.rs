@@ -31,6 +31,124 @@ pub(crate) const RECENT_TURN_MAX_CHARS: usize = 240;
 pub(crate) const OPEN_CARDS: usize = 20;
 pub(crate) const OPEN_CARD_TITLE_MAX_CHARS: usize = 60;
 
+/// 纯状态问句才读已落盘快照：不把“继续做/改/发/查/为什么”等动作或诊断请求误当查进度。
+pub(crate) fn is_status_query(prompt: &str) -> bool {
+    let normalized: String = prompt
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !"，。！？,.!?:：;；、\"'“”‘’（）()".contains(*ch))
+        .collect();
+    if normalized.is_empty() || normalized.chars().count() > 48 {
+        return false;
+    }
+    const STATUS: &[&str] = &[
+        "怎么样", "咋样", "怎样", "还好", "什么情况", "情况如何", "进展", "进度",
+        "卡点", "卡在哪", "需要我", "在干嘛", "在做什么", "忙什么", "怎样了",
+    ];
+    if !STATUS.iter().any(|word| normalized.contains(word)) {
+        return false;
+    }
+    const ACTION: &[&str] = &[
+        "帮我", "继续", "接着", "推进", "催", "改", "发", "去做", "做一下", "处理", "修复",
+        "安排", "停", "启动", "开始", "重跑", "重试", "查一下", "看看", "检查", "分析",
+        "确认", "告诉", "解释", "为什么", "为何", "怎么改", "怎么办", "怎么处理", "怎么回事",
+        "怎么做", "怎么弄", "怎么不", "怎么还", "哪个", "哪些", "是谁", "多久", "什么时候",
+        "能不能", "可以吗", "行吗", "是否", "请", "麻烦", "不要", "别", "记", "写", "删",
+        "提交", "部署", "验证", "测试", "把", "让", "给", "问", "联系", "跟进", "完成",
+        "搞定", "同意", "可以按", "选", "重启", "恢复", "查看", "登录", "授权",
+    ];
+    !ACTION.iter().any(|word| normalized.contains(word))
+}
+
+fn human_age(ms: u64) -> String {
+    let seconds = ms / 1000;
+    if seconds < 60 {
+        "刚刚".into()
+    } else if seconds < 3600 {
+        format!("{} 分钟前", seconds / 60)
+    } else {
+        format!("{} 小时 {} 分钟前", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+fn human_wait(ms: u64) -> String {
+    if ms == 0 {
+        return "已到复查时间，正在处理".into();
+    }
+    let seconds = ms / 1000;
+    if seconds < 60 {
+        "不到 1 分钟".into()
+    } else if seconds < 3600 {
+        format!("约 {} 分钟", seconds / 60)
+    } else {
+        format!("约 {} 小时", seconds / 3600)
+    }
+}
+
+fn snapshot_reply(records: &[task::TaskRecord], now: u64) -> Option<String> {
+    let mut active: Vec<&task::TaskRecord> = records
+        .iter()
+        .filter(|rec| {
+            !rec.deleted
+                && rec.status == task::TaskStatus::Doing
+                && !rec.pause_req
+                && !rec.conclusion.trim().is_empty()
+        })
+        .collect();
+    active.sort_by_key(|rec| std::cmp::Reverse(rec.updated_ms));
+    if active.is_empty() {
+        return None;
+    }
+    let oldest = active.iter().map(|rec| rec.updated_ms).min().unwrap_or(now);
+    let mut text = format!(
+        "这是{}任务已记录的进度，这次没有重新启动后台复查：\n",
+        if now.saturating_sub(oldest) >= 15 * 60_000 { "最近一次" } else { "" }
+    );
+    for rec in active.iter().take(3) {
+        let title = if rec.title.trim().is_empty() {
+            rec.goal.lines().next().unwrap_or("在办事项").trim()
+        } else {
+            rec.title.trim()
+        };
+        let title = clip_chars(title, 64);
+        let conclusion = clip_chars(rec.conclusion.trim(), 700);
+        let age = human_age(now.saturating_sub(rec.updated_ms));
+        text.push_str(&format!("- **{title}**（记录于 {age}）：{conclusion}"));
+        if let Some(deferred) = rec.deferred.as_ref() {
+            let next = deferred
+                .next_check_at_ms
+                .saturating_sub(now)
+                .max(0);
+            text.push_str(&format!(" 自动复查还开着，{}。", human_wait(next)));
+        }
+        text.push('\n');
+    }
+    text.push_str(
+        "\n后台没停，有新变化会在下一次回报；如果你要我继续推进或现在重查，直接说。",
+    );
+    Some(text)
+}
+
+/// 近 24h 对话性能快路径：纯状态问句直接读工作台已经落盘的结论，不调用模型、
+/// 不续办整张任务卡，也不伪称实时读数；过期时间会明确给用户看。
+pub(crate) fn status_snapshot_reply(
+    data: Option<&Path>,
+    prompt: &str,
+    now: u64,
+) -> Option<String> {
+    if !is_status_query(prompt) {
+        return None;
+    }
+    let dir = data?;
+    let opens = task::list_open(dir);
+    let records: Vec<task::TaskRecord> = opens
+        .into_iter()
+        .filter_map(|rec| task::load(dir, &rec.id).or(Some(rec)))
+        .collect();
+    snapshot_reply(&records, now)
+}
+
 const ROUTE_SYSTEM: &str = "给一轮对话判首轮去向，只回一个 JSON，不写别的：{\"route\":\"reply|inline|handoff\"}。\n\
 reply：问句、咨询、确认，不用动手就能答。\n\
 inline：只读查证、清点、核对，这一轮里就办得完。\n\
@@ -415,5 +533,61 @@ mod tests {
         crate::agent::tools::task::clear_hub_dispatch();
         assert_eq!(done, Handoff::Created("card-new".into()));
         assert_eq!(*seen.lock().unwrap(), vec!["create".to_string()]);
+    }
+
+    #[test]
+    fn status_fast_path_only_accepts_plain_progress_questions() {
+        for prompt in [
+            "目前进展怎么样",
+            "怎么样了 目前这个事情 有卡点么 需要我么",
+            "你咋样了",
+            "还在忙什么呀",
+            "现在情况如何？",
+        ] {
+            assert!(is_status_query(prompt), "应走快答：{prompt}");
+        }
+        for prompt in [
+            "目前的事情，需要我催你才能继续么",
+            "剩下的问题，都能改么",
+            "继续推进一下",
+            "帮我看看为什么卡住了",
+            "把设计会话的进展同步给 smc",
+            "怎么样了之后记得通知我",
+        ] {
+            assert!(!is_status_query(prompt), "动作或诊断不能走快答：{prompt}");
+        }
+    }
+
+    #[test]
+    fn status_fast_path_reads_last_recorded_conclusion_not_live_work() {
+        let now = 1_800_000_000_000u64;
+        let mut rec = task::TaskRecord {
+            title: "票据与批量两线跟进".into(),
+            status: task::TaskStatus::Doing,
+            conclusion: "票据线已收口，批量线正在复验最后两条。".into(),
+            updated_ms: now - 5 * 60_000,
+            ..Default::default()
+        };
+        rec.deferred = Some(task::DeferredFollowUp {
+            work_id: "w".into(),
+            check_tool: "mcp_demo_get".into(),
+            check_args: json!({}),
+            done_when: "done".into(),
+            result_hint: String::new(),
+            next_check_at_ms: now + 20 * 60_000,
+            interval_ms: 20 * 60_000,
+            deadline_ms: None,
+            max_checks: 5,
+            attempts: 2,
+            probe_fingerprint: None,
+            last_probe_at_ms: None,
+            on_blocked: String::new(),
+        });
+        let reply = snapshot_reply(&[rec], now).expect("active doing card gives snapshot");
+        assert!(reply.contains("票据与批量两线跟进"));
+        assert!(reply.contains("票据线已收口"));
+        assert!(reply.contains("5 分钟前"));
+        assert!(reply.contains("约 20 分钟"));
+        assert!(reply.contains("没有重新启动后台复查"), "不能把旧结论冒充实时结果");
     }
 }

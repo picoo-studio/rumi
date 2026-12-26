@@ -78,6 +78,11 @@ pub(super) enum LocalJobEvent {
         mention: super::dispatch::mention::RoomMention,
         route: Result<crate::agent::llm::RoomMentionRoute, String>,
     },
+    /// 到期复查先走无模型只读工具探测；结果回 Hub 决定顺延还是唤醒模型。
+    DeferredProbe {
+        task_id: String,
+        result: Result<String, String>,
+    },
     SessionUpdate {
         job_id: String,
         text: String,

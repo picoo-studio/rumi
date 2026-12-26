@@ -25,6 +25,7 @@
 - 上下游：被 `llm.rs`（config_from/gateway_timeout）、`rig_loop.rs`（ChatConfig/OneShotGateway）、`rig_memory`（MemorySettings::from_config 与摘要调用）、`prompts::system`（rule_notes_opts）使用。本模块不再发任何 HTTP 请求。
 
 ### `src/agent/session_route.rs`
+- 纯进度问句快路径：`is_status_query` 只收保守的状态问句（带动作/诊断/指定对象词的句子不拦），`status_snapshot_reply` 直接读 `task::list_open` 中在办卡的 `conclusion/updated_ms/deferred.next_check_at_ms` 生成回复并标明快照时间；`rig_loop::run_with_task_turn_limit` 在构造模型和短分类前返回 `Ev::Replace`，不调模型、不续办整卡、不冒充实时探测。无在办结论时落回原路由。
 - 职责：会话线首轮路由（reply／inline／handoff）与中途出口。`classify` 用 `OneShotGateway::complete_limited`（15 秒、1024 tokens、temperature 0）做一次短分类；超时/失败/解析不出返回 None，调用方按原路走。handoff 当轮通过 `session_handoff_create` 建卡，已有在办卡就 `session_handoff_continue` 续办，不再进对话循环；reply/inline 只在开场末尾附一句去向（`route_note`）。
 - 关键类型/函数：`Route`、`Decision { route, continue_task }`、`OpenCard`、`Handoff::{Created,Continued}`、`open_cards`、`route_messages`、`parse_route`、`classify`、`handoff`、`route_note`。`Handoff::reply()` 的固定句只作回落；`rig_loop::session_handoff_receipt` 用一次短推理（8 秒）按用户这句话与新建/续办去向生成自然回执，失败或带内部说法时回退到含用户请求摘要或在办卡主题的说明句。
 - 上下游：被 `rig_loop::run` 首轮与中途权限拒绝出口使用；`tools::task::{session_handoff_create,session_handoff_continue}` 负责实际建卡/续办；依赖 `rig_memory::HistoryTurn`、`rig_loop::OneShotGateway`。
@@ -78,6 +79,7 @@
 - 上下游：use `rig_memory` crate（apply_summary/prepare_compaction/serialize_conversation 等）、`rig_core`、`super::archive::Rec`、`super::model_gateway::{ChatConfig, DEFAULT_*}`、`super::rig_loop::OneShotGateway`（摘要请求走 Rig-native 运行时）。调用方：`rig_loop.rs`（plan/compact）、`client/execution.rs`、`hub/clear.rs`（清检查点）、`hub/jobs.rs`、`task_thread.rs`（HistoryTurn）。测试覆盖 v1 迁移、方案 B 首尾原文、scope 解码、检查点读写。
 
 ### `src/agent/rig_rmcp.rs`
+- 无模型任务探测：`probe_task_tool(data, tool, args)` 按 Task lane 权限用同一 `rig_rmcp::load` 目录与 DynamicTool 调用路径只执行一个已授权工具，返回稳定结构化文本；不可用/超时/错误显式报错。`task_probe_configured` 只认 data/mcp.json 里启用服务器前缀对应的 `mcp_<server>_` 工具，未配置的环境不改旧调度。供 `hub/scheduler.rs::activate_deferred` 的 `DeferredProbe` 使用。
 - 职责：MCP 服务器装载与工具准入。会话 lane 读 `{data}/mcp.json`，任务 lane 用派发自带的配置串；派发串缺失或为空时读执行设备自己的 `{data}/mcp.json`。按权限策略与白名单过滤工具，stdio/Streamable HTTP 双传输连接，目录级缓存连接与工具清单；另提供 @提及执行器的只读工具调用（MentionTools）。
 - 关键类型/函数/常量：
   - `DEFAULT_CONNECT_TIMEOUT = Duration::from_millis(5000)`；`DEFAULT_LIST_TOOLS_TIMEOUT = 5000ms`；mcp.json 读取上限 `LIMIT: usize = 1024 * 1024`（超 1MiB 报错）；提及读取调用超时 `MENTION_TOOL_CALL_TIMEOUT = Duration::from_secs(40)`（经 `McpTool::with_timeout` 交给 Rig）。

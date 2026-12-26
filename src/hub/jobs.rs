@@ -16,6 +16,9 @@ pub(super) const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 const EXECUTION_LOST_REQUEUE_MAX: usize = 2;
 /// 失联回收后自动回排队的说明。
 const REQUEUE_LOST_NOTE: &str = "执行端失联，已自动回到排队，下一轮接着走";
+/// 上游网关的瞬时失败（429/5xx/连接中断）自动续跑次数：只重试模型轮，不重派整张新卡。
+const TRANSIENT_RETRY_MAX: usize = 2;
+const TRANSIENT_RETRY_NOTE: &str = "模型网关暂时不可用，已保留进度自动重试";
 /// 失联但卡上已有结论：不重跑，停在 doing 等重派或人工处理（崩溃不引入新状态）。
 const CONCLUDED_LOST_NOTE: &str =
     "执行端失联；卡上已有结论，未自动排队。可重派续跑，或人工处理";
@@ -69,6 +72,43 @@ fn failure_reason(full: &str, fallback: &str) -> String {
     } else {
         crate::clip_head(line, 200)
     }
+}
+
+/// 只把可恢复的模型传输故障判为可自动重试：限流、网关 5xx、上游断连/超时。
+/// 400/401/403、上下文超限、用户停止、子进程自身失败都不在此列，避免把确定性错误反复烧。
+fn transient_upstream_failure(full: &str) -> bool {
+    let lower = full.to_ascii_lowercase();
+    let from_provider = lower.contains("providerresponseerror")
+        || lower.contains("upstream error")
+        || lower.contains("error sending request")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("operation timed out");
+    if !from_provider {
+        return false;
+    }
+    [
+        "status 429",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
+        "429 too many",
+        "500 internal",
+        "502 bad gateway",
+        "503 service",
+        "504 gateway",
+        "upstream error",
+        "temporarily unavailable",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "error sending request",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// 在历史里找到同 id 的发言，标成 `assign` 并写上卡号；返回重投需要的字段。
@@ -875,6 +915,9 @@ impl Inner {
                 route,
             } => {
                 self.finish_room_mention(&decision_id, mention, route);
+            }
+            LocalJobEvent::DeferredProbe { task_id, result } => {
+                self.finish_deferred_probe(task_id, result);
             }
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
@@ -3591,6 +3634,10 @@ impl Inner {
             self.record_guard(&job, &reason);
             return;
         }
+        if phase == Phase::Error && self.retry_transient_task(&job, &full) {
+            self.promote(&job.runner);
+            return;
+        }
         if job.chat {
             let report = if phase == Phase::Done {
                 let base = crate::ledger::task::chat_task_report(&self.data, &job.id, &full)
@@ -3651,6 +3698,95 @@ impl Inner {
             }
         }
         self.promote(&job.runner);
+    }
+
+    /// 上游瞬时失败：同一张任务卡保留已完成进度，按原 prompt 自动再跑最多两次。
+    /// 中间失败不向房间抛出原始英文错误；次数用尽后按原失败链路如实报给用户。
+    pub(super) fn retry_transient_task(&mut self, job: &Job, full: &str) -> bool {
+        use crate::ledger::task::{self, TaskStatus};
+        if job.chat
+            || job.cron
+            || job.submission_id.starts_with("manual-continue:")
+            || job.submission_id.starts_with("task-wake")
+            || !(job.task || job.managed)
+            || !transient_upstream_failure(full)
+        {
+            return false;
+        }
+        let Some(task_id) = task::owner(&self.data, &job.id) else {
+            return false;
+        };
+        let Some(mut rec) = task::load(&self.data, &task_id) else {
+            return false;
+        };
+        if rec.deleted || rec.pause_req || rec.status == TaskStatus::Done {
+            return false;
+        }
+        let attempts = task::read_log(&self.data, &task_id)
+            .iter()
+            .filter(|line| line["event"] == "retry_transient")
+            .count();
+        if attempts >= TRANSIENT_RETRY_MAX {
+            return false;
+        }
+        let runner = pinned_runner_parts(
+            &rec.runner,
+            &rec.execution_device,
+            rumi_core::protocol::is_rumi(&rec.runner),
+        );
+        if self.runner_host(&runner).is_none()
+            && !(rumi_core::protocol::is_device_agent_target(&runner)
+                && self.resolve_runner(Some(&runner)).is_ok())
+        {
+            return false;
+        }
+        let note = format!("{TRANSIENT_RETRY_NOTE}（第 {} 次）", attempts + 1);
+        let previous = rec.clone();
+        rec.status = TaskStatus::Todo;
+        rec.result = crate::ledger::task_fold::with_note(&rec.result, &note);
+        rec.updated_ms = now_ms();
+        if task::save(&self.data, &rec).is_err() {
+            return false;
+        }
+        let asker = if rec.source.from.trim().is_empty() {
+            rumi_core::protocol::DEFAULT_SOURCE.to_string()
+        } else {
+            rec.source.from.clone()
+        };
+        let text = if rec.deferred.is_some() && job.text.contains("【到期复查｜异步委派】") {
+            // 定时复查的提示携带了本轮到点上下文，原样重跑；不重复扣 attempts。
+            job.text.clone()
+        } else {
+            crate::ledger::control::resume_prompt(
+                &rec.id,
+                &rec.goal,
+                &rec.result,
+                Some(&rec),
+            )
+        };
+        let mut flags = AskFlags::task(None);
+        flags.parent = rec.jobs.last().cloned().unwrap_or_else(|| rec.id.clone());
+        flags.task = true;
+        flags.managed = true;
+        flags.goal = Some(rec.goal.clone());
+        flags.agent_driver = rec.agent_driver.clone();
+        flags.priority = rec.priority;
+        flags.resources = rec.resources.clone();
+        flags.depends_on = rec.depends_on.clone();
+        flags.edit = self.edit_granted(&asker, &runner);
+        let Some(retry_id) = self.assign(&runner, Scope::Room, &asker, text, flags) else {
+            let _ = task::save(&self.data, &previous);
+            return false;
+        };
+        let detail = format!(
+            "{note}；原作业 {} 结束，新作业 {retry_id} 接续，不重派整张新卡",
+            job.id
+        );
+        // 旧作业只记 paused，不投影成任务卡 error；真正重试耗尽才走失败终态。
+        self.archive_card(job, "paused", &detail, false);
+        task::append_log(&self.data, &task_id, "retry_transient", None, &retry_id, &detail);
+        self.publish_tasks();
+        true
     }
 
     fn retire_superseded_queued_jobs(&mut self, completed: &Job) {
@@ -3854,6 +3990,28 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_retry_only_matches_recoverable_provider_failures() {
+        for raw in [
+            "Rig loop 失败：ProviderResponseError: status 502 Bad Gateway: {\"error\":{\"message\":\"Upstream error\"}}",
+            "ProviderResponseError: status 503 Service Unavailable",
+            "ProviderResponseError: status 429 Too Many Requests",
+            "error sending request: connection reset by peer",
+            "ProviderResponseError: upstream timed out",
+        ] {
+            assert!(transient_upstream_failure(raw), "可恢复错误应重试：{raw}");
+        }
+        for raw in [
+            "Rig loop 失败：ProviderResponseError: status 400 Bad Request: refused",
+            "Rig loop 失败：ProviderResponseError: status 401 Unauthorized",
+            "已停止",
+            "上下文压缩失败：超过窗口",
+            "交接测试失败：断言不成立",
+        ] {
+            assert!(!transient_upstream_failure(raw), "确定性错误不能自动重试：{raw}");
+        }
+    }
 
     #[test]
     fn wake_submission_id_marks_only_card_wake_turns() {

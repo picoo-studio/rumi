@@ -543,6 +543,8 @@ mod tests {
                 deadline_ms: None,
                 max_checks: 5,
                 attempts: 1,
+                probe_fingerprint: None,
+                last_probe_at_ms: None,
                 on_blocked: String::new(),
             }),
             ..Default::default()

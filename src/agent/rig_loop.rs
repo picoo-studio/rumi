@@ -625,6 +625,24 @@ async fn run_with_task_turn_limit(
 ) -> Result<String, String> {
     let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
+    // 纯查进度：直接答工作台已落盘的上次结论，不走“短分类→续办整张卡→模型→工具”。
+    // 这既省一轮昂贵的后台续跑，也避免用户为了看现有状态等几分钟；不冒充实时结果。
+    if opts.kind == "chat"
+        && !opts.card_wake
+        && opts.allow_tools
+        && opts.images.is_empty()
+        && opts.mcp_config.is_none()
+    {
+        let data = crate::data_dir();
+        if let Some(reply) = super::session_route::status_snapshot_reply(
+            data,
+            &opts.prompt,
+            rumi_core::protocol::now_ms(),
+        ) {
+            let _ = tx.send(Ev::Replace(reply.clone())).await;
+            return Ok(reply);
+        }
+    }
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
     // Provider construction belongs to rumi-runtime; the loop only builds Rig

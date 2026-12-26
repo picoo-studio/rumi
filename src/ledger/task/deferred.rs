@@ -40,6 +40,13 @@ pub struct DeferredFollowUp {
     /// 已被调度器安排过的复查次数；模型通过同一 `work_id` 更新时保留。
     #[serde(default)]
     pub attempts: u32,
+    /// 上一次无模型探测的结构化结果指纹。同一 work_id/tool/args 续约时保留；
+    /// 下一轮到点若指纹未变，只顺延复查，不再启动一次完整模型循环。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_fingerprint: Option<String>,
+    /// 最近一次成功完成无模型探测的 Unix 毫秒时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub on_blocked: String,
 }
@@ -117,8 +124,14 @@ impl DeferredFollowUpInput {
                 "deferred.interval_sec 需在 1..={MAX_INTERVAL_SECS} 秒之间"
             ));
         }
-        let check_args = if self.check_args.is_null() {
-            json!({})
+        // 模型续约时常常只带 work_id/interval_sec 而省略参数；同一工具的参数沿用原值，
+        // 否则每次续约都把探测参数清空，指纹快路径永远失效。显式非空参数仍按新值重置基线。
+        let prior_same_tool = prior.filter(|old| old.work_id == work_id && old.check_tool == check_tool);
+        let check_args = if self.check_args.is_null()
+            || (self.check_args.as_object().is_some_and(|m| m.is_empty())
+                && prior_same_tool.is_some())
+        {
+            prior_same_tool.map(|old| old.check_args.clone()).unwrap_or_else(|| json!({}))
         } else {
             self.check_args.clone()
         };
@@ -163,6 +176,9 @@ impl DeferredFollowUpInput {
                     .into(),
             );
         }
+        let probe_same = prior_same.is_some_and(|old| {
+            old.check_tool == check_tool && old.check_args == check_args
+        });
         Ok(DeferredFollowUp {
             work_id,
             check_tool,
@@ -174,6 +190,12 @@ impl DeferredFollowUpInput {
             deadline_ms,
             max_checks,
             attempts: prior_same.map_or(0, |old| old.attempts),
+            probe_fingerprint: probe_same
+                .then(|| prior_same.and_then(|old| old.probe_fingerprint.clone()))
+                .flatten(),
+            last_probe_at_ms: probe_same
+                .then(|| prior_same.and_then(|old| old.last_probe_at_ms))
+                .flatten(),
             on_blocked,
         })
     }
@@ -368,10 +390,12 @@ mod tests {
         rearm.interval_sec = 90;
         rearm.deadline_sec = None;
         rearm.max_checks = None;
+        rearm.check_args = json!({});
         let rec = set_deferred(&dir, "card-1", Some(rearm)).unwrap();
         let again = rec.deferred.unwrap();
         assert_eq!(again.attempts, 2);
         assert_eq!(again.max_checks, 5);
+        assert_eq!(again.check_args, json!({"session_id": "SES-1"}), "续约省略参数应沿用原探测参数");
         assert!(again.deadline_ms.is_some());
         assert!(again.next_check_at_ms >= now_ms() + 89_000);
         let mut zeroes = input("SES-1");

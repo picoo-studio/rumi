@@ -39,6 +39,7 @@
 - 取消：`send_job_cancel`本机走 `local_job_cancels` watch 通道，远端发 `ServerMsg::Cancel`。
 
 **在途记录与活性**
+- 可恢复上游故障：`transient_upstream_failure` 只认带 `ProviderResponseError/upstream error` 的 429/5xx、断连或超时；`settle` 在失败落卡前调用 `retry_transient_task`，同卡保留进度按原 prompt（定时复查保留 check_prompt，不重复扣 attempts）自动续跑，`retry_transient` 日志最多 2 次。中间旧作业只记 paused，不向房间抛原始错误；确定性 4xx/停止/权限错误和达上限仍走原失败终态。
 - `on_job_prog`：执行端进度分派——Pulse 更新执行态、Streaming/Replace 累积 answer、Thinking/Note 更新 status 并 `touch_job_progress` + `publish_tasks`、Done/Error → `finish_inflight`；`guard_reason` 命中记 guard 不终态（cron 除外）。
 - `touch_job_progress`：`ledger::persist_progress` 写轻量 `log/jobs` 进度行（只带 ts/id/inflight，不重复任务原文；cron 除外）；同一 job 5s 内节流（`PROGRESS_ARCHIVE_GAP_MS`），避免 Pulse/Thinking 毫秒级落盘拖住 Hub。
 - `reconcile_running_task_liveness`：按 `latest_liveness_ts`（进度行 updated_ms、heartbeat_ms、accepted_ms 取最大）超 `RUNNER_HEARTBEAT_LEASE_MS` 判死；交互 lane 也覆盖（否则对话 lane 永久卡死）；有卡的走 `settle_lost_task`：手动暂停（pause_req）不动文案；`card_concluded`（步骤全了结 Done/Skipped/NoChange 或结果正文非失联/断线说明）→ 停 doing 不重跑、写 `CONCLUDED_LOST_NOTE`（崩溃不引入新状态）；否则 `requeue_lost` 日志计数 < 2 且 runner 在线 → 先落卡 Todo（清 pause_req）再 `assign` 续派（顺序反了会被孤儿判定按回失联停留），否则原地留 `LOST_STAYED_NOTE`。第二遍扫账本：Doing 但无交付、不在收尾、无 pending 且无活 job（本机旧执行进程仍在跑的跳过）的卡同样走 `settle_lost_task` 并 hold 队列。调用点：`scheduler.rs`（每次 schedule）、`join.rs`（设备断开）、`mod.rs`（周期）。

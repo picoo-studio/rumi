@@ -402,64 +402,163 @@ impl Inner {
             }) {
                 continue;
             }
-            let asker = if record.source.from.trim().is_empty() {
-                rumi_core::protocol::DEFAULT_SOURCE.to_string()
-            } else {
-                record.source.from.clone()
-            };
-            let runner = pinned_runner_parts(
-                &record.runner,
-                &record.execution_device,
-                rumi_core::protocol::is_rumi(&record.runner),
-            );
-            if self.runner_host(&runner).is_none()
-                && !(rumi_core::protocol::is_device_agent_target(&runner)
-                    && self.resolve_runner(Some(&runner)).is_ok())
-            {
-                continue;
-            }
             let next_attempt = deferred.attempts.saturating_add(1);
             let final_round = deadline_reached || deferred.max_checks_reached(next_attempt);
-            let text = crate::ledger::task::check_prompt(&record, &deferred, final_round);
-            let parent = record.jobs.last().cloned().unwrap_or_default();
-            let mut flags = AskFlags::task(None);
-            flags.parent = parent;
-            flags.task = true;
-            flags.managed = true;
-            flags.goal = Some(record.goal.clone());
-            flags.agent_driver = record.agent_driver.clone();
-            flags.priority = record.priority;
-            flags.resources = record.resources.clone();
-            flags.depends_on = record.depends_on.clone();
-            flags.edit = self.edit_granted(&asker, &runner);
-            if self
-                .assign(&runner, Scope::Room, &asker, text, flags)
-                .is_none()
+            if !final_round
+                && crate::agent::rig_rmcp::task_probe_configured(&self.data, &deferred.check_tool)
             {
+                if self.pending_deferred_probes.contains(&record.id) {
+                    continue;
+                }
+                let task_id = record.id.clone();
+                let tool = deferred.check_tool.clone();
+                let args = deferred.check_args.clone();
+                let data = self.data.clone();
+                let tx = self.local_job_tx.clone();
+                self.pending_deferred_probes.insert(task_id.clone());
+                tokio::spawn(async move {
+                    let result = crate::agent::rig_rmcp::probe_task_tool(&data, &tool, &args).await;
+                    let _ = tx.send(LocalJobEvent::DeferredProbe { task_id, result });
+                });
                 continue;
             }
-            if let Some(mut current) = crate::ledger::task::load(&self.data, &record.id) {
-                if let Some(mut current_deferred) = current.deferred.clone() {
-                    if final_round {
-                        current.deferred = None;
-                    } else {
-                        current_deferred.attempts = next_attempt;
-                        current_deferred.next_check_at_ms = now.saturating_add(current_deferred.interval_ms);
-                        current.deferred = Some(current_deferred);
-                    }
-                    current.updated_ms = now;
-                    if let Err(error) = crate::ledger::task::save(&self.data, &current) {
-                        crate::log_err(
-                            &self.data,
-                            &format!("异步复查推进失败 {}：{error}", record.id),
-                        );
-                    } else {
-                        changed = true;
-                    }
-                }
-            }
+            changed |= self.wake_deferred(&record, deferred, next_attempt, final_round, None, now);
         }
         changed
+    }
+
+    /// 收到一次无模型探测的结果：只沿同一张卡处理，不新建任务或状态。
+    pub(super) fn finish_deferred_probe(&mut self, task_id: String, result: Result<String, String>) {
+        use crate::ledger::task::{self, TaskStatus};
+        self.pending_deferred_probes.remove(&task_id);
+        let now = now_ms();
+        let Some(mut record) = task::load(&self.data, &task_id) else {
+            return;
+        };
+        if record.deleted || record.pause_req || record.status == TaskStatus::Done {
+            return;
+        }
+        let Some(mut deferred) = record.deferred.clone() else {
+            return;
+        };
+        // 探测在途时模型/用户已续约到未来：这次旧结果不能抢跑。
+        if now < deferred.next_check_at_ms && !deferred.deadline_reached(now) {
+            return;
+        }
+        if self.jobs.values().any(|job| {
+            !interactive(&self.data, job)
+                && task::owner(&self.data, &job.id).as_deref() == Some(task_id.as_str())
+        }) {
+            return;
+        }
+        let next_attempt = deferred.attempts.saturating_add(1);
+        let final_round = deferred.deadline_reached(now) || deferred.max_checks_reached(next_attempt);
+        match result {
+            Ok(raw) => {
+                let fingerprint = crate::sha256_hex(raw.as_bytes());
+                let unchanged = deferred.probe_fingerprint.as_deref() == Some(fingerprint.as_str());
+                deferred.probe_fingerprint = Some(fingerprint);
+                deferred.last_probe_at_ms = Some(now);
+                if unchanged && !final_round {
+                    deferred.attempts = next_attempt;
+                    deferred.next_check_at_ms = now.saturating_add(deferred.interval_ms);
+                    record.deferred = Some(deferred.clone());
+                    record.updated_ms = now;
+                    if let Err(error) = task::save(&self.data, &record) {
+                        crate::log_err(&self.data, &format!("自动探测顺延保存失败 {task_id}：{error}"));
+                        return;
+                    }
+                    task::append_log(
+                        &self.data,
+                        &task_id,
+                        "probe_unchanged",
+                        None,
+                        "",
+                        &format!("只读探测无变化，顺延到 {}", deferred.next_check_at_ms),
+                    );
+                    self.publish_tasks();
+                    return;
+                }
+                // 首次建基线、发生变化或到达边界：沿用原模型续跑，仅多带一份新的观测。
+                let _ = self.wake_deferred(&record, deferred, next_attempt, final_round, Some(now), now);
+            }
+            Err(error) => {
+                // 探测失败不跳过：交回原模型判断（fail-open），不让工具故障造成静默漏事件。
+                crate::log_err(&self.data, &format!("自动探测失败 {task_id}：{error}"));
+                task::append_log(&self.data, &task_id, "probe_error", None, "", &error);
+                let _ = self.wake_deferred(&record, deferred, next_attempt, final_round, None, now);
+            }
+        }
+    }
+
+    /// 把同一张 `deferred` 卡续成普通任务 job。调用前已完成「无变化顺延/不需要探测」
+    /// 的门槛；这里只负责原协议里的入队和下一轮 bookkeeping。
+    fn wake_deferred(
+        &mut self,
+        record: &crate::ledger::task::TaskRecord,
+        deferred: crate::ledger::task::DeferredFollowUp,
+        next_attempt: u32,
+        final_round: bool,
+        probed_at: Option<u64>,
+        now: u64,
+    ) -> bool {
+        let asker = if record.source.from.trim().is_empty() {
+            rumi_core::protocol::DEFAULT_SOURCE.to_string()
+        } else {
+            record.source.from.clone()
+        };
+        let runner = pinned_runner_parts(
+            &record.runner,
+            &record.execution_device,
+            rumi_core::protocol::is_rumi(&record.runner),
+        );
+        if self.runner_host(&runner).is_none()
+            && !(rumi_core::protocol::is_device_agent_target(&runner)
+                && self.resolve_runner(Some(&runner)).is_ok())
+        {
+            return false;
+        }
+        let text = crate::ledger::task::check_prompt(record, &deferred, final_round);
+        let parent = record.jobs.last().cloned().unwrap_or_default();
+        let mut flags = AskFlags::task(None);
+        flags.parent = parent;
+        flags.task = true;
+        flags.managed = true;
+        flags.goal = Some(record.goal.clone());
+        flags.agent_driver = record.agent_driver.clone();
+        flags.priority = record.priority;
+        flags.resources = record.resources.clone();
+        flags.depends_on = record.depends_on.clone();
+        flags.edit = self.edit_granted(&asker, &runner);
+        if self
+            .assign(&runner, Scope::Room, &asker, text, flags)
+            .is_none()
+        {
+            return false;
+        }
+        let Some(mut current) = crate::ledger::task::load(&self.data, &record.id) else {
+            return false;
+        };
+        if let Some(mut current_deferred) = current.deferred.clone() {
+            if final_round {
+                current.deferred = None;
+            } else {
+                current_deferred.attempts = next_attempt;
+                current_deferred.next_check_at_ms = now.saturating_add(current_deferred.interval_ms);
+                if let Some(at) = probed_at {
+                    current_deferred.probe_fingerprint = deferred.probe_fingerprint.clone();
+                    current_deferred.last_probe_at_ms = Some(at);
+                }
+                current.deferred = Some(current_deferred);
+            }
+            current.updated_ms = now;
+            if let Err(error) = crate::ledger::task::save(&self.data, &current) {
+                crate::log_err(&self.data, &format!("异步复查推进失败 {}：{error}", record.id));
+                return false;
+            }
+            return true;
+        }
+        false
     }
 
     /// 待开始的卡自动进排队：口径是「所有待开始任务都可以进入排队」。

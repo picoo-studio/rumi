@@ -70,6 +70,8 @@ pub(super) struct Inner {
     chat_epoch: String,
     chat_receipts: HashMap<String, (std::time::Instant, Option<Hist>)>,
     pending_room_mentions: HashMap<String, String>,
+    /// 已派出只读探测、等结果回 Hub 的任务卡；防同一到期轮重复探测。
+    pending_deferred_probes: HashSet<String>,
     contexts: HashMap<String, Context>,
     jobs: HashMap<String, Job>,
     scheduling: bool,
@@ -182,6 +184,7 @@ pub async fn start_hub(
         chat_epoch: crate::agent::llm::session_id(),
         chat_receipts: HashMap::new(),
         pending_room_mentions: HashMap::new(),
+        pending_deferred_probes: HashSet::new(),
         token,
         clients: HashMap::new(),
         silent: HashSet::new(),

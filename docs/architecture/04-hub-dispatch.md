@@ -69,6 +69,8 @@
   - 测试：排序决胜、缺失/删除依赖放行、未成终态依赖阻塞投影、三态依赖等到 Done、等待卡可清依赖。
 - 上下游：依赖 `crate::limits`、`crate::ledger::{task,control,task_fold}`、`crate::integrations::cron`（经 load_queue）、`super::jobs::LaunchResult`。被 `mod.rs::start_hub`（load_queue）、dispatch/workspace（update/normalize_resources）、jobs（schedule/eligible/waiting_reason/身份族）、task_pool/runner_seats（槽位计数）广泛调用。
 
+- 到期先无模型探测：非末轮且 `check_tool` 属于 data/mcp.json 已配置的工具时，`activate_deferred` 只把任务加入 `pending_deferred_probes` 并异步调 `rig_rmcp::probe_task_tool`，不先起 job；`finish_deferred_probe` 回同一锁内处理：同 `work_id/tool/args` 续约保留 `probe_fingerprint/last_probe_at_ms`，回执哈希未变只 attempts+1 并把 next_check_at 顺延；首次建基线、发现变化、到次数/截止边界才走原 `wake_deferred` 续跑同一卡；探测报错记 `probe_error` 后 fail-open 交模型复核。指纹字段挂在原 deferred 上（不新增状态/账本），旧账本缺字段就是无基线。
+
 ### `src/hub/types.rs`
 - 职责：Hub 各职责模块共享的数据类型：job 快照与生命周期、派单旗标、进程内事件、席位与上下文，以及「这条 job 算不算有卡/走哪条 lane」的判定函数——是队列分池与单账本口径的类型基础。
 - 关键类型/函数/常量：

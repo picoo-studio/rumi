@@ -18,6 +18,7 @@ fn scratch_inner_at(dir: std::path::PathBuf) -> Inner {
         chat_epoch: "test-epoch".into(),
         chat_receipts: HashMap::new(),
         pending_room_mentions: HashMap::new(),
+        pending_deferred_probes: HashSet::new(),
         token: String::new(),
         clients: HashMap::new(),
         silent: HashSet::new(),
@@ -4765,6 +4766,132 @@ fn deferred_max_checks_triggers_final_round_and_clears_wait() {
     let after = task::load(&inner.data, &id).unwrap();
     assert!(after.deferred.is_none(), "达到上限后不再安排下一轮");
     assert_ne!(after.status, TaskStatus::Done, "未收口仍是未完成，不伪装完成");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+#[test]
+fn deferred_probe_skips_unchanged_round_and_wakes_on_change() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("deferred-probe-fingerprint");
+    let created = create(&mut inner, "外部状态不变时自动复查不启动模型", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.status = TaskStatus::Doing;
+    rec.runner = "rumi".into();
+    rec.source.from = "smc".into();
+    if rec.jobs.is_empty() {
+        rec.jobs.push("previous-attempt".into());
+    }
+    task::save(&inner.data, &rec).unwrap();
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("probe-work", 30, Some(6))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    let count_jobs = |inner: &Inner| {
+        inner
+            .jobs
+            .values()
+            .filter(|job| job.text.contains("【到期复查｜异步委派】"))
+            .count()
+    };
+    let make_due = |inner: &Inner, id: &str| {
+        let mut rec = task::load(&inner.data, id).unwrap();
+        let mut due = rec.deferred.clone().unwrap();
+        due.next_check_at_ms = now_ms().saturating_sub(1);
+        rec.deferred = Some(due);
+        task::save(&inner.data, &rec).unwrap();
+    };
+
+    // 第一次探测只建立基线，仍唤醒模型做首轮判断。
+    make_due(&inner, &id);
+    inner.finish_deferred_probe(id.clone(), Ok("{\"state\":\"running\",\"seq\":1}".into()));
+    assert_eq!(count_jobs(&inner), 1, "首次探测无基线，须唤醒模型");
+    let first = task::load(&inner.data, &id).unwrap().deferred.unwrap();
+    assert_eq!(first.attempts, 1);
+    assert!(first.probe_fingerprint.is_some());
+    assert!(first.last_probe_at_ms.is_some());
+
+    // 模拟该轮模型按同一 work_id 续约，探测基线和次数保留。
+    inner.jobs.clear();
+    inner
+        .task_tool_local(crate::agent::tools::task::TaskToolRequest::Defer {
+            task_id: id.clone(),
+            deferred: Some(deferred_input("probe-work", 30, Some(6))),
+            from: "smc".into(),
+        })
+        .unwrap();
+    let saved = task::load(&inner.data, &id).unwrap().deferred.unwrap();
+    assert_eq!(saved.probe_fingerprint, first.probe_fingerprint);
+    assert_eq!(saved.attempts, 1);
+
+    // 到点探测：回执与上次完全一致 -> 只顺延：不建 job、不占模型时间。
+    make_due(&inner, &id);
+    inner.finish_deferred_probe(id.clone(), Ok("{\"state\":\"running\",\"seq\":1}".into()));
+    assert_eq!(count_jobs(&inner), 0, "指纹未变不能起模型");
+    let skipped = task::load(&inner.data, &id).unwrap().deferred.unwrap();
+    assert_eq!(skipped.attempts, 2);
+    assert_eq!(skipped.probe_fingerprint, first.probe_fingerprint);
+    assert!(skipped.next_check_at_ms > now_ms());
+    assert_eq!(task::load(&inner.data, &id).unwrap().status, TaskStatus::Doing);
+
+    // 回执变化 -> 同一张卡唤醒模型，指纹更新为新基线。
+    make_due(&inner, &id);
+    inner.finish_deferred_probe(id.clone(), Ok("{\"state\":\"idle\",\"seq\":2}".into()));
+    assert_eq!(count_jobs(&inner), 1, "探测发现变化应唤醒模型");
+    let changed = task::load(&inner.data, &id).unwrap().deferred.unwrap();
+    assert_eq!(changed.attempts, 3);
+    assert_ne!(changed.probe_fingerprint, first.probe_fingerprint);
+
+    // 探测失败 fail-open：不把错误当无变化，仍交给模型复核。
+    inner.jobs.clear();
+    make_due(&inner, &id);
+    inner.finish_deferred_probe(id.clone(), Err("tool timeout".into()));
+    assert_eq!(count_jobs(&inner), 1, "探测失败不能静默跳过");
+    assert_eq!(task::load(&inner.data, &id).unwrap().deferred.unwrap().attempts, 4);
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+#[test]
+fn transient_upstream_502_retries_same_task_twice_then_reports_error() {
+    use crate::ledger::task;
+    let mut inner = scratch_inner("transient-502-retry");
+    let created = create(&mut inner, "改导出并验证", None);
+    let task_id = created["task_id"].as_str().unwrap().to_string();
+    let raw = "Rig loop 失败：ProviderResponseError: status 502 Bad Gateway: {\"error\":{\"message\":\"Upstream error\"}}";
+    let mut job_id = task_id.clone();
+
+    for attempt in 1..=2 {
+        let job = inner.jobs.remove(&job_id).expect("待执行作业应在内存队列");
+        inner.settle(job, Phase::Error, raw.into());
+        let retries = task::read_log(&inner.data, &task_id)
+            .into_iter()
+            .filter(|line| line["event"] == "retry_transient")
+            .count();
+        assert_eq!(retries, attempt, "可恢复 502 应自动接续");
+        let rec = task::load(&inner.data, &task_id).unwrap();
+        assert!(rec.result.contains("自动重试"), "卡上保留进度并注明重试");
+        let next = inner
+            .jobs
+            .keys()
+            .find(|id| **id != job_id)
+            .cloned()
+            .expect("同一张卡应生成接续作业");
+        assert_eq!(task::owner(&inner.data, &next).as_deref(), Some(task_id.as_str()));
+        job_id = next;
+    }
+
+    let job = inner.jobs.remove(&job_id).expect("第二次重试作业应在队列");
+    inner.settle(job, Phase::Error, raw.into());
+    let retries = task::read_log(&inner.data, &task_id)
+        .into_iter()
+        .filter(|line| line["event"] == "retry_transient")
+        .count();
+    assert_eq!(retries, 2, "重试上限两次，不能无限烧");
+    assert!(!task::read_log(&inner.data, &task_id).is_empty());
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 

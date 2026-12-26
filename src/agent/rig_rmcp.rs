@@ -321,6 +321,84 @@ impl MentionTools {
     }
 }
 
+/// 任务 `deferred.check_tool` 的无模型只读探测：按任务线权限装载已授权 MCP 工具，
+/// 只调用指定的一个工具并返回稳定的结果文本。没有工具可调用、权限不允许或调用失败
+/// 都明确报错，由调度侧按「探测失败，交给模型复核」处理，不能把空结果当成没变化。
+pub(crate) async fn probe_task_tool(
+    data: &Path,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<String, String> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| "探测参数不是 JSON 对象".to_string())?
+        .clone();
+    let policy = crate::security::perm::load(Some(data), Lane::Task);
+    let loaded = load(Some(data), None, &policy, Lane::Task).await;
+    let Some(tool) = loaded
+        .tools
+        .into_iter()
+        .find(|tool| tool.name().as_str() == tool_name)
+    else {
+        let warning = loaded.warnings.first().map(String::as_str).unwrap_or("不在已授权工具清单");
+        return Err(format!("任务探测工具 `{tool_name}` 不可用：{warning}"));
+    };
+    let mut context = ToolContext::new();
+    let call = tool.run_with(&mut context, Value::Object(args)).await;
+    let raw = context
+        .result::<rig_rmcp::McpCallToolResult>()
+        .map_err(|_| format!("任务探测工具 `{tool_name}` 未返回有效 MCP 回执"))?;
+    let Some(raw) = raw else {
+        return Err(match call {
+            Err(error) if error.kind() == rig_core::tool::ToolErrorKind::Timeout => {
+                format!("任务探测工具 `{tool_name}` 调用超时")
+            }
+            _ => format!("任务探测工具 `{tool_name}` 调用失败"),
+        });
+    };
+    let result = raw.0;
+    if let Some(value) = result.structured_content {
+        if result.is_error == Some(true) {
+            let text = crate::security::log_redaction::tool_log_owned(value.to_string());
+            return Err(format!("任务探测工具 `{tool_name}` 返回错误：{}", crate::clip_head(&text, 240)));
+        }
+        // 结构化回执用于比对：MCP 的结构化内容不含展示层时间戳，稳定序列化后做哈希。
+        return serde_json::to_string(&value)
+            .map_err(|error| format!("任务探测结果无法序列化：{error}"));
+    }
+    let text = join_text_blocks(result.content);
+    if result.is_error == Some(true) {
+        return Err(format!(
+            "任务探测工具 `{tool_name}` 返回错误：{}",
+            crate::clip_head(&text, 240)
+        ));
+    }
+    if text.trim().is_empty() {
+        return Err(format!("任务探测工具 `{tool_name}` 没有返回可核对的结果"));
+    }
+    Ok(text)
+}
+
+/// Hub 调度侧的同步快筛：当前 data 的 MCP 配置里确实有这个工具可能归属的服务器，
+/// 才值得异步探测；测试或未配置 MCP 的环境直接走原模型复查，不改变旧行为。
+pub(crate) fn task_probe_configured(data: &Path, tool_name: &str) -> bool {
+    let Ok(Some(snapshot)) = session_config(data) else {
+        return false;
+    };
+    let Ok(parsed) = snapshot.decoded() else {
+        return false;
+    };
+    parsed.servers.iter().any(|(server, cfg)| {
+        if cfg.is_disabled() {
+            return false;
+        }
+        let mut prefix = String::from("mcp_");
+        push_token(&mut prefix, server);
+        prefix.push('_');
+        tool_name.starts_with(&prefix)
+    })
+}
+
 fn structured_read_body(value: Value) -> (String, Option<Value>) {
     let body = value.to_string();
     match crate::security::log_redaction::tool_log_view(&body) {
@@ -1409,4 +1487,5 @@ mod tests {
             schema
         );
     }
+
 }
