@@ -19,16 +19,15 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-/// 对外三态口径：待办 / 在做 / 做完了。待提出人拍板标记优先；
-/// 只有账本状态 doing 才算在做，todo（含已停止回到待办的卡）不投影成在做。
+/// 对外三态口径：在办 / 等你决定 / 已结束。待提出人决定标记优先；
+/// 账本 todo 与 doing 都归「在办」，具体是排队、正在做、自动复查还是卡住由展示层写明。
 pub fn public_state_label(status: TaskStatus, await_owner: bool) -> &'static str {
     if await_owner {
-        "等你拍板"
+        "等你决定"
     } else {
         match status {
-            TaskStatus::Todo => "待办",
-            TaskStatus::Doing => "在做",
-            TaskStatus::Done => "做完了",
+            TaskStatus::Todo | TaskStatus::Doing => "在办",
+            TaskStatus::Done => "已结束",
         }
     }
 }

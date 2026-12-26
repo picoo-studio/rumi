@@ -1145,7 +1145,7 @@ pub struct Task {
     pub context_bytes: Option<u64>,
     pub title: String,
     pub status: String,
-    /// 对外三态之一「等你拍板」：卡上有待提出人拍板标记时为 true。
+    /// 对外主状态「等你决定」：卡上有待提出人拍板标记时为 true。
     #[serde(default)]
     pub await_owner: bool,
     /// 本轮回执声明受阻；由既有 self_check 派生，仅用于展示，不是新的生命周期状态。

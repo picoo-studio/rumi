@@ -351,7 +351,7 @@ pub(super) fn open_task(
     switch_target(ui, Target::Task(target.to_string()), net);
 }
 
-/// 从底栏三枚徽标（warning / error / doing）打开右侧在途任务清单（清空旧跳转栈）。
+/// 从底栏三枚徽标（等你决定 / 需要看看 / 在办）打开右侧任务清单（清空旧跳转栈）。
 pub(super) fn open_active_tasks(ui: &mut UiState, focus: super::StatusBadgeKind) {
     ui.detail.back_stack.clear();
     ui.detail.forward_stack.clear();
@@ -1551,7 +1551,7 @@ fn build_cron_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 task.title.trim()
             };
             let shown = crate::clip_head(first_line(title), 48);
-            let (state, _) = task_state(ui, task);
+            let state = task_state_summary(ui, task);
             let spans = vec![
                 Span::raw("  "),
                 Span::styled(
@@ -1739,7 +1739,7 @@ fn push_cron_run(rows: &mut Vec<BodyRow>, ui: &UiState, run: &CronRunItem, width
                 } else {
                     task.title.trim()
                 };
-                format!("{} · {}", crate::clip_head(first_line(title), 24), task_state(ui, task).0)
+                format!("{} · {}", crate::clip_head(first_line(title), 24), task_state_summary(ui, task))
             }
             None => format!("事项 {}", run.task_id),
         };
@@ -1803,34 +1803,46 @@ fn build_active_tasks_view(
     focus: super::StatusBadgeKind,
     width: usize,
 ) -> DetailView {
-    let mut anomalies: Vec<&Task> = Vec::new();
-    let mut pending: Vec<&Task> = Vec::new();
+    let mut decisions: Vec<&Task> = Vec::new();
     let mut blocked_tasks: Vec<&Task> = Vec::new();
-    let mut doing: Vec<&Task> = Vec::new();
+    let mut incomplete_tasks: Vec<&Task> = Vec::new();
+    let mut interrupted_tasks: Vec<&Task> = Vec::new();
+    let mut active_tasks: Vec<&Task> = Vec::new();
     for task in &ui.task_records {
         match super::status::classify_background_task(task) {
-            Some(super::StatusBadgeKind::Warning) => {
-                // warning 只来自两类，每条都必须落入下面两组之一，计数直接由分组长度算出，
-                // 不允许出现「底栏有数、点开清单空」的偏数。
-                match super::status::warning_reason(task) {
-                    Some(super::status::WarningReason::Decision) => pending.push(task),
-                    Some(super::status::WarningReason::Blocked) => blocked_tasks.push(task),
+            Some(super::StatusBadgeKind::Decision) => decisions.push(task),
+            Some(super::StatusBadgeKind::Attention) => {
+                // 需要看看的每条都必须按同一原因落进一组，计数由分组长度算出；
+                // 不允许底栏有数、点开清单却丢掉某类。
+                match super::status::attention_reason(task) {
+                    Some(super::status::AttentionReason::Blocked) => blocked_tasks.push(task),
+                    Some(super::status::AttentionReason::Incomplete) => {
+                        incomplete_tasks.push(task)
+                    }
+                    Some(super::status::AttentionReason::Interrupted) => {
+                        interrupted_tasks.push(task)
+                    }
                     None => {}
                 }
             }
-            Some(super::StatusBadgeKind::Error) => anomalies.push(task),
-            Some(super::StatusBadgeKind::Doing) => doing.push(task),
+            Some(super::StatusBadgeKind::Active) => active_tasks.push(task),
             None => {}
         }
     }
-    let warning_total = pending.len() + blocked_tasks.len();
+    let decision_total = decisions.len();
+    let attention_total =
+        blocked_tasks.len() + incomplete_tasks.len() + interrupted_tasks.len();
+    let active_total = active_tasks.len();
 
     let title = match focus {
-        super::StatusBadgeKind::Warning => "待拍板与受阻任务".to_string(),
-        super::StatusBadgeKind::Error => "异常任务".to_string(),
-        super::StatusBadgeKind::Doing => "在途任务".to_string(),
+        super::StatusBadgeKind::Decision => "等你决定".to_string(),
+        super::StatusBadgeKind::Attention => "需要看看".to_string(),
+        super::StatusBadgeKind::Active => "在办".to_string(),
     };
 
+    let err_style = Style::default()
+        .fg(ui.palette.err)
+        .add_modifier(Modifier::BOLD);
     let mut summary_spans = Vec::new();
     let mut push_summary = |text: String, style: Style| {
         if !summary_spans.is_empty() {
@@ -1838,28 +1850,23 @@ fn build_active_tasks_view(
         }
         summary_spans.push(Span::styled(text, style));
     };
-    if warning_total > 0 {
+    if decision_total > 0 {
         push_summary(
-            format!("warning {}", warning_total),
+            format!("等你决定 {}", decision_total),
             super::status::decision_style(ui),
         );
     }
-    if !anomalies.is_empty() {
-        push_summary(
-            format!("error {}", anomalies.len()),
-            Style::default()
-                .fg(ui.palette.err)
-                .add_modifier(Modifier::BOLD),
-        );
+    if attention_total > 0 {
+        push_summary(format!("需要看看 {}", attention_total), err_style);
     }
-    if !doing.is_empty() {
+    if active_total > 0 {
         push_summary(
-            format!("doing {}", doing.len()),
+            format!("在办 {}", active_total),
             Style::default().fg(ui.palette.summary),
         );
     }
     if summary_spans.is_empty() {
-        summary_spans.push(Span::styled("当前无在途任务", dim_style(ui)));
+        summary_spans.push(Span::styled("当前没有在办的事", dim_style(ui)));
     }
     let summary = Some(Line::from(summary_spans));
 
@@ -1903,20 +1910,24 @@ fn build_active_tasks_view(
                 title_links,
             )));
 
-            // 次级信息行紧贴标题：耗时 · 当前进展（异常分组再附一行原因），单行截断。
+            // 次级信息行：主状态（与组名重复不写）→ 情况标签 → 耗时 → 进展。
             let (state_label, state_color) = task_state(ui, task);
             let mut meta_spans = vec![Span::raw("  ".to_string())];
             let mut meta_styles_used = false;
             let mut push_meta = |text: String, style: Style| {
                 if meta_styles_used {
-                    meta_spans.push(Span::styled(" · ".to_string(), dim_style(ui)));
+                    meta_spans.push(Span::styled(" · ", dim_style(ui)));
                 }
                 meta_spans.push(Span::styled(text, style));
                 meta_styles_used = true;
             };
-            // 只有与分组名不同的状态才值得单列（如待拍板组里的「等你拍板」）。
             if state_label != group {
                 push_meta(state_label, Style::default().fg(state_color));
+            }
+            for label in task_situation_labels(task) {
+                if label != group {
+                    push_meta(label.to_string(), task_situation_style(ui, label));
+                }
             }
             if let Some(dur) = active_task_elapsed(task) {
                 push_meta(dur, dim_style(ui));
@@ -1927,7 +1938,7 @@ fn build_active_tasks_view(
                     push_meta(progress, dim_style(ui));
                 }
             }
-            if group == "异常" {
+            if group == "上次中断" {
                 let clean_result = strip_task_protocol(task.result.trim());
                 let reason = first_line(&clean_result).to_string();
                 if !reason.is_empty() {
@@ -1946,35 +1957,39 @@ fn build_active_tasks_view(
         }
     };
 
-    let show_warning = focus == super::StatusBadgeKind::Warning;
-    let show_error = focus == super::StatusBadgeKind::Error;
-    let show_doing = focus == super::StatusBadgeKind::Doing;
-    let empty = (show_warning && pending.is_empty() && blocked_tasks.is_empty())
-        || (show_error && anomalies.is_empty())
-        || (show_doing && doing.is_empty());
+    let show_decision = focus == super::StatusBadgeKind::Decision;
+    let show_attention = focus == super::StatusBadgeKind::Attention;
+    let show_active = focus == super::StatusBadgeKind::Active;
+    let empty = (show_decision && decisions.is_empty())
+        || (show_attention && attention_total == 0)
+        || (show_active && active_tasks.is_empty());
     if empty {
         let msg = match focus {
-            super::StatusBadgeKind::Warning => "当前没有待拍板或受阻任务。",
-            super::StatusBadgeKind::Error => "当前没有异常任务。",
-            super::StatusBadgeKind::Doing => "当前没有在途任务。",
+            super::StatusBadgeKind::Decision => "当前没有等你决定的事。",
+            super::StatusBadgeKind::Attention => "当前没有需要看看的事。",
+            super::StatusBadgeKind::Active => "当前没有在办的事。",
         };
         push_text(&mut rows, msg, dim_style(ui), width);
     } else {
-        if show_warning && !pending.is_empty() {
-            push_section(&mut rows, "待拍板", ui);
-            push_list(&mut rows, &pending, "待拍板");
+        if show_decision && !decisions.is_empty() {
+            push_section(&mut rows, "等你决定", ui);
+            push_list(&mut rows, &decisions, "等你决定");
         }
-        if show_warning && !blocked_tasks.is_empty() {
+        if show_attention && !blocked_tasks.is_empty() {
             push_section(&mut rows, "受阻", ui);
             push_list(&mut rows, &blocked_tasks, "受阻");
         }
-        if show_error && !anomalies.is_empty() {
-            push_section(&mut rows, "异常", ui);
-            push_list(&mut rows, &anomalies, "异常");
+        if show_attention && !incomplete_tasks.is_empty() {
+            push_section(&mut rows, "有一步没做成", ui);
+            push_list(&mut rows, &incomplete_tasks, "有一步没做成");
         }
-        if show_doing && !doing.is_empty() {
-            push_section(&mut rows, "在做", ui);
-            push_list(&mut rows, &doing, "在做");
+        if show_attention && !interrupted_tasks.is_empty() {
+            push_section(&mut rows, "上次中断", ui);
+            push_list(&mut rows, &interrupted_tasks, "上次中断");
+        }
+        if show_active && !active_tasks.is_empty() {
+            push_section(&mut rows, "在办", ui);
+            push_list(&mut rows, &active_tasks, "在办");
         }
     }
 
@@ -2232,7 +2247,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     let title = task_goal_title(raw_title, task.goal.trim());
     let (state_label, state_color) = task_state(ui, task);
 
-    // 副标题只放高信号状态元信息（状态 · 耗时 · 步数 · 设备），绝不复读标题文字。
+    // 副标题：主状态（在办/等你决定/已结束）→ 具体情况标签 → 耗时/步数/设备。
     let mut meta_parts = Vec::new();
     if let Some(dur) = task_duration_label(task) {
         meta_parts.push(dur);
@@ -2245,20 +2260,27 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
     if !task.execution_device.is_empty() {
         meta_parts.push(short_device_label(&task.execution_device));
     }
-    let summary = Some(Line::from(vec![
-        Span::styled(state_label.clone(), Style::default().fg(state_color)),
-        if meta_parts.is_empty() {
-            Span::raw(String::new())
-        } else {
-            Span::styled(
-                paint::fit(
-                    &format!(" · {}", meta_parts.join(" · ")),
-                    width.saturating_sub(UnicodeWidthStr::width(state_label.as_str())),
-                ),
-                dim_style(ui),
-            )
-        },
-    ]));
+    let mut summary_spans = vec![Span::styled(
+        state_label.clone(),
+        Style::default().fg(state_color),
+    )];
+    for label in task_situation_labels(task) {
+        summary_spans.push(Span::styled(" · ", dim_style(ui)));
+        summary_spans.push(Span::styled(
+            label.to_string(),
+            task_situation_style(ui, label),
+        ));
+    }
+    if !meta_parts.is_empty() {
+        summary_spans.push(Span::styled(
+            paint::fit(
+                &format!(" · {}", meta_parts.join(" · ")),
+                width.saturating_sub(UnicodeWidthStr::width(state_label.as_str()) + 4),
+            ),
+            dim_style(ui),
+        ));
+    }
+    let summary = Some(Line::from(summary_spans));
 
     let mut rows = Vec::new();
     let mut toc = Vec::new();
@@ -2304,7 +2326,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         if task.await_owner {
             push_text(
                 &mut rows,
-                "当前等待你拍板确认",
+                "当前等你决定",
                 super::status::decision_style(ui),
                 width,
             );
@@ -2326,7 +2348,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
                 let note = if task.steps.iter().any(|step| {
                     matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
                 }) {
-                    "这件事还没办完：有一步没做成。"
+                    "还在办，有一步没做成。"
                 } else {
                     "暂无单独写出的结论"
                 };
@@ -2381,7 +2403,7 @@ fn build_task_view(ui: &UiState, target: &str, width: usize) -> DetailView {
         if task.await_owner {
             push_text(
                 &mut rows,
-                "等待你拍板确认",
+                "等你决定",
                 super::status::decision_style(ui),
                 width,
             );
@@ -3169,45 +3191,76 @@ fn cron_human_schedule(item: &CronItem) -> String {
     expr.to_string()
 }
 
+/// 对外只有三个主状态：在办 / 等你决定 / 已结束。
+/// 账本状态不认识或为空时也归入「在办」，不把 unknown/error 等英文原样露给用户。
 fn task_state(ui: &UiState, task: &Task) -> (String, Color) {
-    match TaskStatus::from_name(&task.status) {
-        Some(status) => {
-            let blocked = task.blocked && status != TaskStatus::Done;
-            let auto_review = task.deferred.is_some() && status != TaskStatus::Done;
-            let unfinished = status != TaskStatus::Done
-                && task.steps.iter().any(|step| {
-                    matches!(step.status, StepStatus::Failed | StepStatus::Skipped)
-                });
-            (
-            if !task.await_owner && auto_review {
-                "自动跟进中".to_string()
-            } else if !task.await_owner && blocked {
-                "还没办成".to_string()
-            } else if !task.await_owner && unfinished {
-                "还没办完".to_string()
-            } else {
-                public_state_label(status, task.await_owner).to_string()
-            },
-            if task.await_owner {
-                ui.palette.gold
-            } else if blocked || unfinished {
-                ui.palette.gold
-            } else if status == TaskStatus::Done {
-                ui.palette.online
-            } else {
-                ui.palette.accent
-            },
-            )
-        }
-        None => (
-            if task.status.is_empty() {
-                "未知".to_string()
-            } else {
-                task.status.clone()
-            },
-            ui.palette.mist,
-        ),
+    let status = TaskStatus::from_name(&task.status);
+    let label = match status {
+        Some(status) => public_state_label(status, task.await_owner).to_string(),
+        None if task.await_owner => "等你决定".to_string(),
+        None => "在办".to_string(),
+    };
+    let color = if task.await_owner {
+        ui.palette.gold
+    } else if status == Some(TaskStatus::Done) {
+        ui.palette.online
+    } else {
+        ui.palette.accent
+    };
+    (label, color)
+}
+
+/// 第二行用来说明主状态的具体情况：排队/正在做/会自动复查/受阻/有一步没做成/上次中断。
+fn task_situation_labels(task: &Task) -> Vec<&'static str> {
+    if matches!(TaskStatus::from_name(&task.status), Some(TaskStatus::Done)) {
+        return Vec::new();
     }
+    let active = super::status::is_active_execution(task);
+    let deferred = task.deferred.is_some();
+    let interrupted = super::status::is_interrupted(task);
+    let blocked = task.blocked;
+    let incomplete = super::status::has_failed_or_skipped_step(task);
+    let mut labels = Vec::new();
+    if active {
+        labels.push("正在做");
+    } else if deferred {
+        labels.push("会自动复查");
+    } else if interrupted {
+        labels.push("上次中断");
+    } else if !task.await_owner && !blocked && !incomplete {
+        labels.push("排队中");
+    }
+    if deferred && !labels.contains(&"会自动复查") {
+        labels.push("会自动复查");
+    }
+    if blocked {
+        labels.push("受阻");
+    }
+    if incomplete {
+        labels.push("有一步没做成");
+    }
+    if interrupted && !labels.contains(&"上次中断") {
+        labels.push("上次中断");
+    }
+    labels
+}
+
+fn task_situation_style(ui: &UiState, label: &str) -> Style {
+    match label {
+        "受阻" | "有一步没做成" => Style::default().fg(ui.palette.gold),
+        "上次中断" => Style::default()
+            .fg(ui.palette.err)
+            .add_modifier(Modifier::BOLD),
+        "正在做" | "会自动复查" => Style::default().fg(ui.palette.accent),
+        _ => dim_style(ui),
+    }
+}
+
+/// 一行说明：主状态 + 具体情况标签，供关联任务摘要等窄位置复用。
+fn task_state_summary(ui: &UiState, task: &Task) -> String {
+    let mut parts = vec![task_state(ui, task).0];
+    parts.extend(task_situation_labels(task).into_iter().map(str::to_string));
+    parts.join(" · ")
 }
 
 fn task_matches(task: &Task, target: &str) -> bool {
@@ -3490,7 +3543,8 @@ mod tests {
             }
         }))
         .expect("task");
-        assert_eq!(task_state(&ui, &task).0, "自动跟进中");
+        assert_eq!(task_state(&ui, &task).0, "在办");
+        assert_eq!(task_situation_labels(&task), vec!["会自动复查"]);
         ui.task_records.push(task);
         ui.cron_items.push(CronItem {
             id: "cron-1".into(),
@@ -3519,7 +3573,7 @@ mod tests {
             .map(|row| row.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("跟进票据失败用例 · 自动跟进中"), "{text}");
+        assert!(text.contains("跟进票据失败用例 · 在办 · 会自动复查"), "{text}");
         assert!(text.contains("下次自动检查"), "{text}");
         assert!(!text.contains("这里不应占据 cron 首屏"), "{text}");
         assert!(view
@@ -3805,7 +3859,7 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        // 当前进展是一句人话，不贴命令、路径，也不带与「在做」打架的单步「完成 · 0ms」。
+        // 当前进展是一句人话，不贴命令、路径，也不带与「正在做」打架的单步「完成 · 0ms」。
         assert!(text.contains("已做到第 2 步，最近在执行命令"), "{text}");
         assert!(!text.contains("ls -laR"), "{text}");
         assert!(!text.contains("/Users/"), "{text}");
@@ -4480,7 +4534,7 @@ mod tests {
                 execution_device: "briefguodeMac-Studio".into(),
                 context_bytes: None,
                 title: "推进 GPOS 结算会话收口".into(),
-                status: "doing".into(),
+                status: "inflight".into(),
                 await_owner: false,
                 blocked: false,
                 result: String::new(),
@@ -4539,10 +4593,10 @@ mod tests {
                 deferred: None,
             },
         ];
-        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Doing);
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Active);
         let view = build_view(&ui, 72);
         assert_eq!(view.kind_tag, "清单");
-        assert_eq!(view.title, "在途任务");
+        assert_eq!(view.title, "在办");
         let text: String = view
             .body
             .iter()
@@ -4551,7 +4605,7 @@ mod tests {
             .join("
 ");
         assert!(text.contains("推进 GPOS 结算会话收口"), "{text}");
-        // doing 清单只列在跑的卡；异常卡归 error 清单。
+        // 在办清单只列正常在办的卡；中断卡归需要看看。
         assert!(!text.contains("核对异常卡"), "{text}");
         assert!(text.contains("15s"), "{text}");
         let targets: Vec<&str> = view
@@ -4564,9 +4618,9 @@ mod tests {
         assert!(targets.contains(&"card-run-1"));
         assert!(!targets.contains(&"card-err-1"));
 
-        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Error);
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Attention);
         let view = build_view(&ui, 72);
-        assert_eq!(view.title, "异常任务");
+        assert_eq!(view.title, "需要看看");
         let text: String = view
             .body
             .iter()
@@ -4591,22 +4645,22 @@ mod tests {
             "title": "等你定导出方案",
             "status": "todo",
             "await_owner": true,
-            "result": "两个方案需要拍板",
+            "result": "两个方案需要你决定",
             "source": "slash",
             "created_ms": 1_796_562_000_000u64,
             "updated_ms": 1_796_562_012_000u64,
         }))
         .expect("卡");
         ui.task_records = vec![pending];
-        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Warning);
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Decision);
         let view = build_view(&ui, 72);
-        assert_eq!(view.title, "待拍板与受阻任务");
+        assert_eq!(view.title, "等你决定");
         let summary = view.summary.as_ref().expect("summary");
         let pending_span = summary
             .spans
             .iter()
-            .find(|span| span.content.contains("warning 1"))
-            .expect("warning 计数");
+            .find(|span| span.content.contains("等你决定 1"))
+            .expect("等你决定计数");
         assert_eq!(pending_span.style.fg, Some(ui.palette.gold));
         assert!(pending_span.style.add_modifier.contains(Modifier::BOLD));
         let text: String = view
@@ -4615,15 +4669,15 @@ mod tests {
             .map(|r| r.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("待拍板"), "{text}");
+        assert!(text.contains("等你决定"), "{text}");
         assert!(text.contains("等你定导出方案"), "{text}");
-        assert!(text.contains("等你拍板"), "{text}");
+        assert!(!text.contains("待拍板") && !text.contains("等你拍板"), "{text}");
     }
 
-    /// 点 warning 同时列出「待拍板任务」「受阻任务」两组；分组标题保持中文；
-    /// 停着且有失败步骤的卡归 error（异常）；在跑且有失败步骤的卡归 doing。
+    /// 三组各自只列自己那一桶：等你决定、需要看看（受阻/有一步没做成/上次中断）、在办。
+    /// 在办里没有活跃执行的 doing 归上次中断；在跑且有失败步骤的仍进需要看看。
     #[test]
-    fn warning_list_shows_decision_and_blocked_groups() {
+    fn task_lists_separate_decisions_attention_and_active() {
         let mut ui = super::super::state::bare("tester");
         let awaited: Task = serde_json::from_value(serde_json::json!({
             "id": "card-await-1",
@@ -4639,7 +4693,7 @@ mod tests {
             "created_ms": 1,
             "updated_ms": 2,
         }))
-        .expect("待拍板卡");
+        .expect("等你决定卡");
         let blocked: Task = serde_json::from_value(serde_json::json!({
             "id": "card-blocked-1",
             "job_id": "job-blocked-1",
@@ -4647,9 +4701,9 @@ mod tests {
             "from": "mac",
             "runner": "rumi",
             "title": "补生产凭据",
-            "status": "doing",
+            "status": "inflight",
             "blocked": true,
-            "conclusion": "还没办成：缺少生产接口凭据",
+            "conclusion": "受阻：缺少生产接口凭据",
             "result": "受阻",
             "source": "slash",
             "created_ms": 1,
@@ -4672,24 +4726,39 @@ mod tests {
         }))
         .expect("停着的卡");
         let running_failed: Task = serde_json::from_value(serde_json::json!({
-            "id": "card-running-1",
-            "job_id": "job-running-1",
+            "id": "card-running-failed-1",
+            "job_id": "job-running-failed-1",
             "scope": "room",
             "from": "mac",
             "runner": "rumi",
             "title": "在跑且有过失败步骤",
-            "status": "doing",
+            "status": "inflight",
             "result": "",
             "source": "slash",
             "steps": [{"n": 1, "title": "补测试", "status": "failed", "summary": "依赖失败"}],
             "created_ms": 1,
             "updated_ms": 2,
         }))
-        .expect("在跑的卡");
-        ui.task_records = vec![awaited, blocked, stalled, running_failed];
-        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Warning);
+        .expect("在跑且有失败步骤的卡");
+        let running_ok: Task = serde_json::from_value(serde_json::json!({
+            "id": "card-running-ok-1",
+            "job_id": "job-running-ok-1",
+            "scope": "room",
+            "from": "mac",
+            "runner": "rumi",
+            "title": "正常在跑的卡",
+            "status": "inflight",
+            "result": "",
+            "source": "slash",
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("正常在跑的卡");
+        ui.task_records = vec![awaited, blocked, stalled, running_failed, running_ok];
+
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Decision);
         let view = build_view(&ui, 100);
-        assert_eq!(view.title, "待拍板与受阻任务");
+        assert_eq!(view.title, "等你决定");
         let summary = view
             .summary
             .as_ref()
@@ -4698,52 +4767,52 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>();
-        assert!(summary.contains("warning 2"), "{summary}");
-        assert!(summary.contains("doing 1"), "{summary}");
-        assert!(summary.contains("error 1"), "{summary}");
+        assert!(summary.contains("等你决定 1"), "{summary}");
+        assert!(summary.contains("需要看看 3"), "{summary}");
+        assert!(summary.contains("在办 1"), "{summary}");
         let text: String = view
             .body
             .iter()
             .map(|row| row.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("待拍板"), "{text}");
-        assert!(text.contains("受阻"), "{text}");
         assert!(text.contains("等你定是否继续"), "{text}");
+        assert!(!text.contains("补生产凭据"), "{text}");
+        assert!(!text.contains("正常在跑的卡"), "{text}");
+
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Attention);
+        let view = build_view(&ui, 100);
+        assert_eq!(view.title, "需要看看");
+        let text: String = view
+            .body
+            .iter()
+            .map(|row| row.rendered.plain.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("受阻"), "{text}");
+        assert!(text.contains("有一步没做成"), "{text}");
         assert!(text.contains("补生产凭据"), "{text}");
-        assert!(!text.contains("未办完"), "{text}");
-        assert!(!text.contains("停着等重来"), "{text}");
-        assert!(!text.contains("在跑且有过失败步骤"), "{text}");
-        assert_eq!(text.matches("等你拍板").count(), 1, "只有正式待拍板行标等你拍板：{text}");
-        assert!(text.contains("还没办成"), "{text}");
-
-        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Error);
-        let view = build_view(&ui, 100);
-        assert_eq!(view.title, "异常任务");
-        let text: String = view
-            .body
-            .iter()
-            .map(|row| row.rendered.plain.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
         assert!(text.contains("停着等重来"), "{text}");
-        assert!(text.contains("仍有失败步骤"), "{text}");
-        assert!(!text.contains("补生产凭据"), "{text}");
+        assert!(text.contains("在跑且有过失败步骤"), "{text}");
+        assert!(!text.contains("等你定是否继续"), "{text}");
+        assert!(!text.contains("正常在跑的卡"), "{text}");
 
-        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Doing);
+        open_active_tasks(&mut ui, super::super::StatusBadgeKind::Active);
         let view = build_view(&ui, 100);
-        assert_eq!(view.title, "在途任务");
+        assert_eq!(view.title, "在办");
         let text: String = view
             .body
             .iter()
             .map(|row| row.rendered.plain.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("在跑且有过失败步骤"), "{text}");
+        assert!(text.contains("正常在跑的卡"), "{text}");
+        assert!(text.contains("正在做"), "{text}");
         assert!(!text.contains("补生产凭据"), "{text}");
+        assert!(!text.contains("停着等重来"), "{text}");
     }
 
-    /// 三枚徽标的计数必须和点开后的清单条数一一对应，且 warning 计数 == 待拍板 + 受阻。
+    /// 三枚徽标的计数必须和点开后的清单条数一一对应：等你决定 / 需要看看（受阻+有一步没做成+上次中断）/ 在办。
     /// 不允许出现「底栏有数、点开清单空」。
     #[test]
     fn active_task_counts_match_listed_items() {
@@ -4765,7 +4834,7 @@ mod tests {
         let mut ui = super::super::state::bare("tester");
         let mut awaited = task_json_extra("card-await", "todo");
         awaited["await_owner"] = serde_json::json!(true);
-        let mut blocked = task_json_extra("card-blocked", "doing");
+        let mut blocked = task_json_extra("card-blocked", "inflight");
         blocked["blocked"] = serde_json::json!(true);
         let mut stalled = task_json_extra("card-stalled", "todo");
         stalled["steps"] = serde_json::json!([
@@ -4773,14 +4842,14 @@ mod tests {
         ]);
         let mut rig_failed = task_json_extra("card-rig", "todo");
         rig_failed["result"] = serde_json::json!("Rig loop 失败：ProviderResponseError 502");
-        let mut chat = task_json_extra("card-chat", "doing");
+        let mut chat = task_json_extra("card-chat", "inflight");
         chat["source"] = serde_json::json!("chat");
         let records = vec![
             awaited,
             blocked,
             stalled,
             rig_failed,
-            task_json_extra("card-running", "doing"),
+            task_json_extra("card-running", "inflight"),
             task_json_extra("card-done", "done"),
             chat,
         ];
@@ -4790,9 +4859,9 @@ mod tests {
             .collect();
 
         let cases = [
-            (super::super::StatusBadgeKind::Warning, "warning", 2usize),
-            (super::super::StatusBadgeKind::Error, "error", 2usize),
-            (super::super::StatusBadgeKind::Doing, "doing", 1usize),
+            (super::super::StatusBadgeKind::Decision, "等你决定", 1usize),
+            (super::super::StatusBadgeKind::Attention, "需要看看", 3usize),
+            (super::super::StatusBadgeKind::Active, "在办", 1usize),
         ];
         for (kind, badge, expected) in cases {
             open_active_tasks(&mut ui, kind);
@@ -4852,8 +4921,8 @@ mod tests {
         let spans: Vec<_> = view.body.iter().flat_map(|r| r.rendered.spans.iter()).collect();
         let pending = spans
             .iter()
-            .find(|span| span.content.contains("当前等待你拍板确认"))
-            .expect("待拍板标识");
+            .find(|span| span.content.contains("当前等你决定"))
+            .expect("等你决定标识");
         assert_eq!(pending.style.fg, Some(ui.palette.gold));
         assert!(pending.style.add_modifier.contains(Modifier::BOLD));
     }
@@ -4986,21 +5055,62 @@ mod tests {
     }
 
     #[test]
-    fn task_state_labels_blocked_and_unfinished_before_done() {
+    fn task_state_only_uses_three_user_words_and_situations_live_in_second_line() {
         let ui = state::bare("tester");
-        let make = |status: &str, blocked: bool, step: &str| -> Task {
-            serde_json::from_value(serde_json::json!({
+        let make = |status: &str, blocked: bool, step: &str, deferred: bool| -> Task {
+            let mut value = serde_json::json!({
                 "id": "card-state", "job_id": "card-state", "scope": "room",
                 "from": "mac", "runner": "rumi", "title": "状态展示",
                 "status": status, "blocked": blocked,
                 "result": "", "steps": [{"n": 1, "title": "一步", "status": step}],
                 "created_ms": 1, "updated_ms": 2
-            }))
-            .expect("task")
+            });
+            if deferred {
+                value["deferred"] = serde_json::json!({
+                    "next_check_at_ms": 10, "interval_ms": 1000, "attempts": 1
+                });
+            }
+            serde_json::from_value(value).expect("task")
         };
-        assert_eq!(task_state(&ui, &make("doing", true, "pending")).0, "还没办成");
-        assert_eq!(task_state(&ui, &make("doing", false, "failed")).0, "还没办完");
-        assert_eq!(task_state(&ui, &make("done", true, "skipped")).0, "做完了");
+        assert_eq!(task_state(&ui, &make("inflight", true, "pending", false)).0, "在办");
+        assert_eq!(task_state(&ui, &make("inflight", false, "failed", false)).0, "在办");
+        assert_eq!(task_state(&ui, &make("done", true, "skipped", false)).0, "已结束");
+        assert_eq!(task_state(&ui, &make("todo", false, "pending", false)).0, "在办");
+        assert_eq!(task_state(&ui, &make("error", false, "pending", false)).0, "在办");
+        assert_eq!(task_state(&ui, &make("unknown-raw", false, "pending", false)).0, "在办");
+        let mut waiting = make("todo", false, "pending", false);
+        waiting.await_owner = true;
+        assert_eq!(task_state(&ui, &waiting).0, "等你决定");
+        assert!(task_situation_labels(&waiting).is_empty());
+
+        assert_eq!(
+            task_situation_labels(&make("inflight", false, "pending", false)),
+            vec!["正在做"]
+        );
+        assert_eq!(
+            task_situation_labels(&make("doing", false, "pending", false)),
+            vec!["上次中断"]
+        );
+        assert_eq!(
+            task_situation_labels(&make("doing", false, "pending", true)),
+            vec!["会自动复查"]
+        );
+        assert_eq!(
+            task_situation_labels(&make("todo", false, "pending", false)),
+            vec!["排队中"]
+        );
+        assert_eq!(
+            task_situation_labels(&make("todo", true, "pending", false)),
+            vec!["受阻"]
+        );
+        assert_eq!(
+            task_situation_labels(&make("inflight", false, "failed", false)),
+            vec!["正在做", "有一步没做成"]
+        );
+        assert_eq!(
+            task_situation_labels(&make("inflight", true, "failed", false)),
+            vec!["正在做", "受阻", "有一步没做成"]
+        );
     }
 
     fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {

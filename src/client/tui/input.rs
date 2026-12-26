@@ -695,7 +695,7 @@ fn room_key_tracked(
     false
 }
 
-/// 点底栏「在做 N」「异常 M」：在右侧详情面板直接打开在途任务清单。
+/// 点底栏「等你决定 N」「需要看看 N」「在办 N」：在右侧详情面板直接打开任务清单。
 pub(super) fn click_status(ui: &mut UiState, col: u16, row: u16) -> bool {
     let Some(kind) = ui
         .status_marks
@@ -2186,13 +2186,13 @@ mod tests {
             x: 10,
             y: 23,
             w: 6,
-            kind: super::super::state::StatusBadgeKind::Doing,
+            kind: super::super::state::StatusBadgeKind::Active,
         });
         assert!(click_status(&mut ui, 12, 23));
         assert_eq!(
             ui.detail.open,
             Some(super::super::detail::Target::ActiveTasks(
-                super::super::state::StatusBadgeKind::Doing
+                super::super::state::StatusBadgeKind::Active
             ))
         );
         // 从清单进入具体任务详情，Esc 先退回清单，再按 Esc 关闭面板。
@@ -2210,7 +2210,7 @@ mod tests {
         assert_eq!(
             ui.detail.open,
             Some(super::super::detail::Target::ActiveTasks(
-                super::super::state::StatusBadgeKind::Doing
+                super::super::state::StatusBadgeKind::Active
             ))
         );
         assert!(super::super::detail::key(

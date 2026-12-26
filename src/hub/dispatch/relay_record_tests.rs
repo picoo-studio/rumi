@@ -2509,7 +2509,7 @@ fn blocked_receipt_reports_reason_to_room_without_completing() {
             _ => None,
         })
         .expect("受阻结果应回到来源房间");
-    assert!(report.contains("还没办成：缺少生产凭据"), "{report}");
+    assert!(report.contains("受阻：缺少生产凭据"), "{report}");
     assert!(!report.contains("任务卡") && !report.contains("结案"), "{report}");
     assert!(report.contains(&format!("rumi-task:{id}")), "{report}");
     std::fs::remove_dir_all(&inner.data).unwrap();

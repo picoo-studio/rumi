@@ -136,7 +136,7 @@ pub(super) struct UiState {
     /// 折叠通知行的可点区域（点一下展开/折回）。
     pub(super) notice_marks: Vec<NoticeHit>,
     pub(super) link_marks: Vec<LinkHit>,
-    /// 底栏「在做 N」「异常 M」的可点命中区。
+    /// 底栏「等你决定 N」「需要看看 N」「在办 N」的可点命中区。
     pub(super) status_marks: Vec<StatusHit>,
     /// 已展开的通知（键见 `transcript::notice_key`）；空 = 全部保持折叠。
     pub(super) notice_open: std::collections::HashSet<u64>,
@@ -274,15 +274,15 @@ pub(super) struct LinkHit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StatusBadgeKind {
-    /// 需要你处理：等你拍板、受阻、或停着且有失败/跳过步骤。
-    Warning,
-    /// 异常信号：状态 error/failed，或结果里带失联/进程不在/断线/未自动排队。
-    Error,
-    /// 正在跑。
-    Doing,
+    /// 等你决定：卡上正式等着提出人决定。
+    Decision,
+    /// 需要看看：受阻、有一步没做成、上次中断。
+    Attention,
+    /// 在办：未结束且当前无需额外关注的任务。
+    Active,
 }
 
-/// 底栏「在做 N」「异常 M」在屏幕上的可点命中区。
+/// 底栏「等你决定 N」「需要看看 N」「在办 N」在屏幕上的可点命中区。
 pub(super) struct StatusHit {
     pub(super) x: u16,
     pub(super) y: u16,

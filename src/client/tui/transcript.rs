@@ -862,7 +862,7 @@ fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
     index.task_of(b).is_some()
 }
 
-/// 默认只冒泡任务交付结果、待拍板或异常/失联/失败，静默中间派单与建卡过程。
+/// 默认只冒泡任务交付结果、等你决定或异常/失联/失败，静默中间派单与建卡过程。
 fn notice_is_terminal_or_anomaly(index: &TaskIndex<'_>, group: &[&Bubble]) -> bool {
     if group.iter().any(|b| {
         let card = notice_card(index, b);
@@ -1202,7 +1202,7 @@ fn render_notice(
     // 次数只在真重复时出现，一次就只说一次；裸卡号不再出现在通知行里。
     let mut tail = String::new();
     if pending {
-        tail.push_str(" · 待拍板");
+        tail.push_str(" · 等你决定");
     }
     if !followup {
         tail.push_str(&format!(" · {}", hhmmss(newest)));
@@ -1211,12 +1211,12 @@ fn render_notice(
         }
     }
     if open {
-        // 展开：标题与卡信息（类别、待拍板、钟点、设备、次数）收在同一行；
+        // 展开：标题与卡信息（类别、等你决定、钟点、设备、次数）收在同一行；
         // 正文按时间追在后面。
         let mut items = notice_prefix_items(mark, &prefix, mark_style, style);
         items.push((Span::styled(title.clone(), title_style), title_link.clone()));
         if pending {
-            items.push((Span::styled(" · 待拍板".to_string(), decision_style), None));
+            items.push((Span::styled(" · 等你决定".to_string(), decision_style), None));
         }
         if !followup {
             items.push((Span::styled(format!(" · {label}"), style), None));
@@ -1278,7 +1278,7 @@ fn render_notice(
             }
         }
     } else {
-        // 折叠：标题 + 待拍板 + 最近一次钟点 + 次数，收成一整行。
+        // 折叠：标题 + 等你决定 + 最近一次钟点 + 次数，收成一整行。
         let head_w = UnicodeWidthStr::width(mark) + UnicodeWidthStr::width(prefix.as_str());
         let used = head_w + UnicodeWidthStr::width(tail.as_str());
         let budget = wrap_w.saturating_sub(used).max(8);
@@ -1288,7 +1288,7 @@ fn render_notice(
             title_link,
         ));
         if pending {
-            items.push((Span::styled(" · 待拍板".to_string(), decision_style), None));
+            items.push((Span::styled(" · 等你决定".to_string(), decision_style), None));
         }
         if !followup {
             items.push((
@@ -2738,24 +2738,24 @@ mod tests {
         ui.task_records[0].await_owner = true;
         let index = TaskIndex::new(&ui);
         let after_key = notice_cache_key(&index, &[&dispatch], 120, false);
-        assert_ne!(before_key, after_key, "待拍板状态变化要使通知缓存失效");
+        assert_ne!(before_key, after_key, "等你决定状态变化要使通知缓存失效");
         assert!(
             notice_is_terminal_or_anomaly(&index, &[&dispatch]),
-            "待拍板通知默认要冒泡"
+            "等你决定通知默认要冒泡"
         );
 
         let folded = render_notice(&ui, &index, &[&dispatch], 120, false);
         let out = rows(&folded);
         assert_eq!(out.len(), 1, "折叠成一行：{out:?}");
         assert!(out[0].contains(TITLE), "{out:?}");
-        assert!(out[0].contains("待拍板"), "{out:?}");
+        assert!(out[0].contains("等你决定"), "{out:?}");
         assert!(!out[0].contains(CARD), "不出现裸卡号：{out:?}");
         let pending = folded
             .lines
             .iter()
             .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("待拍板"))
-            .expect("待拍板标");
+            .find(|span| span.content.contains("等你决定"))
+            .expect("等你决定标");
         assert_eq!(pending.style.fg, Some(ui.palette.gold));
         assert!(pending.style.add_modifier.contains(Modifier::BOLD));
         assert!(

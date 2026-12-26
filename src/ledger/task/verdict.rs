@@ -56,7 +56,7 @@ impl DeliveryVerdict {
             Self::Unknown => "还没有交付结果",
             Self::Succeeded => "办成了",
             Self::NoChange => "确认无需改动",
-            Self::Unfinished => "没办成，待决定",
+            Self::Unfinished => "目前还没有可核的结论",
             Self::Stopped => "已停止",
         }
     }

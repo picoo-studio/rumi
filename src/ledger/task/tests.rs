@@ -365,7 +365,7 @@ fn stop_clears_dispatch_and_receipt_marks() {
     assert!(state["receipt"].is_null());
     assert!(state["execution_delivered"].is_null());
     // 对外标签与孤儿投影都不把回到 todo 的停止卡算成在做。
-    assert_eq!(public_state_label(after.status, after.owner_decision.is_some()), "待办");
+    assert_eq!(public_state_label(after.status, after.owner_decision.is_some()), "在办");
     let mut task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
         "id": id, "job_id": id, "scope": "room", "from": "smc", "runner": "mac/rumi",
         "title": "在跑的卡", "status": "todo", "result": rumi_core::protocol::STOPPED,
@@ -905,8 +905,8 @@ mod no_change_protocol_tests {
         assert!(!todos_all_checked(&finished));
         assert!(!finalize_ready(&finished));
         let report = crate::ledger::task::task_chat_conclusion(&finished);
-        assert!(report.contains("这件事还没办完：有一步没做成"), "{report}");
-        assert!(crate::ledger::task::public_task_conclusion(&finished).contains("这件事还没办完：有一步没做成"));
+        assert!(report.contains("还在办，有一步没做成"), "{report}");
+        assert!(crate::ledger::task::public_task_conclusion(&finished).contains("还在办，有一步没做成"));
         assert!(!report.contains("任务卡") && !report.contains("结案"), "{report}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -989,12 +989,12 @@ mod no_change_protocol_tests {
             ..Default::default()
         });
         let report = crate::ledger::task::task_chat_conclusion(&card);
-        assert!(report.contains("还没办成：缺少生产接口凭据"), "{report}");
+        assert!(report.contains("受阻：缺少生产接口凭据"), "{report}");
         assert!(!report.contains("已收尾") && !report.contains("已全部完成"), "{report}");
         assert!(!report.contains("任务卡") && !report.contains("结案"), "{report}");
         assert_eq!(
             crate::ledger::task::blocked_conclusion(&card),
-            "还没办成：缺少生产接口凭据，无法完成验证"
+            "受阻：缺少生产接口凭据，无法完成验证"
         );
     }
 
@@ -1027,7 +1027,7 @@ mod no_change_protocol_tests {
         assert!(delivery_declares_blocked(&finished));
         assert!(!finalize_ready(&finished));
         let report = crate::ledger::task::blocked_conclusion(&finished);
-        assert!(report.contains("还没办成：卡住了") && report.contains("说明还不完整"), "{report}");
+        assert!(report.contains("受阻：卡住了") && report.contains("说明还不完整"), "{report}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
