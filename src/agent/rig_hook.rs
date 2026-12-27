@@ -530,7 +530,7 @@ impl Pending {
 /// 尾部最近消息按 `keep_recent_tokens` 原样保留。
 ///
 /// 压缩线取 `llm.json` 的 `compact_at_tokens` 与 `history_trim_at_tokens` 中更早者
-/// （默认 1M / 48K），保留开头字符数取 `tool_result_head_chars`（默认 512），
+/// （默认 1M / 32K），保留开头字符数取 `tool_result_head_chars`（默认 512），
 /// 配置每轮重读，改完下一条消息生效。
 pub(super) struct ContextBudgetHook {
     trim_at_tokens: u64,
@@ -1051,6 +1051,31 @@ mod tests {
             .as_text()
             .unwrap();
         assert!(text.starts_with("[工具输出已压缩：原文 20000 字"));
+    }
+
+    #[test]
+    fn context_budget_trims_old_tool_outputs_before_legacy_48k_threshold() {
+        let big = "界".repeat(19_000);
+        let history = vec![
+            tool_result_message("call-old", &big),
+            tool_result_message("call-recent", &big),
+        ];
+        let before = estimate_tokens(&history);
+        assert!(before > DEFAULT_HISTORY_TRIM_AT_TOKENS);
+        assert!(before < 48_000);
+        // 旧 48K 默认不会触发压缩，新 32K 默认应立即压掉旧工具输出。
+        assert!(trim_history(&history, 48_000, 20_000, 512).is_none());
+        let trimmed = trim_history(&history, DEFAULT_HISTORY_TRIM_AT_TOKENS, 20_000, 512)
+            .expect("超过 32K 默认线后应压掉旧工具输出");
+        assert!(estimate_tokens(&trimmed) < before);
+        assert_eq!(trimmed[1].as_ref(), history[1].as_ref());
+        let Message::User { content } = trimmed[0].as_ref() else {
+            panic!("结构应保持为用户消息");
+        };
+        let text = content[0].as_tool_result().unwrap().content[0]
+            .as_text()
+            .unwrap();
+        assert!(text.starts_with("[工具输出已压缩：原文 19000 字"));
     }
 
     #[test]

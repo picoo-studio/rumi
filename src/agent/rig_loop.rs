@@ -1177,7 +1177,7 @@ mod tests {
             keep_recent_tokens: 20_000,
             keep_head_tokens: 4_000,
             compact_at_tokens: 1_000_000,
-            history_trim_at_tokens: 48_000,
+            history_trim_at_tokens: 32_000,
             tool_result_head_chars: 512,
         };
         let raw = "ProviderResponseError: status 400 Bad Request: refused";

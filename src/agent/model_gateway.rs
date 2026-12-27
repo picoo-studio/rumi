@@ -108,7 +108,10 @@ pub(crate) const DEFAULT_KEEP_HEAD_TOKENS: u64 = 4_000;
 /// 需要软线时在 llm.json 显式写 compact_at_tokens 覆盖。
 pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 1_000_000;
 /// 回合内历史涨过它就先压旧工具输出（token）；与 compact_at_tokens 取更早者。
-pub(crate) const DEFAULT_HISTORY_TRIM_AT_TOKENS: u64 = 48_000;
+/// 从 48_000 收紧到 32_000，在保持高于 DEFAULT_KEEP_RECENT_TOKENS (20_000)
+/// 以免误伤近期上下文的前提下，更早裁掉旧工具输出以降低单轮重复携带开销；
+/// 需要恢复旧阈值时可在 llm.json 显式写 history_trim_at_tokens 覆盖。
+pub(crate) const DEFAULT_HISTORY_TRIM_AT_TOKENS: u64 = 32_000;
 /// 工具输出被压短时保留的开头字符数。
 pub(crate) const DEFAULT_TOOL_RESULT_HEAD_CHARS: u64 = 512;
 fn default_gateway_timeout_ms() -> u64 {
@@ -296,10 +299,12 @@ mod tests {
         std::fs::write(&file, r#"{"model":"m"}"#).unwrap();
         let defaults = config_from(&data).unwrap().unwrap();
         assert_eq!(defaults.keep_head_tokens, DEFAULT_KEEP_HEAD_TOKENS);
+        assert_eq!(defaults.compact_at_tokens, DEFAULT_COMPACT_AT_TOKENS);
         assert_eq!(
             defaults.history_trim_at_tokens,
             DEFAULT_HISTORY_TRIM_AT_TOKENS
         );
+        assert_eq!(defaults.history_trim_at_tokens, 32_000);
         assert_eq!(
             defaults.tool_result_head_chars,
             DEFAULT_TOOL_RESULT_HEAD_CHARS

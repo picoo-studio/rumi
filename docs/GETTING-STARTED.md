@@ -376,7 +376,7 @@ model    sh-Qwen3.8-Flash-Next-FP8
 key_file ~/.rumi/llm.key
 context_window_tokens 128000 · reserve_tokens 16384 · keep_recent_tokens 20000
 compact_at_tokens 1000000 · keep_head_tokens 4000
-history_trim_at_tokens 48000 · tool_result_head_chars 512 · timeout_ms 120000
+history_trim_at_tokens 32000 · tool_result_head_chars 512 · timeout_ms 120000
 ```
 
 **这个结构体带 `deny_unknown_fields`**：多写一个不认识的键会直接解析失败并点名字段——别照别人的完整配置乱抄。
