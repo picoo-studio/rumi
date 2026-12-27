@@ -67,7 +67,31 @@ fn git_stdout(cwd: &Path, args: &[&str], err_label: &str) -> Result<String, Stri
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+fn exe_repo_candidate(exe: &Path) -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    for dir in exe.ancestors().skip(1) {
+        if dir.file_name() == Some(OsStr::new("target")) {
+            let repo = dir.parent()?;
+            if repo.join("Cargo.toml").is_file() || repo.join(".git").exists() {
+                return Some(repo.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 fn primary_repo_root(cwd: &Path) -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(candidate) = exe_repo_candidate(&exe) {
+            if let Ok(root) = primary_repo_root_at(&candidate) {
+                return Ok(root);
+            }
+        }
+    }
+    primary_repo_root_at(cwd)
+}
+
+fn primary_repo_root_at(cwd: &Path) -> Result<PathBuf, String> {
     let common_raw = git_stdout(
         cwd,
         &["rev-parse", "--git-common-dir"],
@@ -501,6 +525,25 @@ mod tests {
             resolve_install_target(&current, Some(bin_dir.as_os_str()), OsStr::new("rumi"), &build)
                 .unwrap();
         assert_eq!(target, std::fs::canonicalize(&on_path).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_repo_candidate_finds_repo_from_target_binary() {
+        let dir = temp_dir("exe-repo");
+        let bin = dir.join("target").join("release").join("rumi");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"rumi\"\n").unwrap();
+        std::fs::write(&bin, b"bin").unwrap();
+
+        let expected = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(exe_repo_candidate(&bin), Some(expected));
+
+        let standalone = dir.join("bin").join("rumi");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, b"bin").unwrap();
+        assert_eq!(exe_repo_candidate(&standalone), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
