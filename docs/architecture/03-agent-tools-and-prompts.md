@@ -11,7 +11,7 @@
   - `CODING_TOOL_NAMES: [&str; 4] = ["read","write","edit","shell"]`；`tool_exists_in_system` 另认 `rumi_task`、`rumi_note`、`rumi_cron`。
   - `advertised_rig_for_session`：会话工具面；`opts.allow_tools=false` 返回空；否则按 `Lane::for_turn(kind)` 定权限线走 `advertised_rig_for_at`＝`core_tools_for` ＋ `coding_tools_for`；`task_read::Access::for_turn` 成立且 `policy.allow(task_read::NAME)` 时追加 `task_read::rig`，并让同名 `rumi_task` 让位（读侧优先）。`is_session_lane` 判会话线。
   - 权限门三处：广告过滤（`core_tools_for`、`push_coding_tool`、`push_multi_root_coding_tool` 均 `policy.allow`）；执行入口 `invoke_builtin_async`（按 `current_policy(lane)` 复查后直接 async 分派 `cron::call_async`、`note::execute_routed_async` 或 `task::call_async_task_from`，未知/拒绝均失败）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。
-  - 会话 lane 默认只放 `rumi_task`/`rumi_cron`（`default_for_lane`），编码工具要 `permissions.session.allow` 显式放行；会话侧默认由建卡交执行器处理排障与改码（测试 `session_lane_needs_explicit_permission_to_browse_source`）。
+  - 会话 lane 默认只放 `rumi_task`/`rumi_cron`（`default_for_lane`），编码工具要 `permissions.session.allow` 显式放行；会话侧点到未授权工具时当轮告知用户、不自动建卡，排障与改码由主模型显式调用 `rumi_task` 交办（测试 `session_lane_needs_explicit_permission_to_browse_source`）。
   - 工作区根：`coding_roots_from`＝cwd（confine=true）加配置 `tool_roots` 额外只读根；`read` 走多根适配器按 path 选根（`select_root_for_path_arg`），`write`/`edit`/`shell` 用主根；描述经 `scoped_tool_description_for_roots` 写入可见根；目录外错误追加提示（`with_outside_root_guidance`：notes 路径→改用 rumi_note，其余→改用 shell）。
   - `normalize_shell_args`：只认字符串 `command`，兼容 cmd/script 与 argv 数组；`apply_shell_timeout`：`timeout_secs` 缺省 default、上限 max；`waits_with_sleep`：命令段以 `sleep`/`wait` 起头即 refused（`SHELL_WAIT_DENIAL`），回合内不等待。
   - `ToolReply`：`text` 与 `result_type`（`success`／`failure`）；`cli_name_ok` 只认字母数字与 `_-`。
@@ -89,7 +89,7 @@
   - 读侧：`SHOW_MAX_BYTES = 8*1024`、`SHOW_FIELD_BYTES = 1536`、`SHOW_DETAIL_PAGE_BYTES = 1024`（源字节页大小，JSON 转义最多 6 倍膨胀）。`show_summary`按优先级装字段（delivery_state/dispatch 不封顶，其余每字段 ≤1536），超预算列 truncated_fields；detail 分页 offset 须落在 char boundary，回 next_offset。`observed_task`结果预览 `PREVIEW_CHARS = 512`。
   - `wait_task_with_poll`：`TaskChanges::subscribe` 唤醒 + 250ms 轮询兜底；结案（Done）或 Todo 且已有交付（`has_delivery`）即返回 observed，Doing 继续等；超时报 `wait_timeout, status:"unknown"`（note 写明执行状态未知、不判失败不重派），不改卡不重派。create+await_result 把等待结果挂 `observation`，保留建卡证据。
   - 写路由 `resolve_task_route`：InProcess（CONNECTION 已 configure）→ HubLocal（HUB_DISPATCH，owner=saved_name 或 DEFAULT_SOURCE）→ PreferredHub（`rpc_target` TCP）。`send_request`编码 TaskCreate/TaskReassign/TaskUpdate/TaskControl（promote 与 create 同参时产出同一个 Create 请求）；create 等 `RUMI_TASK_CREATED ` 前缀 JSON，其余走 `wait_simple_sys`（phase=reassign/update/control）。旧 TaskAnswer/TaskVerify 与 `TASK_VERIFY_RECEIPT` tag（历史遗留、现行代码不读写）已删除。
-  - `created_id`/`created_task_id` 校验 `phase=="created"` 且 id `safe`；`session_handoff_create`（仅会话中途因工具权限不足被迫交办时，按当前来源会话建卡并指定 dsh 驱动，返回卡号）。首轮不做模型路由；日常交办由主模型调用 `rumi_task create`。
+  - `created_id`/`created_task_id` 校验 `phase=="created"` 且 id `safe`；首轮不做模型路由；交办统一由主模型调用 `rumi_task create`（会话中途遇到未授权工具不自动建卡，当轮直接告知用户授权或换做法）。
 - 上下游：use `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,ServerMsg,TaskAction}`（`TaskDispatchSpec` 走全路径）、`client::device::{rpc_target,HubCandidate}`、`prompts::task`；`crate::ledger::task`（投影/校验/订阅）与 `task_ops`（resolve/board/links）走全路径；被 mod.rs 两桥、task_read.rs（show_record/parameters 复用）、Hub（install_hub_dispatch/configure/set_owner）调用。
 
 ### `src/prompts/mod.rs`

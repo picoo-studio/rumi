@@ -433,42 +433,6 @@ pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
 }
 
-/// 会话中途权限不够被迫交办时，按当前会话轮建卡交给编码执行方；成功返回卡号。
-pub(crate) async fn session_handoff_create(
-    text: &str,
-    from: &str,
-    origin: &crate::ledger::task::TaskOrigin,
-    driver: Option<&rumi_core::protocol::AgentDriverSpec>,
-) -> Result<String, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("自动转后台缺少任务内容".into());
-    }
-    let config_dir = crate::data_dir();
-    if !action_surface(config_dir).allows(Action::Create) {
-        return Err("permissions.task.allow 未开放 rumi_task/create".into());
-    }
-    let req = TaskToolRequest::Create {
-        text: text.to_string(),
-        runner: String::new(),
-        priority: crate::ledger::task::AUTO_PRIORITY,
-        resources: Vec::new(),
-        depends_on: Vec::new(),
-        from: from.trim().to_string(),
-        dispatch: None,
-        agent_driver: driver.cloned(),
-        origin: origin.clone(),
-        decision_scope: String::new(),
-    };
-    let data = config_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(crate::data_dir_or_default);
-    let value = request_mutating_async(&data, req).await?;
-    created_task_id(&value)
-        .map(str::to_owned)
-        .ok_or_else(|| "自动转后台未返回卡号".into())
-}
-
 async fn execute_async_with_origin(
     data: &Path,
     args: &Value,

@@ -97,9 +97,9 @@ pub(crate) struct UnknownToolHook {
     /// Feedback already delivered to the model. Shared with the outer loop so a
     /// repeated wrong name reaches the same terminal error as before.
     delivered: Arc<Mutex<HashSet<String>>>,
-    /// 会话轮有建卡出口时，被会话权限拒绝的本机工具立即交回外层建卡，
+    /// 会话轮（系统唤醒回执轮除外）里被权限拒绝的本机工具立即交回外层当轮提示，
     /// 不先让模型收到一次反馈再空转一轮。
-    handoff_denied: bool,
+    deny_to_outer: bool,
 }
 
 impl UnknownToolHook {
@@ -107,13 +107,13 @@ impl UnknownToolHook {
         snapshot: ToolFaceSnapshot,
         lane: Lane,
         delivered: Arc<Mutex<HashSet<String>>>,
-        handoff_denied: bool,
+        deny_to_outer: bool,
     ) -> Self {
         Self {
             snapshot,
             lane,
             delivered,
-            handoff_denied,
+            deny_to_outer,
         }
     }
 }
@@ -127,7 +127,7 @@ impl AgentHook for UnknownToolHook {
         if !matches!(event.reason, InvalidToolCallReason::UnknownTool) {
             return None;
         }
-        if self.handoff_denied
+        if self.deny_to_outer
             && crate::agent::tools::tool_exists_in_system(&event.tool_name)
             && !crate::security::perm::load(crate::data_dir(), self.lane).allow(&event.tool_name)
         {

@@ -54,7 +54,7 @@ src/（rumi 应用）
 - **Hub 是状态权威**：`hub/dispatch.rs` 路由消息，`hub/scheduler.rs` 管队列与调度，`hub/jobs.rs` 管执行与收口，`ledger/` 落盘账本。客户端与 Agent 工具都经 Hub 操作改状态，不另做状态机。
 - **Agent 工具改账本走 Hub RPC**：`agent/tools/{task,note,cron}.rs` 经 `device_rpc.rs` 的静默客户端回 Hub，回执超时统一 10s；读侧 `task_read.rs` 本地直读投影，Hub 侧对应 `hub/dispatch/workspace.rs` 的 `task_tool_local`/`cron_tool_local`。
 - **呈现层独立**：`presentation/`（回复口径 `REPLY_STYLE`、词条/链接解析、Markdown、表格）被 Hub 与 TUI 共用；终端布局、绘制和点击动作留在 `src/client/tui/`。
-- **会话与交付判定**：会话轮不做首轮模型分流，直接进入主模型与 Rig 工具循环，按实际工具回执和完整上下文处理；仅会话中遇到未授权工具时由权限拒绝出口交办。`ledger/task/verdict.rs` 判交付结果，缺证据不自动结案。
+- **会话与交付判定**：会话轮不做首轮模型分流，直接进入主模型与 Rig 工具循环，按实际工具回执和完整上下文处理；会话中遇到未授权工具时不建卡，当轮直接告知用户需要授权或换个做法。`ledger/task/verdict.rs` 判交付结果，缺证据不自动结案。
 - **停住报警只报不改生命周期**：`hub/alarm.rs` 每轮调度后扫描账本与本进程内存的活 job，写卡上去重标记、任务日志与月分片报警记录；不新增状态机。
 - **外部编码 Agent 只在执行端外挂**：`client/external_agent.rs` 负责 DSH/Copilot CLI 与 JSONL 翻译；`hub/agent_routing.rs` 只决定新建代码卡的可选 `agent_driver`；调度、账本、TUI 核心不写厂商分支。
 - **来源终态持久回传**：`hub/origin_delivery.rs` 把来源会话终态写入 `log/origin-delivery.json`，在线随扇出、断线重连幂等补送。
@@ -102,7 +102,7 @@ src/（rumi 应用）
 
 ### 4.2 房间对话
 
-入会与历史回放 → `Say`/`Ask` → `dispatch.rs` 语义路由（由模型输出 read/write/reply/task 结构化决定，不靠固定词句猜意图）→ 会话轮不做首轮模型分流，直接进入 chat lane 的 Rig 工具循环（复用在途会话 job 或启动本机 LLM 会话）：主模型按完整历史、工具/MCP 与权限配置自行决定查证、回答或调用 `rumi_task` 交办；执行中遇到本线未授权的工具由权限拒绝出口建卡交给编码执行方（默认 `dsh`）；会话线不再自动读账本快答、裁历史或捷径直答。会话线（`Lane::Session`，含 `chat` 与 `foreground`）不设单轮轮次／时间预算，连续多轮工具调用不被截断，不自动建卡或代决定是否成任务；`RIG_MAX_TURNS = 128` 是全局轮次安全网，任务线与 cron 沿用该总上限，到线交阶段结果、不判失败也不冒充完成；挂 `deferred` 的自动复查卡历史改用有界窗口并绕开旧 checkpoint → 事件经 `jobs.rs` 限流转回房间 → 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页。上下文回放与滚动压缩在 `agent/rig_memory.rs`，追问注入见 `followup.rs`/`rig_inbox.rs`；后台 lane 终态不进聊天历史。
+入会与历史回放 → `Say`/`Ask` → `dispatch.rs` 语义路由（由模型输出 read/write/reply/task 结构化决定，不靠固定词句猜意图）→ 会话轮不做首轮模型分流，直接进入 chat lane 的 Rig 工具循环（复用在途会话 job 或启动本机 LLM 会话）：主模型按完整历史、工具/MCP 与权限配置自行决定查证、回答或调用 `rumi_task` 交办；执行中遇到本线未授权的工具不建卡，当轮直接返回未授权提示（写清工具名、拦截原因与授权／换做法的可选路径）；会话线不再自动读账本快答、裁历史或捷径直答。会话线（`Lane::Session`，含 `chat` 与 `foreground`）不设单轮轮次／时间预算，连续多轮工具调用不被截断，不自动建卡或代决定是否成任务；`RIG_MAX_TURNS = 128` 是全局轮次安全网，任务线与 cron 沿用该总上限，到线交阶段结果、不判失败也不冒充完成；挂 `deferred` 的自动复查卡历史改用有界窗口并绕开旧 checkpoint → 事件经 `jobs.rs` 限流转回房间 → 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页。上下文回放与滚动压缩在 `agent/rig_memory.rs`，追问注入见 `followup.rs`/`rig_inbox.rs`；后台 lane 终态不进聊天历史。
 
 ### 4.3 cron
 

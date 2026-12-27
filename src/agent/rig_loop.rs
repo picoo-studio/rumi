@@ -48,11 +48,6 @@ const RIG_MAX_CONSECUTIVE_MALFORMED_TURNS: usize = 4;
 /// by side; writes, shell and undeclared tools still wait for earlier calls.
 const RIG_TOOL_CONCURRENCY: usize = 4;
 
-/// 中途权限不足把事接过去后回给用户的一句：按用户这句话与去向生成，不重复固定句。
-const SESSION_HANDOFF_SHORT_SYSTEM: &str =
-    "你刚把用户交办的事接过去继续做，先回用户一句自然的大白话。结合用户刚才这句话，     说明你接下来会把哪件事做完、会接着哪件推进；一到两句话；不复述用户的问题；     不提任务、卡、编号、预算这类内部说法；不承诺完成时间。";
-/// 接手回执短推理自己的时限：拿不到一句自然回话就用带用户请求摘要的回落句。
-const SESSION_HANDOFF_SHORT_SECS: u64 = 8;
 /// 会话轮建卡让位后回给用户的那句：只承接本轮进展与后续去向。
 const SESSION_HANDOFF_BATCH_SHORT_SYSTEM: &str =
     "你刚把用户交办的事接过去了，先回用户一句自然的大白话。只说你这一轮真的查到或做到的事\
@@ -267,71 +262,16 @@ async fn task_turn_limit_reply(
     Ok(text)
 }
 
-fn handoff_receipt_fallback(opts: &Opts) -> String {
-    let brief = crate::clip_head(opts.prompt.trim().trim_end_matches(|c| matches!(c, '。' | '；' | ';' | '.' | '！' | '!' | '？' | '?')), 48);
-    if brief.is_empty() {
-        handoff_short_fallback(&opts.prompt, None)
-    } else {
-        format!("「{brief}」我接过去继续做，做完把结果送到这里。")
-    }
-}
-
-/// 中途因权限不够交给执行方后回给用户的一句：短推理按用户这句话与去向生成，
-/// 失败、空话或带内部术语时回落到带请求摘要的说明句。
-async fn session_handoff_receipt(config: &ChatConfig, opts: &Opts) -> String {
-    let fallback = handoff_receipt_fallback(opts);
-    let content = format!(
-        "用户刚才说：{}\n去向：这件事刚接过去，接下来由后台接着做完。\n请直接回用户一句。",
-        crate::clip_head(opts.prompt.trim(), 400),
-    );
-    let Ok(gateway) = OneShotGateway::load(crate::data_dir(), config) else {
-        return fallback;
-    };
-    let Ok(Ok(reply)) = tokio::time::timeout(
-        Duration::from_secs(SESSION_HANDOFF_SHORT_SECS),
-        gateway.complete_limited(
-            config,
-            SESSION_HANDOFF_SHORT_SYSTEM,
-            rig_core::message::Message::user(content),
-            2048,
-        ),
+/// 会话轮点到本线未授权工具时当轮回给用户的提示：写清工具名、拦截原因与可选做法。
+/// 不建任务卡，不改账本。
+fn session_unauthorized_tool_notice(tool_name: &str) -> String {
+    let tool = tool_name.trim();
+    let tool = if tool.is_empty() { "这个工具" } else { tool };
+    format!(
+        "这个操作没有执行：会话当前没有授权使用工具 `{tool}`（`permissions.session.allow` 未放行）。\n\
+         你可以：1）把 `{tool}` 加进 `permissions.session.allow` 授权后再让我做一次；\
+         2）换个做法，改用已授权的工具，或告诉我这件事该交给谁处理。"
     )
-    .await
-    else {
-        return fallback;
-    };
-    let text = final_text(reply);
-    let text = text.trim();
-    if text.is_empty() || SESSION_HANDOFF_BANNED.iter().any(|word| text.contains(word)) {
-        fallback
-    } else {
-        warn_reply_style(text);
-        text.to_string()
-    }
-}
-
-/// 会话中途出口：会话轮里点了本线没有授权的工具时，当轮建卡交给编码执行方，
-/// 返回回给用户的一句。建卡失败只记日志并返回 None，由调用方回落原错误。
-async fn session_mid_turn_handoff(
-    config: &ChatConfig,
-    opts: &Opts,
-    origin: &crate::ledger::task::TaskOrigin,
-) -> Option<String> {
-    let driver = rumi_core::protocol::AgentDriverSpec { name: "dsh".into(), cwd: String::new() };
-    match crate::agent::tools::task::session_handoff_create(
-        &opts.prompt,
-        &opts.asker,
-        origin,
-        Some(&driver),
-    )
-    .await
-    {
-        Ok(_) => Some(session_handoff_receipt(config, opts).await),
-        Err(error) => {
-            crate::log_err_here(&format!("会话中途交出去失败：{error}"));
-            None
-        }
-    }
 }
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
@@ -544,22 +484,13 @@ async fn run_with_task_turn_limit_inner(
         .as_deref()
         .or_else(|| crate::data_dir());
     let policy = crate::security::perm::load(mcp_data, lane);
-    let handoff_allowed = opts.allow_tools
-        && (policy.allow("rumi_task") || policy.allow("rumi_task/create"));
+    // 会话轮（系统唤醒的回执轮除外）遇到未授权工具时交回外层当轮提示，不建卡。
+    let session_denied_to_outer = lane == Lane::Session && !opts.card_wake;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
-    // 不再做首轮模型分流：所有会话轮直接进主模型，由工具、权限和完整上下文处理；
-    // 只有执行中发现权限不够等确定性出口才交办。
-    let session_origin = (lane == Lane::Session && handoff_allowed && !opts.card_wake)
-        .then(|| {
-            crate::agent::tools::session_task_origin(
-                &opts.history_key,
-                opts.source_job_id.as_deref(),
-            )
-        })
-        .flatten();
+    // 不再做首轮模型分流：所有会话轮直接进主模型，由工具、权限和完整上下文处理。
     // 挂自动复查的长期卡走有界线程，不再叠一份覆盖许多旧轮次的压缩摘要；
     // 否则旧 checkpoint 会把刚裁掉的上下文重新带回每次例行复查。
     let deferred_history = data
@@ -757,7 +688,7 @@ async fn run_with_task_turn_limit_inner(
                 tool_snapshot,
                 lane,
                 Arc::clone(&delivered_tool_feedback),
-                session_origin.is_some(),
+                session_denied_to_outer,
             ));
         if let Some(limit) = task_turn_cap {
             builder = builder.add_hook(crate::agent::rig_hook::TurnBudgetHook::new(
@@ -903,18 +834,15 @@ async fn run_with_task_turn_limit_inner(
                 let PromptError::UnknownToolCall { tool_name, .. } = &error else {
                     return Err(message);
                 };
-                // 会话中途出口：会话轮里点了会话线没授权的工具（权限不够），
-                // 当轮建卡交出去，不等轮次／时间上限。
-                if let Some(origin) = session_origin.as_ref() {
+                // 会话轮里点了本线未授权的工具：当轮告知用户，不建卡。
+                if session_denied_to_outer {
                     let denied_here = crate::agent::tools::tool_exists_in_system(tool_name)
                         && !crate::security::perm::load(crate::data_dir(), lane).allow(tool_name);
                     if denied_here {
-                        if let Some(reply) =
-                            session_mid_turn_handoff(config, opts, origin).await
-                        {
-                            let _ = tx.send(Ev::Replace(reply.clone())).await;
-                            return Ok(reply);
-                        }
+                        let reply = session_unauthorized_tool_notice(tool_name);
+                        warn_reply_style(&reply);
+                        let _ = tx.send(Ev::Replace(reply.clone())).await;
+                        return Ok(reply);
                     }
                 }
                 // Feedback/repair already happened inside Rig's native hook.
@@ -1535,14 +1463,17 @@ mod tests {
     }
 
     #[test]
-    fn handoff_fallback_uses_request_not_one_fixed_sentence() {
-        let opts = chat_test_opts("把这几篇校准过的笔记和文档再过一遍");
-        let text = super::handoff_receipt_fallback(&opts);
-        assert!(text.contains("把这几篇校准过的笔记和文档再过一遍"), "{text}");
-        assert!(!text.contains("任务") && !text.contains("卡") && !text.contains("预算"));
-        let blank = chat_test_opts("");
-        let bare = super::handoff_receipt_fallback(&blank);
-        assert!(bare.contains("没查到") && bare.contains("卡在"), "{bare}");
+    fn unauthorized_tool_notice_names_tool_reason_and_options() {
+        let text = super::session_unauthorized_tool_notice("edit");
+        assert!(text.contains("`edit`"), "{text}");
+        assert!(text.contains("没有授权"), "{text}");
+        assert!(text.contains("permissions.session.allow"), "{text}");
+        assert!(text.contains("授权") && text.contains("换个做法"), "{text}");
+        for banned in ["任务卡", "轮次", "交接", "收尾", "结案", "回执"] {
+            assert!(!text.contains(banned), "{banned} in {text}");
+        }
+        let blank = super::session_unauthorized_tool_notice("  ");
+        assert!(blank.contains("这个工具"), "{blank}");
     }
 
     /// 会话线（chat / foreground）没有 20 轮单轮预算：连续多轮工具调用后仍照常给出最终答复。
@@ -1624,28 +1555,30 @@ mod tests {
         }
     }
 
-    /// 中途出口：会话轮里点了会话线没授权的工具，当轮建卡交接，不等轮次／时间上限。
+    /// 会话轮点到本线未授权的工具：当轮返回未授权提示，不建卡、不动账本。
     #[tokio::test]
-    async fn session_mid_turn_permission_denial_hands_off_immediately() {
+    async fn session_denied_tool_informs_user_without_creating_card() {
         let fixture = chat_fixture("好，我现在就把导出这处改掉，完成后把结果送到这里。").await;
         fixture
             .tools
             .lock()
             .unwrap()
             .push(tool_call("edit", json!({"path": "src/export.rs"})));
-        let captured = Arc::new(std::sync::Mutex::new(None));
-        let seen = Arc::clone(&captured);
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
         let _dispatch_guard = crate::agent::tools::task::hub_dispatch_test_lock()
             .lock()
             .await;
         crate::agent::tools::task::install_hub_dispatch(Arc::new(move |request| {
-            if let crate::agent::tools::task::TaskToolRequest::Create { text, .. } = &request {
-                *seen.lock().unwrap() = Some(text.clone());
-            }
-            Ok(json!({"phase":"created","task_id":"card-denied-1","runner":"rumi"}))
+            let label = match request {
+                crate::agent::tools::task::TaskToolRequest::Create { .. } => "create",
+                _ => "other",
+            };
+            seen.lock().unwrap().push(label);
+            Ok(json!({"phase":"created","task_id":"card-should-not-exist","runner":"rumi"}))
         }));
         let opts = chat_test_opts("看一下这个仓库的导出怎么写的，顺手改了");
-        let (tx, _events) = mpsc::channel(256);
+        let (tx, mut events) = mpsc::channel(256);
         let (_stop, mut stop) = watch::channel(false);
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
@@ -1656,11 +1589,25 @@ mod tests {
         crate::agent::tools::task::clear_hub_dispatch();
         fixture.shutdown();
 
-        assert_eq!(
-            outcome.as_deref(),
-            Ok("好，我现在就把导出这处改掉，完成后把结果送到这里。")
+        let reply = outcome.expect("应返回未授权提示");
+        assert!(reply.contains("`edit`"), "{reply}");
+        assert!(reply.contains("没有授权"), "{reply}");
+        assert!(reply.contains("permissions.session.allow"), "{reply}");
+        assert!(reply.contains("授权") && reply.contains("换个做法"), "{reply}");
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ev::Replace(text) if text == &reply)),
+            "{events:?}"
         );
-        assert_eq!(*captured.lock().unwrap(), Some(opts.prompt.clone()));
+        // 未授权出口不建卡：不调 rumi_task 建卡入口，账本也没有新增卡。
+        assert!(requests.lock().unwrap().is_empty(), "未授权工具不应触发建卡");
+        assert!(
+            crate::ledger::task::matching(&fixture.data, |_| true).is_empty(),
+            "账本不应新增卡"
+        );
+        assert!(!fixture.data.join("log/task").exists(), "不应写出账本目录");
         // 只跑了一轮（那次被拒的工具调用），没接着空转。
         assert_eq!(fixture.rounds.load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(fixture.data).unwrap();

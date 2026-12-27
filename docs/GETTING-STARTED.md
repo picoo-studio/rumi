@@ -146,7 +146,7 @@ scripts/tmp-hub.sh -- <验收脚本或命令>   # 命令里用 $RUMI_DATA、$RUM
 | 执行体可用 | 对话里发一句普通问题 | 有回复，说明 LLM 通道通 |
 | 任务卡能用 | 在对话里明确要求建一张测试卡 | 卡出现在任务列表 |
 | 权限生效 | 看 `rumi config show` | 不是「内建默认」这一行 |
-| 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；按需授权或派单 |
+| 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；当轮告知未授权，按需授权或换做法 |
 
 ### 登记执行器
 
@@ -220,7 +220,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话 lane（chat／foreground）落到安全默认名单 `rumi_task`、`rumi_cron`（不含 `read`／`write`／`edit`／`shell`／MCP），任务 lane 默认放行。会话要自己查源码、改文件、跑命令，把对应的 `read`／`write`／`edit`／`shell` 或 `rumi_note` 显式写进 `permissions.session.allow`；排障与改代码默认由会话建卡交给执行器。可用工具就四个 Rig 原生工具 `read`／`write`／`edit`／`shell` 加三个内置工具 `rumi_task`／`rumi_note`／`rumi_cron`，其余能力由 MCP 提供。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话 lane（chat／foreground）落到安全默认名单 `rumi_task`、`rumi_cron`（不含 `read`／`write`／`edit`／`shell`／MCP），任务 lane 默认放行。会话要自己查源码、改文件、跑命令，把对应的 `read`／`write`／`edit`／`shell` 或 `rumi_note` 显式写进 `permissions.session.allow`；点到未授权工具时不自动建卡，当轮提示授权或换做法，排障与改代码可由主模型显式调用 `rumi_task` 交办。可用工具就四个 Rig 原生工具 `read`／`write`／`edit`／`shell` 加三个内置工具 `rumi_task`／`rumi_note`／`rumi_cron`，其余能力由 MCP 提供。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### shell 只开给指定命令（`<lane>.shell`）
 
@@ -475,7 +475,7 @@ Agent 常驻提示由内核内置的紧凑规则生成，系统提示硬上限 `
 | 想验 | 怎么验 | 期望 |
 |---|---|---|
 | `permissions` 生效 | `rumi config show` + 运行日志里的 `describe` 一行 | 出现「只放行：…」而不是「全部放行」 |
-| 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；按需授权或派单 |
+| 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；当轮告知未授权，按需授权或换做法 |
 | `shell` 写坏 | 临时把 `session.shell` 写成 `[1,2]` | 全部工具被拒，日志出现「数组里只能写字符串」 |
 | 密钥 | `rumi config show` | `密钥 hub_token：rumi.key` |
 | LLM | 起一次对话 | 起来了就说明连接参数对 |
@@ -543,7 +543,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 | lane | 拿到什么 | shell |
 |---|---|---|
-| **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发工具（缺省安全默认仅 `rumi_task`／`rumi_cron`，不含 `read`／`write`／`edit`／`shell`／MCP：排障与改码建卡交执行器；写进 `session.allow` 即可开放）；如允许 `rumi_note` 可直接写笔记 | 需显式授权 `shell` 或非空 `shell` 前缀规则 |
+| **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发工具（缺省安全默认仅 `rumi_task`／`rumi_cron`，不含 `read`／`write`／`edit`／`shell`／MCP：点到未授权工具不自动建卡、当轮提示授权或换做法，排障与改码可由主模型显式交办；写进 `session.allow` 即可开放）；如允许 `rumi_note` 可直接写笔记 | 需显式授权 `shell` 或非空 `shell` 前缀规则 |
 | **任务 lane** | 按任务权限开放执行工具 | 默认策略，仍受硬拒限制 |
 
 查任务用 `rumi_task`。`show` 按 `task_id` 查账本状态、历史和产物。兼容入口 `tasks`（别名 `list`）列 Hub 当前可见的在途任务：不传 `channel` 查全部，传执行器 ID 或 `owner/device/agent` 筛选。可按任务卡限定，并用 `page` / `size` 分页。
