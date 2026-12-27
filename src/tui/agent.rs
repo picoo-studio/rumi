@@ -292,69 +292,27 @@ mod tests {
     use rig_core::message::{CallId, ToolFunction, ToolName};
     use rig_core::serde_json::Map;
 
-    fn bare_ui() -> UiState {
-        UiState::new(
-            crate::theme::load(),
-            "tester".to_string(),
-            PathBuf::from("."),
-        )
-    }
-
-    fn make_call(id: &str, name: &str) -> ToolCall {
-        ToolCall {
-            id: CallId::from_wire(id),
-            function: ToolFunction {
-                name: ToolName::new(name).unwrap(),
-                arguments: Map::new(),
-                invalid_arguments: None,
-            },
-            native: None,
-        }
-    }
-
-    fn make_result(id: &str, name: &str, is_error: bool) -> ToolResult {
-        ToolResult {
-            call: CallId::from_wire(id),
-            name: ToolName::new(name).unwrap(),
-            content: Vec::new(),
-            is_error,
-        }
-    }
-
     #[test]
     fn tool_done_matches_by_call_id_out_of_order() {
-        let mut ui = bare_ui();
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.running = true;
+        let call = |id: &str| ToolCall {
+            id: CallId::from_wire(id),
+            function: ToolFunction { name: ToolName::new("read").unwrap(), arguments: Map::new(), invalid_arguments: None },
+            native: None,
+        };
+        let res = |id: &str, is_error| ToolResult {
+            call: CallId::from_wire(id), name: ToolName::new("read").unwrap(), content: Vec::new(), is_error,
+        };
 
-        apply_agent_msg(AgentMsg::ToolStart(make_call("c1", "read")), &mut ui);
-        apply_agent_msg(AgentMsg::ToolStart(make_call("c2", "read")), &mut ui);
-        // c1 finishes first even though c2 was pushed last.
-        apply_agent_msg(AgentMsg::ToolDone(make_result("c1", "read", true)), &mut ui);
-
-        match (&ui.entries[0], &ui.entries[1]) {
-            (
-                Entry::Tool {
-                    done: d1,
-                    is_err: e1,
-                    ..
-                },
-                Entry::Tool {
-                    done: d2,
-                    is_err: e2,
-                    ..
-                },
-            ) => {
-                assert!(*d1 && *e1, "c1 should be marked done with error");
-                assert!(!*d2 && !*e2, "c2 should still be running");
-            }
-            _ => panic!("expected two tool entries"),
-        }
+        apply_agent_msg(AgentMsg::ToolStart(call("c1")), &mut ui);
+        apply_agent_msg(AgentMsg::ToolStart(call("c2")), &mut ui);
+        apply_agent_msg(AgentMsg::ToolDone(res("c1", true)), &mut ui);
+        assert!(matches!(&ui.entries[0], Entry::Tool { done: true, is_err: true, .. }));
+        assert!(matches!(&ui.entries[1], Entry::Tool { done: false, is_err: false, .. }));
         assert_eq!(ui.active_tool.as_deref(), Some("read"));
 
-        apply_agent_msg(
-            AgentMsg::ToolDone(make_result("c2", "read", false)),
-            &mut ui,
-        );
+        apply_agent_msg(AgentMsg::ToolDone(res("c2", false)), &mut ui);
         assert!(ui.active_tool.is_none());
     }
 }

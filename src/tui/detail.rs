@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -39,20 +40,34 @@ pub(super) struct TaskSummary {
     pub(super) todos: Vec<(bool, String)>,
 }
 
+#[derive(Clone, Debug)]
+struct CachedDetail {
+    target: Target,
+    selected: usize,
+    text_width: usize,
+    fetched_at: Instant,
+    view: DetailView,
+    body_w: usize,
+    toc_sidebar: bool,
+    toc_w: usize,
+    toc_take: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PanelState {
     pub(super) target: Target,
     pub(super) scroll: usize,
     pub(super) selected: usize,
+    cache: Option<CachedDetail>,
 }
 
 impl PanelState {
     pub(super) fn is_open(&self) -> bool { self.target != Target::Closed }
     pub(super) fn open(&mut self, target: Target) {
         if self.target == target { self.target = Target::Closed; return; }
-        self.target = target; self.scroll = 0; self.selected = 0;
+        self.target = target; self.scroll = 0; self.selected = 0; self.cache = None;
     }
-    pub(super) fn close(&mut self) { self.target = Target::Closed; self.scroll = 0; }
+    pub(super) fn close(&mut self) { self.target = Target::Closed; self.scroll = 0; self.cache = None; }
 }
 
 pub(super) fn panel_width(total: u16) -> u16 {
@@ -112,6 +127,7 @@ pub(super) fn task_counts(cwd: &Path) -> (usize, usize) {
     (decision, active)
 }
 
+#[derive(Clone, Debug)]
 struct DetailView {
     kind_tag: &'static str,
     title: String,
@@ -213,13 +229,35 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 
     let text_w = inner.width.saturating_sub(TEXT_RESERVE).max(1);
     let text_width = text_w as usize;
-    let mut view = build_view(ui, text_width);
-    let toc_sidebar = view.toc.len() >= TOC_MIN && text_width >= TOC_SIDEBAR_MIN_TEXT;
-    let toc_w = if toc_sidebar { (text_width / 4).clamp(TOC_COL_MIN, TOC_COL_MAX) } else { 0 };
-    let toc_take = if toc_sidebar { toc_w + TOC_GAP } else { 0 };
+    let cache_hit = ui.panel.cache.as_ref().is_some_and(|c| {
+        c.target == ui.panel.target
+            && c.selected == ui.panel.selected
+            && c.text_width == text_width
+            && c.fetched_at.elapsed() < Duration::from_secs(2)
+    });
+    if !cache_hit {
+        let mut view = build_view(ui, text_width);
+        let toc_sidebar = view.toc.len() >= TOC_MIN && text_width >= TOC_SIDEBAR_MIN_TEXT;
+        let toc_w = if toc_sidebar { (text_width / 4).clamp(TOC_COL_MIN, TOC_COL_MAX) } else { 0 };
+        let toc_take = if toc_sidebar { toc_w + TOC_GAP } else { 0 };
+        let body_w = text_width.saturating_sub(toc_take).min(READ_WIDTH_MAX).max(1);
+        if body_w != text_width { view = build_view(ui, body_w); }
+        ui.panel.cache = Some(CachedDetail {
+            target: ui.panel.target.clone(),
+            selected: ui.panel.selected,
+            text_width,
+            fetched_at: Instant::now(),
+            view,
+            body_w,
+            toc_sidebar,
+            toc_w,
+            toc_take,
+        });
+    }
+    let cached = ui.panel.cache.as_ref().unwrap();
+    let (toc_sidebar, toc_w, toc_take, body_w) = (cached.toc_sidebar, cached.toc_w, cached.toc_take, cached.body_w);
     let body_x = inner.x.saturating_add(toc_take as u16);
-    let body_w = text_width.saturating_sub(toc_take).min(READ_WIDTH_MAX).max(1);
-    if body_w != text_width { view = build_view(ui, body_w); }
+    let mut view = cached.view.clone();
 
     let (mut top_y, mut remain_h) = (inner.y, inner.height);
     let top_line = build_top_bar(&palette, view.has_back, view.kind_tag, &view.title, text_width);

@@ -98,62 +98,31 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
-
     use super::*;
 
     #[test]
-    fn clipboard_image_becomes_a_png_the_protocol_accepts() {
-        let pixels: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 255];
-        let image = arboard::ImageData {
-            width: 2,
-            height: 1,
-            bytes: Cow::Borrowed(&pixels),
-        };
+    fn encodes_png_rejects_empty_and_numbers_saves() {
+        let image = arboard::ImageData { width: 2, height: 1, bytes: Cow::Borrowed(&[255, 0, 0, 255, 0, 255, 0, 255]) };
         let png = encode_png(&image).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(inflate_idat(&png), vec![0, 255, 0, 0, 255, 0, 255, 0, 255]);
-    }
+        let mut rest = &png[8..];
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            if &rest[4..8] == b"IDAT" {
+                std::io::copy(&mut flate2::read::ZlibDecoder::new(&rest[8..8 + len]), &mut out).unwrap();
+            }
+            rest = &rest[12 + len..];
+        }
+        assert_eq!(out, vec![0, 255, 0, 0, 255, 0, 255, 0, 255]);
+        assert!(encode_png(&arboard::ImageData { width: 2, height: 1, bytes: Cow::Borrowed(&[0, 0, 0]) }).is_err());
 
-    #[test]
-    fn repeated_screenshots_take_the_next_free_number() {
         let dir = std::env::temp_dir().join(format!("rumi-clip-{}-1", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = save(&dir, b"one").unwrap();
         let second = save(&dir, b"two").unwrap();
-        assert_eq!(first.file_name().unwrap(), "clipboard-1.png");
-        assert_eq!(second.file_name().unwrap(), "clipboard-2.png");
-        // 不覆盖：后一张写的是新编号，前一张内容原样在。
+        assert_eq!((first.file_name().unwrap(), second.file_name().unwrap()), ("clipboard-1.png".as_ref(), "clipboard-2.png".as_ref()));
         assert_eq!(std::fs::read(&first).unwrap(), b"one");
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn empty_pixels_are_rejected() {
-        let image = arboard::ImageData {
-            width: 2,
-            height: 1,
-            bytes: Cow::Borrowed(&[0, 0, 0]),
-        };
-        assert!(encode_png(&image).is_err());
-    }
-
-    /// IDAT 解压出来就是「filter 0 + 原始 RGBA」的逐行字节，用来核对编码没有偏一列。
-    fn inflate_idat(png: &[u8]) -> Vec<u8> {
-        let body = chunk(png, b"IDAT");
-        let mut out = Vec::new();
-        std::io::copy(&mut flate2::read::ZlibDecoder::new(body), &mut out).unwrap();
-        out
-    }
-
-    fn chunk<'a>(png: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
-        let mut rest = &png[8..];
-        while !rest.is_empty() {
-            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-            if &rest[4..8] == kind {
-                return &rest[8..8 + len];
-            }
-            rest = &rest[12 + len..];
-        }
-        panic!("PNG 里没有 {} 块", String::from_utf8_lossy(kind));
     }
 }

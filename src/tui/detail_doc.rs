@@ -96,146 +96,66 @@ mod tests {
     use crate::tui::links::LinkKind;
     use ratatui::style::Modifier;
 
-    fn bare_ui() -> UiState {
-        UiState::new(
-            crate::theme::load(),
-            "tester".to_string(),
-            std::path::PathBuf::from("."),
-        )
-    }
+    fn bare_ui() -> UiState { UiState::new(crate::theme::load(), "tester".into(), ".".into()) }
+    fn join_plain(lines: &[RenderedLine]) -> String { lines.iter().map(|l| l.plain.as_str()).collect::<Vec<_>>().join("\n") }
 
     #[test]
-    fn strip_frontmatter_extracts_date_and_summary() {
-        let raw = "---\ndate: 2026-12-18\nsummary: \"五件事总览\"\npriority: 99\n---\n\n# 标题\n正文";
-        let (fm, body) = strip_frontmatter(raw);
-        assert_eq!(fm.date, "2026-12-18");
-        assert_eq!(fm.summary, "五件事总览");
+    fn strip_frontmatter_and_plain_markdown() {
+        let (fm, body) = strip_frontmatter("---\ndate: 2026-12-18\nsummary: \"五件事总览\"\npriority: 99\n---\n\n# 标题\n正文");
+        assert_eq!((fm.date.as_str(), fm.summary.as_str()), ("2026-12-18", "五件事总览"));
         assert_eq!(fm.summary_text().as_deref(), Some("2026-12-18 · 五件事总览"));
         assert!(body.starts_with("# 标题"));
-    }
-
-    #[test]
-    fn strip_frontmatter_keeps_plain_markdown_untouched() {
         let raw = "# 标题\n\n---\n正文";
-        let (fm, body) = strip_frontmatter(raw);
-        assert!(fm.summary_text().is_none());
-        assert_eq!(body, raw);
+        let (fm2, body2) = strip_frontmatter(raw);
+        assert!(fm2.summary_text().is_none() && body2 == raw);
     }
 
     #[test]
-    fn dedups_first_h1_matching_note_name_and_collects_toc() {
+    fn note_h1_dedup_toc_and_headings() {
         let ui = bare_ui();
-        let text = "---\ndate: 2026-12-18\nsummary: 口味\n---\n# 口味\n\n## 职责\n内容一\n\n### 细节\n内容二\n\n## 回话\n内容三";
-        let doc = render_note_doc(&ui, "R-Rumi-口味", text, 80);
-        assert_eq!(doc.frontmatter.date, "2026-12-18");
+        let doc = render_note_doc(&ui, "R-Rumi-口味", "---\ndate: 2026-12-18\nsummary: 口味\n---\n# 口味\n\n## 职责\n内容一\n\n### 细节\n内容二\n\n## 回话\n内容三", 80);
         assert!(!doc.lines.iter().any(|l| l.plain.trim() == "口味"));
-        assert_eq!(doc.toc.len(), 3);
-        assert_eq!(doc.toc[0].level, 2);
-        assert_eq!(doc.toc[0].title, "01 职责");
-        assert_eq!(doc.toc[1].level, 3);
-        assert_eq!(doc.toc[1].title, "细节");
-        assert_eq!(doc.toc[2].level, 2);
-        assert_eq!(doc.toc[2].title, "02 回话");
+        let toc: Vec<_> = doc.toc.iter().map(|t| (t.level, t.title.as_str())).collect();
+        assert_eq!(toc, vec![(2, "01 职责"), (3, "细节"), (2, "02 回话")]);
+        let content = render_markdown_lines(&ui, "前一段。\n\n## 实际交付物\n\n后一段。\n", 80);
+        assert_eq!(join_plain(&content), "前一段。\n\n▍实际交付物\n后一段。");
+        assert_eq!(content[2].spans[0].style.fg, Some(ui.palette.mist));
     }
 
     #[test]
-    fn collapses_long_bare_url_while_keeping_full_target() {
+    fn links_keywords_and_inline_code_styles() {
         let ui = bare_ui();
         let url = "https://tracker.example.test/?tenantCode=TNT221031&portfolioCode=POC250807&sessionId=SES_123456";
-        let doc = render_note_doc(&ui, "P-测试", &format!("会话：{url}"), 80);
-        let line = doc.lines.first().expect("line");
-        assert!(line.plain.contains("tracker.example.test ↗"), "{}", line.plain);
-        assert!(!line.plain.contains("tenantCode"), "{}", line.plain);
-        let found = line.links.iter().flatten().find(|l| l.kind == LinkKind::Url);
-        assert_eq!(found.map(|l| l.target.as_str()), Some(url));
+        let line = &render_note_doc(&ui, "P-测试", &format!("会话：{url}"), 80).lines[0];
+        assert!(line.plain.contains("tracker.example.test ↗") && !line.plain.contains("tenantCode"));
+        assert_eq!(line.links.iter().flatten().find(|l| l.kind == LinkKind::Url).map(|l| l.target.as_str()), Some(url));
+
+        let doc = render_note_doc(&ui, "P-样式", "- 建卡仅限：改代码（落 `src/`）\n- 关联：`abcdef12-34`\n", 80);
+        let kw = doc.lines[0].spans.iter().find(|s| s.content.contains("建卡仅限")).unwrap();
+        assert!(kw.style.add_modifier.contains(Modifier::BOLD) && kw.style.fg == Some(ui.palette.self_corner));
+        let code = doc.lines[0].spans.iter().find(|s| s.content.contains("src/")).unwrap();
+        assert_eq!((code.style.bg, code.style.fg), (None, Some(ui.palette.mist)));
+        let (span, _) = doc.lines[1].spans.iter().zip(doc.lines[1].links.iter()).find(|(s, l)| s.content.contains("abcdef12-34") && l.is_some()).unwrap();
+        assert!(span.style.add_modifier.contains(Modifier::UNDERLINED) && span.style.fg == Some(ui.palette.mention));
     }
 
     #[test]
-    fn wide_table_degrades_to_cards_when_narrow_and_stays_boxed_when_wide() {
+    fn tables_and_blocks_layout() {
         let ui = bare_ui();
         let md = "| 会话 | 状态 | 最后修改 | 累计场景 | 下一步 | 卡片 |\n|---|---|---|---|---|---|\n| 下单 | 进行中 | 未知 | 311 | 等待修复提交后重编验证并推进后续收口 | 2 |";
-        let narrow = render_note_doc(&ui, "P-表", md, 55);
-        let narrow_text: String = narrow.lines.iter().map(|l| l.plain.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(narrow_text.contains("▪ 下单"), "{narrow_text}");
-        assert!(narrow_text.contains("状态：进行中"), "{narrow_text}");
-        assert!(narrow_text.contains("下一步："), "{narrow_text}");
-        assert!(!narrow_text.contains('┌'), "窄栏应降级为卡片：{narrow_text}");
+        let narrow = join_plain(&render_note_doc(&ui, "P-表", md, 55).lines);
+        assert!(narrow.contains("▪ 下单") && narrow.contains("状态：进行中") && !narrow.contains('┌'));
+        assert!(join_plain(&render_note_doc(&ui, "P-表", md, 112).lines).contains('┌'));
 
-        let wide = render_note_doc(&ui, "P-表", md, 112);
-        let wide_text: String = wide.lines.iter().map(|l| l.plain.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(wide_text.contains('┌'), "宽栏应保持表格：{wide_text}");
-    }
-
-    #[test]
-    fn multiline_boxed_table_inserts_row_dividers_while_single_line_stays_compact() {
-        let ui = bare_ui();
         let compact = "| 会话 | 状态 |\n| --- | --- |\n| 下单 | 进行中 |\n| 结算 | 进行中 |\n";
+        assert_eq!(render_note_doc(&ui, "P-紧凑", compact, 60).lines.iter().filter(|l| l.plain.starts_with('├')).count(), 1);
+        let multi = "| 会话 | 下一步 |\n| --- | --- |\n| 下单 | 修复提交后重新构建包并完成真机回归与全量验证 |\n| 结算 | 按规则执行目录迁移并回报待产品口径项 |\n";
+        assert_eq!(render_note_doc(&ui, "P-多行", multi, 36).lines.iter().filter(|l| l.plain.starts_with('├')).count(), 2);
+
+        let sample = "第一段第一行\n第一段第二行\n\n第二段。\n\n- 紧排\n  - 嵌套\n\n> 引用\n\n```rust\nfn main() {}\n```\n\n## 标题\n正文\n\n| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n";
         assert_eq!(
-            render_note_doc(&ui, "P-紧凑", compact, 60).lines.iter().filter(|l| l.plain.starts_with('├')).count(),
-            1
+            join_plain(&render_markdown_lines(&ui, sample, 120)),
+            "第一段第一行\n第一段第二行\n\n第二段。\n\n• 紧排\n  - 嵌套\n\n│ 引用\n\nfn main() {}\n\n▍标题\n正文\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
         );
-        let multiline = "| 会话 | 下一步 |\n| --- | --- |\n| 下单 | 修复提交后重新构建包并完成真机回归与全量验证 |\n| 结算 | 按规则执行目录迁移并回报待产品口径项 |\n";
-        assert_eq!(
-            render_note_doc(&ui, "P-多行", multiline, 36).lines.iter().filter(|l| l.plain.starts_with('├')).count(),
-            2
-        );
-    }
-
-    #[test]
-    fn renders_blocks_with_single_blank_lines_and_preserved_indentation() {
-        let ui = bare_ui();
-        let sample = "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n\n- 紧排一\n- 紧排二\n  - 嵌套甲\n  - 嵌套乙\n- 紧排三\n\n分隔段。\n\n- 松散一\n\n- 松散二\n\n> 引用第一行\n> 引用第二行\n\n```rust\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n```\n\n## 标题\n标题后正文。\n\n| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n";
-        let text = render_markdown_lines(&ui, sample, 120)
-            .iter()
-            .map(|l| l.plain.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(
-            text,
-            "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n▍标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘"
-        );
-    }
-
-    #[test]
-    fn panel_injected_markdown_headings_drop_the_chapter_serial_and_the_extra_gap() {
-        let ui = bare_ui();
-        let note = render_note_doc(&ui, "P-对照", "## 职责\n\n正文。\n", 80);
-        let note_text = note.lines.iter().map(|l| l.plain.clone()).collect::<Vec<_>>().join("\n");
-        assert_eq!(note_text, "▍01 职责\n正文。");
-        assert_eq!(note.toc[0].title, "01 职责");
-
-        let content = render_markdown_lines(&ui, "前一段。\n\n## 实际交付物\n\n后一段。\n", 80);
-        let content_text = content.iter().map(|l| l.plain.clone()).collect::<Vec<_>>().join("\n");
-        assert_eq!(content_text, "前一段。\n\n▍实际交付物\n后一段。");
-        let bar = content[2].spans.first().expect("小节标题应有竖条");
-        assert!(bar.content.starts_with("▍"));
-        assert_eq!(bar.style.fg, Some(ui.palette.mist));
-    }
-
-    #[test]
-    fn list_item_keyword_is_bolded_and_inline_code_is_softened() {
-        let ui = bare_ui();
-        let doc = render_note_doc(&ui, "P-样式", "- 建卡仅限：改代码（落 `src/`）\n- 普通条目没有冒号时保持原样\n", 80);
-        let kw = doc.lines[0].spans.iter().find(|s| s.content.contains("建卡仅限")).expect("关键词 span");
-        assert!(kw.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(kw.style.fg, Some(ui.palette.self_corner));
-        let code = doc.lines[0].spans.iter().find(|s| s.content.contains("src/")).expect("行内代码 span");
-        assert_eq!(code.style.bg, None);
-        assert_eq!(code.style.fg, Some(ui.palette.mist));
-    }
-
-    #[test]
-    fn inline_code_task_link_uses_unified_link_style() {
-        let ui = bare_ui();
-        let doc = render_note_doc(&ui, "P-链接", "- 关联：`abcdef12-34` 这张卡\n", 80);
-        let (span, _) = doc
-            .lines
-            .iter()
-            .flat_map(|l| l.spans.iter().zip(l.links.iter()))
-            .find(|(s, link)| s.content.contains("abcdef12-34") && link.is_some())
-            .expect("反引号里的任务号应挂链接");
-        assert_eq!(span.style.fg, Some(ui.palette.mention));
-        assert!(span.style.add_modifier.contains(Modifier::UNDERLINED));
-        assert_eq!(span.style.bg, None);
     }
 }

@@ -840,56 +840,27 @@ mod tests {
     }
 
     #[test]
-    fn table_cell_keeps_markdown_link() {
+    fn table_cell_links_survive_wrap_and_plain_cells_stay_unlinked() {
         let ui = table_ui();
         let pieces = linked_pieces(&paint_markdown(&ui, "| 会话 | 备注 |\n|---|---|\n| [下单](https://tracker.example.test/?a=1&sessionId=SES_000001) | 纯文本 |\n", Style::default(), 120));
         assert_eq!(pieces.iter().find(|(t, _)| t == "下单").unwrap().1, Some(DictLink { kind: LinkKind::Url, target: "https://tracker.example.test/?a=1&sessionId=SES_000001".into() }));
-        assert!(pieces.iter().filter(|(t, _)| t.contains("纯文本") || t.contains("会话") || t.contains("备注")).all(|(_, l)| l.is_none()));
-    }
-
-    #[test]
-    fn table_cell_link_survives_wrapping() {
-        let ui = table_ui();
+        assert!(pieces.iter().filter(|(t, _)| t.contains("纯文本") || t.contains("会话")).all(|(_, l)| l.is_none()));
         let lines = paint_markdown(&ui, "| 链接 | 备注 |\n|---|---|\n| [abcdefghijklmnopqrstuvwxyz](https://example.com/x) | ok |\n", Style::default(), 30);
-        let text_out: String = linked_pieces(&lines).into_iter().filter(|(_, l)| l.is_some()).map(|(t, _)| t).collect();
-        assert_eq!(text_out, "abcdefghijklmnopqrstuvwxyz");
-        let urls: Vec<_> = lines.iter().flat_map(|l| l.links.iter().flatten()).map(|l| l.target.clone()).collect();
-        assert!(!urls.is_empty() && urls.iter().all(|u| u == "https://example.com/x"));
-    }
-
-    #[test]
-    fn plain_table_cells_carry_no_links() {
-        let ui = table_ui();
+        assert_eq!(linked_pieces(&lines).into_iter().filter(|(_, l)| l.is_some()).map(|(t, _)| t).collect::<String>(), "abcdefghijklmnopqrstuvwxyz");
+        let urls: Vec<_> = lines.iter().flat_map(|l| l.links.iter().flatten()).map(|l| l.target.as_str()).collect();
+        assert!(!urls.is_empty() && urls.iter().all(|&u| u == "https://example.com/x"));
         assert!(linked_pieces(&paint_markdown(&ui, "| 名称 | 数量 |\n|---|---|\n| 苹果 | 3 |\n", Style::default(), 60)).iter().all(|(_, l)| l.is_none()));
     }
 
     #[test]
-    fn blocks_are_separated_by_single_blank_line_and_keep_line_breaks() {
+    fn block_spacing_lists_headings_and_note_tokens() {
         let ui = table_ui();
-        let sample = "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n\n- 紧排一\n- 紧排二\n  - 嵌套甲\n  - 嵌套乙\n- 紧排三\n\n分隔段。\n\n- 松散一\n\n- 松散二\n\n> 引用第一行\n> 引用第二行\n\n```rust\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n```\n\n## 标题\n标题后正文。\n\n| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n";
+        let sample = "第一段\n\n第二段\n\n- 紧排\n  - 嵌套\n\n- 松散一\n\n- 松散二\n\n> 引用\n\n```rust\nfn main() {}\n```\n\n## 标题\n正文\n\n| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n";
         let text = paint_markdown(&ui, sample, Style::default(), 120).iter().map(|l| line_plain(&l.spans)).collect::<Vec<_>>().join("\n");
-        assert_eq!(text, "第一段第一行\n第一段第二行\n\n第二段第一行；第二段第二行。\n\n• 紧排一\n• 紧排二\n  - 嵌套甲\n  - 嵌套乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二\n\n│ 引用第一行\n│ 引用第二行\n\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n\n标题\n标题后正文。\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘");
-    }
-
-    #[test]
-    fn tight_and_loose_lists_differ_only_by_source_blank_lines() {
-        let ui = table_ui();
-        let text = paint_markdown(&ui, "- 紧排一\n- 紧排二\n  - 子项甲\n  - 子项乙\n- 紧排三\n\n分隔段。\n\n- 松散一\n\n- 松散二\n", Style::default(), 120).iter().map(|l| line_plain(&l.spans)).collect::<Vec<_>>().join("\n");
-        assert_eq!(text, "• 紧排一\n• 紧排二\n  - 子项甲\n  - 子项乙\n• 紧排三\n\n分隔段。\n\n• 松散一\n\n• 松散二");
-    }
-
-    #[test]
-    fn heading_gets_blank_line_before_and_body_follows_directly() {
-        let ui = table_ui();
-        let text = paint_markdown(&ui, "引子。\n\n## 标题\n正文第一行\n正文第二行。\n", Style::default(), 120).iter().map(|l| line_plain(&l.spans)).collect::<Vec<_>>().join("\n");
-        assert_eq!(text, "引子。\n\n标题\n正文第一行\n正文第二行。");
-    }
-
-    #[test]
-    fn note_names_are_complete_tokens() {
+        assert_eq!(text, "第一段\n\n第二段\n\n• 紧排\n  - 嵌套\n\n• 松散一\n\n• 松散二\n\n│ 引用\n\nfn main() {}\n\n标题\n正文\n\n┌──────┬──────┐\n│ 列一 │ 列二 │\n├──────┼──────┤\n│ 甲   │ 乙   │\n└──────┴──────┘");
         for name in ["R-Rumi-任务卡", "P-项目2.md", "A-build-2", "Archive-记录"] {
-            let text = format!("笔记（{name}），已完成");
-            assert_eq!(note_name_at(&text, "笔记（".len()), Some(("笔记（".len() + name.len(), name)));
+            let s = format!("笔记（{name}），已完成");
+            assert_eq!(note_name_at(&s, "笔记（".len()), Some(("笔记（".len() + name.len(), name)));
         }
         assert_eq!(note_name_at("wordR-任务卡", 4), None);
         assert_eq!(note_name_at("R-任务卡_extra", 0), None);

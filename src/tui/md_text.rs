@@ -70,20 +70,14 @@ mod tests {
 
     #[test]
     fn display_resolves_note_links_but_keeps_fenced_examples_literal() {
-        let markdown = DisplayMarkdown::new("见 [[规则 A]]\n\n~~~md\n[[示例]]\n~~~");
-        let links: Vec<_> = markdown
-            .events()
-            .filter_map(|event| match event {
-                Event::Start(Tag::Link { dest_url, .. }) => dict_link_from_dest(&dest_url),
-                _ => None,
-            })
-            .collect();
+        let md = DisplayMarkdown::new("见 [[规则 A]]\n\n~~~md\n[[示例]]\n~~~");
+        let links: Vec<_> = md.events().filter_map(|e| match e {
+            Event::Start(Tag::Link { dest_url, .. }) => dict_link_from_dest(&dest_url),
+            _ => None,
+        }).collect();
         assert_eq!(links.len(), 1);
-        assert_eq!(links[0].kind, LinkKind::Note);
-        assert_eq!(links[0].target, "规则 A");
-        assert!(markdown
-            .events()
-            .any(|event| matches!(event, Event::Text(text) if text.as_ref() == "[[示例]]\n")));
+        assert_eq!((&links[0].kind, links[0].target.as_str()), (&LinkKind::Note, "规则 A"));
+        assert!(md.events().any(|e| matches!(e, Event::Text(t) if t.as_ref() == "[[示例]]\n")));
     }
 }
 
@@ -93,13 +87,8 @@ pub(super) fn strip_emoji(input: &str, collapse_spaces: bool) -> String {
     let mut chars = input.chars().peekable();
     let mut just_removed = false;
     while let Some(ch) = chars.next() {
-        if consume_emoji(ch, &mut chars) {
-            just_removed = true;
-            continue;
-        }
-        if collapse_spaces && ch == ' ' && just_removed && (out.is_empty() || out.ends_with(' ')) {
-            continue;
-        }
+        if consume_emoji(ch, &mut chars) { just_removed = true; continue; }
+        if collapse_spaces && ch == ' ' && just_removed && (out.is_empty() || out.ends_with(' ')) { continue; }
         out.push(ch);
         just_removed = false;
     }
@@ -107,49 +96,28 @@ pub(super) fn strip_emoji(input: &str, collapse_spaces: bool) -> String {
 }
 
 fn consume_emoji(first: char, rest: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> bool {
-    if is_keycap_base(first) && matches!(rest.peek(), Some(&'\u{FE0F}' | &'\u{20E3}')) {
-        while matches!(rest.peek(), Some(&'\u{FE0F}' | &'\u{20E3}')) {
-            rest.next();
-        }
+    if matches!(first, '#' | '*' | '0'..='9') && matches!(rest.peek(), Some(&'\u{FE0F}' | &'\u{20E3}')) {
+        while matches!(rest.peek(), Some(&'\u{FE0F}' | &'\u{20E3}')) { rest.next(); }
         return true;
     }
-    if is_regional_indicator(first) {
-        if rest.peek().copied().is_some_and(is_regional_indicator) {
-            rest.next();
-        }
-        consume_emoji_tail(rest);
+    if is_regional(first) {
+        if rest.peek().copied().is_some_and(is_regional) { rest.next(); }
+        consume_tail(rest);
         return true;
     }
-    if is_emoji_base(first) {
-        consume_emoji_tail(rest);
-        return true;
-    }
-    is_variation_selector(first)
-        || first == '\u{200D}'
-        || first == '\u{20E3}'
-        || is_emoji_tag(first)
+    if is_emoji_base(first) { consume_tail(rest); return true; }
+    matches!(first, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}') || is_tag(first)
 }
 
-fn consume_emoji_tail(rest: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
+fn consume_tail(rest: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
     loop {
         match rest.peek().copied() {
-            Some(ch) if is_variation_selector(ch) || is_skin_tone(ch) || is_emoji_tag(ch) => {
-                rest.next();
-            }
+            Some(ch) if matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}') || is_tag(ch) => { rest.next(); }
             Some('\u{200D}') => {
                 rest.next();
-                if let Some(next) = rest.peek().copied() {
-                    if is_emoji_base(next)
-                        || is_regional_indicator(next)
-                        || is_variation_selector(next)
-                    {
-                        let taken = rest.next().unwrap();
-                        if is_regional_indicator(taken)
-                            && rest.peek().copied().is_some_and(is_regional_indicator)
-                        {
-                            rest.next();
-                        }
-                    }
+                if let Some(next) = rest.peek().copied().filter(|&c| is_emoji_base(c) || is_regional(c) || matches!(c, '\u{FE0E}' | '\u{FE0F}')) {
+                    rest.next();
+                    if is_regional(next) && rest.peek().copied().is_some_and(is_regional) { rest.next(); }
                 }
             }
             _ => break,
@@ -157,98 +125,34 @@ fn consume_emoji_tail(rest: &mut std::iter::Peekable<impl Iterator<Item = char>>
     }
 }
 
-fn is_keycap_base(ch: char) -> bool {
-    matches!(ch, '#' | '*' | '0'..='9')
-}
-
-fn is_regional_indicator(ch: char) -> bool {
-    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
-}
-
-fn is_skin_tone(ch: char) -> bool {
-    (0x1F3FB..=0x1F3FF).contains(&(ch as u32))
-}
-
-fn is_variation_selector(ch: char) -> bool {
-    ch == '\u{FE0E}' || ch == '\u{FE0F}'
-}
-
-fn is_emoji_tag(ch: char) -> bool {
-    (0xE0020..=0xE007F).contains(&(ch as u32))
-}
-
+fn is_regional(ch: char) -> bool { (0x1F1E6..=0x1F1FF).contains(&(ch as u32)) }
+fn is_tag(ch: char) -> bool { (0xE0020..=0xE007F).contains(&(ch as u32)) }
 fn is_emoji_base(ch: char) -> bool {
-    let unit = ch as u32;
-    matches!(
-        unit,
-        0x203C
-            | 0x2049
-            | 0x2139
-            | 0x231A
-            | 0x231B
-            | 0x2328
-            | 0x23CF
-            | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
-            | 0x25AA
-            | 0x25AB
-            | 0x25B6
-            | 0x25C0
-            | 0x25FB..=0x25FE
-            | 0x2600..=0x26FF
-            | 0x2700..=0x27BF
-            | 0x2934
-            | 0x2935
-            | 0x2B05..=0x2B07
-            | 0x2B1B
-            | 0x2B1C
-            | 0x2B50
-            | 0x2B55
-    ) || (0x1F000..=0x1FAFF).contains(&unit)
+    matches!(ch as u32,
+        0x203C | 0x2049 | 0x2139 | 0x231A..=0x231B | 0x2328 | 0x23CF | 0x23E9..=0x23F3
+        | 0x23F8..=0x23FA | 0x25AA..=0x25AB | 0x25B6 | 0x25C0 | 0x25FB..=0x25FE
+        | 0x2600..=0x27BF | 0x2934..=0x2935 | 0x2B05..=0x2B07 | 0x2B1B..=0x2B1C
+        | 0x2B50 | 0x2B55 | 0x1F000..=0x1FAFF)
 }
-
 
 /// 超过显示宽度的 URL 折成 `host ↗` 短标签，原目标仍由调用方保留。
 pub(super) fn short_url_label(url: &str) -> String {
-    const LONG_URL_WIDTH: usize = 42;
-    if unicode_width::UnicodeWidthStr::width(url) <= LONG_URL_WIDTH {
-        return url.to_string();
+    if unicode_width::UnicodeWidthStr::width(url) <= 42 { return url.to_string(); }
+    if let Some(after) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let host = after[..end].strip_prefix("www.").unwrap_or(&after[..end]);
+        if !host.is_empty() { return format!("{host} ↗"); }
     }
-    if let Some(after_scheme) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    {
-        let host_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        let host = after_scheme[..host_end]
-            .strip_prefix("www.")
-            .unwrap_or(&after_scheme[..host_end]);
-        if !host.is_empty() {
-            return format!("{host} ↗");
-        }
-    }
-    let prefix: String = url.chars().take(32).collect();
-    format!("{prefix}… ↗")
+    format!("{}… ↗", url.chars().take(32).collect::<String>())
 }
 
 /// 笔记正文首个 H1 是否只是笔记名的另一种写法（P-/R-/A- 前缀或 `-标题` 后缀）。
 pub(super) fn heading_matches_note_name(heading: &str, note_name: &str) -> bool {
     let h = heading.trim();
     let n = note_name.trim().strip_suffix(".md").unwrap_or(note_name.trim());
-    if h.is_empty() || n.is_empty() {
-        return false;
-    }
-    if h == n {
-        return true;
-    }
-    fn strip_prefix(s: &str) -> &str {
-        s.strip_prefix("P-")
-            .or_else(|| s.strip_prefix("R-"))
-            .or_else(|| s.strip_prefix("A-"))
-            .unwrap_or(s)
-    }
-    let hs = strip_prefix(h);
-    let ns = strip_prefix(n);
+    if h.is_empty() || n.is_empty() { return false; }
+    if h == n { return true; }
+    fn strip(s: &str) -> &str { s.strip_prefix("P-").or_else(|| s.strip_prefix("R-")).or_else(|| s.strip_prefix("A-")).unwrap_or(s) }
+    let (hs, ns) = (strip(h), strip(n));
     hs == ns || n.ends_with(&format!("-{hs}"))
 }
