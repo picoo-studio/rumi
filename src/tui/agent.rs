@@ -196,6 +196,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 });
             }
             ui.history.extend(messages);
+            ui.save_history();
         }
         AgentMsg::Failed(err) => {
             ui.running = false;
@@ -211,6 +212,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 ui.streaming.clear();
             }
             ui.entries.push(Entry::Error(err));
+            ui.save_history();
         }
         AgentMsg::UpdateDone(result) => {
             ui.update_running = false;

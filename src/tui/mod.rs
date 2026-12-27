@@ -5,6 +5,7 @@ mod app;
 mod clipboard;
 mod detail;
 mod detail_doc;
+mod history;
 mod links;
 mod markdown;
 mod md_text;
@@ -98,6 +99,7 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
 
     let palette = crate::theme::load();
     let mut ui = UiState::new(palette, model_name, cwd);
+    ui.load_history();
     let mut events = EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();
     let mut tick = tokio::time::interval(Duration::from_millis(250));

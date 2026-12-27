@@ -15,6 +15,7 @@ use crate::theme::Palette;
 use super::agent::{AgentMsg, spawn_turn};
 use super::clipboard;
 use super::detail::{self, PanelState, Target};
+use super::history;
 use super::platform::hhmmss_now;
 
 #[derive(Clone, Debug)]
@@ -171,6 +172,20 @@ impl UiState {
         self.toast.as_ref().map(|(s, _)| s.as_str())
     }
 
+    pub(super) fn load_history(&mut self) {
+        let loaded = history::load(&self.cwd);
+        self.entries = loaded.entries;
+        self.history = loaded.messages;
+        self.input_hist = loaded.input_hist;
+        self.transcript_cache.clear();
+    }
+
+    pub(super) fn save_history(&mut self) {
+        if let Err(err) = history::save(&self.cwd, &self.entries, &self.history, &self.input_hist) {
+            self.set_toast(err);
+        }
+    }
+
     pub(super) fn cancel_active(&mut self) {
         if let Some(handle) = self.active_task.take() {
             handle.abort();
@@ -196,6 +211,7 @@ impl UiState {
                 self.streaming.clear();
             }
             self.entries.push(Entry::System("已停止本轮".to_string()));
+            self.save_history();
         }
     }
 
@@ -455,6 +471,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.streaming.clear();
             ui.history.clear();
             ui.scroll_from_bottom = 0;
+            history::clear(&ui.cwd);
             ui.set_toast("已清空对话");
             true
         }
