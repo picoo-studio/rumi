@@ -13,49 +13,11 @@ use super::app::Entry;
 const FORMAT_VERSION: u32 = 1;
 const MAX_INPUT_HIST: usize = 200;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum PersistedEntry {
-    User { text: String, ts: String },
-    Assistant { text: String, ts: String },
-    Tool { name: String, hint: String, done: bool, is_err: bool },
-    System { text: String },
-    Error { text: String },
-}
-
-impl From<&Entry> for PersistedEntry {
-    fn from(entry: &Entry) -> Self {
-        match entry {
-            Entry::User { text, ts } => Self::User { text: text.clone(), ts: ts.clone() },
-            Entry::Assistant { text, ts } => Self::Assistant { text: text.clone(), ts: ts.clone() },
-            Entry::Tool { name, hint, done, is_err, .. } => Self::Tool {
-                name: name.clone(), hint: hint.clone(), done: *done, is_err: *is_err,
-            },
-            Entry::System(text) => Self::System { text: text.clone() },
-            Entry::Error(text) => Self::Error { text: text.clone() },
-        }
-    }
-}
-
-impl From<PersistedEntry> for Entry {
-    fn from(entry: PersistedEntry) -> Self {
-        match entry {
-            PersistedEntry::User { text, ts } => Self::User { text, ts },
-            PersistedEntry::Assistant { text, ts } => Self::Assistant { text, ts },
-            PersistedEntry::Tool { name, hint, done, is_err } => Self::Tool {
-                call_id: None, name, hint, done, is_err,
-            },
-            PersistedEntry::System { text } => Self::System(text),
-            PersistedEntry::Error { text } => Self::Error(text),
-        }
-    }
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedHistory {
     version: u32,
     #[serde(default)]
-    entries: Vec<PersistedEntry>,
+    entries: Vec<Entry>,
     #[serde(default)]
     messages: Vec<Message>,
     #[serde(default)]
@@ -91,11 +53,7 @@ fn load_from(path: &Path) -> LoadedHistory {
         return LoadedHistory::default();
     };
     if parsed.version != FORMAT_VERSION { return LoadedHistory::default(); }
-    LoadedHistory {
-        entries: parsed.entries.into_iter().map(Entry::from).collect(),
-        messages: parsed.messages,
-        input_hist: parsed.input_hist,
-    }
+    LoadedHistory { entries: parsed.entries, messages: parsed.messages, input_hist: parsed.input_hist }
 }
 
 pub(super) fn save(cwd: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String]) -> Result<(), String> {
@@ -108,7 +66,7 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
     let start = input_hist.len().saturating_sub(MAX_INPUT_HIST);
     let bytes = serde_json::to_vec(&PersistedHistory {
         version: FORMAT_VERSION,
-        entries: entries.iter().map(PersistedEntry::from).collect(),
+        entries: entries.to_vec(),
         messages: messages.to_vec(),
         input_hist: input_hist[start..].to_vec(),
     }).map_err(|e| format!("序列化历史失败：{e}"))?;
@@ -129,20 +87,16 @@ pub(super) fn clear(cwd: &Path) { let _ = fs::remove_file(path_for(cwd)); }
 mod tests {
     use super::*;
 
-    fn temp_file(name: &str) -> PathBuf {
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("rumi-history-test-{name}-{n}/hist.json"))
-    }
-
     #[test]
     fn round_trips_and_rejects_bad_files() {
-        let path = temp_file("rt");
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("rumi-history-test-{n}/hist.json"));
         let entries = vec![
             Entry::User { text: "你好".into(), ts: "10:00:00".into() },
             Entry::Tool { call_id: None, name: "read".into(), hint: "src/main.rs".into(), done: true, is_err: false },
             Entry::Assistant { text: "你好，有什么需要？".into(), ts: "10:00:02".into() },
-            Entry::System("提示".into()),
-            Entry::Error("出错".into()),
+            Entry::System { text: "提示".into() },
+            Entry::Error { text: "出错".into() },
         ];
         let messages = vec![Message::from("你好"), Message::assistant("你好，有什么需要？")];
         let input_hist = vec!["你好".into(), "/tasks".into()];

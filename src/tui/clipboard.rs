@@ -29,9 +29,7 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("截图存不了: {e}")),
         };
-        file.write_all(png)
-            .and_then(|()| file.flush())
-            .map_err(|e| format!("截图写入失败: {e}"))?;
+        file.write_all(png).and_then(|()| file.flush()).map_err(|e| format!("截图写入失败: {e}"))?;
         return Ok(path);
     }
     Err("截图临时文件已排满，先清理旧文件".into())
@@ -40,20 +38,13 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
 /// 剪贴板此刻有没有文字类型。有文字时 Terminal 自己会处理 Cmd+V（走 Event::Paste），
 /// 本机按键自检必须让开，否则一次 Cmd+V 粘两遍。
 pub(super) fn has_text() -> bool {
-    Clipboard::new()
-        .ok()
-        .and_then(|mut clipboard| clipboard.get_text().ok())
-        .is_some()
+    Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some()
 }
 
 pub(super) fn read() -> Result<Content, String> {
     let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
-    if let Ok(text) = clipboard.get_text() {
-        return Ok(Content::Text(text));
-    }
-    let image = clipboard
-        .get_image()
-        .map_err(|_| "剪贴板没有可粘贴的文字或图片".to_string())?;
+    if let Ok(text) = clipboard.get_text() { return Ok(Content::Text(text)); }
+    let image = clipboard.get_image().map_err(|_| "剪贴板没有可粘贴的文字或图片".to_string())?;
     encode_png(&image).map(Content::Png)
 }
 
@@ -66,13 +57,9 @@ pub(super) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Vec<u8>, Stri
         return Err("图片没有可粘贴的像素".into());
     }
     let mut raw = Vec::with_capacity((row + 1) * height);
-    for line in image.bytes.chunks_exact(row).take(height) {
-        raw.push(0);
-        raw.extend_from_slice(line);
-    }
+    for line in image.bytes.chunks_exact(row).take(height) { raw.push(0); raw.extend_from_slice(line); }
     let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    zlib.write_all(&raw)
-        .map_err(|e| format!("图片压缩失败: {e}"))?;
+    zlib.write_all(&raw).map_err(|e| format!("图片压缩失败: {e}"))?;
     let idat = zlib.finish().map_err(|e| format!("图片压缩失败: {e}"))?;
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut ihdr = Vec::with_capacity(13);

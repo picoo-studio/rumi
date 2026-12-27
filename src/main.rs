@@ -9,16 +9,9 @@ use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace}
 fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     for arg in args {
         match arg.as_str() {
-            "-h" | "--help" => {
-                println!("用法: rumi update\n从 origin/main 拉取、编译 release 并原子替换二进制。");
-                return Ok(());
-            }
-            other if other.starts_with('-') => {
-                anyhow::bail!("update 不支持参数 {other}");
-            }
-            other => {
-                anyhow::bail!("update 不支持位置参数 {other}");
-            }
+            "-h" | "--help" => { println!("用法: rumi update\n从 origin/main 拉取、编译 release 并原子替换二进制。"); return Ok(()); }
+            other if other.starts_with('-') => anyhow::bail!("update 不支持参数 {other}"),
+            other => anyhow::bail!("update 不支持位置参数 {other}"),
         }
     }
     let msg = update::run(update::UpdateOptions { progress: true })
@@ -59,22 +52,10 @@ async fn main() -> anyhow::Result<()> {
     shell.launcher.cwd = Some(cwd.clone());
 
     let agent = AgentBuilder::new(client.completion(&model_name))
-        .preamble(
-            "You are a concise assistant with access to local file and shell tools. \
-             Read files before editing them. Answer directly and accurately based on tool outputs.",
-        )
-        .tool(Read {
-            root: root.clone(),
-            seen: seen.clone(),
-        })
-        .tool(Write {
-            root: root.clone(),
-            seen: seen.clone(),
-        })
-        .tool(Edit {
-            root: root.clone(),
-            seen,
-        })
+        .preamble("You are a concise assistant with access to local file and shell tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
+        .tool(Read { root: root.clone(), seen: seen.clone() })
+        .tool(Write { root: root.clone(), seen: seen.clone() })
+        .tool(Edit { root: root.clone(), seen })
         .tool(Search { root: root.clone() })
         .tool(List { root: root.clone() })
         .tool(Delete { root })

@@ -1,116 +1,46 @@
-//! 对齐、折行、裁切。部位共用，少改。
+//! 对齐、折行、裁切与滚动条。
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
-use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) const PROMPT: &str = "❯ ";
 /// 1 列内容间距 + 1 列滚动条（滚动条贴最右列，右边距归零）。
 pub(super) const SCROLLBAR_RESERVE: u16 = 2;
 
-pub(super) fn scrollbar_always(
-    frame: &mut Frame,
-    area: Rect,
-    content_length: usize,
-    position: usize,
-    palette: &crate::theme::Palette,
-) {
+pub(super) fn scrollbar_always(frame: &mut Frame, area: Rect, content_length: usize, position: usize, palette: &crate::theme::Palette) {
     let viewport = area.height as usize;
-    if area.is_empty() || area.width <= 1 {
-        return;
-    }
-    let thumb = if content_length > viewport {
-        palette.accent
-    } else {
-        palette.dim
-    };
-    render_scrollbar(
-        frame,
-        area,
-        content_length.max(viewport),
-        position,
-        palette,
-        thumb,
-    );
-}
-
-fn render_scrollbar(
-    frame: &mut Frame,
-    area: Rect,
-    content_length: usize,
-    position: usize,
-    palette: &crate::theme::Palette,
-    thumb_color: ratatui::style::Color,
-) {
-    let viewport = area.height as usize;
-    // 直接用整块 area：VerticalRight 落在 area 最右列，右侧不再留空白列。
-    let bar_area = area;
-    let max_scroll = content_length.saturating_sub(viewport);
-    // Ratatui 0.29 adds the viewport when calculating the thumb's size.
-    let mut state = ScrollbarState::new(max_scroll + 1)
-        .position(position.min(max_scroll))
-        .viewport_content_length(viewport);
+    if area.is_empty() || area.width <= 1 { return; }
+    let thumb = if content_length > viewport { palette.accent } else { palette.dim };
+    let max_scroll = content_length.max(viewport).saturating_sub(viewport);
+    let mut state = ScrollbarState::new(max_scroll + 1).position(position.min(max_scroll)).viewport_content_length(viewport);
     frame.render_stateful_widget(
-        Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .track_style(Style::default().fg(palette.dim))
-            .thumb_symbol("│")
-            .thumb_style(Style::default().fg(thumb_color)),
-        bar_area,
-        &mut state,
+        Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None)
+            .track_symbol(Some("│")).track_style(Style::default().fg(palette.dim))
+            .thumb_symbol("│").thumb_style(Style::default().fg(thumb)),
+        area, &mut state,
     );
 }
 
-pub(super) fn wrap_spans_hanging(
-    spans: Vec<Span<'static>>,
-    width: usize,
-    hang: usize,
-) -> Vec<Vec<Span<'static>>> {
-    let links = vec![None::<()>; spans.len()];
-    wrap_spans_links_hanging(spans, links, width, hang)
-        .into_iter()
-        .map(|row| row.spans)
-        .collect()
-}
-
-/// 折行后的一行：links 与 spans 平行，指向该段文本的链接（笔记正文的 AVG 式可点链接）。
-pub(super) struct LinkedRow<T> {
-    pub spans: Vec<Span<'static>>,
-    pub links: Vec<Option<T>>,
-}
-
-/// 与 wrap_spans_hanging 同规则折行，但同步携带链接标记，
-/// 折出来的每一行只保留自己那一段链接，供点击命中换算列宽。
-pub(super) fn wrap_spans_links_hanging<T: Clone + PartialEq>(
-    spans: Vec<Span<'static>>,
-    links: Vec<Option<T>>,
-    width: usize,
-    hang: usize,
-) -> Vec<LinkedRow<T>> {
-    if width == 0 {
-        let mut links = links;
-        links.resize(spans.len(), None);
-        return vec![LinkedRow { spans, links }];
-    }
+pub(super) fn wrap_spans_hanging(spans: Vec<Span<'static>>, width: usize, hang: usize) -> Vec<Vec<Span<'static>>> {
+    if width == 0 { return vec![spans]; }
     let hang = hang.min(width.saturating_sub(1));
-    let mut rows: Vec<LinkedRow<T>> = Vec::new();
-    let mut row: Vec<Span<'static>> = Vec::new();
-    let mut row_links: Vec<Option<T>> = Vec::new();
-    let mut buf = String::new();
-    let mut buf_style = Style::default();
-    let mut buf_link: Option<T> = None;
-    let mut used = 0usize;
-    let push_row = |rows: &mut Vec<LinkedRow<T>>, row: &mut Vec<Span<'static>>, row_links: &mut Vec<Option<T>>| -> usize {
-        rows.push(LinkedRow { spans: std::mem::take(row), links: std::mem::take(row_links) });
-        if hang > 0 { row.push(Span::raw(" ".repeat(hang))); row_links.push(None); hang } else { 0 }
+    let (mut rows, mut row, mut buf, mut buf_style, mut used) = (Vec::new(), Vec::new(), String::new(), Style::default(), 0usize);
+
+    let flush = |row: &mut Vec<Span<'static>>, buf: &mut String, style: Style| {
+        if !buf.is_empty() {
+            row.push(Span::styled(std::mem::take(buf), style));
+        }
     };
-    for (index, span) in spans.into_iter().enumerate() {
-        let link = links.get(index).cloned().flatten();
+    let push_row = |rows: &mut Vec<Vec<Span<'static>>>, row: &mut Vec<Span<'static>>| -> usize {
+        rows.push(std::mem::take(row));
+        if hang > 0 { row.push(Span::raw(" ".repeat(hang))); hang } else { 0 }
+    };
+
+    for span in spans {
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
             if used + cw > width && used > 0 {
@@ -118,181 +48,89 @@ pub(super) fn wrap_spans_links_hanging<T: Clone + PartialEq>(
                     .or_else(|| kinsoku_break_at(&buf, !row.is_empty(), ch, cw, width, hang))
                 {
                     let tail = buf.split_off(i);
-                    flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
-                    used = push_row(&mut rows, &mut row, &mut row_links) + UnicodeWidthStr::width(tail.as_str());
+                    flush(&mut row, &mut buf, buf_style);
+                    used = push_row(&mut rows, &mut row) + UnicodeWidthStr::width(tail.as_str());
                     buf = tail;
                 } else if buf.is_empty() && is_no_line_start(ch) {
-                    if let Some((prev_ch, prev_style, prev_link, prev_w)) =
-                        pop_kinsoku_from_linked_row(&mut row, &mut row_links, ch, cw, width, hang)
-                    {
-                        used = push_row(&mut rows, &mut row, &mut row_links) + prev_w;
+                    if let Some((prev_ch, prev_style, prev_w)) = pop_kinsoku(&mut row, cw, width, hang) {
+                        used = push_row(&mut rows, &mut row) + prev_w;
                         buf.push(prev_ch);
                         buf_style = prev_style;
-                        buf_link = prev_link;
                     } else {
-                        flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
-                        used = push_row(&mut rows, &mut row, &mut row_links);
+                        flush(&mut row, &mut buf, buf_style);
+                        used = push_row(&mut rows, &mut row);
                     }
                 } else {
-                    flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
-                    used = push_row(&mut rows, &mut row, &mut row_links);
+                    flush(&mut row, &mut buf, buf_style);
+                    used = push_row(&mut rows, &mut row);
                 }
             }
-            if !buf.is_empty() && (span.style != buf_style || link != buf_link) {
-                flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+            if !buf.is_empty() && span.style != buf_style {
+                flush(&mut row, &mut buf, buf_style);
             }
             buf_style = span.style;
-            buf_link = link.clone();
             buf.push(ch);
             used += cw;
         }
     }
-    flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+    flush(&mut row, &mut buf, buf_style);
     if row.is_empty() && rows.is_empty() {
         row.push(Span::raw(String::new()));
-        row_links.push(None);
     }
     if !row.is_empty() {
-        rows.push(LinkedRow {
-            spans: row,
-            links: row_links,
-        });
+        rows.push(row);
     }
     rows
 }
 
-fn flush_linked<T: Clone>(
-    row: &mut Vec<Span<'static>>,
-    row_links: &mut Vec<Option<T>>,
-    buf: &mut String,
-    style: Style,
-    link: &Option<T>,
-) {
-    if !buf.is_empty() {
-        row.push(Span::styled(std::mem::take(buf), style));
-        row_links.push(link.clone());
-    }
-}
-
-/// buf 尾部是不完整的 ASCII 词时返回该词字节起点；整段都是词或末尾非词字符返回 None。
-fn trailing_word_start(buf: &str) -> Option<usize> {
+fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize) -> Option<usize> {
+    if !ch.is_ascii_alphanumeric() { return None; }
     let bytes = buf.as_bytes();
     let end = bytes.len();
-    if end == 0 || !bytes[end - 1].is_ascii_alphanumeric() {
-        return None;
-    }
+    if end == 0 || !bytes[end - 1].is_ascii_alphanumeric() { return None; }
     let mut start = end - 1;
-    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
-        start -= 1;
-    }
-    if start > 0 {
-        Some(start)
-    } else {
-        None
-    }
+    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() { start -= 1; }
+    (start > 0 && hang + UnicodeWidthStr::width(&buf[start..]) + cw <= width).then_some(start)
 }
 
-/// 满行断点在 ASCII 词中间时，返回该词在 buf 内的起点（仅当整词能连同 ch 一起搬到下一行）。
-fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize) -> Option<usize> {
-    if !ch.is_ascii_alphanumeric() {
-        return None;
-    }
-    let start = trailing_word_start(buf)?;
-    if hang + UnicodeWidthStr::width(&buf[start..]) + cw <= width {
-        Some(start)
-    } else {
-        None
-    }
-}
-
-/// 中文/全角闭标点避头点：这些字符软换行时不得孤零零掉到下一行行首。
 fn is_no_line_start(ch: char) -> bool {
-    matches!(
-        ch,
-        '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〕' | '〉' | '”' | '’'
-    )
+    matches!(ch, '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〕' | '〉' | '”' | '’')
 }
 
-/// 满行断点落在避头点标点前时，把 buf 末尾最后一个字符连同标点一起带到下一行。
-fn kinsoku_break_at(
-    buf: &str,
-    row_has_content: bool,
-    ch: char,
-    cw: usize,
-    width: usize,
-    hang: usize,
-) -> Option<usize> {
-    if !is_no_line_start(ch) {
-        return None;
-    }
+fn kinsoku_break_at(buf: &str, row_has: bool, ch: char, cw: usize, width: usize, hang: usize) -> Option<usize> {
+    if !is_no_line_start(ch) { return None; }
     let (idx, prev) = buf.char_indices().next_back()?;
-    if idx == 0 && !row_has_content {
-        return None;
-    }
+    if idx == 0 && !row_has { return None; }
     let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
-    if hang + prev_w + cw <= width {
-        Some(idx)
-    } else {
-        None
-    }
+    (hang + prev_w + cw <= width).then_some(idx)
 }
 
-fn pop_kinsoku_from_linked_row<T: Clone>(
-    row: &mut Vec<Span<'static>>,
-    row_links: &mut Vec<Option<T>>,
-    ch: char,
-    cw: usize,
-    width: usize,
-    hang: usize,
-) -> Option<(char, Style, Option<T>, usize)> {
-    if !is_no_line_start(ch) {
-        return None;
-    }
+fn pop_kinsoku(row: &mut Vec<Span<'static>>, cw: usize, width: usize, hang: usize) -> Option<(char, Style, usize)> {
     let last = row.last()?;
-    if last.content.chars().all(|c| c == ' ') {
-        return None;
-    }
-    let char_count = last.content.chars().count();
-    if row.len() == 1 && char_count <= 1 {
+    if last.content.chars().all(|c| c == ' ') || (row.len() == 1 && last.content.chars().count() <= 1) {
         return None;
     }
     let prev = last.content.chars().next_back()?;
     let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
-    if hang + prev_w + cw > width {
-        return None;
-    }
+    if hang + prev_w + cw > width { return None; }
     let style = last.style;
-    let link = row_links.last().cloned().flatten();
     let last_mut = row.last_mut()?;
     last_mut.content.to_mut().pop();
-    if last_mut.content.is_empty() {
-        row.pop();
-        row_links.pop();
-    }
-    Some((prev, style, link, prev_w))
+    if last_mut.content.is_empty() { row.pop(); }
+    Some((prev, style, prev_w))
 }
 
 pub(super) fn span_width(spans: &[Span]) -> usize {
-    spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum()
+    spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum()
 }
 
 pub(super) fn fit(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(s) <= max {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
+    if max == 0 { return String::new(); }
+    if UnicodeWidthStr::width(s) <= max { return s.to_string(); }
+    let (mut out, mut w) = (String::new(), 0usize);
     for ch in s.chars() {
         let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-        if w + cw > max.saturating_sub(1) {
-            break;
-        }
+        if w + cw > max.saturating_sub(1) { break; }
         out.push(ch);
         w += cw;
     }
@@ -301,11 +139,8 @@ pub(super) fn fit(s: &str, max: usize) -> String {
 }
 
 pub(super) fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
-    if max == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut used = 0usize;
+    if max == 0 { return Vec::new(); }
+    let (mut out, mut used) = (Vec::new(), 0usize);
     for span in spans {
         let w = UnicodeWidthStr::width(span.content.as_ref());
         if used + w <= max {
@@ -314,9 +149,7 @@ pub(super) fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'sta
             continue;
         }
         let room = max.saturating_sub(used);
-        if room > 0 {
-            out.push(Span::styled(fit(&span.content, room), span.style));
-        }
+        if room > 0 { out.push(Span::styled(fit(&span.content, room), span.style)); }
         break;
     }
     out
@@ -341,14 +174,7 @@ mod tests {
         let long = wrap_rows(&word, 10);
         assert!(long.len() >= 3 && long.concat() == word && long.iter().all(|r| UnicodeWidthStr::width(r.as_str()) <= 10));
 
-        let text = "模式产物测试。";
-        let cjk = wrap_rows(text, 12);
-        assert!(cjk.len() == 2 && !cjk[1].starts_with('。') && cjk.concat() == text);
-
-        let linked: Vec<String> = wrap_spans_links_hanging::<String>(
-            vec![Span::raw("模式产物测试"), Span::raw("。")],
-            vec![None, None], 12, 0,
-        ).iter().map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert!(linked.len() == 2 && !linked[1].starts_with('。') && linked.concat() == text);
+        let cjk = wrap_rows("模式产物测试。", 12);
+        assert!(cjk.len() == 2 && !cjk[1].starts_with('。') && cjk.concat() == "模式产物测试。");
     }
 }
