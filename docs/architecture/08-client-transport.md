@@ -29,7 +29,7 @@
 - 上下游：依赖 `crate::config`（PREFER_HUB/CONFIG_FILE/section/hub_token）、`crate::cli`（read_hub_meta/read_trimmed_token_file）；经 device.rs re-export 被 `src/device_rpc.rs`、`src/agent/tools/task.rs`、`src/agent/tools/cron.rs`、`src/client/tui/hub.rs`（重连候选链）、`tui/mod.rs`、`tui/state.rs` 使用。
 
 ### `src/client/execution.rs`
-- 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/定时 lane，准备执行上下文（执行器身份与 duty/rules_scope、卡快照拼 prompt）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。worktree 准备与外部命令执行器分支已移除，工作目录直接取调用方传入的 cwd。
+- 职责：共享 Job 执行引擎：把 `ServerMsg::Job` 解析为 `JobReq`，区分聊天/前台/任务/cron lane，准备执行上下文（执行器身份与 duty/rules_scope、卡快照拼 prompt）、会话线（history_key），驱动 `agent::llm` 并把事件流转发回 Hub；传输与 UI 生命周期留在调用方（runner、TUI、hub/jobs）。worktree 准备与外部命令执行器分支已移除，工作目录直接取调用方传入的 cwd。
 - 关键类型/函数/常量（按功能块）：
   - `JobReq`：job_id/runner/scope/asker/text/images/transcript/edit/rumi/reissue/voice/chat/task/foreground/cron/queued_ms＋私有 context_state/execution_device/execution_role；duty/rules_scope 在 `prepare_execution_context` 用本机数据目录的 `executor_prompt` 现算。`from_server`：从 transcript 抽出首条 `ledger::context::STATE_FROM`（卡快照）与 `task_ops::CONTINUE_FROM`（续跑请求），首条为准、后续标记不覆盖；`task_context`/`context_task_id` 取卡快照上下文与卡号。
   - 入口：`run_from_server_job`（Hub 本地执行位用，execution_role="hub"）；`run_plain`/`run_rumi`（直接用调用方传入的 cwd，不再准备 worktree）；`run_manual_continue`（"llm" 走 `llm::resume`，`task_ops::THREAD_KIND` 在任务线新开一轮）；`run_rumi_turn`。三个执行入口都先看 `JobReq.agent_driver`：有值就转 `external_agent::run`，不走本机 Rig 回合。

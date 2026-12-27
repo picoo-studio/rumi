@@ -106,9 +106,9 @@ src/（rumi 应用）
 
 ### 4.3 cron
 
-定义留在集成层：`integrations/cron/` 管表达式、编辑校验与进度判定，存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。Hub 的 `hub/cron.rs` 周期扫描，到点按 `decide` 纯规则判 Fire/Skip/Idle：先原子写 `last_due` 再触发，跨重启同一时刻只触发一次；派不出去则回滚并记 `cron_deferred` 下轮补跑。**cron 运行排入独立 cron 执行槽（`CRON_SLOTS = 1`），不创建任务卡**，运行与结果只记在 Cron；本轮有真实业务推进时，结构化 `progress` 必须且只能交付一项：新任务卡 `task_id`（`rumi_task.create` 实际建立）或 `output_versions` 登记的输出笔记。单轮时间预算超限强制收尾并写明已到进度，不阻塞下一轮。写入按创建人/主人门控，创建期先静态干跑校验。`rumi_cron` 与 TUI 定时面板只是命令入口。
+定义留在集成层：`integrations/cron/` 管表达式、编辑校验与进度判定，存 `log/cron/<id>.json`，运行记录 `log/cron/runs/<id>.jsonl`。Hub 的 `hub/cron.rs` 周期扫描，到点按 `decide` 纯规则判 Fire/Skip/Idle：先原子写 `last_due` 再触发，跨重启同一时刻只触发一次；派不出去则回滚并记 `cron_deferred` 下轮补跑。**cron 运行排入独立 cron 执行槽（`CRON_SLOTS = 1`），不创建任务卡**，运行与结果只记在 Cron；本轮有真实业务推进时，结构化 `progress` 必须且只能交付一项：新任务卡 `task_id`（`rumi_task.create` 实际建立）或 `output_versions` 登记的输出笔记。单轮时间预算超限强制收尾并写明已到进度，不阻塞下一轮。写入按创建人/主人门控，创建期先静态干跑校验。`rumi_cron` 与 TUI 的 cron 定时面板只是命令入口。
 
-任务卡的通用异步复查（`ledger/task/deferred.rs` 的 `deferred`）由 `scheduler.rs::activate_deferred` 周期驱动：到点或到达 deadline 时续跑同一张卡（`rumi_task` 的 `defer` 登记、`clear_deferred` 清除），卡仍是唯一责任主体，不引入额外状态机或通知系统；`deferred` 非空时 `finalize_ready` 拦住自动结案。到期先按已配置 MCP 工具做一次无模型只读探测（`rig_rmcp::probe_task_tool`）：同一 `work_id`/`check_tool`/`check_args` 的结果指纹未变只顺延次数与下次时间，不新建 job；首次建基线、发现变化、到次数/截止边界或探测失败才唤醒同一张卡。挂 `deferred` 的任务线历史用有界窗口；例行复查结论与上次相同或明确无进展时标 `TAG_ROUTINE`，只更新卡不刷对话；到期派不出去会在 `deferred` 记连续失败凭据，交给停住报警。
+任务卡自己的定时复查（`ledger/task/deferred.rs` 的 `deferred`，不是 cron 触发器）由 `scheduler.rs::activate_deferred` 周期驱动：到点或到达 deadline 时续跑同一张卡（`rumi_task` 的 `defer` 登记、`clear_deferred` 清除），卡仍是唯一责任主体，不引入额外状态机或通知系统；`deferred` 非空时 `finalize_ready` 拦住自动结案。到期先按已配置 MCP 工具做一次无模型只读探测（`rig_rmcp::probe_task_tool`）：同一 `work_id`/`check_tool`/`check_args` 的结果指纹未变只顺延次数与下次时间，不新建 job；首次建基线、发现变化、到次数/截止边界或探测失败才唤醒同一张卡。挂 `deferred` 的任务线历史用有界窗口；例行复查结论与上次相同或明确无进展时标 `TAG_ROUTINE`，只更新卡不刷对话；到期派不出去会在 `deferred` 记连续失败凭据，交给停住报警。
 
 ### 4.4 本机工具调用
 

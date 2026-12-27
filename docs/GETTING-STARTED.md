@@ -158,7 +158,7 @@ scripts/tmp-hub.sh -- <验收脚本或命令>   # 命令里用 $RUMI_DATA、$RUM
 
 点名执行器并交办具体工程问题时，能从请求和上下文确定仓库与改动范围就建卡派发；卡面记录简要目标、仓库与范围，原始请求另行保留。点名的会话工具走 Hub 数据目录的 `mcp.json`：Hub 只下发 `permissions.session.allow` 放行的 `mcp/<名称>/<tool>` 工具（也可写 `mcp/<名称>/**` 整组放行，服务器名必须字面点名）。
 
-房间回复超过 24 KiB 时显示预览并保存全文。按回执提示运行 `rumi result <id>`，可逐页取回全文，也可重定向到文件。要让多个执行器配合，可在房间消息开头连续点名（如 `@alpha @beta 请分别负责……`）；由 Rumi 按分工协调，不会仅因点名就复制派单。Rumi 内置定时不是执行器任务：在对话里创建定时，到点由 Hub 派发。
+房间回复超过 24 KiB 时显示预览并保存全文。按回执提示运行 `rumi result <id>`，可逐页取回全文，也可重定向到文件。要让多个执行器配合，可在房间消息开头连续点名（如 `@alpha @beta 请分别负责……`）；由 Rumi 按分工协调，不会仅因点名就复制派单。Rumi 内置定时（cron 触发器）不是执行器任务：在对话里用 `rumi_cron` 创建，到点由 Hub 派发，不创建任务卡。
 
 ### 2.4 旧配置与旧文件
 
@@ -484,7 +484,7 @@ Agent 常驻提示由内核内置的紧凑规则生成，系统提示硬上限 `
 
 ## 四、功能说明
 
-**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、记账、收尾与判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。任务卡＝目标＋TODO，三态 `todo`/`doing`/`done`。建卡只要求目标正文，`dispatch` 坐标可选（传了就校验结构）；建卡入口有两道提醒：目标正文缺「改什么／交付物／怎么验收」或与在途卡标题/目标高度相似时，先回 `phase=needs_confirm` 提示不落卡（列缺失项与相似在途卡），同参数加 `confirm=true` 再调一次才落卡（不硬拒，旧调用不传 `confirm` 照常建卡）；旧 `acceptance` 仍可传但不再作门禁，只并入正文作「核对参考（原验收项）」。执行结束 ≠ 结案：TODO 全了结或回执结构化声明无事可做时 Hub 直接结案。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
+**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、记账、收尾与判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。任务卡＝目标＋TODO，三态 `todo`/`doing`/`done`。建卡只要求目标正文，`dispatch` 坐标可选（传了就校验结构）；建卡入口有两道提醒：目标正文缺「改什么／交付物／怎么验收」或与在途卡标题/目标高度相似时，先回 `phase=needs_confirm` 提示不落卡（列缺失项与相似在途卡），同参数加 `confirm=true` 再调一次才落卡（不硬拒，旧调用不传 `confirm` 照常建卡）；旧 `acceptance` 仍可传但不再作门禁，只并入正文作「核对参考（原验收项）」。执行结束 ≠ 结案：TODO 全了结或回执结构化声明无事可做时 Hub 直接结案。长期规则落在笔记（`rumi_note`），cron 定时定义由 Hub 调度器读取（到点触发器，不建任务卡）；任务卡自己的异步复查（`deferred`）挂在卡上，到期续跑同一张卡。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → 旧任务迁移 → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
@@ -535,7 +535,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 |---|---|
 | `rumi_task` | 管理任务卡：建卡/升卡、列卡/看板、查详情、等待、改派、改卡、挂链接、停/暂停/取消/删除、恢复/启动/继续；建卡/升卡缺三要素或撞在途卡先回提示，`confirm=true` 才落卡 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
-| `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
+| `rumi_cron` | 对话管理 cron 定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 
 旧 `rumi_plan` 不再注册；旧计划上报文件 `log/plan/<job>.json` 只做单向兼容映射，历史步骤仍可查。旧的 `rumi_skill`、`rumi_reach`、`rumi_dsbot` 已移除：技能手册不再注入开场，跨机改用 `shell ssh`，旧 DS-Bot 集成不再存在。
 
@@ -558,10 +558,12 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 ### 4.6 定时任务
 
+本节只讲 cron 定时任务（到点触发器）；任务卡自己的异步复查（`deferred`）是卡的属性，到期续跑同一张卡，见 §4.3。
+
 | 要点 | 事实 |
 |---|---|
 | 到点做什么 | 先过观察门槛，再决定是否派执行；到点排入独立的 cron 执行槽走同一套执行与收尾，**不创建任务卡**，运行与结论记在 `log/cron`；有真实业务推进时凭结构化 `progress` 交后续任务卡或输出笔记 |
-| 改定义 | 对话用 `rumi_cron`（create/update/delete 等，经 Hub 归属鉴权），TUI 定时面板是同一能力的查看/操作入口。业务步骤写在 `card` 下，观察门槛写在顶层 `watch` |
+| 改定义 | 对话用 `rumi_cron`（create/update/delete 等，经 Hub 归属鉴权），TUI 的 cron 定时面板是同一能力的查看/操作入口。业务步骤写在 `card` 下，观察门槛写在顶层 `watch` |
 | 创建校验 | 新建落盘前先做静态干跑校验：卡标题/目标、步骤自洽、`machine` 与本机匹配、执行器已登记且非会话专用。不通过即创建失败并带原因，不落盘、不启用；校验不派发执行、无真实副作用。执行器会话内的工具面无法静态证明，首次 `run`/`dry` 仍是最终确认。覆盖已有 id 的更新沿用原校验 |
 | 机器归属 | `machine` 可省略，缺省即本机，不需要手填名字；跨机才显式填机器名，与本机名精确比对（忽略大小写和首尾空白），本机名取 `RUMI_MACHINE`、macOS 电脑名、`hostname` 及短名 `hostname -s`。名字对不上时到点记一条 `failed` 运行并带原因，按 `on_fail` 通知／自动暂停，界面显示「有问题」，不静默跳过 |
 | 手动运行/试跑 | `run`/`dry` 对 `machine` 缺省或绑定本机的 Cron 生效，显式绑定他机时回「这条只在「X」执行，本机不跑」。`run` 是手动正式运行；`dry` 仍派一轮执行，但只做标了 dry 的步骤、只出清单和分析，不改数据、不建分支、不开 PR，不消耗观察基线、不能报 `progress`。上次运行未结束且 `on_overlap=skip` 或带 `watch` 时先拒绝 |
@@ -633,7 +635,7 @@ rumi update             # 拉取 origin/main、编译并原子安装（默认不
 
 **TUI 斜杠命令**（`src/client/tui/commands.rs` 的 `COMMANDS`）：`/name`、`/hub`、`/stop`、`/tools`（别名 `/debug`）、`/clear`、`/reconnect`、`/restart`（只重启当前 TUI）、`/reload`（空闲后重载旧版本本机 Hub 和当前 TUI，不编译）、`/update`（拉取主线并原子安装新版本，默认不重启）、`/quit`（别名 `/q`）。旧 `/executor`、`/compact` 等已移除。
 
-**人工通道维护已移除**：`rumi channel <cron|reach>` 不再存在；对话里管理定时任务走 `rumi_cron`。
+**人工通道维护已移除**：`rumi channel <cron|reach>` 不再存在；对话里管理 cron 定时任务走 `rumi_cron`。
 
 ---
 
@@ -653,7 +655,7 @@ rumi update             # 拉取 origin/main、编译并原子安装（默认不
 
 ### Q4 报「不可更新字段 steps」
 
-人工更新定时定义时，可在 `patch.card` 中写任务步骤，例如：
+人工更新 cron 定时定义时，可在 `patch.card` 中写任务步骤，例如：
 
 ```json
 { "card": { "steps": [ … ] } }
@@ -681,7 +683,7 @@ Rumi agent 没找到回合后端：确认数据目录存在有效 `llm.json`（�
 
 ### Q8 磁盘一直涨
 
-先看 `docs/MAINTENANCE.md` 的清理安全性表。`runtime` 节的 `log_total_max_bytes`（缺省 200 MiB）管 `log/` 总量：Hub 启动与每日清理时超限就按类回收最旧的可删数据（`log/out` → `log/t-archive` → `log/archive` → 一天前的 `log/t` 整轮 → `log/plan`，仍超再截尾 `log/index`）；任务、聊天、队列等需保留数据不回收。轮次级上限 `turn_log_active_max_bytes`、`turn_log_archive_max_bytes` 仍独立生效。`log/cron` 随定时任务数增长，要靠人看。
+先看 `docs/MAINTENANCE.md` 的清理安全性表。`runtime` 节的 `log_total_max_bytes`（缺省 200 MiB）管 `log/` 总量：Hub 启动与每日清理时超限就按类回收最旧的可删数据（`log/out` → `log/t-archive` → `log/archive` → 一天前的 `log/t` 整轮 → `log/plan`，仍超再截尾 `log/index`）；任务、聊天、队列等需保留数据不回收。轮次级上限 `turn_log_active_max_bytes`、`turn_log_archive_max_bytes` 仍独立生效。`log/cron` 随 cron 定时任务数增长，要靠人看。
 
 ### Q9 `rumi.key` 里的 `github` 改完要不要重启
 
@@ -699,7 +701,7 @@ Rumi agent 没找到回合后端：确认数据目录存在有效 `llm.json`（�
 | `缺少 allow 数组` | 对象里没有 `allow` | 要么 `{"allow":[…]}`，要么裸数组 |
 | `shell 必须是对象，形如 {"commands": [...], "scripts": [...]}` | `shell` 写错类型 | 改回对象 |
 | `当前执行会话未启用该工具` | 当前不在执行路径或工具未启用 | 建卡派给启用工具的执行者 |
-| `不可更新字段 X` | 定时定义更新写了不支持的字段 | 核对 `patch.card` 与运行期字段，见 Q4 |
+| `不可更新字段 X` | cron 定时定义更新写了不支持的字段 | 核对 `patch.card` 与运行期字段，见 Q4 |
 
 ### Q11 九个最容易踩的
 

@@ -19,13 +19,13 @@ find ~/.rumi/log -maxdepth 2 -type f -exec du -h {} + | sort -hr | head -20
 |---|---|---|---|
 | `log/t/` | `src/agent/archive.rs` 的 `open_turn`/`Rec`（一轮一个文件） | 每轮追加；**有自动轮转**：活动目录超 `turn_log_active_max_bytes`（默认 50 MiB）就把最旧文件 gz 进 `t-archive`；总量超上限时一天前的整轮文件按最旧回收 | 可删（丢历史全文） |
 | `log/t-archive/` | `src/agent/archive.rs` | **有自动轮转**：超 `turn_log_archive_max_bytes`（默认 200 MiB）删最旧；总量超上限时按最旧回收 | 可删 |
-| `log/t/event/` | `src/ledger/task/events.rs` 的 `record_turn_tool_event`（经 `hub/dispatch.rs` 的 `on_task_event` 路由） | 无归属卡的执行轮（对话/前台/定时等）一 job 一个 `.jsonl`；旧清理器已移除，目录不再自动回收 | 可删（丢轮次工具证据；读侧 `read_tool_events` 会合并此目录与任务事件目录） |
+| `log/t/event/` | `src/ledger/task/events.rs` 的 `record_turn_tool_event`（经 `hub/dispatch.rs` 的 `on_task_event` 路由） | 无归属卡的执行轮（对话/前台/cron 轮等）一 job 一个 `.jsonl`；旧清理器已移除，目录不再自动回收 | 可删（丢轮次工具证据；读侧 `read_tool_events` 会合并此目录与任务事件目录） |
 | `log/out/` | `src/agent/archive.rs`（`SPILL_BYTES = 256 KiB`） | 一个超长输出一个 `.txt`；总量超上限时按最旧回收（总量回收的第一优先类） | 可删（日志里仍留头尾摘要） |
 | `log/chat` | `src/agent/archive.rs` 的 `append_chat`、`read_room_chat_tail`（一行一条） | 追加；**有自动轮转**：超 10 MiB 截断只留尾部（旧清理器（已移除） 的 `truncate_chat`） | 需保留（房间回放数据源） |
 | `log/room-results/` | 房间长回复全文，聊天预览引用 ID | 独立于 `log/chat`，不随该日志轮转；按 ID 分页读取 | 备份聊天时一并保留 |
 | `log/jobs` | `src/agent/archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收；同一 job 连续 inflight 进度行只留最后一行，执行中进度行轻量且 5s 节流（`persist_progress`） | 需保留（派发留档与执行历史） |
 | `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；`event/tool/<job>.jsonl` 只放**归属任务卡**的 job 工具事件（无卡轮次的事件在 `log/t/event/`）；每日清**已归档搬走**卡的 `.log`／`.event` 等，快照仍在原处（含软删除、自动收口）的卡产物保留，`<id>.json` 快照保留 | 需保留（任务卡本体） |
-| `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
+| `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝cron 定时任务数） | 需保留 |
 | `log/plan/` | `src/ledger/plan.rs` | 一 job 一文件；总量超上限时按最旧回收 | 可删，但丢步骤进度 |
 | `log/queue.json` | `src/hub/scheduler.rs` 的 `save_queue`（tmp+rename） | 有界 | 需保留（队列快照） |
 | `log/index` | `src/agent/archive.rs` | 一行一轮；总量超限且可删类收尽后截尾保留 1 MiB（读侧只读尾巴定位上一轮文件） | 可删，但丢轮次→文件映射 |

@@ -44,7 +44,7 @@
 - 上下游：依赖 `super::links::{parse_link, DictLink}`、`crate::agent::rule_notes::split_frontmatter`；被 `client/tui/dictionary.rs`、`client/tui/input.rs`、`client/tui/transcript.rs` 等使用。
 
 ### `src/presentation/links.rs`
-- 职责：链接语义中枢：只做内置识别——`rumi-note:`/`rumi-task:`/`rumi-cron:`/裸 URL/任务号/笔记名/定时名；执行器注入的外部链接规则（`LinkResolver`）已移除，规则只认白名单 scheme。
+- 职责：链接语义中枢：只做内置识别——`rumi-note:`/`rumi-task:`/`rumi-cron:`/裸 URL/任务号/笔记名/cron 名称；执行器注入的外部链接规则（`LinkResolver`）已移除，规则只认白名单 scheme。
 - 关键类型/函数/常量：`LinkKind`（Url/Note/Task/Cron/Cmd/Other(String)）、`DictLink{kind,target}`、`parse_link`（`kind:target`，可带 `link:` 前缀，目标禁控制字符）、`dict_link_from_dest`（Markdown 目的地入口，只认内置 scheme）、`builtin_dest`（`%20` 还原空格）、`task_id_at`（首段 ≥6 位小写 hex 且含字母 + `-` + 1–6 位 hex，两侧非词字符，`2026-12-04` 不误认）、`cron_id_at`（`c-` + 任务号形，两侧非词字符）、`note_name_at`（前缀 `R-/P-/A-/Archive-`）、`cron_name_at`、`url_at`、`bare_link_at`/`builtin_bare_at`。
 - 上下游：依赖 `regex`、`url`、`serde`；被 `client/tui/`（notes/tasks/transcript/markdown/input/state）、`agent/llm.rs`、`agent/rig_rmcp.rs`、`glossary.rs` 使用。
 
@@ -55,7 +55,7 @@
 
 ### `src/presentation/reply.rs`
 - 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 只保留一句常驻风格（「回复先给结果和下一步，用自然中文。」），不再把禁用词表和状态映射塞进提示；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
-- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`（扫描用内部词表，与提示词解耦）、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词、裸卡号与裸定时编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。状态词映射由 TUI/展示层负责。
+- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`（扫描用内部词表，与提示词解耦）、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词、裸卡号与裸 cron 编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。状态词映射由 TUI/展示层负责。
 - 上下游：经 `presentation/mod.rs` re-export；被 `agent/rig_loop.rs`（聊天回复与短回执出口）与 `prompts/system.rs`（短 REPLY_STYLE 进常驻提示）使用。
 
 ### `src/presentation/table.rs`
