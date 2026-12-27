@@ -697,6 +697,9 @@ async fn run_with_task_turn_limit_inner(
             .prepare()
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
         let mut preamble = base_prompt.clone();
+        if session_progress {
+            preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
+        }
         preamble.push_str(&prepared_tools.deferred_block);
         let handoff_batch = (lane == Lane::Session).then(|| {
             Arc::new(std::sync::Mutex::new(
