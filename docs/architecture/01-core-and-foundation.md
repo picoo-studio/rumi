@@ -1,0 +1,182 @@
+# 01 · rumi-core 协议 crate 与应用基础设施
+
+本册覆盖两个子 crate（共享线协议 `rumi-core`、Rig-native 模型执行层 `rumi-runtime`）与 `src/` 顶层基础设施（数据目录/配置/限额/小工具/设备 RPC 与状态/自更新/仓库策略/任务读侧工具）与执行器登记（executor*）。
+`rumi-core` 是 hub 与客户端共用的「一份协议」：帧格式为 4 字节小端长度前缀 + 一个 JSON 对象（以 `t` 字段标记消息类型），`protocol` 定义 `ClientMsg`/`ServerMsg`/`Hist`/`Phase`/`Scope` 等全部线上类型与常量，`wire` 做帧编解码，`tcp` 设 socket 保活，`client` 提供连接已运行 hub 的异步 TCP 客户端（手机 chat-only、静默派发两种入会姿势）。`rumi-runtime` 是唯一直接对接 Rig 的执行层：非 agent 模型调用（结构化路由、压缩摘要、短交接回复、一次性提及回复等）都走它，Rumi 自身只保留配置形状与代理提示。`src` 顶层则是应用侧的地基：`lib.rs` 持有数据目录 OnceLock、日志/文本/哈希公共函数与运行时入口；`config.rs` 定义「新文件优先、旧文件回落」的配置与密钥读取；`limits.rs` 是执行位上限的唯一解析处；其余（links、note_name、result_page、process_util、device_rpc、device_state、update、repo_policy、task_ops）是各子系统共用的工具；执行器登记在 `executor.rs` 与 `executor/duty.rs`。
+
+### `crates/rumi-core/src/lib.rs`
+- 职责：crate 根，声明 `client`/`protocol`/`tcp`/`wire` 四个 pub 模块；文档注释固定帧格式契约（4 字节 LE 长度 + 单个 JSON，`t` 标记）与手机端入会约定（`agent=false`、`editor=false`、`client_kind=phone`，LLM 与工作区编辑留在桌面 `rumi --edit` 进程）。
+- 关键类型/函数/常量：无自有定义，仅 `pub mod client; pub mod protocol; pub mod tcp; pub mod wire;`。
+- 上下游：被 `rumi` 应用（`src/` 各处以 `rumi_core::protocol::*`、`rumi_core::client::Client` 引用）依赖；自身依赖四个子模块。外部执行器适配器已移除。
+
+### `crates/rumi-core/src/protocol.rs`
+- 职责：全部线上消息、任务/历史/定时任务数据结构、协议常量与地址/身份判据的唯一权威定义；另含 PNG 图片校验、任务快照 gzip+base64 压缩、时间戳/id 生成。
+- 关键类型/函数/常量：
+  - 常量（实测值）：
+    - `MAX_FRAME: usize = 16 * 1024 * 1024`（16 MiB 帧上限）
+    - `MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024`（10 MiB 图片总量）
+    - `IMAGE_SIZE_ERROR: &str = "图片总大小不能超过 10 MiB"`
+    - `RUMI: &str = "rumi"`（`is_rumi` 同时认别名 `llm`）
+    - `Backend::ONLINE = "online"` / `Backend::READY = "ready"`（可接任务的两种状态）
+    - `BACKGROUND_SLOTS: usize = 8`（后台执行位缺省兜底，配置优先）
+    - `CRON_QUEUE_GRACE_MS: u64 = 30_000`（cron 卡本地队列等候上限 30s）
+    - `QUEUE_SKIPPED: &str = "排队超时已跳过"`（hub 据此落 paused 而非 error）
+    - `CRON_WORKTREE_PREP_FAILED: &str = "定时运行 worktree 准备失败"`（cron 执行端准备失败前缀；hub 据上一轮是否仍在跑判 Skipped/Failed）
+    - `SESSION_CALL_BUDGET: u32 = 2`（会话 lane 每轮工具调用预算，超线只观测不中断）
+    - 历史行 tag 常量：`TAG_EXECUTOR="executor"`、`TAG_EXECUTOR_SESSION="executor_session"`、`TAG_SESSION_UPDATE="session_update"`、`TAG_SESSION_PROGRESS="session_progress"`、`TAG_TASK_STATUS="task_status"`、`TAG_DISPATCH="dispatch"`、`TAG_ASSIGN="assign"`、`TAG_RELAY="relay"`、`TAG_RESULT="result"`、`TAG_RESULT_WAKE="result-wake"`、`TAG_ROUTINE="routine"`、`TAG_STOP_ACKED="stop-acked"`、`TAG_FOLLOWUP="followup"`（`TAG_EXECUTOR_ACTION_CONFIRM` 已随执行器动作确认移除）。
+    - `DEFAULT_SOURCE: &str = "External"`（`rumi send` 缺省 --from）
+    - `NOTICE_CHARS: usize = 80`（房间派发通知截断字符数）
+    - `YIELD_ID_PREFIX: &str = "yield:"`（Followup id 前缀＝转写权给任务）
+    - `STOPPED: &str = "已停止"`（/stop 的取消口径）
+  - `ClientMsg`（`#[serde(tag="t",rename_all="snake_case")]`）全部变体：入会/在场（`Join`、`Rename`、`Executors`（设备上报执行器摘要与 MCP server 名）、`DeviceStatus`、`Devices`、`DevicePong`）；聊天（`Say`、`Ask`（带图）、`Assign`（静默派发）、`Prog`、`TaskEvent`）；任务卡与工作区（`Tasks`/`TasksPacked`/`TaskDetail`/`TaskCreate`/`TaskControl`/`TaskReassign`/`TaskUpdate`/`TaskLink`/`JobCancel`/`TaskRead`/`TaskToolRead`/`RoomResult`/`Note`/`Clear`）；定时（`Crons`/`CronControl`/`CronSave`/`CronRead`/`CronPatch`）。已移除的旧变体（`Dm`/`Talk`/`Retry`/`Task`/`TaskMerge`/`DeletedTasks`/`PromoteTask`/`ExecutorActionConfirm`/`TurnStats`/`Plan`/`RunnerDrain`/`Grant`/`Rumi`/`Compact`/`CompactResult` 等）不再接受。
+  - `ServerMsg` 变体：登录/在场（`Ok`（含 room 历史、devices、backends、active_jobs、packed_tasks）、`Err`、`Presence`、`Name`）；聊天与执行（`Msg`/`Sys`/`Prog`/`Job`（含 mcp_config、duty、rules_scope、chat/task/foreground/cron lane 标记与可选 `agent_driver`）/`Cleared`/`Followup`/`Cancel`/`ChatRejected`）；任务快照与回执（`Tasks`/`TasksPacked`/`TaskDetail`/`RoomResult`/`NoteResult`/`TaskReadResult`/`TaskToolReadResult`）；设备（`DevicePing`/`DeviceReply`/`DeviceUpdate`）；`Crons`/`CronReadResult`/`CronPatchResult`、`Compact`/`Compacted`。已移除的旧变体（`DeletedTasks`/`TaskMerged`/`Plan`/`PlanRejected`/`RunnerDrainAck`/`TaskAnswerReceipt`/`TaskAnswerWithdrawReceipt` 等）不再发送。
+  - `Phase`：Thinking/Streaming/Replace/Note/Pulse/Done/Error/Accepted/Blocked/Handoff/Continue，`#[serde(other)] Other` 保证未知阶段不断线；`Scope`：只剩 `Room`（私聊范围已随 Dm 移除）；`ClientKind`：Desktop/Phone/Unknown（`#[serde(other)]` 默认）。
+  - 任务结构：`Task`（含 jobs、priority、resources、depends_on、queue_order、todos、steps、goal/scope_note/no_go、external_links、cron；对外派生标记 `await_owner`／`blocked`／`paused`——`paused` 由账本 `pause_req` 派生，人工暂停不算中断、不占徽标，仅用于展示，不是新的生命周期状态）；`Todo`/`TodoStatus`、`TaskStep`/`StepStatus`、`PlanMeta`、`TaskDispatchSpec`/`TaskInputBaseline`/`TaskOutputLocation`/`TaskReceiptRef`；`AgentDriverSpec{name,cwd}`（`TaskCreate` 与 `ServerMsg::Job` 的可选内部执行方式，当前 `dsh`/`copilot`，不是执行器对象或账本状态）。旧验收字段（acceptance/acceptance_result/confirmation）与 `TaskQuestion`/`TaskConfirmation`/`TaskAnswer` 已随任务卡机制极简化移除。
+  - **NoChange 与回执自验**：`TodoStatus`/`StepStatus` 新增 `NoChange`（serde `no_change`）一等状态，区分「没做」与「做了、判断不需改动」；`Todo`/`TaskStep` 新增 `no_change: Option<NoChangeNote>`（`#[serde(default, skip_serializing_if)]`），`NoChangeNote{reason,evidence}` 须两者 trim 后非空（`is_substantiated`）方为有效登记，否则收尾判断判 gap。任务回执新增结构化自验字段（见 06-ledger record.rs `DeliverySelfCheck`/`parse_self_check`，RUMI_SELFCHECK 标记）。**续轮（gap 修复）**：`DeliverySelfCheck` 增 `todos: Vec<Todo>` 写回字段（命令式执行器无计划上报工具时经回执写回账本，见 06-ledger rules.rs `apply_receipt_todos`）；`Todo` 的 `id`/`title` 改 `#[serde(default)]` 可缺省（回执按 n/title 匹配已有步骤，计划上报仍由 `validate_plan_items` 校验非空），使提示词约定的最小回执格式 `{n,status,summary,no_change}` 可解析。
+  - 池与执行：`TaskPool`（`deserialize_pool_slots` 兼容旧 hub 两槽补第三槽）、`TaskPoolDevice`/`TaskPoolSlot`、`ExecutionState`（Running/ToolWait）、`LiveTurn`、`TurnStats`（`over_line`＝tool_calls>2；`suffix` 生成 `⏱ Ns · N calls[ · 超线]`）、`TurnDetails`。
+  - 压缩快照：`pack_tasks`（JSON→gzip(fast)→base64，超 MAX_FRAME 返回 None）、`unpack_tasks`（解压 take(MAX_FRAME+1) 防炸弹）。
+  - 历史：`Hist`（TaskMerged/Sys/Msg/Prog，Prog 带可选 `turn: TurnStats`、tool_actions、card_status）；`legacy_tag`/`legacy_task_id`/`strip_relay_prefix`/`followup_receipt` 只按固定回执句兼容旧记录。
+  - 地址/身份：`device_agent_target`（`owner/device/agent`，空白与 `/%@` 按 %XX 转义）、`is_device_agent_target`/`device_agent_parts`、`same_agent`（仅显示归属）、`same_requester_identity`（控制权限，认 rumi 别名）、`matches_runner_target`（仅目标 owner 可用 `*` 通配，设备名忽略 `.local` 后缀与大小写）。
+  - 名字/图片：`valid_name`（1–24 字符、无空白无 `/`、保留 rumi/llm）、`valid_runner`、`valid_source`（允许空格）；`Image`/`validate_images`/`valid_png_chunks`（逐 chunk 校验 CRC32，不解压像素）。
+  - 其它：`DeploymentState`（needs_restart/summary，sha 前缀比对）、`Device`、`CronItem`/`CronRunItem`/`CronAction`（Pause/Resume/Run/Dry/Delete）、`now_ms`/`nid`（`{ms:x}-{seq:x}`）/`hhmm`/`hhmmss`/`stamp`（经内嵌 `libc_tm` FFI 调 `localtime_r`）、`replayed_text`/`is_quote_line`/`unquoted`。旧后台联想类型（`MullTerm`/`MullKind`/`MullEvidence`/`MullLink`/`LoopIntent`）已随 mull 移除。
+- 上下游：依赖 serde/serde_json、base64、flate2、crc32fast；被 `wire.rs`（MAX_FRAME）、`client.rs`（消息类型）、`src/limits.rs`（BACKGROUND_SLOTS、device_agent_target）、`src/result_page.rs`（ResultPage）、`src/lib.rs`（stamp）及 hub/client/ledger/agent 全线使用。
+
+### `crates/rumi-core/src/wire.rs`
+- 职责：帧编解码。写侧在序列化过程中即卡 MAX_FRAME（不先分配整个载荷）；读侧超长帧用 `io::sink` 有界排空后返回可跳过错误，保住流边界。
+- 关键类型/函数/常量：`frame_of(msg) -> io::Result<Bytes>`（`FrameBody: io::Write` 边写边检上限，前 4 字节回填 LE 长度）；`write_msg`/`write_frame`；`read_msg<T>`（注释明示非 cancellation-safe，须 pin 复用；`len > MAX_FRAME` 时 `copy(take(len),sink)` 排空，排不空返回 UnexpectedEof）；`skippable_frame(&io::Error) -> bool`（JSON 错或已排空的超长帧可跳，未排空不可跳）；私有 `OversizedFrame{len,discarded}` 错误类型。
+- 上下游：依赖 `crate::protocol::MAX_FRAME`、bytes、serde_json、tokio io；被 `client.rs::pump` 与 hub 连接读写、`src/hub/outbox.rs` 等使用。
+
+### `crates/rumi-core/src/tcp.rs`
+- 职责：给已连接 TcpStream 设 TCP_NODELAY 与短 keepalive，避免远程会话静默 ~30s 被断（旧 presence 间隔的教训写在注释里）。
+- 关键类型/函数/常量：`TCP_KEEPIDLE: Duration = Duration::from_secs(10)`（tcp.rs，首个探测前空闲 10s）；`TCP_KEEPINTVL: Duration = Duration::from_secs(5)`（tcp.rs，探测间隔 5s）；`tune_socket(&TcpStream)`（失败静默忽略）。
+- 上下游：依赖 socket2、tokio；被 `client.rs::Client::connect` 与 hub 接受连接处调用。
+
+### `crates/rumi-core/src/client.rs`
+- 职责：连接已运行 hub 的异步 TCP 客户端：一个后台 `pump` 任务同时收发，出向 mpsc 有界队列，入向 unbounded；自动应答 DevicePing，可跳过坏帧，Drop 时 abort。
+- 关键类型/函数/常量：`OUT_CAP: usize = 32`（client.rs，出向队列容量）；`Join{name,token,agent,editor,silent,device,client_kind,session}`，构造器 `Join::chat`（phone、不占 agent/工作区）与 `Join::silent`（名字固定 "send"，只可 assign）；`Client::connect/connect_chat/connect_silent/join/say/say_to/dm/assign/assign_task_with/rename/send/recv`；`pump`（`tokio::select!{biased}` 出向优先，`read_msg` future 被 pin 住跨 select 保持帧边界；收到 `ServerMsg::DevicePing` 即回 `ClientMsg::DevicePong`；`skippable_frame` 错误继续读，硬错误上报后断）。`recv` 返回 `None`＝读端已停。
+- 上下游：依赖 `crate::protocol`（valid_name/ClientKind/消息）、`crate::wire`、`crate::tcp`；被 `src/device_rpc.rs`（connect_silent）、`src/client/`（设备/执行端连接）使用。
+
+### `crates/rumi-runtime/src/lib.rs`
+- 职责：runtime crate 根，只导出 `model` 模块；文档注释固定边界：Rumi 保留产品控制面（Hub、账本、调度、TUI、权限、回执），本 crate 拥有其下的模型/agent 执行层且是唯一直接对接 Rig 的地方。
+- 关键类型/函数/常量：`pub mod model;`。
+- 上下游：被 `rumi` 应用（`agent/rig_loop.rs`、`agent/llm.rs` 等）依赖；自身依赖 `rig-core`。
+
+### `crates/rumi-runtime/src/model.rs`
+- 职责：Rig-native 的一次性模型调用层：构造 OpenAI 兼容网关端点、组装 Rig 模型与请求设置、提供纯文本/结构化补全，并统一错误分类（HTTP 状态、错误码、是否可重试）；工具循环的 Rig agent 由调用方用 `agent_model` 构造。不持有 Rumi 配置解析或产品路由。
+- 关键类型/函数/常量：`ModelEndpoint{base_url, api_key, model}`（`new`）；`agent_model(endpoint, …)`；`RequestSettings`（`with_temperature`/`with_max_tokens`/`with_additional_params`）；`ModelCallError`（`http_status`/`kind_code`/`retryable`）；`TextReply`；`complete_text`、`complete_typed<T>`、`assistant_text`。
+- 上下游：依赖 `rig_core`（`CompletionRequest`、`Message`、`AssistantContent`、OpenAI provider）、`serde_json`；被 `agent/rig_loop.rs`（OnceGateway/工具循环适配与短回执）、`agent/model_gateway.rs` 的配置调用方使用。
+
+### `src/lib.rs`
+- 职责：应用 crate 根：声明全部私有模块；持有数据目录全局 OnceLock 与服务错误日志；提供文本裁剪/标题/哈希等跨模块小函数；`cli_main` 建 tokio 多线程运行时并进入 `cli::run`。
+- 关键类型/函数/常量：`static DATA: OnceLock<PathBuf>`；`set_data`/`data_dir -> Option<&'static Path>`（必须已设置）/`data_dir_or_default -> PathBuf`（回落 `cli::data_dir(None)`）；`service_log_path(dir,name)`（`{dir}/log/service/{name}`）、`open_service_log`、`log_err`（写 `log/service/error.log`，行首 `protocol::stamp`）、`log_err_here`、`short_path`（HOME→`~`）；`build_commit`（env `RUMI_BUILD_COMMIT`、`CARGO_PKG_VERSION`，`#[inline(never)]` 隔离增量编译）；`first_line`/`heading_line`/`one_line_ws`；`sha256_hex`；`clip_prefix_with_ellipsis`（max 不含省略号）/`clip_head`（max 含省略号）/`clip_ends`（头尾各半夹 `…`）；`cli_main`/`run`/`init_rustls_crypto_provider`（ring provider，Once）。
+- 上下游：`data_dir*` 被 limits、device_rpc、agent、hub 等全仓复用；`sha256_hex` 被 repo_policy、agent/tools/note、integrations/cron/progress 等用；`log_err*` 被 config.rs 等用；`cli_main` 由 `main.rs` 调。
+
+### `src/main.rs`
+- 职责：二进制入口，仅调 `rumi::cli_main`。
+- 关键类型/函数/常量：`fn main`。
+- 上下游：依赖 `src/lib.rs::cli_main`。
+
+### `src/config.rs`
+- 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 配置节（`permissions`/`prefer_hub`/`runtime`，另有不进 SECTIONS 的 `tool_roots`/`rules`/`prompts`）+ `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。**旧文件只回落读取，不做迁移，`rumi config migrate` 子命令已移除。**报错只给键名与行列号，密钥值绝不外泄。
+- 关键类型/函数/常量：
+  - `CONFIG_FILE: &str = "rumi.config.json"`（config.rs）；`KEY_FILE: &str = "rumi.key"`（建议 0600）
+  - 密钥映射：`LLM_KEY=("llm","llm.key")`、`HUB_TOKEN=("hub_token","hub.token")`、`GITHUB_TOKEN=("github","llm.token")`、`KEY_SOURCES`
+  - 节与旧文件回落：`PERMISSIONS=("permissions",None)`、`PREFER_HUB=("prefer_hub",Some("prefer-hub.json"))`、`RUNTIME=("runtime",Some("llm.json"))`（`SECTIONS` 管这三节，`rumi config show` 列它们）；`TOOL_ROOTS=("tool_roots",None)`、`RULES=("rules",None)`（笔记注入口径，见 `agent::rule_notes`）、`PROMPTS=("prompts",None)`（可调提示词文案，见 `prompts::texts`）不进 `SECTIONS`。旧 `notify.json` 随内置通知模块移除，不再读取。
+  - `RUNTIME_FIELDS: [&str; 6]`：rule_notes_preamble_max_chars、rule_notes_preamble_mode、rule_notes_section_lead_max_chars、rule_notes_scope、shell_timeout_secs、shell_timeout_max_secs
+  - 函数：`section(dir,(name,legacy))`（每次重读文件，整份坏也只该节回落）、`Runtime` struct（`deny_unknown_fields`，字段即 runtime 节的 6 项，折算到 `agent::model_gateway::ChatConfig` 与规则渲染）、`runtime`/`runtime_with_legacy`（坏节整节回落 llm.json；`runtime_overlap` 报双写字段）、`secret`（缺失/空串/非对象一律 None 回落）、`hub_token`/`llm_key`（key_file 支持 `~/` 展开）、`secret(dir,"github")`（旧 `llm.token`）、`read_legacy_key`、`describe_sources`（`rumi config show` 用）、`warn_once`（进程内同提示只出一次，写 stderr + error.log）。
+  - 优先级实测：新文件节 > 旧文件（prefer-hub.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`hub.token` 明确不并入。
+- 上下游：依赖 serde_json、`crate::log_err_here`、`crate::agent::model_gateway::ChatConfig`；被 `src/cli/config.rs`（show/init/llm）、hub/agent/客户端配置读取方使用。
+
+### `src/limits.rs`
+- 职责：执行位上限的唯一解析处，hub 调度、池视图、客户端本地队列共用。读 `{data}/runtime/config/execution-nodes.json`（NotFound 回落旧位置 `{data}/execution-nodes.json`）：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`；生效顺序＝本机节点名 > default > `BACKGROUND_SLOTS`；0 或非法配置报错不派发。
+- 关键类型/函数/常量（全部限额数值）：
+  - `CONFIG_FILE: &str = "execution-nodes.json"`（limits.rs）
+  - `CRON_SLOTS: usize = 1`（limits.rs，cron 专用槽缺省固定 1，保证任务线永远有空槽）
+  - 兜底 `rumi_core::protocol::BACKGROUND_SLOTS = 8`（protocol.rs）
+  - `NodeLimits{default,nodes,cron,session}`（`deny_unknown_fields`）：`load`（缺文件当没配；default/cron/session/nodes 任一为 0 → Err）、`background(node)`（nodes[node] > default > 8）、`cron`（缺省 1）；`session` 仅兼容解析与 0 值校验，对话 lane 不设容量上限，不再暴露限额读取
+  - `background_limit(data,node)`：hub 现读现用，配错报错不派发
+  - `LocalLimits`：客户端开机/`/reload` 读一次盘的快照；`background(person)` 用 `protocol::device_agent_target(person, stable_device, "")` 查表；配置坏返回 0（本机不起后台任务），`error` 供提示
+- 上下游：依赖 `rumi_core::protocol::{BACKGROUND_SLOTS, device_agent_target}`、`crate::client::device::stable_device`；被 hub 调度/池视图与客户端本地队列调用。
+
+### `src/links.rs`
+- 职责：文本中 URL 的敏感参数脱敏：query 键含敏感词时整段 query 丢弃；URL 提取已不在此模块。
+- 关键类型/函数/常量：`without_sensitive_query(link)`（敏感 needle 列表 `["token","secret","sig","signature","auth","key"]`，键小写 contains 匹配）。
+- 上下游：无外部依赖；调用方：`src/ledger/task/record.rs`、`src/task_ops.rs`。
+
+### `src/note_name.rs`
+- 职责：笔记名前缀形状与归档判定：前缀须为 ASCII 字母 + `-` + 非空主题；`Archive-` 识别为归档。`is_rule` 识别 `R-`，只为旧规则的排序与词典展示保留；规则笔记不再自动注入 agent 开场，旧 `rules.inject` 仅兼容保留。
+- 关键类型/函数/常量：`PREFIX_SEP: char = '-'`；`stem`（剥 `.md`）、`prefix_badge`、`is_rule`（前缀忽略大小写等于 "R"）、`is_archived`（等于 "Archive"）。
+- 上下游：无外部依赖；调用方：`src/agent/tools/note.rs`、`src/client/tui/notes.rs`。
+
+### `src/result_page.rs`
+- 职责：长结果按字节偏移分页，页边界落在 UTF-8 字符边界上，返回 `next_offset` 供续读。
+- 关键类型/函数/常量：`PAGE_BYTES: usize = 16 * 1024`（result_page.rs，每页 16 KiB）；`text_page(text, offset) -> Result<ResultPage,String>`（`floor_char_boundary` 收边；offset 非法或非字符边界报错）；`invalid_offset`（错误文案「续读位置无效，请使用上次返回的 next_offset」）。
+- 上下游：依赖 `rumi_core::protocol::ResultPage`；调用方：`src/hub/room_result.rs`（`RoomResult` 请求的应答）。
+
+### `src/process_util.rs`
+- 职责：进程/命令相关小工具：输出截断、shell 安全引用、可执行文件判定。
+- 关键类型/函数/常量：`clip_output(bytes, max_chars)`（lossy UTF-8 + trim，超长截断加 `...(truncated)`）；`shell_quote`（单引号包裹，内部 `'` → `'\''`）；`shell_word`（纯 `[A-Za-z0-9-_./=:,@%+]` 免引号，否则 quote）；`is_executable_file`（unix 查 mode & 0o111，非 unix 恒 true）。
+- 上下游：无 crate 内依赖；调用方：`src/update.rs`、`src/agent/llm.rs`、`src/agent/tools/mod.rs`、`src/cli/device.rs`、`src/executor.rs`。
+
+### `src/device_rpc.rs`
+- 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发设备操作请求，按 request id 对齐回执，整个请求 8s 超时。
+- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid` 作 request id）。旧 `list_devices`/`reach_connection_status`/`is_hub_unconfigured_error` 入口已移除。`DeviceAction::Assign` 不经此文件：建卡只走 `rumi_task create`。
+- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）。
+
+### `src/device_state.rs`
+- 职责：采集本机部署状态（仓库 HEAD/脏度/落后 origin/main 计数、release 二进制版本与 sha、runtime 进程注册表），生成 `DeploymentState` 并作为 `ClientMsg::DeviceStatus` 周期上报 Hub；同时提供进程注册（写 `runtime/<pid>.json`，Drop 时删除）。
+- 关键类型/函数/常量：
+  - `capture`：以 `LC_ALL=C` 运行外部命令（git/cargo/ps），失败只报操作与退出码，不泄露 stderr 中可能的凭据。
+  - `release_path`：`cargo metadata --no-deps` 取 `target_directory`，拼 `release/rumi<EXE_SUFFIX>`；`release_version`跑 `--version`；`release_commit`从版本串提取 ≥7 位十六进制 sha，截最多 12 位。
+  - `process_start(pid)`：`ps -p <pid> -o lstart=` 取进程启动时间，仅自身 PID 用 `OnceLock` 缓存（防 PID 复用误判）；`query_process_start` 为原始调用。
+  - `Registration::new(data, role)`：写 `ProcessState{role,pid,version,sha,started_at,started_at_ms}` 到 `<data>/runtime/<pid>.json`（先 `.pending` 再 rename），`Drop` 删除；`is_registered_hub`校验 role=="hub" 且启动时间一致；`registrations`只认文件名为纯 pid 的 `.json`。
+  - `worktree_status`：`git status --porcelain=v2 --branch --no-ahead-behind` 解析分支/HEAD/脏度；`collect_with_release`汇总为 `DeploymentState`，进程行以注册表 started_at 匹配 `scan_runtime_processes` 的扫描结果。
+  - `report`：tokio 任务每 **30 秒**（`Duration::from_secs(30)`）采集并经 mpsc 发 `status_message`（附 `local_update_snapshot` 的 sha/update_state/update_error）；`Reporter` Drop 时 abort。
+- 上下游：依赖 `rumi_core::protocol`（BinaryState/DeploymentState/ProcessState/RepositoryState/ClientMsg）、`crate::client::device`（resolved_update_repo/scan_runtime_processes/local_update_snapshot）；被 `update.rs`（source_head_sha/worktree_status/collect_with_release/release_version/release_commit）与客户端设备上报调用。
+
+### `src/update.rs`
+- 职责：CLI/TUI 共享的自更新与重载：从主仓 origin/main ff-only 更新源码、cargo release 编译、双重 sha 校验后原子替换 PATH/当前二进制，并按需重启过期 runner 与本机 hub；另提供延后重载 worker（等 hub 空闲）。
+- 关键类型/函数/常量：
+  - **`RUMI_BIN_NAME = "rumi"`**、**`PROTECTED_HUB_PORT: u16 = 18787`**：`protected_deployment`/`protected_hub`保护 18787 部署（端口、preferred hub、数据目录路径含 `18787` 组件均算），更新直接跳过。
+  - `UpdateOptions{restart, progress}`；`UpdateProgress` 3 阶段（不重启）或 4 阶段（重启），stderr 打印累计秒数。
+  - 主流程 `build_and_install`：① 主仓须在 main 且干净，否则拒绝；② **编译前 `repo_policy::prune_build_caches(repo)` 清过期产物**；③ `git fetch origin main` 线程与当前 HEAD 的 `build_release` **并行**（网络等待藏进编译、预热增量缓存）；④ `checkout_fetched_main`只 `merge --ff-only` 到已 fetch 的精确 sha（40/64 位十六进制校验），快进后再核 HEAD；⑤ HEAD 变了才重编，否则用预编译产物；⑥ `validate_install_commit`：源码 HEAD == 期望 sha 且 release sha 前缀匹配 HEAD，缺一不安装。
+  - `build_release`：`cargo build --release --message-format=json-render-diagnostics`，`built_release_path`从 compiler-artifact 消息里取 name=="rumi" 且 kind 含 "bin" 的 executable，多个产物报错。
+  - `resolve_install_target`：PATH 上第一个可执行 `rumi`（须原生二进制，`is_native_binary` 检查 ELF/Mach-O magic）优先，否则当前 exe；`install_binary`：同尺寸先 32 KiB 分块比较，字节相同跳过；否则同目录临时文件复制 + 保权限/保 mtime + fsync + rename 原子替换。
+  - 重启：`restart_outdated_hub`经 `hub_action`比较构建时间戳（`build+<ts>` 格式），更新则 `reload_hub_force`；`cli::restart_outdated_runners` 重启过期 runner。
+  - `worker`：4 参数（data/pid/expected_build/lstart），stdin 读 token，`reload.lock` try_lock 防重；`wait_until_idle`每秒轮询，PID 或 build 变化即放弃，`active_running_jobs==0` 才 force reload，**上限 86400 秒（24 小时）**。
+  - `reload`：`/reload` 只支持 loopback hub；`cleanup_legacy_update_state`清 `update-activate.json`/`activation.lock`/`rumi-update.json`、git 公共目录里的 `rumi-update.{json,lock}` 与 `runtime/*.update-ready`；`path_binary`PATH 找原生 rumi，非原生（脚本包装）回落当前 exe。
+- 上下游：依赖 `device_state`（HEAD/脏度/版本采集）、`repo_policy`（prune_build_caches/absolute_common_dir）、`crate::cli`（data_dir/reload_hub_force/HubMeta/restart_outdated_runners）、`crate::client::device`（update_repo_candidate/primary_repo_and_common_dir/collect_runtime_processes）；被 CLI update/reload 命令与 TUI 调用。
+
+### `src/repo_policy.rs`
+- 职责：仓库与编译目录相关的 Git 辅助：仓库根 `AGENTS.md` 读取（供派单提示词注入）、共享编译目录定位与过期产物清理、本机进程存活探测。worktree 自动化（任务 worktree 准备/登记/落地/回收）已移除。
+- 关键类型/函数/常量：
+  - 仓库根 `AGENTS.md`：`absolute_common_dir(repo)` 用 `git rev-parse --git-common-dir` 取绝对公共目录；`agents_md(cwd)` 读仓库根 `AGENTS.md` 正文，不在仓库里、缺文件或空白则 None——派单提示词只在仓库卡注入（`prompts::task::agents_section`）。
+  - **共享编译目录 `shared_cargo_target(repo)` = `$HOME/.rumi/runtime/cargo-target/<sha256_hex(absolute_common_dir)>`**：主仓与全部任务 worktree 共用同一哈希目录。
+  - **`prune_build_caches(repo)`：`MAX_AGE = 7*24*60*60 秒（7 天）`**，对本地 target（env 或 `repo/target`）与共享目录各跑 `prune_stale_build_artifacts`：只动 `debug|release` 下 `deps/build/.fingerprint/incremental` 四类子目录，按条目内最新写入时间判过期（符号链接不跟随），返回释放字节数；最终二进制不碰。
+  - `process_alive(pid)`：本机进程存活探测，查不到按活处理。
+- 上下游：依赖 `crate::sha256_hex`、外部 git/ps；被 `device_state.rs`/`update.rs`（prune_build_caches/absolute_common_dir）与 `prompts::task`（agents_md）调用。任务 worktree 的准备、登记、`rumi worktree land` 与 done 自动回收都不再做，任务卡结案不删 worktree 或分支。
+
+### `src/task_ops.rs`
+- 职责：任务卡读侧投影与共享请求编码：`rumi_task` 工具、hub 派发与 TUI 共用的看板/进度视图、外部链接登记、卡面显式命令解析与「手动继续」请求编解码；不连 hub、不打印、不解析自然语言意图。
+- 关键类型/函数/常量：
+  - `progress_view`：状态取 `status` 三态（待开始/在跑/完成），headline 按 `display_steps` 汇总 `done/total 步 · 第N步 …`，结论取 result 的 conclusion 或最后一个 Done 步骤 summary；任务卡不另存进度。
+  - `Board{todo, running, done}`；**`DONE_HARD_MAX: usize = 20`**，`board_data`done_limit 缺省 0（不返回已完成），归档搬走的卡不上板；不再有待验收组（acceptance 已随验收链路删除）。
+  - `links_note_first`：背景索引 note 链接排前；`link_task`登记 `TaskExternalLink`，open 缺省 `rumi task show <id>` 并经 `without_sensitive_query` 脱敏。
+  - **`CONTINUE_ACTION = "task_continue"`、`CONTINUE_PREFIX = "RUMI_TASK_CONTINUE "`、`CONTINUE_FROM = "[rumi continue request]"`、`CONTINUE_SUBMISSION_PREFIX = "manual-continue:"`、`THREAD_KIND = "thread"`**。
+  - `card_command`：只认显式 `/reassign <执行器> [交接说明]`（`CardCommand` 仅 `Reassign` 一个变体）；`/verify`、`/close` 与普通中文跟进语（含「验收/补验/复核验收」）都不算命令（负例测试 `ordinary_followups_are_not_task_commands`）。旧 `/verify`、`/close`/`/结案` 已随验收链路移除。
+  - `ContinueRequest{task_id,kind,session_id,open,text,previous}`：`encode` 前缀+JSON 单行；`continue_request`取最近一条 `kind=="llm"` 且 `open=="llm --resume <id>"` 的链接续接执行器会话，无则 kind=thread 在任务线开新一轮；retired adapter 拒绝；`prompt` 带上一轮结论。返回的请求由调用方 `encode` 成 `ClientMsg::TaskEvent{action: task_continue}`。
+  - `resolve_task_id`/`resolve_task_alias`：卡号 → owner 别名 → 唯一 dispatch_id 匹配 → 旧账本行 owner。
+- 上下游：依赖 `crate::ledger::{task, control, task_fold}`、`crate::agent::llm::one_line`、`crate::prompts::task`、`crate::links`、`rumi_core::protocol`；被 `agent/tools`（rumi_task）、hub 派发与 TUI 共用。
+
+### `src/executor.rs`
+- 职责：执行器身份、职责/使用说明与展示卡片的最小读取层；外部 process/Python/动作执行后端已移除，任务统一由 Agent Rig 会话执行。
+- 关键类型/函数/常量：`Manifest`（id/display_name/description/usage/rules_scope/local/archived + 其余字段 flatten 保留）；`safe_id`、`list_active_names`/`card`/`is_registered_active`/`is_archived_name`/`has_local_turn_manifest`/`job_identity`；组装与同步在 `executor/duty.rs`（`sync_duties`/`read_duty`/`prompt_for`/`executor_prompt`）。
+- 上下游：依赖 `rumi_core::protocol`、`crate::prompts::duty`、`crate::process_util`；被 hub 派发/展示、client execution、TUI 候选链调用。
+
+### `src/executor/duty.rs`
+- 职责：执行器职责文件（duty.md）的读写与提示词组装：职责路径可由清单 `extra.duty` 指定但必须在实例目录内；内置 Rumi 职责优先软链到源码仓文件，否则写内嵌文本。
+- 关键类型/函数/常量：
+  - `normalized`：`rumi-tui` 与 is_rumi 变体归一为 `RUMI`；`path`缺省 `executors/<id>/duty.md`，extra.duty 相对路径须全 Normal 组件且 canonicalize 后不逃逸实例目录。
+  - `load`/`read_duty`：空白内容视为无；只按 id 读文件，不要求 `executor.json` 存在，未登记的设备座位（如 `mac`）同名目录一样生效。`write`逐级 ensure_directory（拒绝非目录 symlink），目标非普通文件不覆盖。
+  - `sync_duties`：Rumi 无职责时，Unix 下先试软链 `<repo>/prompts duty 路径（duty::RUMI_DUTY_PATH）`（仓库根经 `primary_repo(CARGO_MANIFEST_DIR)` 或 cwd 解析，须含该文件且 Cargo.toml 有 `name = "rumi"`），失败回落写 `EMBEDDED_RUMI_DUTY`。
+  - `prompt_for`/`executor_prompt`：组合 `(duty 正文, rules_scope)` 交给 `prompts::duty::prompt_for`；rules_scope 取未归档清单字段。
+- 上下游：依赖 `crate::prompts::duty`（EMBEDDED_RUMI_DUTY/RUMI_DUTY_PATH/executor_name/prompt_for）、`crate::client::device`（primary_repo/resolved_update_repo）；被父模块 re-export（read_duty/sync_duties/prompt_for/executor_prompt）供 Hub 与执行端组提示词。
