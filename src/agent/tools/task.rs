@@ -137,7 +137,7 @@ struct ActionSpec {
 }
 
 const ACTION_CATALOG: &[ActionSpec] = &[
-    ActionSpec { action: Action::Create, name: "create", label: "建卡", usage: "text[/assignee]" },
+    ActionSpec { action: Action::Create, name: "create", label: "建卡", usage: "text[/assignee]（写清改什么/交付物/怎么验收；编码类再写目标文件路径与验收命令）" },
     // 显性升卡入口：会话内一条计划直接升成卡，与 create 同一条建卡通道，不新增卡状态。
     ActionSpec { action: Action::Promote, name: "promote", label: "升卡", usage: "text[/assignee]（会话内一条计划升成卡）" },
     ActionSpec { action: Action::List, name: "list", label: "列卡", usage: "可选 status/limit" },
@@ -1723,7 +1723,12 @@ mod tests {
         let schema = Task::parameters_for(None);
         let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
         assert!(actions.iter().any(|value| value == "promote"));
-        assert!(schema["properties"]["action"]["description"].as_str().unwrap().contains("promote: text[/assignee]（会话内一条计划升成卡）"));
+        let action_description = schema["properties"]["action"]["description"].as_str().unwrap();
+        assert!(action_description.contains("promote: text[/assignee]（会话内一条计划升成卡）"));
+        assert!(
+            action_description.contains("文件路径") && action_description.contains("验收命令"),
+            "create 的 action 说明应提醒写清文件路径与验收命令：{action_description}"
+        );
         let gated = with_allow("promote-gated", r#"["rumi_task/create"]"#);
         let error = prepare(&gated, &json!({"action":"promote","text":"x","assignee":"workerone"}), None).err().unwrap();
         assert!(error.contains("permissions.task.allow"), "{error}");
