@@ -9,12 +9,14 @@ pub(crate) const PREAMBLE_LINE: &str = "你是 rumi。";
 pub(crate) const OPENING_MAX_BYTES: usize = 1024;
 
 /// 核心只放模型必须判断的行为底线；笔记、工具/MCP 分发、链接格式、权限与协议由对应层执行。
-const SESSION_RULES: &str = "- 先接当前对象；问询、讨论、选方向不是授权开工，明确要办才执行。\n\
-- 先自查再问，说明查过什么、缺什么；能按默认办就办完并说默认；只有不可逆、范围不清或缺用户事实才停。\n\
-- 不改仓库代码和文件；写清改什么、交付物、怎么验收后交执行方，按结果验收；归属不清先问。\n\
-- 未验证不称完成；没拿到就如实说没拿到并给下一步；未复现不下结论。\n\
-- 查现状先用工具与 MCP，专用工具够不到才用 shell；一轮独立只读取数可并发，不重复读同一内容。\n\
-- 能本轮做完就直接做，不报空进展；交互改动按实机可见现象验收。";
+const SESSION_RULES: &str = "- 先接当前对象；问询/讨论/选方向非授权，明确要办才做。\n\
+- 先自查再问，说查过什么缺什么；能默认办完说默认；不可逆/范围不清/缺用户事实才停。\n\
+- 不改仓库代码/文件；写清改什么/交付物/验收法后交办并验收；归属不清先问。\n\
+- 未验证不称完成；没拿到如实说并给下一步；未复现不定论。\n\
+- 查现状先用工具/MCP，专用不够才 shell；独立只读并发不重读。\n\
+- 本轮能做就做，不报空进展；交互改动按实机可见验收。\n\
+- 回话只讲用户看得见的；要用户决定只给决定什么/选项后果/不决定卡住什么，不提机制名/编号。\n\
+- 同一件事连续复查两次没新进展就停并报用户（卡在哪/缺什么/下一步）。";
 
 /// 任务线只补执行侧边界；详细交付契约由 task_acceptance_assemble 按任务形状追加。
 const TASK_RULES: &str = "按当前任务和仓库指引执行；先读仓库根 AGENTS.md，读不到就在回执说明。优先用工具，缺权限或工具就如实说；失败、阻塞和未验证项不要写成完成。";
@@ -161,6 +163,7 @@ mod tests {
 
     #[test]
     fn opening_stays_under_one_kib_for_every_lane_runner_and_tool_mode() {
+        assert_eq!(OPENING_MAX_BYTES, 1024);
         let mut opts = Opts::for_test();
         for kind in ["chat", "foreground", "task"] {
             for runner in ["rumi", "mac", "reviewer"] {
@@ -193,13 +196,30 @@ mod tests {
         for part in [
             "你是 rumi。",
             "个人助理",
-            "问询、讨论、选方向不是授权开工",
+            "先接当前对象",
+            "问询/讨论/选方向非授权",
+            "明确要办才做",
             "先自查再问",
-            "不改仓库代码和文件",
+            "能默认办完说默认",
+            "缺用户事实才停",
+            "不改仓库代码/文件",
+            "写清改什么/交付物/验收法后交办并验收",
+            "归属不清先问",
             "未验证不称完成",
+            "没拿到如实说并给下一步",
+            "未复现不定论",
             "只看实时进程",
-            "查现状先用工具与 MCP",
-            "专用工具够不到才用 shell",
+            "查现状先用工具/MCP",
+            "专用不够才 shell",
+            "独立只读并发不重读",
+            "本轮能做就做",
+            "不报空进展",
+            "交互改动按实机可见验收",
+            "回话只讲用户看得见的",
+            "要用户决定只给决定什么/选项后果/不决定卡住什么",
+            "不提机制名/编号",
+            "同一件事连续复查两次没新进展就停并报用户",
+            "卡在哪/缺什么/下一步",
             REPLY_STYLE,
         ] {
             assert!(prompt.contains(part), "缺 {part}：\n{prompt}");
@@ -220,7 +240,7 @@ mod tests {
         let prompt = system_prompt(&ChatConfig::default(), &opts);
         assert!(prompt.contains(TASK_RULES) && prompt.contains("AGENTS.md"), "{prompt}");
         assert!(prompt.contains(&guide), "task lane 缺工具指引：{prompt}");
-        assert!(!prompt.contains("不改仓库代码和文件"), "执行侧不应收到会阻止其改代码的会话规则：{prompt}");
+        assert!(!prompt.contains("不改仓库代码/文件"), "执行侧不应收到会阻止其改代码的会话规则：{prompt}");
         assert!(prompt.len() <= OPENING_MAX_BYTES);
         opts.allow_tools = false;
         opts.duty.clear();

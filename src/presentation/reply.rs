@@ -1,34 +1,41 @@
 pub(crate) const REPLY_STYLE: &str = "回复先给结果和下一步，用自然中文。";
 
-/// 回复口径扫描用的内部词表；与 `REPLY_STYLE` 的禁用词保持一致。
+/// 回复口径扫描用的内部词与机制名/执行器名表；与 `REPLY_STYLE` 的禁用词保持一致。
+/// 纯 ASCII 词按大小写不敏感的词边界匹配，避免误伤更长的普通英文词。
 pub(crate) const REPLY_BANNED_TERMS: &[&str] = &[
     "任务卡", "轮次", "交接", "收尾", "结案", "回执", "待拍板", "等你拍板", "自动跟进中", "还没办成", "还没办完",
+    "AIDE", "dsh", "copilot", "cron", "defer", "账本", "工作区", "派单", "口径卡", "自动复查",
 ];
 
 /// 命中回复口径的内部词或裸卡号/定时编号，返回问题项；只供提示，不用于拦截。
 pub(crate) fn reply_style_hits(text: &str) -> Vec<String> {
     let mut hits = Vec::new();
+    let scans = mask_link_destinations_and_urls(text);
     for term in REPLY_BANNED_TERMS {
-        if text.contains(term) {
+        let found = if term.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            contains_ascii_term(&scans, term)
+        } else {
+            scans.contains(term)
+        };
+        if found {
             hits.push(format!("内部词「{term}」"));
         }
     }
-    let masked = mask_link_destinations(text);
     let mut at = 0;
-    while at < masked.len() {
-        let Some(ch) = masked[at..].chars().next() else {
+    while at < scans.len() {
+        let Some(ch) = scans[at..].chars().next() else {
             break;
         };
-        if let Some((end, _)) = super::links::url_at(&masked, at) {
+        if let Some((end, _)) = super::links::url_at(&scans, at) {
             at = end;
             continue;
         }
-        if let Some((end, id)) = super::links::cron_id_at(&masked, at) {
+        if let Some((end, id)) = super::links::cron_id_at(&scans, at) {
             hits.push(format!("裸定时编号 {id}"));
             at = end;
             continue;
         }
-        if let Some((end, id)) = super::links::task_id_at(&masked, at) {
+        if let Some((end, id)) = super::links::task_id_at(&scans, at) {
             hits.push(format!("裸卡号 {id}"));
             at = end;
             continue;
@@ -36,6 +43,33 @@ pub(crate) fn reply_style_hits(text: &str) -> Vec<String> {
         at += ch.len_utf8();
     }
     hits
+}
+
+fn ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn contains_ascii_term(text: &str, term: &str) -> bool {
+    let haystack = text.as_bytes();
+    let needle = term.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let check_left = ascii_word_byte(needle[0]);
+    let check_right = ascii_word_byte(needle[needle.len() - 1]);
+    let mut at = 0;
+    while at + needle.len() <= haystack.len() {
+        if haystack[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+            let left_ok = !check_left || at == 0 || !ascii_word_byte(haystack[at - 1]);
+            let end = at + needle.len();
+            let right_ok = !check_right || end == haystack.len() || !ascii_word_byte(haystack[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    false
 }
 
 /// 回复出口只提示不拦截：命中写一条服务日志，不改正文、不拒发。
@@ -46,7 +80,26 @@ pub(crate) fn warn_reply_style(text: &str) {
     }
 }
 
-/// 把 Markdown 链接目的地抹成等长空格，避免把 `[标题](rumi-task:卡号)` 里的卡号算成裸编号。
+/// 把 Markdown 链接目的地与裸 URL 抹成等长空格，避免把链接里的 cron/卡号算成内部词或裸编号。
+fn mask_link_destinations_and_urls(text: &str) -> String {
+    let masked = mask_link_destinations(text);
+    let bytes = masked.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < masked.len() {
+        if let Some((end, _)) = super::links::url_at(&masked, at) {
+            out.resize(out.len() + (end - at), b' ');
+            at = end;
+            continue;
+        }
+        let ch = masked[at..].chars().next().unwrap();
+        out.extend_from_slice(&bytes[at..at + ch.len_utf8()]);
+        at += ch.len_utf8();
+    }
+    String::from_utf8(out).unwrap_or(masked)
+}
+
+/// 把 Markdown 链接目的地抹成等长空格，避免把 `[标题](rumi-task:卡号)` 里的目的地算成正文。
 fn mask_link_destinations(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -115,10 +168,16 @@ mod tests {
         assert!(REPLY_STYLE.len() < 80, "风格句应保持短：{}", REPLY_STYLE.len());
         assert!(!REPLY_STYLE.contains("rumi-task:"));
         for word in [
-            "任务卡", "轮次", "交接", "收尾", "结案", "回执", "待拍板", "自动跟进中", "还没办成", "还没办完",
+            "任务卡", "轮次", "交接", "收尾", "结案", "回执", "待拍板", "等你拍板", "自动跟进中", "还没办成",
+            "还没办完", "AIDE", "dsh", "copilot", "cron", "defer", "账本", "工作区", "派单", "口径卡",
+            "自动复查",
         ] {
             assert!(REPLY_BANNED_TERMS.contains(&word), "扫描词表缺内部词：{word}");
         }
+        let mut unique = REPLY_BANNED_TERMS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), REPLY_BANNED_TERMS.len(), "扫描词表有重复词");
         for word in ["在办", "等你决定", "已结束", "会自动复查", "受阻", "有一步没做成", "上次中断"] {
             assert!(!REPLY_STYLE.contains(word), "状态词由展示层负责，不再塞进提示：{word}");
         }
@@ -132,6 +191,37 @@ mod tests {
         assert!(hits.iter().any(|hit| hit.contains("c-1a2afa0cb9f-1e11")), "{hits:?}");
         let linked = "看[这件事](rumi-task:1a2b294b51f-d0d)和[巡检](<rumi-cron:c-1a2afa0cb9f-1e11>)，原链接 https://example.com/a-1a2b294b51f-d0d";
         assert!(reply_style_hits(linked).is_empty(), "{:?}", reply_style_hits(linked));
+        let cron_url = "看 https://example.com/cron/status 说明";
+        assert!(reply_style_hits(cron_url).is_empty(), "{:?}", reply_style_hits(cron_url));
+    }
+
+    #[test]
+    fn added_mechanism_terms_hit_and_near_misses_stay_quiet() {
+        let cases = [
+            ("AIDE", "这次交给 AIDE 处理。", "aided 只是普通英文词。"),
+            ("dsh", "dsh 已经接过任务。", "handshake 不算独立词。"),
+            ("copilot", "交给 copilot 跑编码任务。", "copilots 不算独立词。"),
+            ("cron", "cron 到点会触发。", "crony 不算独立词。"),
+            ("defer", "用 defer 登记到期复查。", "deference 不算独立词。"),
+            ("账本", "账本里记着当前状态。", "这件事记在笔记本上，已经办完。"),
+            ("工作区", "工作区路径不对外。", "工作已完成，区域未变。"),
+            ("派单", "已派单给执行器。", "事情已经安排好了，不用你动手。"),
+            ("口径卡", "口径卡上写着三条规矩。", "按之前说好的口径回答即可。"),
+            ("自动复查", "到点会自动复查。", "系统会自动检查一次，不打扰你。"),
+        ];
+        for (term, hit_text, normal_text) in cases {
+            let hits = reply_style_hits(hit_text);
+            assert!(
+                hits.iter().any(|hit| hit.contains(term)),
+                "新增词 {term} 没命中：{:?}",
+                hits
+            );
+            assert!(
+                reply_style_hits(normal_text).is_empty(),
+                "正常表达被 {term} 误伤：{:?}",
+                reply_style_hits(normal_text)
+            );
+        }
     }
 
     #[test]

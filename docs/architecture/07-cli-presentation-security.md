@@ -55,7 +55,7 @@
 
 ### `src/presentation/reply.rs`
 - 职责：回复口径与 `<think>` 块剥离：`REPLY_STYLE` 只保留一句常驻风格（「回复先给结果和下一步，用自然中文。」），不再把禁用词表和状态映射塞进提示；`final_text` 去掉成对 think 块（未闭合保留），`split_reasoning` 把 think 内容拆成 reasoning 列表（未闭合也收进）。
-- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`（扫描用内部词表，与提示词解耦）、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词、裸卡号与裸 cron 编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。状态词映射由 TUI/展示层负责。
+- 关键类型/函数/常量：`REPLY_STYLE: &str`、`REPLY_BANNED_TERMS`（扫描用内部词、机制名与执行器名表：任务卡/轮次/交接/收尾/结案/回执等内部词，AIDE/dsh/copilot/cron/defer 等名称，以及账本/工作区/派单/口径卡/自动复查；与提示词解耦，纯 ASCII 词按大小写不敏感的词边界匹配）、`final_text`、`split_reasoning`、`trim_owned`（原地截断复用缓冲，测试断言指针不变）、`remove_think_blocks`（`keep_unclosed` 区分两种口径）、`reply_style_hits`/`warn_reply_style`（回复出口扫描：内部词/机制名、裸卡号与裸 cron 编号，跳过 Markdown 链接目的地与 URL；命中只写服务日志提醒，不改正文也不拦截拒发）。状态词映射由 TUI/展示层负责。
 - 上下游：经 `presentation/mod.rs` re-export；被 `agent/rig_loop.rs`（聊天回复与短回执出口）与 `prompts/system.rs`（短 REPLY_STYLE 进常驻提示）使用。
 
 ### `src/presentation/table.rs`
