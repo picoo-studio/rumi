@@ -103,6 +103,7 @@ enum AgentMsg {
         messages: Vec<Message>,
     },
     Failed(String),
+    UpdateDone(Result<String, String>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +141,8 @@ struct UiState {
     status_hits: Vec<StatusHit>,
     toast: Option<(String, Instant)>,
     cached_counts: Option<((usize, usize, usize), Instant)>,
+    want_update: bool,
+    update_running: bool,
     should_quit: bool,
 }
 
@@ -166,6 +169,8 @@ impl UiState {
             status_hits: Vec::new(),
             toast: None,
             cached_counts: None,
+            want_update: false,
+            update_running: false,
             should_quit: false,
         }
     }
@@ -358,6 +363,29 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
                 match ev {
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
+                        if ui.want_update {
+                            ui.want_update = false;
+                            if ui.update_running {
+                                ui.set_toast("更新仍在执行");
+                            } else {
+                                ui.update_running = true;
+                                ui.set_toast("在编译");
+                                let tx = tx.clone();
+                                let cwd = ui.cwd.clone();
+                                tokio::spawn(async move {
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        crate::update::run_at(
+                                            &cwd,
+                                            crate::update::UpdateOptions { progress: false },
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| format!("更新任务失败：{e}"))
+                                    .and_then(|res| res);
+                                    let _ = tx.send(AgentMsg::UpdateDone(result));
+                                });
+                            }
+                        }
                         dirty = true;
                     }
                     Event::Mouse(mouse) => match mouse.kind {
@@ -667,9 +695,13 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             }
             true
         }
+        "/update" => {
+            ui.want_update = true;
+            true
+        }
         "/help" | "/?" => {
             ui.entries.push(Entry::System(
-                "/tasks 任务面板 · /notes 笔记面板 · /note <名> 打开笔记 · /clear 清空 · /exit 退出"
+                "/tasks 任务面板 · /notes 笔记面板 · /note <名> 打开笔记 · /update 更新并编译 · /clear 清空 · /exit 退出"
                     .to_string(),
             ));
             true
@@ -852,6 +884,19 @@ fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 ui.streaming.clear();
             }
             ui.entries.push(Entry::Error(err));
+        }
+        AgentMsg::UpdateDone(result) => {
+            ui.update_running = false;
+            match result {
+                Ok(msg) => {
+                    ui.set_toast(msg.clone());
+                    ui.entries.push(Entry::System(msg));
+                }
+                Err(err) => {
+                    ui.set_toast(err.clone());
+                    ui.entries.push(Entry::Error(err));
+                }
+            }
         }
     }
 }

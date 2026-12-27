@@ -1,12 +1,44 @@
 mod theme;
 mod tui;
+mod update;
 
 use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
 use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace};
 
+fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("用法: rumi update\n从 origin/main 拉取、编译 release 并原子替换二进制。");
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                anyhow::bail!("update 不支持参数 {other}");
+            }
+            other => {
+                anyhow::bail!("update 不支持位置参数 {other}");
+            }
+        }
+    }
+    let msg = update::run(update::UpdateOptions { progress: true })
+        .map_err(anyhow::Error::msg)?;
+    println!("{msg}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("update") => return run_update_cli(&args[1..]),
+        Some("-h" | "--help") => {
+            println!("用法:\n  rumi\n  rumi update");
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let base_url = std::env::var("MAGPIE_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:3425/v1".to_string());
     let api_key = std::env::var("MAGPIE_API_KEY").unwrap_or_default();

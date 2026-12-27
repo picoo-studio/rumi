@@ -5941,6 +5941,8 @@ dependencies = [
  "rig-agent",
  "rig-core",
  "rig-tools",
+ "serde",
+ "serde_json",
  "tokio",
  "unicode-width 0.2.0",
 ]
