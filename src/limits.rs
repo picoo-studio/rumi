@@ -136,4 +136,26 @@ mod tests {
         assert!(background_limit(&data, "worker").is_err());
         std::fs::remove_dir_all(data).unwrap();
     }
+
+    #[test]
+    fn missing_config_file_is_treated_as_unconfigured() {
+        let data = std::env::temp_dir().join(format!("rumi-limits-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(
+            background_limit(&data, "worker").unwrap(),
+            rumi_core::protocol::BACKGROUND_SLOTS
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn zero_default_is_reported_as_configuration_error() {
+        let data = std::env::temp_dir().join(format!("rumi-limits-{}", rumi_core::protocol::nid()));
+        let config = data.join("runtime/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(CONFIG_FILE), r#"{"default":0}"#).unwrap();
+        let error = background_limit(&data, "worker").unwrap_err();
+        assert_eq!(error, "节点执行位配置必须大于零");
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }
