@@ -79,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
         .tool(List { root: root.clone() })
         .tool(Delete { root })
         .tool(shell)
-        .default_max_turns(12)
+        .default_max_turns(128)
         .build();
 
     tui::run(agent, model_name, cwd).await

@@ -71,81 +71,11 @@ pub(super) fn wrap_spans_hanging(
     width: usize,
     hang: usize,
 ) -> Vec<Vec<Span<'static>>> {
-    if width == 0 {
-        return vec![spans];
-    }
-    let hang = hang.min(width.saturating_sub(1));
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut buf = String::new();
-    let mut buf_style = Style::default();
-    let mut used = 0usize;
-    for span in spans {
-        for ch in span.content.chars() {
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-            if used + cw > width && used > 0 {
-                if let Some(i) = word_break_at(&buf, ch, cw, width, hang)
-                    .or_else(|| kinsoku_break_at(&buf, !row.is_empty(), ch, cw, width, hang))
-                {
-                    // 正在切断一个 ASCII 词，或避头点标点要掉到下一行行首：
-                    // 把词尾或前一字连同当前字符一起搬到下一行。
-                    let tail = buf.split_off(i);
-                    flush_span(&mut row, &mut buf, buf_style);
-                    rows.push(std::mem::take(&mut row));
-                    buf = tail;
-                    used = UnicodeWidthStr::width(buf.as_str());
-                    if hang > 0 {
-                        row.push(Span::raw(" ".repeat(hang)));
-                        used += hang;
-                    }
-                } else if buf.is_empty() && is_no_line_start(ch) {
-                    if let Some((prev_ch, prev_style, prev_w)) =
-                        pop_kinsoku_from_row(&mut row, ch, cw, width, hang)
-                    {
-                        rows.push(std::mem::take(&mut row));
-                        used = 0;
-                        if hang > 0 {
-                            row.push(Span::raw(" ".repeat(hang)));
-                            used = hang;
-                        }
-                        buf.push(prev_ch);
-                        buf_style = prev_style;
-                        used += prev_w;
-                    } else {
-                        flush_span(&mut row, &mut buf, buf_style);
-                        rows.push(std::mem::take(&mut row));
-                        used = 0;
-                        if hang > 0 {
-                            row.push(Span::raw(" ".repeat(hang)));
-                            used = hang;
-                        }
-                    }
-                } else {
-                    flush_span(&mut row, &mut buf, buf_style);
-                    rows.push(std::mem::take(&mut row));
-                    used = 0;
-                    if hang > 0 {
-                        row.push(Span::raw(" ".repeat(hang)));
-                        used = hang;
-                    }
-                }
-            }
-            if !buf.is_empty() && span.style != buf_style {
-                flush_span(&mut row, &mut buf, buf_style);
-            }
-            buf_style = span.style;
-            buf.push(ch);
-            used += cw;
-        }
-    }
-    flush_span(&mut row, &mut buf, buf_style);
-    if row.is_empty() && rows.is_empty() {
-        row.push(Span::raw(String::new()));
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
+    let links = vec![None::<()>; spans.len()];
+    wrap_spans_links_hanging(spans, links, width, hang)
+        .into_iter()
+        .map(|row| row.spans)
+        .collect()
 }
 
 /// 折行后的一行：links 与 spans 平行，指向该段文本的链接（笔记正文的 AVG 式可点链接）。
@@ -278,12 +208,6 @@ fn flush_linked<T: Clone>(
     }
 }
 
-fn flush_span(row: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
-    if !buf.is_empty() {
-        row.push(Span::styled(std::mem::take(buf), style));
-    }
-}
-
 /// buf 尾部是不完整的 ASCII 词时返回该词字节起点；整段都是词或末尾非词字符返回 None。
 fn trailing_word_start(buf: &str) -> Option<usize> {
     let bytes = buf.as_bytes();
@@ -345,39 +269,6 @@ fn kinsoku_break_at(
     } else {
         None
     }
-}
-
-/// 跨 span 避头点：buf 为空时从当前行最后一个 span 末尾借一个字符带到下一行。
-fn pop_kinsoku_from_row(
-    row: &mut Vec<Span<'static>>,
-    ch: char,
-    cw: usize,
-    width: usize,
-    hang: usize,
-) -> Option<(char, Style, usize)> {
-    if !is_no_line_start(ch) {
-        return None;
-    }
-    let last = row.last()?;
-    if last.content.chars().all(|c| c == ' ') {
-        return None;
-    }
-    let char_count = last.content.chars().count();
-    if row.len() == 1 && char_count <= 1 {
-        return None;
-    }
-    let prev = last.content.chars().next_back()?;
-    let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
-    if hang + prev_w + cw > width {
-        return None;
-    }
-    let style = last.style;
-    let last_mut = row.last_mut()?;
-    last_mut.content.to_mut().pop();
-    if last_mut.content.is_empty() {
-        row.pop();
-    }
-    Some((prev, style, prev_w))
 }
 
 fn pop_kinsoku_from_linked_row<T: Clone>(

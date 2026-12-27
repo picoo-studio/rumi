@@ -174,25 +174,7 @@ pub(super) fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
     Some((at + end, &text[at..at + end]))
 }
 
-/// 定时任务引用形态：`定时任务「名称」`，返回（整段结束字节位置，名称）。
-pub(super) fn cron_name_at(text: &str, at: usize) -> Option<(usize, &str)> {
-    const LEAD: &str = "定时任务「";
-    let rest = text.get(at..)?;
-    let after = rest.strip_prefix(LEAD)?;
-    let len = after.find('」')?;
-    let name = &after[..len];
-    if name.is_empty() || name.chars().any(char::is_control) {
-        return None;
-    }
-    let end = at + LEAD.len() + len + '」'.len_utf8();
-    Some((end, name))
-}
-
 pub(super) fn bare_link_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
-    builtin_bare_at(text, at)
-}
-
-pub(super) fn builtin_bare_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
     let (end, target, kind) = if let Some((end, id)) = task_id_at(text, at) {
         (end, id, LinkKind::Task)
     } else {
@@ -220,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_links_parse_scheme_and_bracketed_name() {
+    fn cron_links_parse_scheme() {
         assert_eq!(
             builtin_dest("rumi-cron:每日%20巡检").unwrap(),
             DictLink {
@@ -228,11 +210,5 @@ mod tests {
                 target: "每日 巡检".into(),
             }
         );
-        let text = "⏰ 定时任务「每日巡检」开始运行";
-        let at = text.find("定时任务").unwrap();
-        let (end, name) = cron_name_at(text, at).unwrap();
-        assert_eq!(name, "每日巡检");
-        assert_eq!(&text[end..], "开始运行");
-        assert!(cron_name_at("定时任务「」", 0).is_none());
     }
 }

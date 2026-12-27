@@ -23,7 +23,7 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
@@ -86,7 +86,8 @@ enum Entry {
     },
     Tool {
         name: String,
-        status: String,
+        hint: String,
+        done: bool,
         is_err: bool,
     },
     System(String),
@@ -135,7 +136,6 @@ struct UiState {
     hist_idx: Option<usize>,
     scroll_from_bottom: usize,
     running: bool,
-    started_at: Option<Instant>,
     active_task: Option<JoinHandle<()>>,
     panel: PanelState,
     status_hits: Vec<StatusHit>,
@@ -163,7 +163,6 @@ impl UiState {
             hist_idx: None,
             scroll_from_bottom: 0,
             running: false,
-            started_at: None,
             active_task: None,
             panel: PanelState::default(),
             status_hits: Vec::new(),
@@ -214,8 +213,15 @@ impl UiState {
         }
         if self.running {
             self.running = false;
-            self.started_at = None;
             self.active_tool = None;
+            for entry in &mut self.entries {
+                if let Entry::Tool { done, is_err, .. } = entry {
+                    if !*done {
+                        *done = true;
+                        *is_err = true;
+                    }
+                }
+            }
             if !self.streaming.trim().is_empty() {
                 let partial = std::mem::take(&mut self.streaming);
                 self.entries.push(Entry::Assistant {
@@ -341,7 +347,7 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
     let mut ui = UiState::new(palette, model_name, cwd);
     let mut events = EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();
-    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut paste_poll = tokio::time::interval(Duration::from_millis(40));
     let mut cmd_v_was_down = false;
     let mut last_draw = Instant::now() - FRAME_MIN;
@@ -445,8 +451,8 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
             }, if flush_deadline.is_some() => {
                 // Deferred redraw so rapid keystrokes never drop the last character.
             }
-            _ = tick.tick(), if ui.running || ui.toast.is_some() => {
-                // Drives 80ms spotlight sweep and toast expiry.
+            _ = tick.tick(), if ui.toast.is_some() => {
+                // Drives toast expiry without flickering the active turn.
                 dirty = true;
             }
             _ = paste_poll.tick(), if cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none() => {
@@ -733,7 +739,6 @@ fn spawn_turn(
     ui.active_tool = None;
     ui.scroll_from_bottom = 0;
     ui.running = true;
-    ui.started_at = Some(Instant::now());
 
     let agent = agent.clone();
     let history = ui.history.clone();
@@ -813,11 +818,12 @@ fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 ui.streaming.clear();
             }
             let name = call.function.name.to_string();
+            let hint = tool_arg_hint(&name, &call.function.arguments);
             ui.active_tool = Some(name.clone());
-            let args_preview = compact_json(&call.function.arguments);
             ui.entries.push(Entry::Tool {
                 name,
-                status: format!("进行中 {args_preview}"),
+                hint,
+                done: false,
                 is_err: false,
             });
         }
@@ -826,24 +832,16 @@ fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             if ui.active_tool.as_deref() == Some(name.as_str()) {
                 ui.active_tool = None;
             }
-            let status = if result.is_error {
-                "失败".to_string()
-            } else {
-                "完成".to_string()
-            };
-            if let Some(Entry::Tool {
-                status: s,
-                is_err,
-                ..
-            }) = ui.entries.iter_mut().rev().find(|e| {
-                matches!(e, Entry::Tool { name: n, status: st, .. } if n == &name && st.starts_with("进行中"))
+            if let Some(Entry::Tool { done, is_err, .. }) = ui.entries.iter_mut().rev().find(|e| {
+                matches!(e, Entry::Tool { name: n, done: d, .. } if n == &name && !*d)
             }) {
-                *s = status;
+                *done = true;
                 *is_err = result.is_error;
             } else {
                 ui.entries.push(Entry::Tool {
                     name,
-                    status,
+                    hint: String::new(),
+                    done: true,
                     is_err: result.is_error,
                 });
             }
@@ -857,7 +855,6 @@ fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             messages,
         } => {
             ui.running = false;
-            ui.started_at = None;
             ui.active_task = None;
             ui.active_tool = None;
             ui.streaming.clear();
@@ -871,7 +868,6 @@ fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         }
         AgentMsg::Failed(err) => {
             ui.running = false;
-            ui.started_at = None;
             ui.active_task = None;
             ui.active_tool = None;
             if !ui.streaming.trim().is_empty() {
@@ -901,21 +897,150 @@ fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
     }
 }
 
-fn compact_json(value: &rig_core::serde_json::Map<String, rig_core::serde_json::Value>) -> String {
-    let s = rig_core::serde_json::to_string(value).unwrap_or_default();
-    let max = 52;
-    if s.chars().count() <= max {
-        s
+fn truncate_chars(text: &str, max: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+        .collect();
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_string()
     } else {
-        let cut: String = s.chars().take(max).collect();
+        let cut: String = trimmed.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
     }
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        truncate_chars(path, 32)
+    } else {
+        truncate_chars(&format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]), 32)
+    }
+}
+
+fn tool_arg_hint(
+    name: &str,
+    value: &rig_core::serde_json::Map<String, rig_core::serde_json::Value>,
+) -> String {
+    let get_str = |k: &str| value.get(k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    match name {
+        "read" | "write" | "edit" | "delete" | "list" => {
+            get_str("path").map(short_path).unwrap_or_default()
+        }
+        "search" => get_str("pattern")
+            .map(|p| truncate_chars(p, 24))
+            .unwrap_or_default(),
+        "shell" => get_str("command")
+            .map(|c| truncate_chars(c, 32))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn format_tool_group(
+    group: &[(&str, &str, bool, bool)],
+    palette: &Palette,
+    inline_active: bool,
+    trailing_status: Option<&str>,
+) -> Line<'static> {
+    let mut done_counts: Vec<(&str, usize, usize)> = Vec::new();
+    let mut last_done_hint = "";
+    let mut active_last: Option<(&str, &str)> = None;
+    let mut active_count = 0usize;
+
+    for &(name, hint, done, is_err) in group {
+        if done {
+            last_done_hint = hint;
+            if let Some(slot) = done_counts.iter_mut().find(|(n, _, _)| *n == name) {
+                slot.1 += 1;
+                if is_err {
+                    slot.2 += 1;
+                }
+            } else {
+                done_counts.push((name, 1, usize::from(is_err)));
+            }
+        } else {
+            active_count += 1;
+            active_last = Some((name, hint));
+        }
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let total_done: usize = done_counts.iter().map(|(_, c, _)| *c).sum();
+
+    if total_done > 0 {
+        let any_err = done_counts.iter().any(|(_, _, e)| *e > 0);
+        let glyph = if any_err { "✗ " } else { "· " };
+        let color = if any_err { palette.err } else { palette.dim };
+        spans.push(Span::styled(glyph, Style::default().fg(color)));
+
+        if total_done == 1 && !inline_active && trailing_status.is_none() {
+            let (name, _, errs) = done_counts[0];
+            spans.push(Span::styled(
+                name.to_string(),
+                Style::default().fg(if errs > 0 { palette.err } else { palette.gold }),
+            ));
+            if !last_done_hint.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {last_done_hint}"),
+                    Style::default().fg(palette.dim),
+                ));
+            }
+        } else {
+            for (idx, (name, count, errs)) in done_counts.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", Style::default().fg(palette.dim)));
+                }
+                let name_color = if *errs > 0 { palette.err } else { palette.dim };
+                spans.push(Span::styled(
+                    (*name).to_string(),
+                    Style::default().fg(name_color),
+                ));
+                if *count > 1 {
+                    spans.push(Span::styled(
+                        format!("×{count}"),
+                        Style::default().fg(palette.dim),
+                    ));
+                }
+                if *errs > 0 {
+                    spans.push(Span::styled(
+                        format!("({errs}✗)"),
+                        Style::default().fg(palette.err),
+                    ));
+                }
+            }
+        }
+    }
+
+    let status_label = if inline_active {
+        active_last.map(|(name, hint)| {
+            let label = if hint.is_empty() {
+                format!("正在 {name}")
+            } else {
+                format!("正在 {name} {hint}")
+            };
+            if active_count > 1 {
+                format!("{label} 等 {active_count} 项")
+            } else {
+                label
+            }
+        })
+    } else {
+        trailing_status.map(str::to_string)
+    };
+
+    if let Some(label) = status_label {
+        if spans.is_empty() {
+            spans.push(Span::styled("· ", Style::default().fg(palette.dim)));
+        } else {
+            spans.push(Span::styled(" · ", Style::default().fg(palette.dim)));
+        }
+        spans.push(Span::styled(label, Style::default().fg(palette.mist)));
+    }
+
+    Line::from(spans)
 }
 
 fn hhmmss_now() -> String {
@@ -955,33 +1080,6 @@ fn hhmmss_now() -> String {
         (rem % 3600) / 60,
         rem % 60
     )
-}
-
-/// Spotlight sweep from `main:src/client/tui/activity.rs`:
-/// 80ms per cell, bright core sweeps left-to-right across the text.
-fn spotlight_spans(palette: &Palette, text: &str) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let period = n + 8;
-    let step = (now_ms() / 80) as usize;
-    let center = (step % period.max(1)) as isize - 4;
-    let mut out: Vec<(Color, String)> = Vec::new();
-    for (i, ch) in chars.iter().enumerate() {
-        let color = match (i as isize - center).unsigned_abs() {
-            0 | 1 => palette.self_corner,
-            2 => palette.body,
-            3 => palette.summary,
-            4 => palette.mist,
-            _ => palette.dim,
-        };
-        match out.last_mut() {
-            Some((c, s)) if *c == color => s.push(*ch),
-            _ => out.push((color, ch.to_string())),
-        }
-    }
-    out.into_iter()
-        .map(|(color, s)| Span::styled(s, Style::default().fg(color)))
-        .collect()
 }
 
 fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -1085,8 +1183,10 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
         return out;
     }
 
-    for entry in &ui.entries {
-        match entry {
+    let mut inline_active_shown = false;
+    let mut i = 0;
+    while i < ui.entries.len() {
+        match &ui.entries[i] {
             Entry::User { text, ts } => {
                 // Right-aligned user message, matching rumi's chat bubble convention.
                 out.push(
@@ -1101,6 +1201,7 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
                     out.push(line.right_aligned());
                 }
                 out.push(Line::default());
+                i += 1;
             }
             Entry::Assistant { text, ts } => {
                 // Left-aligned `rumi  HH:MM:SS` header + Markdown body.
@@ -1113,23 +1214,56 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
                 ]));
                 out.extend(markdown::render(ui, text, width.min(96)));
                 out.push(Line::default());
+                i += 1;
             }
-            Entry::Tool {
-                name,
-                status,
-                is_err,
-            } => {
-                let color = if *is_err { p.err } else { p.gold };
-                let spans = vec![
-                    Span::styled(format!("{name} "), Style::default().fg(color)),
-                    Span::styled(status.clone(), Style::default().fg(p.dim)),
-                ];
-                out.extend(wrap_lines(spans, width, 2));
+            Entry::Tool { .. } => {
+                let mut end = i;
+                let mut group: Vec<(&str, &str, bool, bool)> = Vec::new();
+                let mut has_active = false;
+                while end < ui.entries.len() {
+                    if let Entry::Tool {
+                        name,
+                        hint,
+                        done,
+                        is_err,
+                    } = &ui.entries[end]
+                    {
+                        if !*done {
+                            has_active = true;
+                        }
+                        group.push((name.as_str(), hint.as_str(), *done, *is_err));
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let is_tail = end == ui.entries.len();
+                let show_tail_status = ui.running && is_tail && ui.streaming.is_empty();
+                let inline_active = show_tail_status && has_active;
+                let trailing_status = if show_tail_status && !has_active {
+                    Some(match &ui.active_tool {
+                        Some(tool) => format!("正在 {tool}"),
+                        None => "正在思考中".to_string(),
+                    })
+                } else {
+                    None
+                };
+                if show_tail_status {
+                    inline_active_shown = true;
+                }
+                out.push(format_tool_group(
+                    &group,
+                    p,
+                    inline_active,
+                    trailing_status.as_deref(),
+                ));
+                i = end;
             }
             Entry::System(text) => {
                 let spans = vec![Span::styled(text.clone(), Style::default().fg(p.dim))];
                 out.extend(wrap_lines(spans, width, 2));
                 out.push(Line::default());
+                i += 1;
             }
             Entry::Error(text) => {
                 let spans = vec![
@@ -1138,6 +1272,7 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
                 ];
                 out.extend(wrap_lines(spans, width, 2));
                 out.push(Line::default());
+                i += 1;
             }
         }
     }
@@ -1150,13 +1285,16 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
         out.extend(markdown::render(ui, &ui.streaming, width.min(96)));
     }
 
-    // Inline spotlight sweep following the chat conversation.
-    if ui.running {
+    // Static left-aligned status line following the chat conversation.
+    if ui.running && !inline_active_shown {
         let label = match &ui.active_tool {
-            Some(tool) => format!("正在调用 {tool}"),
+            Some(tool) => format!("正在 {tool}"),
             None => "正在思考中".to_string(),
         };
-        out.push(Line::from(spotlight_spans(p, &label)));
+        out.push(Line::from(vec![
+            Span::styled("· ", Style::default().fg(p.dim)),
+            Span::styled(label, Style::default().fg(p.mist)),
+        ]));
     }
 
     out
