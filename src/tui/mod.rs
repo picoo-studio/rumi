@@ -1204,7 +1204,7 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
                 i += 1;
             }
             Entry::Assistant { text, ts } => {
-                // Left-aligned `rumi  HH:MM:SS` header + Markdown body.
+                // Left-aligned `rumi  HH:MM:SS` header + indented Markdown body.
                 out.push(Line::from(vec![
                     Span::styled(
                         "rumi".to_string(),
@@ -1212,7 +1212,7 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
                     ),
                     Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
                 ]));
-                out.extend(markdown::render(ui, text, width.min(96)));
+                out.extend(render_assistant_body(ui, text, width));
                 out.push(Line::default());
                 i += 1;
             }
@@ -1282,7 +1282,7 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
             "rumi".to_string(),
             Style::default().fg(p.peer).add_modifier(Modifier::BOLD),
         )));
-        out.extend(markdown::render(ui, &ui.streaming, width.min(96)));
+        out.extend(render_assistant_body(ui, &ui.streaming, width));
     }
 
     // Static left-aligned status line following the chat conversation.
@@ -1298,6 +1298,26 @@ fn build_transcript_lines(ui: &UiState, width: usize) -> Vec<Line<'static>> {
     }
 
     out
+}
+
+const BODY_INDENT: &str = "  ";
+const BODY_INDENT_W: usize = 2;
+
+fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<Line<'static>> {
+    let body_w = width.min(96).saturating_sub(BODY_INDENT_W).max(12);
+    markdown::render(ui, text, body_w)
+        .into_iter()
+        .map(|line| {
+            if line.spans.is_empty() {
+                line
+            } else {
+                let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                spans.push(Span::raw(BODY_INDENT));
+                spans.extend(line.spans);
+                Line::from(spans)
+            }
+        })
+        .collect()
 }
 
 fn composer_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
