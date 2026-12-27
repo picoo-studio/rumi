@@ -941,6 +941,66 @@ impl AgentHook for TurnBudgetHook {
     }
 }
 
+/// 会话轮收束钩子：只记录实际用到的模型调用次数；在最后两轮才改写 preamble，
+/// 先提醒收束、最后一轮明确要求停止调用工具并给出结果。前几轮不加额外提示。
+pub(super) struct SessionTurnBudgetHook {
+    base_preamble: String,
+    offset: usize,
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl SessionTurnBudgetHook {
+    pub(super) fn new(
+        base_preamble: String,
+        used: Arc<AtomicUsize>,
+        offset: usize,
+        limit: usize,
+    ) -> Self {
+        Self {
+            base_preamble,
+            offset,
+            limit,
+            used,
+        }
+    }
+}
+
+impl AgentHook for SessionTurnBudgetHook {
+    async fn on_completion_call(
+        &self,
+        _ctx: &HookContext,
+        event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        let turn = self.offset + event.turn;
+        self.used.fetch_max(turn, Ordering::Relaxed);
+        match session_turn_note(turn, self.limit) {
+            Some(note) => {
+                CompletionCallAction::Patch(RequestPatch::new().preamble(format!(
+                    "{}\n\n{}",
+                    self.base_preamble, note
+                )))
+            }
+            None => CompletionCallAction::Continue,
+        }
+    }
+}
+
+/// 会话线临近硬上限时的收束提示；未到末两轮返回 None，不干扰正常回复。
+pub(super) fn session_turn_note(turn: usize, limit: usize) -> Option<String> {
+    let remaining = limit.saturating_sub(turn);
+    let turn = turn.min(limit);
+    match remaining {
+        0 => Some(format!(
+            "对话收束：第 {turn}/{limit} 轮，这是最后一轮。不要再调用工具；直接用自然语言给用户结果和下一步，没做完的如实说明。"
+        )),
+        1 => Some(format!(
+            "对话收束：第 {turn}/{limit} 轮，还剩 1 轮。停止开新方向，下一轮直接给用户结果和下一步。"
+        )),
+        _ => None,
+    }
+}
+
 /// 任务线当前轮次与剩余轮数：执行器据此决定何时先交阶段结果。
 pub(super) fn task_turn_note(turn: usize, limit: usize) -> String {
     let remaining = limit.saturating_sub(turn);

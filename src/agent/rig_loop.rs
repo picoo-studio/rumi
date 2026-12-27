@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use rig_agent::completion::PromptError;
@@ -57,6 +57,13 @@ const SESSION_HANDOFF_BATCH_SHORT_SYSTEM: &str =
 const SESSION_HANDOFF_BATCH_SHORT_SECS: u64 = 20;
 /// 回执短推理不该出现的内部说法；命中即算不可用，回落固定文案。
 const SESSION_HANDOFF_BANNED: [&str; 4] = ["rumi_task", "预算", "任务", "卡"];
+
+/// 会话轮（chat／foreground）单次回复的硬上限：模型调用次数或总墙钟时间。
+/// 到线不再继续工具循环，直接给出本轮进展与下一步；不按语义猜测、也不自动建卡。
+const SESSION_MAX_TURNS: usize = 8;
+const SESSION_MAX_SECS: u64 = 60;
+const SESSION_BUDGET_FALLBACK: &str =
+    "这次先停一下：还没拿到能确认的结果。你可以让我接着查，或把范围说具体一点。";
 
 /// 把用户原话压成可复述的短摘要（回落句用），去掉句尾标点。
 fn prompt_brief(prompt: &str) -> String {
@@ -130,6 +137,31 @@ async fn session_handoff_batch_reply(
     }
     warn_reply_style(&text);
     Some(text)
+}
+
+/// 会话轮单次回复预算：chat／foreground 同样受约束；任务线使用自己的轮次上限。
+fn session_turn_budget(kind: &str) -> Option<(usize, u64)> {
+    (Lane::for_turn(kind) == Lane::Session).then_some((SESSION_MAX_TURNS, SESSION_MAX_SECS))
+}
+
+/// 到硬上限时的自然回复：不额外调模型，也不出现内部机制词。
+fn session_budget_message(progress: Option<&str>) -> String {
+    let Some(progress) = progress.map(trim_progress).filter(|text| !text.is_empty()) else {
+        return SESSION_BUDGET_FALLBACK.to_string();
+    };
+    format!(
+        "这次先停一下：本轮已做到「{progress}」。还没全部办完的话，你可以让我接着做，或把范围收窄一点。"
+    )
+}
+
+async fn session_budget_reply(
+    tx: &mpsc::Sender<Ev>,
+    progress: Option<String>,
+) -> Result<String, String> {
+    let reply = session_budget_message(progress.as_deref());
+    warn_reply_style(&reply);
+    let _ = tx.send(Ev::Replace(reply.clone())).await;
+    Ok(reply)
 }
 
 /// 任务卡上已了结与未了结的事项，用于到线收尾时如实说明「还差什么」。
@@ -478,6 +510,10 @@ async fn run_with_task_turn_limit_inner(
     // 任务线硬轮次上限：外层重跑（MCP 激活 / 压缩重试）共用同一份已用轮次。
     let task_turn_cap = (lane == Lane::Task).then_some(task_turn_limit);
     let task_turns_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // 会话线同样有硬上限：模型调用次数与墙钟时间；重跑共用已用次数和起点。
+    let session_budget = session_turn_budget(opts.kind);
+    let session_started = Instant::now();
+    let session_turns_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // 会话从 Hub 的 mcp.json 装载；任务没有派发配置时用执行设备自己的 mcp.json。
     let mcp_data: Option<&Path> = opts
         .session_mcp_data
@@ -645,6 +681,14 @@ async fn run_with_task_turn_limit_inner(
                     .await;
             }
         }
+        if let Some((limit, max_secs)) = session_budget {
+            let timed_out = session_started.elapsed() >= Duration::from_secs(max_secs);
+            if timed_out
+                || session_turns_used.load(std::sync::atomic::Ordering::Relaxed) >= limit
+            {
+                return session_budget_reply(tx, turn_progress.latest()).await;
+            }
+        }
         // Snapshot before `prepare` borrows the face for this run. Active MCP
         // membership only changes between runs, when the outer loop activates a
         // deferred server group.
@@ -698,6 +742,14 @@ async fn run_with_task_turn_limit_inner(
                 limit,
             ));
         }
+        if let Some((limit, _)) = session_budget {
+            builder = builder.add_hook(crate::agent::rig_hook::SessionTurnBudgetHook::new(
+                preamble.clone(),
+                Arc::clone(&session_turns_used),
+                session_turns_used.load(std::sync::atomic::Ordering::Relaxed),
+                limit,
+            ));
+        }
         let agent = builder.build();
 
         let mut prepared = plan_context(
@@ -735,11 +787,14 @@ async fn run_with_task_turn_limit_inner(
         // The hook itself stops repeated identical feedback; the large Rig
         // budget only replaces the old outer-loop retry ceiling for distinct
         // recoverable invalid tool calls.
-        let max_turns = match task_turn_cap {
-            Some(limit) => limit.saturating_sub(
-                task_turns_used.load(std::sync::atomic::Ordering::Relaxed),
-            ).max(1),
-            None => RIG_MAX_TURNS,
+        let max_turns = match (task_turn_cap, session_budget) {
+            (Some(limit), _) => limit
+                .saturating_sub(task_turns_used.load(std::sync::atomic::Ordering::Relaxed))
+                .max(1),
+            (None, Some((limit, _))) => limit
+                .saturating_sub(session_turns_used.load(std::sync::atomic::Ordering::Relaxed))
+                .max(1),
+            (None, None) => RIG_MAX_TURNS,
         };
         let mut run = agent
             .prompt(opts.prompt.as_str())
@@ -756,11 +811,29 @@ async fn run_with_task_turn_limit_inner(
         let (drive, events) = run.run_channel();
         drop(events);
         let drive = Box::pin(drive);
-        let result = tokio::select! {
-            _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
-                return Err(STOPPED.into());
+        let result = if let Some((_, max_secs)) = session_budget {
+            let remaining = Duration::from_secs(max_secs).saturating_sub(session_started.elapsed());
+            if remaining.is_zero() {
+                return session_budget_reply(tx, turn_progress.latest()).await;
             }
-            result = drive => result,
+            tokio::select! {
+                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                    return Err(STOPPED.into());
+                }
+                result = tokio::time::timeout(remaining, drive) => match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return session_budget_reply(tx, turn_progress.latest()).await;
+                    }
+                },
+            }
+        } else {
+            tokio::select! {
+                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                    return Err(STOPPED.into());
+                }
+                result = drive => result,
+            }
         };
         // run 已结束，先停心跳，避免收口短推理/失败整理期间还报旧的「仍在执行」。
         drop(_tool_heartbeat);
@@ -777,6 +850,14 @@ async fn run_with_task_turn_limit_inner(
                 return Ok(answer);
             }
             Err(error) => {
+                if session_budget.is_some() && matches!(error, PromptError::MaxTurns { .. }) {
+                    return session_budget_reply(tx, turn_progress.latest()).await;
+                }
+                if let Some((limit, _)) = session_budget {
+                    if session_turns_used.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+                        return session_budget_reply(tx, turn_progress.latest()).await;
+                    }
+                }
                 if let Some(limit) = task_turn_cap {
                     if matches!(error, PromptError::MaxTurns { .. }) {
                         return task_turn_limit_reply(
@@ -1476,13 +1557,13 @@ mod tests {
         assert!(blank.contains("这个工具"), "{blank}");
     }
 
-    /// 会话线（chat / foreground）没有 20 轮单轮预算：连续多轮工具调用后仍照常给出最终答复。
+    /// 会话线（chat / foreground）每次回复有 8 次模型调用硬上限：无限工具循环会被收束，
+    /// 直接回本轮真实进展与下一步，不再追加一次短推理或自动建卡。
     #[tokio::test]
-    async fn chat_and_foreground_kinds_run_past_the_old_session_turn_budget() {
-        const ROUNDS: usize = 24;
+    async fn session_turn_budget_stops_runaway_chat_and_foreground() {
         for kind in ["chat", "foreground"] {
             let data = std::env::temp_dir().join(format!(
-                "rumi-session-no-budget-{kind}-{}",
+                "rumi-session-budget-{kind}-{}",
                 rumi_core::protocol::nid()
             ));
             std::fs::create_dir(&data).unwrap();
@@ -1494,27 +1575,32 @@ mod tests {
                 "http://{}/v1/chat/completions",
                 listener.local_addr().unwrap()
             );
-            let index = Arc::new(AtomicUsize::new(0));
-            let served = Arc::clone(&index);
+            let rounds = Arc::new(AtomicUsize::new(0));
+            let json_calls = Arc::new(AtomicUsize::new(0));
+            let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+            let served = Arc::clone(&rounds);
+            let json_served = Arc::clone(&json_calls);
+            let seen_bodies = Arc::clone(&bodies);
             let app = axum::Router::new().route(
                 "/v1/chat/completions",
                 axum::routing::post(move |body: axum::body::Bytes| {
                     let served = Arc::clone(&served);
+                    let json_served = Arc::clone(&json_served);
+                    let seen_bodies = Arc::clone(&seen_bodies);
                     async move {
-                        if !String::from_utf8_lossy(&body).contains("\"stream\":true") {
+                        let raw = String::from_utf8_lossy(&body).to_string();
+                        if !raw.contains("\"stream\":true") {
+                            json_served.fetch_add(1, Ordering::Relaxed);
                             return axum::response::Response::builder()
                                 .status(500)
                                 .body(axum::body::Body::from(
-                                    "session turn must not ask for a budget close reply",
+                                    "session budget must not add a closing model call",
                                 ))
                                 .unwrap();
                         }
-                        let round = served.fetch_add(1, Ordering::Relaxed);
-                        let choice = if round < ROUNDS {
-                            tool_call("rumi_cron", json!({"action":"list"}))
-                        } else {
-                            answer("kept going past twenty rounds")
-                        };
+                        seen_bodies.lock().unwrap().push(raw);
+                        served.fetch_add(1, Ordering::Relaxed);
+                        let choice = tool_call("rumi_cron", json!({"action":"list"}));
                         axum::response::Response::builder()
                             .header("content-type", "text/event-stream")
                             .body(axum::body::Body::from(sse_reply(&choice)))
@@ -1525,34 +1611,56 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await });
             let config =
                 serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
-            let mut opts = Opts::for_test();
+            let mut opts = chat_test_opts("别停，继续无限查下去");
             opts.kind = kind.into();
-            opts.prompt = "keep going past the old session turn budget".into();
-            opts.allow_tools = true;
-            opts.source_role = "hub".into();
             let (tx, mut events) = mpsc::channel(256);
             let (_stop, mut stop) = watch::channel(false);
             let outcome =
                 tokio::time::timeout(Duration::from_secs(30), run(&opts, &tx, &mut stop, &config))
                     .await
-                    .unwrap_or_else(|_| panic!("{kind} replay timed out"));
+                    .unwrap_or_else(|_| panic!("{kind} budget replay timed out"));
             server.abort();
 
-            assert_eq!(index.load(Ordering::Relaxed), ROUNDS + 1, "{kind}");
-            assert_eq!(
-                outcome.as_deref().ok(),
-                Some("kept going past twenty rounds"),
-                "{kind}"
-            );
+            assert_eq!(rounds.load(Ordering::Relaxed), SESSION_MAX_TURNS, "{kind}");
+            assert_eq!(json_calls.load(Ordering::Relaxed), 0, "{kind}: 收口不能再调模型");
+            let reply = outcome.as_deref().expect("budget close should still reply");
+            assert!(reply.contains("已管理定时 list"), "{kind}: {reply}");
+            assert!(!reply.contains("别停，继续无限查下去"), "{kind}: {reply}");
+            let seen = bodies.lock().unwrap();
+            assert_eq!(seen.len(), SESSION_MAX_TURNS, "{kind}");
+            assert!(seen.last().unwrap().contains("这是最后一轮"), "{kind}: 缺最后轮收束提示");
+            assert!(!seen[0].contains("这是最后一轮"), "{kind}: 首轮不应出现收束提示");
             let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-            assert!(
-                events.iter().any(
-                    |event| matches!(event, Ev::Replace(text) if text == "kept going past twenty rounds")
-                ),
-                "{kind}"
-            );
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, Ev::Replace(text) if text == reply)), "{kind}");
             std::fs::remove_dir_all(data).unwrap();
         }
+    }
+
+    #[test]
+    fn session_budget_message_uses_real_progress_without_internal_terms() {
+        let with_progress = session_budget_message(Some("已管理定时 list"));
+        assert!(with_progress.contains("已管理定时 list"), "{with_progress}");
+        assert!(with_progress.contains("这次先停一下"), "{with_progress}");
+        let bare = session_budget_message(None);
+        assert_eq!(bare, SESSION_BUDGET_FALLBACK);
+        for text in [&with_progress, &bare] {
+            for banned in ["rumi_task", "预算", "任务", "轮次", "收尾", "卡"] {
+                assert!(!text.replace("卡在", "").contains(banned), "{banned} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn session_turn_note_only_guides_the_final_two_rounds() {
+        assert!(crate::agent::rig_hook::session_turn_note(1, SESSION_MAX_TURNS).is_none());
+        assert!(crate::agent::rig_hook::session_turn_note(6, SESSION_MAX_TURNS).is_none());
+        let penultimate = crate::agent::rig_hook::session_turn_note(7, SESSION_MAX_TURNS).unwrap();
+        assert!(penultimate.contains("还剩 1 轮") && penultimate.contains("下一轮直接给用户结果"), "{penultimate}");
+        let last = crate::agent::rig_hook::session_turn_note(8, SESSION_MAX_TURNS).unwrap();
+        assert!(last.contains("第 8/8 轮") && last.contains("这是最后一轮") && last.contains("不要再调用工具"), "{last}");
+        assert_eq!(crate::agent::rig_hook::session_turn_note(9, SESSION_MAX_TURNS), Some(last));
     }
 
     /// 会话轮点到本线未授权的工具：当轮返回未授权提示，不建卡、不动账本。
@@ -2145,12 +2253,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&notes);
     }
 
-    /// 任务线默认硬上限 128 轮；会话线没有单轮轮次／时间预算，也不受任务线预算约束。
+    /// 任务线默认硬上限 128 轮；会话线单轮 8 次模型调用／60 秒，chat 与 foreground 同样生效。
     #[test]
-    fn task_turn_limit_defaults_to_128_and_session_has_no_turn_budget() {
+    fn task_turn_limit_defaults_to_128_and_session_budget_is_bounded() {
         assert_eq!(RIG_MAX_TURNS, 128);
-        assert_eq!(Lane::for_turn("task"), Lane::Task);
-        assert_eq!(Lane::for_turn("cron"), Lane::Task);
+        assert_eq!((SESSION_MAX_TURNS, SESSION_MAX_SECS), (8, 60));
+        assert_eq!(session_turn_budget("chat"), Some((8, 60)));
+        assert_eq!(session_turn_budget("foreground"), Some((8, 60)));
+        assert_eq!(session_turn_budget("task"), None);
+        assert_eq!(session_turn_budget("cron"), None);
         assert_eq!(Lane::for_turn("chat"), Lane::Session);
         assert_eq!(Lane::for_turn("foreground"), Lane::Session);
     }

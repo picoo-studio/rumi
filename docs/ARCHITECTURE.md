@@ -102,7 +102,7 @@ src/（rumi 应用）
 
 ### 4.2 房间对话
 
-入会与历史回放 → `Say`/`Ask` → `dispatch.rs` 语义路由（由模型输出 read/write/reply/task 结构化决定，不靠固定词句猜意图）→ 会话轮不做首轮模型分流，直接进入 chat lane 的 Rig 工具循环（复用在途会话 job 或启动本机 LLM 会话）：主模型按完整历史、工具/MCP 与权限配置自行决定查证、回答或调用 `rumi_task` 交办；执行中遇到本线未授权的工具不建卡，当轮直接返回未授权提示（写清工具名、拦截原因与授权／换做法的可选路径）；会话线不再自动读账本快答、裁历史或捷径直答。会话线（`Lane::Session`，含 `chat` 与 `foreground`）不设单轮轮次／时间预算，连续多轮工具调用不被截断，不自动建卡或代决定是否成任务；`RIG_MAX_TURNS = 128` 是全局轮次安全网，任务线与 cron 沿用该总上限，到线交阶段结果、不判失败也不冒充完成；挂 `deferred` 的自动复查卡历史改用有界窗口并绕开旧 checkpoint → 事件经 `jobs.rs` 限流转回房间 → 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页。上下文回放与滚动压缩在 `agent/rig_memory.rs`，追问注入见 `followup.rs`/`rig_inbox.rs`；后台 lane 终态不进聊天历史。
+入会与历史回放 → `Say`/`Ask` → `dispatch.rs` 语义路由（由模型输出 read/write/reply/task 结构化决定，不靠固定词句猜意图）→ 会话轮不做首轮模型分流，直接进入 chat lane 的 Rig 工具循环（复用在途会话 job 或启动本机 LLM 会话）：主模型按完整历史、工具/MCP 与权限配置自行决定查证、回答或调用 `rumi_task` 交办；执行中遇到本线未授权的工具不建卡，当轮直接返回未授权提示（写清工具名、拦截原因与授权／换做法的可选路径）；会话线不再自动读账本快答、裁历史或捷径直答。会话线（`Lane::Session`，含 `chat` 与 `foreground`）每轮回复硬上限为 8 次模型调用、60 秒墙钟：最后两轮注入收束提示，到线直接回本轮真实进展与下一步，不追加短推理、不自动建卡；`RIG_MAX_TURNS = 128` 是任务线与 cron 的总上限，到线交阶段结果、不判失败也不冒充完成；挂 `deferred` 的自动复查卡历史改用有界窗口并绕开旧 checkpoint → 事件经 `jobs.rs` 限流转回房间 → 可见历史写 `hist.json`、归档写 `log/chat` 与 `log/t`；长回复走 `log/room-results` 分页。上下文回放与滚动压缩在 `agent/rig_memory.rs`，追问注入见 `followup.rs`/`rig_inbox.rs`；后台 lane 终态不进聊天历史。
 
 ### 4.3 cron
 
