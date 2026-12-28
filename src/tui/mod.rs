@@ -179,10 +179,15 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> b
     }
 }
 
-/// 点击对话里的 `.md` 引用：`~/.rumi/notes` 按名兼容，窗口太窄时给提示。
+/// 点击对话或侧边栏里的标准 `.md` 引用（先按来源文档目录解析，再回退到 `cwd`）；窗口太窄时给提示。
 fn open_link(col: u16, row: u16, ui: &mut UiState) {
-    let Some(raw) = ui.link_hits.iter().find(|h| h.row == row && col >= h.col && col < h.end).map(|h| h.path.clone()) else { return };
-    let Some(path) = markdown::resolve_md_target(&raw, &ui.cwd) else {
+    let Some((raw, base_dir)) = ui.link_hits.iter()
+        .find(|h| h.row == row && col >= h.col && col < h.end)
+        .map(|h| (h.path.clone(), h.base_dir.clone())) else { return };
+    let path = base_dir.as_deref()
+        .and_then(|dir| markdown::resolve_md_target(&raw, dir))
+        .or_else(|| markdown::resolve_md_target(&raw, &ui.cwd));
+    let Some(path) = path else {
         ui.set_toast(format!("未找到文档：{raw}"));
         return;
     };

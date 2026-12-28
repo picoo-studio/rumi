@@ -1,7 +1,6 @@
 //! TUI Markdown 统一渲染器（含 frontmatter、双链、表格与阅读视图）。
 
 use std::borrow::Cow;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream};
@@ -246,8 +245,7 @@ impl<'a> MdBuilder<'a> {
     }
 
     fn run(&mut self, text: &str) {
-        let normalized = normalize_wiki_links(text);
-    let events = TextMergeStream::new(Parser::new_ext(&normalized, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS));
+        let events = TextMergeStream::new(Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS));
         for event in events {
             if let Some(buf) = self.pending_h1.as_mut() {
                 match event {
@@ -327,10 +325,7 @@ impl<'a> MdBuilder<'a> {
                 let d = dest_url.trim().trim_matches(|c| c == '<' || c == '>');
                 self.in_url = d.starts_with("http://") || d.starts_with("https://");
                 if !self.in_url {
-                    if let Some(name) = d.strip_prefix("rumi-doc:") {
-                        let name = name.trim();
-                        if !name.is_empty() { self.md_dest = Some(format!("[[{name}]]")); self.seen_body = true; }
-                    } else if let Some(display) = md_display(d, &self.ui.cwd) {
+                    if let Some(display) = md_display(d, &self.ui.cwd) {
                         self.md_dest = Some(display); self.seen_body = true;
                     }
                 }
@@ -621,29 +616,6 @@ fn bare_link_at(text: &str, at: usize) -> Option<(usize, bool)> {
     (end > "https://".len()).then_some((at + end, true))
 }
 
-fn normalize_wiki_links(text: &str) -> Cow<'_, str> {
-    if !text.contains("[[") { return Cow::Borrowed(text); }
-    let (mut out, mut in_fence) = (String::with_capacity(text.len() + 16), false);
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") { in_fence = !in_fence; out.push_str(line); continue; }
-        if in_fence { out.push_str(line); continue; }
-        let (mut rest, mut in_code) = (line, false);
-        while let Some(open) = rest.find("[[") {
-            let prefix = &rest[..open];
-            if prefix.bytes().filter(|&b| b == b'`').count() % 2 == 1 { in_code = !in_code; }
-            if in_code { out.push_str(&rest[..open + 2]); rest = &rest[open + 2..]; continue; }
-            let Some(close) = rest[open + 2..].find("]]") else { break };
-            let name = rest[open + 2..open + 2 + close].trim();
-            if name.is_empty() || name.contains(['[', ']', '\n', '\r']) { out.push_str(&rest[..open + 2]); rest = &rest[open + 2..]; continue; }
-            out.push_str(prefix); out.push_str(&format!("[{name}](<rumi-doc:{name}>)"));
-            rest = &rest[open + 2 + close + 2..];
-        }
-        out.push_str(rest);
-    }
-    Cow::Owned(out)
-}
-
 fn short_url_label(url: &str) -> Cow<'_, str> {
     if UnicodeWidthStr::width(url) <= 42 { return Cow::Borrowed(url); }
     if let Some(after) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
@@ -667,7 +639,6 @@ pub(super) fn base_path(raw: &str) -> &str {
 }
 
 fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
-fn notes_dir() -> Option<PathBuf> { crate::data_dir().map(|d| d.join("notes")) }
 
 fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -681,46 +652,18 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
-fn note_files() -> Vec<PathBuf> {
-    let Some(dir) = notes_dir() else { return Vec::new() };
-    let mut files: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))).collect();
-    files.sort();
-    files
-}
-
-/// 按笔记名在 `~/.rumi/notes` 里找：全名 → 后缀 → 包含。
-fn find_note(name: &str) -> Option<PathBuf> {
-    let raw = name.trim().trim_matches(['[', ']']).trim();
-    let wanted = raw.strip_suffix(".md").unwrap_or(raw).to_lowercase();
-    if wanted.is_empty() { return None; }
-    let files = note_files();
-    let stem = |p: &PathBuf| p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_lowercase();
-    files.iter().find(|p| stem(p) == wanted)
-        .or_else(|| files.iter().find(|p| stem(p).ends_with(&wanted)))
-        .or_else(|| files.iter().find(|p| stem(p).contains(&wanted)))
-        .cloned()
-}
-
-/// 把 `~/…`、绝对路径、cwd 相对路径或 `[[笔记名]]` 解成真实文件；找不到再退到笔记目录按名找。
-pub(super) fn resolve_md_target(text: &str, cwd: &Path) -> Option<PathBuf> {
-    let t = text.trim();
-    let wiki = t.starts_with("[[") && t.ends_with("]]");
-    let base = if wiki { t.trim_matches(['[', ']']).trim() } else { base_path(t) };
-    if base.is_empty() { return None; }
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if !wiki {
-        if let Some(rest) = base.strip_prefix("~/") {
-            if let Some(home) = home_dir() { cands.push(lexical_clean(&home.join(rest))); }
-        } else if Path::new(base).is_absolute() {
-            cands.push(lexical_clean(Path::new(base)));
-        } else {
-            cands.push(lexical_clean(&cwd.join(base)));
-        }
-        if let Some(dir) = notes_dir() { cands.push(dir.join(base.rsplit('/').next().unwrap_or(base))); }
-    }
-    if let Some(hit) = cands.into_iter().find(|p| p.is_file()) { return Some(hit); }
-    find_note(base)
+/// 把 `~/…`、绝对路径或相对 `base_dir` 的标准 `.md` 路径解成真实文件。
+pub(super) fn resolve_md_target(text: &str, base_dir: &Path) -> Option<PathBuf> {
+    let base = base_path(text);
+    if base.is_empty() || base.contains("//") || !base.to_ascii_lowercase().ends_with(".md") { return None; }
+    let path = if let Some(rest) = base.strip_prefix("~/") {
+        lexical_clean(&home_dir()?.join(rest))
+    } else if Path::new(base).is_absolute() {
+        lexical_clean(Path::new(base))
+    } else {
+        lexical_clean(&base_dir.join(base))
+    };
+    path.is_file().then_some(path)
 }
 
 /// 渲染时把本地 `.md` 链接写成标准路径：仓库内相对 cwd、家目录用 `~/`、其余绝对路径。
@@ -757,17 +700,14 @@ mod tests {
     }
 
     #[test]
-    fn frontmatter_h1_dedup_toc_and_wiki_links() {
-        let (fm, body) = strip_frontmatter("---\ndate: 2026-12-18\nsummary: \"五件事总览\"\n---\n\n# 口味\n\n## 职责\n见 [[规则 A]]");
+    fn frontmatter_h1_dedup_and_toc() {
+        let (fm, body) = strip_frontmatter("---\ndate: 2026-12-18\nsummary: \"五件事总览\"\n---\n\n# 口味\n\n## 职责\n见 [规则](docs/rule.md)");
         assert_eq!(fm.summary_text().as_deref(), Some("2026-12-18 · 五件事总览"));
         assert!(body.starts_with("# 口味"));
         let doc = render_doc(&ui(), "guide-口味", "---\ndate: 2026-12-18\n---\n# 口味\n\n## 职责\n内容一\n\n### 细节\n内容二\n\n## 回话\n内容三", 80);
         assert!(!join(&doc.lines).lines().any(|l| l.trim() == "口味"));
         assert_eq!(doc.toc.iter().map(|t| (t.level, t.title.as_str())).collect::<Vec<_>>(), vec![(2, "01 职责"), (3, "细节"), (2, "02 回话")]);
         assert_eq!(count_toc_headings(body, Some("guide-口味")), 1);
-        assert!(normalize_wiki_links("~~~md\n[[示例]]\n~~~").contains("[[示例]]"));
-        assert_eq!(normalize_wiki_links("反引号 `[[示例]]` 保留"), "反引号 `[[示例]]` 保留");
-        assert!(normalize_wiki_links("见 [[规则 A]]").contains("rumi-doc:规则 A"));
     }
 
     #[test]

@@ -158,7 +158,21 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     }
     let body_area = Rect::new(body_x, top_y, body_w as u16, remain_h);
     if !body_area.is_empty() {
+        let doc_dir = match &cached.target {
+            Target::Doc(path) => path.parent().map(PathBuf::from),
+            Target::Closed => None,
+        };
         let visible: Vec<Line<'static>> = cached.view.body.iter().skip(start).take(height).cloned().collect();
+        ui.link_hits.extend(visible.iter().enumerate().flat_map(|(i, line)| {
+            let dir = doc_dir.clone();
+            super::view::scan_md_links(line, &palette).into_iter().map(move |(col, end, path)| super::app::LinkHit {
+                row: body_area.y + i as u16,
+                col: body_area.x + col,
+                end: body_area.x + end,
+                path,
+                base_dir: dir.clone(),
+            })
+        }));
         frame.render_widget(Paragraph::new(visible), body_area);
     }
     scrollbar_always(frame, inner, total, start, &palette);

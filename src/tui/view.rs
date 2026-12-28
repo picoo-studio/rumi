@@ -176,7 +176,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
 
     let palette = ui.palette;
     ui.link_hits = visible.iter().enumerate()
-        .flat_map(|(i, line)| scan_md_links(line, &palette).into_iter().map(move |(col, end, path)| LinkHit { row: area.y + i as u16, col: area.x + col, end: area.x + end, path }))
+        .flat_map(|(i, line)| scan_md_links(line, &palette).into_iter().map(move |(col, end, path)| LinkHit { row: area.y + i as u16, col: area.x + col, end: area.x + end, path, base_dir: None }))
         .collect();
     frame.render_widget(Paragraph::new(visible), Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area });
     scrollbar_always(frame, area, total, top, &ui.palette);
@@ -373,8 +373,8 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 
 const LINK_SEP: &str = " \t()[]{}<>`\"'、，。；：！？,;:（）「」『』《》【】|";
 
-/// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按 token / `[[笔记]]` 扫。
-fn scan_md_links(line: &Line<'_>, palette: &Palette) -> Vec<(u16, u16, String)> {
+/// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按标准 `.md` 路径 token 扫。
+pub(super) fn scan_md_links(line: &Line<'_>, palette: &Palette) -> Vec<(u16, u16, String)> {
     let mut out = Vec::new();
     let mut col = 0u16;
     for span in &line.spans {
@@ -399,16 +399,9 @@ fn scan_plain(text: &str) -> Vec<(u16, u16, String)> {
     cols.push((text.len(), col));
     let at = |byte: usize| cols.iter().rev().find(|(b, _)| *b <= byte).map_or(col, |(_, c)| *c);
 
-    let (mut out, mut masked, mut from) = (Vec::new(), Vec::new(), 0usize);
-    while let Some(open) = text[from..].find("[[").map(|r| from + r) {
-        let Some(close) = text[open + 2..].find("]]").map(|r| open + 4 + r) else { break };
-        if close - open > 4 { out.push((at(open), at(close), text[open..close].to_string())); masked.push((open, close)); }
-        from = close;
-    }
-    let hidden = |i: usize| masked.iter().any(|(a, b)| i >= *a && i < *b);
-    let (mut start, mut buf) = (0usize, String::new());
+    let (mut out, mut start, mut buf) = (Vec::new(), 0usize, String::new());
     for (i, ch) in text.char_indices() {
-        if !(ch.is_whitespace() || LINK_SEP.contains(ch) || hidden(i)) {
+        if !(ch.is_whitespace() || LINK_SEP.contains(ch)) {
             if buf.is_empty() { start = i; }
             buf.push(ch);
             continue;
@@ -417,13 +410,11 @@ fn scan_plain(text: &str) -> Vec<(u16, u16, String)> {
         buf.clear();
     }
     if let Some(t) = md_target(&buf) { out.push((at(start), at(text.len()), t)); }
-    out.sort_by_key(|h| h.0);
     out
 }
 
 fn md_target(raw: &str) -> Option<String> {
     let s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
-    if s.len() > 4 && s.starts_with("[[") && s.ends_with("]]") { return Some(s.to_string()); }
     let base = markdown::base_path(s);
     (base.len() > 3 && !base.contains("//") && base.to_ascii_lowercase().ends_with(".md")).then(|| base.to_string())
 }
@@ -433,14 +424,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scans_paths_link_spans_and_wiki_targets() {
+    fn scans_paths_and_link_spans() {
         let palette = crate::theme::load();
-        let line = Line::from(vec![Span::raw("见 "), Span::raw("docs/ARCHITECTURE.md"), Span::raw(" 与 [[A-Rumi-术语表]] 和 https://x/y.md")]);
+        let line = Line::from(vec![Span::raw("见 "), Span::raw("docs/ARCHITECTURE.md"), Span::raw(" 与 ./archive/a.md 和 https://x/y.md")]);
         let hits = scan_md_links(&line, &palette);
-        assert_eq!(hits.iter().map(|h| h.2.as_str()).collect::<Vec<_>>(), vec!["docs/ARCHITECTURE.md", "[[A-Rumi-术语表]]"]);
+        assert_eq!(hits.iter().map(|h| h.2.as_str()).collect::<Vec<_>>(), vec!["docs/ARCHITECTURE.md", "./archive/a.md"]);
         assert_eq!((hits[0].0, hits[0].1), (3, 23));
-        let link = Line::from(Span::styled("~/.rumi/notes/My Note.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
-        assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "~/.rumi/notes/My Note.md".to_string())));
+        let link = Line::from(Span::styled("docs/My Doc.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
+        assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "docs/My Doc.md".to_string())));
     }
 
     #[test]

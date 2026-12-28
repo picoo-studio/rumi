@@ -51,7 +51,13 @@ impl TranscriptCache {
 }
 
 /// 屏幕上可点击的 `.md` 引用；每次绘制按可见行重建，点击时才做一次磁盘校验。
-pub(super) struct LinkHit { pub(super) row: u16, pub(super) col: u16, pub(super) end: u16, pub(super) path: String }
+pub(super) struct LinkHit {
+    pub(super) row: u16,
+    pub(super) col: u16,
+    pub(super) end: u16,
+    pub(super) path: String,
+    pub(super) base_dir: Option<PathBuf>,
+}
 
 pub(super) struct UiState {
     pub(super) palette: Palette,
