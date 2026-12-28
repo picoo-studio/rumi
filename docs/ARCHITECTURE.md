@@ -17,7 +17,7 @@
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
 |---|---|
-| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标滚轮滚动、点击对话里的 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
+| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标滚轮滚动、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
 | `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话）、斜杠命令（`/clear`、`/lesson`、`/update`、`/restart`、`/help`） |
 | `agent.rs` | UI 侧的流式文本增量、按 `CallId` 匹配工具状态、图片附件、`SteerHook` / `SteerQueue`（复用 `AgentHook::on_completion_call` 注入生成中插话）、`tool_arg_hint`（剥离 `set -e` 前缀，shell 72 / path & search 48） |
 | `history.rs` | 按工作目录 FNV-1a 哈希持久化到 `~/.rumi/history/<hash>.json`（`version: 1`），原子写；`/clear` 删除 |
@@ -25,11 +25,12 @@
 | `paint.rs` | 软换行、悬挂缩进、中文避头点、滚动条、截断工具函数 |
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
 | `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
+| `links.rs` | 网页目标与显示文本独立保存；折行、表格和视口命中保留完整 URL，按需异步调用系统浏览器 |
 | `clipboard.rs` | 剪贴板文字与 PNG 截图粘贴（支持 `RUMI_CLIPBOARD_PNG_CMD` 外部钩子读远端剪贴板，存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,158` 行（核心骨架 `main+agent+app+mod+history` 合计 **952 / 1,000 行**）、16 个 Rust 源文件、21 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 735 prod）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,325` 行（核心骨架 `main+agent+app+mod+history` 合计 **963 / 1,000 行**）、17 个 Rust 源文件、23 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 706 prod）继续加功能前先评估抽重复或拆分。
 - **外部胶水脚本**：双机 `tmux` 无缝会话与 SMC `Cmd+V` 贴图桥接脚本归档在 `scripts/`（不进 Rust 二进制内核）。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。

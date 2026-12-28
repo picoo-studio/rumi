@@ -17,6 +17,7 @@ pub(crate) enum AgentMsg {
     Finished { output: String, messages: Vec<Message> },
     Failed(String),
     UpdateDone(Result<String, String>),
+    BrowserOpenFailed(String),
 }
 
 const MAX_PROVIDER_RETRIES: usize = 2;

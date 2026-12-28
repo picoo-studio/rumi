@@ -89,6 +89,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.flush_streaming();
             ui.entries.push(Entry::Error { text: err }); ui.save_history();
         }
+        AgentMsg::BrowserOpenFailed(err) => ui.push_notice(format!("无法打开浏览器：{err}")),
         AgentMsg::UpdateDone(result) => {
             ui.update_running = false;
             match result {

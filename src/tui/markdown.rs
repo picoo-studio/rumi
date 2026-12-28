@@ -1,6 +1,7 @@
 //! TUI Markdown 统一渲染器（含 frontmatter、双链、表格与阅读视图）。
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream};
@@ -8,7 +9,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::paint::{span_width, wrap_spans_hanging};
+use super::links::{LinkSpan, RenderLine, web_url};
+use super::paint::{span_width, wrap_link_spans, wrap_spans_hanging};
 use super::UiState;
 
 const MIN_READABLE_COL: usize = 8;
@@ -29,20 +31,20 @@ impl Frontmatter {
     }
 }
 
-pub(super) struct RenderedDoc { pub(super) frontmatter: Frontmatter, pub(super) lines: Vec<Line<'static>>, pub(super) toc: Vec<TocEntry> }
+pub(super) struct RenderedDoc { pub(super) frontmatter: Frontmatter, pub(super) lines: Vec<RenderLine>, pub(super) toc: Vec<TocEntry> }
 
-struct MdLine { spans: Vec<Span<'static>>, hang: usize, heading_level: Option<u8> }
+struct MdLine { spans: Vec<LinkSpan>, hang: usize, heading_level: Option<u8> }
 impl MdLine {
     fn new(hang: usize) -> Self { Self { spans: Vec::new(), hang, heading_level: None } }
 }
 
-fn line_plain(spans: &[Span<'static>]) -> String { spans.iter().map(|s| s.content.as_ref()).collect() }
+fn line_plain(spans: &[LinkSpan]) -> String { spans.iter().map(|s| s.content.as_ref()).collect() }
 
 struct ListState { ordered: bool, next: u64, item_hang: usize }
-struct TableRow { cells: Vec<Vec<Span<'static>>>, is_header: bool }
+struct TableRow { cells: Vec<Vec<LinkSpan>>, is_header: bool }
 struct TableBuild {
     alignments: Vec<Alignment>, rows: Vec<TableRow>, in_head: bool,
-    current_row: Vec<Vec<Span<'static>>>, current_cell: Vec<Span<'static>>,
+    current_row: Vec<Vec<LinkSpan>>, current_cell: Vec<LinkSpan>,
 }
 impl TableBuild {
     fn new(alignments: Vec<Alignment>) -> Self {
@@ -60,7 +62,11 @@ pub(super) fn wrap_lines(spans: Vec<Span<'static>>, width: usize, hang: usize) -
     wrap_spans_hanging(spans, width, hang).into_iter().map(Line::from).collect()
 }
 
-pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<Line<'static>> {
+fn wrap_link_lines(spans: Vec<LinkSpan>, width: usize, hang: usize) -> Vec<RenderLine> {
+    wrap_link_spans(spans, width, hang).into_iter().map(RenderLine::linked).collect()
+}
+
+pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
     render_with(ui, text, width.max(12), false, None).0
 }
 
@@ -70,11 +76,11 @@ pub(super) fn render_doc(ui: &UiState, doc_name: &str, text: &str, width: usize)
     RenderedDoc { frontmatter, lines, toc }
 }
 
-fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>) -> (Vec<Line<'static>>, Vec<TocEntry>) {
+fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>) -> (Vec<RenderLine>, Vec<TocEntry>) {
     let mut b = MdBuilder::new(ui, reader, skip_h1, width);
     b.run(text);
     b.flush();
-    while b.out.last().is_some_and(|l| l.spans.is_empty()) { b.out.pop(); }
+    while b.out.last().is_some_and(|l| l.line.spans.is_empty()) { b.out.pop(); }
     (b.out, b.toc)
 }
 
@@ -125,10 +131,10 @@ pub(super) fn strip_frontmatter(text: &str) -> (Frontmatter, &str) {
 
 struct MdBuilder<'a> {
     ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize,
-    lines: Vec<MdLine>, out: Vec<Line<'static>>,
+    lines: Vec<MdLine>, out: Vec<RenderLine>,
     toc: Vec<TocEntry>, styles: Vec<Style>, lists: Vec<ListState>,
-    quote_depth: usize, item_depth: usize, in_code: bool, in_link: bool, in_url: bool, md_dest: Option<String>,
-    at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<String>,
+    quote_depth: usize, item_depth: usize, in_code: bool, in_link: bool, url: Option<Arc<str>>, md_dest: Option<String>,
+    at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<Vec<LinkSpan>>,
     seen_body: bool, after_h: bool, item_loose: Vec<bool>, list_loose: Vec<bool>,
     pending_gap: bool, h2_count: usize, item_kw: bool,
 }
@@ -138,7 +144,7 @@ impl<'a> MdBuilder<'a> {
         Self {
             ui, reader, skip_h1, width, lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
-            quote_depth: 0, item_depth: 0, in_code: false, in_link: false, in_url: false, md_dest: None,
+            quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
             h2_count: 0, item_kw: false,
@@ -168,7 +174,7 @@ impl<'a> MdBuilder<'a> {
         while trimmed.last().is_some_and(|l| l.spans.is_empty()) { trimmed.pop(); }
         for line in trimmed {
             if line.spans.is_empty() {
-                if !self.out.last().is_some_and(|l| l.spans.is_empty()) { self.out.push(Line::default()); }
+                if !self.out.last().is_some_and(|l| l.line.spans.is_empty()) { self.out.push(RenderLine::default()); }
                 continue;
             }
             if self.reader {
@@ -177,7 +183,7 @@ impl<'a> MdBuilder<'a> {
                     if !title.is_empty() { self.toc.push(TocEntry { level, title, line: self.out.len() }); }
                 }
             }
-            self.out.extend(wrap_lines(line.spans, self.width.max(1), line.hang));
+            self.out.extend(wrap_link_lines(line.spans, self.width.max(1), line.hang));
         }
         self.at_start = true;
     }
@@ -188,58 +194,66 @@ impl<'a> MdBuilder<'a> {
         if self.quote_depth > 0 {
             let text = "│ ".repeat(self.quote_depth);
             hang += UnicodeWidthStr::width(text.as_str());
-            line.spans.push(Span::styled(text, Style::default().fg(self.ui.palette.dim)));
+            line.spans.push(LinkSpan::styled(text, Style::default().fg(self.ui.palette.dim)));
         }
         if emit_marker {
             let depth = self.lists.len().saturating_sub(1);
             if let Some(list) = self.lists.last_mut() {
-                if depth > 0 { let ind = "  ".repeat(depth); hang += ind.len(); line.spans.push(Span::raw(ind)); }
+                if depth > 0 { let ind = "  ".repeat(depth); hang += ind.len(); line.spans.push(LinkSpan::raw(ind)); }
                 let m = if list.ordered { let n = list.next; list.next += 1; format!("{n}. ") }
                     else if depth % 2 == 1 { "- ".into() } else { "• ".into() };
                 hang += UnicodeWidthStr::width(m.as_str());
-                line.spans.push(Span::styled(m, Style::default().fg(self.ui.palette.summary)));
+                line.spans.push(LinkSpan::styled(m, Style::default().fg(self.ui.palette.summary)));
                 list.item_hang = hang;
             }
         } else if self.item_depth > 0 {
             let target = self.lists.last().map_or(hang, |l| l.item_hang);
-            if target > hang { line.spans.push(Span::raw(" ".repeat(target - hang))); hang = target; }
+            if target > hang { line.spans.push(LinkSpan::raw(" ".repeat(target - hang))); hang = target; }
         }
         line.hang = hang;
     }
 
-    fn push_spans(&mut self, spans: Vec<Span<'static>>) {
+    fn push_spans(&mut self, spans: Vec<LinkSpan>) {
         if let Some(t) = self.table.as_mut() { t.current_cell.extend(spans); return; }
         if self.at_start { self.write_prefix(false); self.at_start = false; }
         if let Some(l) = self.lines.last_mut() { l.spans.extend(spans); }
     }
 
     fn append_text(&mut self, text: &str, style: Style) {
+        if let Some(url) = self.url.clone() {
+            self.push_spans(vec![LinkSpan::styled(text.to_string(), style).web(Some(url))]);
+            return;
+        }
         if self.table.is_some() {
-            self.push_spans(paint_inline(self.ui, text, style, false));
+            self.push_spans(paint_inline(self.ui, text, style, !self.in_link && !self.in_code));
             return;
         }
         let (ends_nl, hang) = (text.ends_with('\n'), self.hang());
         if !text.contains('\n') {
-            self.push_spans(paint_inline(self.ui, text, style, self.reader));
+            self.push_spans(paint_inline(self.ui, text, style, !self.in_link && !self.in_code));
             return;
         }
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
-            if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, style, self.reader)); }
+            if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, style, !self.in_link && !self.in_code)); }
             if parts.peek().is_some() { self.lines.push(MdLine::new(hang)); self.at_start = true; }
         }
         if ends_nl { self.start_line(hang, false); }
     }
 
     fn append_code(&mut self, raw: &str) {
+        if let Some(url) = self.url.clone() {
+            self.push_spans(vec![LinkSpan::styled(raw.to_string(), self.style()).web(Some(url))]);
+            return;
+        }
         let p = self.ui.palette;
         let spans = if self.reader {
-            vec![Span::styled(raw.to_string(), Style::default().fg(p.mist))]
+            vec![LinkSpan::styled(raw.to_string(), Style::default().fg(p.mist))]
         } else if matches!(p.code_bg, Color::Reset) {
-            vec![Span::styled(raw.to_string(), self.style().fg(p.summary))]
+            vec![LinkSpan::styled(raw.to_string(), self.style().fg(p.summary))]
         } else {
             let st = self.style().fg(p.summary).bg(p.code_bg);
-            vec![Span::styled(" ", st), Span::styled(raw.to_string(), st), Span::styled(" ", st)]
+            vec![LinkSpan::styled(" ", st), LinkSpan::styled(raw.to_string(), st), LinkSpan::styled(" ", st)]
         };
         self.push_spans(spans);
     }
@@ -248,17 +262,28 @@ impl<'a> MdBuilder<'a> {
         let events = TextMergeStream::new(Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS));
         for event in events {
             if let Some(buf) = self.pending_h1.as_mut() {
+                let style = Style::default().fg(self.ui.palette.accent).add_modifier(Modifier::BOLD);
                 match event {
-                    Event::Text(t) | Event::Code(t) => buf.push_str(t.as_ref()),
-                    Event::SoftBreak | Event::HardBreak => buf.push(' '),
+                    Event::Start(Tag::Link { dest_url, .. }) => self.url = web_url(dest_url.as_ref()).map(Arc::from),
+                    Event::End(TagEnd::Link) => self.url = None,
+                    Event::Text(t) | Event::Code(t) => {
+                        if let Some(url) = self.url.clone() {
+                            let st = style.fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
+                            buf.push(LinkSpan::styled(t.into_string(), st).web(Some(url)));
+                        } else {
+                            buf.push(LinkSpan::styled(t.into_string(), style));
+                        }
+                    }
+                    Event::SoftBreak | Event::HardBreak => buf.push(LinkSpan::raw(" ")),
                     Event::End(TagEnd::Heading(_)) => {
-                        let title = self.pending_h1.take().unwrap_or_default();
+                        let spans = self.pending_h1.take().unwrap_or_default();
+                        let text = line_plain(&spans);
+                        let title = text.trim();
                         self.after_h = false;
-                        if !title.trim().is_empty() && !self.skip_h1.is_some_and(|n| heading_matches_name(&title, n)) {
+                        if !title.is_empty() && !self.skip_h1.is_some_and(|n| heading_matches_name(title, n)) {
                             self.seen_body = true;
-                            let t = title.trim().to_string();
-                            self.toc.push(TocEntry { level: 1, title: t.clone(), line: self.out.len() });
-                            self.out.extend(wrap_lines(vec![Span::styled(t, Style::default().fg(self.ui.palette.accent).add_modifier(Modifier::BOLD))], self.width, 0));
+                            self.toc.push(TocEntry { level: 1, title: title.to_owned(), line: self.out.len() });
+                            self.out.extend(wrap_link_lines(spans, self.width, 0));
                             self.after_h = true;
                         }
                     }
@@ -273,7 +298,7 @@ impl<'a> MdBuilder<'a> {
                     if self.md_dest.is_some() { continue; }
                     if !t.trim().is_empty() { self.seen_body = true; }
                     let style = self.style();
-                    let display = if self.reader && self.active_h.is_none() && self.in_url
+                    let display = if self.reader && self.active_h.is_none() && self.url.is_some()
                         && (t.starts_with("http://") || t.starts_with("https://"))
                     { short_url_label(t.as_ref()) } else { Cow::Borrowed(t.as_ref()) };
                     if self.item_kw {
@@ -290,13 +315,13 @@ impl<'a> MdBuilder<'a> {
                 }
                 Event::Code(c) => { self.seen_body = true; self.item_kw = false; self.append_code(c.as_ref()); }
                 Event::SoftBreak | Event::HardBreak => {
-                    if let Some(t) = self.table.as_mut() { t.current_cell.push(Span::raw("\n")); }
+                    if let Some(t) = self.table.as_mut() { t.current_cell.push(LinkSpan::raw("\n")); }
                     else { self.start_line(if self.in_code && matches!(event, Event::SoftBreak) { 0 } else { self.hang() }, false); }
                 }
                 Event::Rule if self.table.is_none() => {
                     self.seen_body = true;
                     self.start_line(0, true);
-                    if let Some(l) = self.lines.last_mut() { l.spans.push(Span::styled("─".repeat(12), Style::default().fg(self.ui.palette.dim))); }
+                    if let Some(l) = self.lines.last_mut() { l.spans.push(LinkSpan::styled("─".repeat(12), Style::default().fg(self.ui.palette.dim))); }
                     self.start_line(0, false);
                 }
                 Event::TaskListMarker(checked) => {
@@ -323,8 +348,8 @@ impl<'a> MdBuilder<'a> {
             Tag::Link { dest_url, .. } => {
                 self.item_kw = false; self.in_link = true;
                 let d = dest_url.trim().trim_matches(|c| c == '<' || c == '>');
-                self.in_url = d.starts_with("http://") || d.starts_with("https://");
-                if !self.in_url {
+                self.url = web_url(d).map(Arc::from);
+                if self.url.is_none() {
                     if let Some(display) = md_display(d, &self.ui.cwd) {
                         self.md_dest = Some(display); self.seen_body = true;
                     }
@@ -333,7 +358,7 @@ impl<'a> MdBuilder<'a> {
             }
             Tag::Heading { level, .. } => {
                 if self.reader && !self.seen_body && level == HeadingLevel::H1 && self.skip_h1.is_some() {
-                    self.pending_h1 = Some(String::new());
+                    self.pending_h1 = Some(Vec::new());
                     return;
                 }
                 self.seen_body = true; self.after_h = false; self.pending_gap = false; self.item_kw = false;
@@ -345,9 +370,9 @@ impl<'a> MdBuilder<'a> {
                 }
                 self.flush();
                 let lvl = match level { HeadingLevel::H1 => 1, HeadingLevel::H2 => 2, HeadingLevel::H3 => 3, HeadingLevel::H4 => 4, HeadingLevel::H5 => 5, HeadingLevel::H6 => 6 };
-                let had = !self.out.is_empty() && !self.out.last().is_some_and(|l| l.spans.is_empty());
-                if had { self.out.push(Line::default()); }
-                if lvl == 2 && had { self.out.push(Line::default()); }
+                let had = !self.out.is_empty() && !self.out.last().is_some_and(|l| l.line.spans.is_empty());
+                if had { self.out.push(RenderLine::default()); }
+                if lvl == 2 && had { self.out.push(RenderLine::default()); }
                 self.active_h = Some(lvl);
                 if let Some(line) = self.lines.last_mut() {
                     line.heading_level = Some(lvl);
@@ -355,11 +380,11 @@ impl<'a> MdBuilder<'a> {
                         2 => {
                             self.h2_count += 1;
                             let st = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
-                            line.spans.push(Span::styled("▍", st));
-                            line.spans.push(Span::styled(format!("{:02} ", self.h2_count), st));
+                            line.spans.push(LinkSpan::styled("▍", st));
+                            line.spans.push(LinkSpan::styled(format!("{:02} ", self.h2_count), st));
                             self.at_start = false;
                         }
-                        3 => { line.spans.push(Span::styled("▸ ", Style::default().fg(p.dim))); self.at_start = false; }
+                        3 => { line.spans.push(LinkSpan::styled("▸ ", Style::default().fg(p.dim))); self.at_start = false; }
                         _ => {}
                     }
                 }
@@ -407,9 +432,9 @@ impl<'a> MdBuilder<'a> {
                 if matches!(tag, TagEnd::Link) {
                     if let Some(dest) = self.md_dest.take() {
                         let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
-                        self.push_spans(vec![Span::styled(dest, st)]);
+                        self.push_spans(vec![LinkSpan::styled(dest, st)]);
                     }
-                    self.in_link = false; self.in_url = false;
+                    self.in_link = false; self.url = None;
                 }
                 if self.styles.len() > 1 { self.styles.pop(); }
                 if matches!(tag, TagEnd::CodeBlock) {
@@ -450,9 +475,9 @@ impl<'a> MdBuilder<'a> {
             TagEnd::TableHead => if let Some(t) = self.table.as_mut() { if !t.current_row.is_empty() { t.push_row(); } t.in_head = false; },
             TagEnd::Table => if let Some(mut built) = self.table.take() {
                 built.push_row();
-                if !self.after_h && !self.out.is_empty() && !self.out.last().is_some_and(|l| l.spans.is_empty()) { self.out.push(Line::default()); }
+                if !self.after_h && !self.out.is_empty() && !self.out.last().is_some_and(|l| l.line.spans.is_empty()) { self.out.push(RenderLine::default()); }
                 self.out.extend(if self.reader { render_table_adaptive(self.ui, built, self.width) } else { render_table_boxed(self.ui, built, self.width, false) });
-                if !self.out.last().is_some_and(|l| l.spans.is_empty()) { self.out.push(Line::default()); }
+                if !self.out.last().is_some_and(|l| l.line.spans.is_empty()) { self.out.push(RenderLine::default()); }
                 self.after_h = false;
             },
             _ => {}
@@ -464,16 +489,19 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
     let mut w = 0usize;
     for (i, ch) in text.char_indices() {
         if ch == '\n' { return None; }
-        if matches!(ch, '：' | ':') { return (w >= 2 && w <= 24).then(|| (&text[..i + ch.len_utf8()], &text[i + ch.len_utf8()..])); }
+        if matches!(ch, '：' | ':') {
+            let rest = &text[i + ch.len_utf8()..];
+            return (w >= 2 && w <= 24 && !rest.starts_with("//")).then(|| (&text[..i + ch.len_utf8()], rest));
+        }
         w += UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
         if w > 24 { return None; }
     }
     None
 }
 
-fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<Span<'static>> {
+fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<LinkSpan> {
     if !text.contains('【') && (!autolink || (!text.contains('-') && !text.contains("://"))) {
-        return vec![Span::styled(text.to_string(), base)];
+        return vec![LinkSpan::styled(text.to_string(), base)];
     }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
     let term_st = base.add_modifier(Modifier::UNDERLINED);
@@ -485,24 +513,24 @@ fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<Sp
             if let Some(close) = text[body..].find('】') {
                 let name = &text[body..body + close];
                 if !name.is_empty() && !name.contains(['【', '】', '\n']) {
-                    if plain < i { spans.push(Span::styled(text[plain..i].to_string(), base)); }
-                    spans.push(Span::styled(name.to_string(), term_st));
+                    if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+                    spans.push(LinkSpan::styled(name.to_string(), term_st));
                     i = body + close + '】'.len_utf8(); plain = i; continue;
                 }
             }
         }
         if autolink {
-            if let Some((end, is_url)) = bare_link_at(text, i) {
-                if plain < i { spans.push(Span::styled(text[plain..i].to_string(), base)); }
+            if let Some(end) = bare_link_at(text, i) {
+                if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
                 let raw = &text[i..end];
-                spans.push(if is_url { Span::styled(short_url_label(raw).into_owned(), url_st) } else { Span::styled(raw.to_string(), term_st) });
+                spans.push(LinkSpan::styled(short_url_label(raw).into_owned(), url_st).web(Some(Arc::from(raw))));
                 i = end; plain = end; continue;
             }
         }
         i += ch.len_utf8();
     }
-    if plain < text.len() { spans.push(Span::styled(text[plain..].to_string(), base)); }
-    if spans.is_empty() { spans.push(Span::styled(String::new(), base)); }
+    if plain < text.len() { spans.push(LinkSpan::styled(text[plain..].to_string(), base)); }
+    if spans.is_empty() { spans.push(LinkSpan::styled(String::new(), base)); }
     spans
 }
 
@@ -520,7 +548,7 @@ fn table_widths(table: &TableBuild, width: usize) -> (usize, Vec<usize>, Vec<usi
     (cols, desired, widths)
 }
 
-fn render_table_adaptive(ui: &UiState, table: TableBuild, width: usize) -> Vec<Line<'static>> {
+fn render_table_adaptive(ui: &UiState, table: TableBuild, width: usize) -> Vec<RenderLine> {
     let (cols, desired, widths) = table_widths(&table, width);
     if cols == 0 || table.rows.is_empty() { return Vec::new(); }
     if !(cols >= 2 && (width < cols * 10 || desired.iter().zip(&widths).any(|(&d, &w)| d >= MIN_READABLE_COL && w < MIN_READABLE_COL))) {
@@ -535,28 +563,28 @@ fn render_table_adaptive(ui: &UiState, table: TableBuild, width: usize) -> Vec<L
     let mut out = Vec::new();
     for (ri, row) in data.iter().enumerate() {
         let mut head = MdLine::new(2);
-        head.spans.push(Span::styled("▪ ", Style::default().fg(p.accent)));
+        head.spans.push(LinkSpan::styled("▪ ", Style::default().fg(p.accent)));
         if let Some(first) = row.cells.first() {
             for s in first {
                 let st = if s.style.fg == Some(p.body) || s.style.fg.is_none() { s.style.patch(title_st) } else { s.style.add_modifier(Modifier::BOLD) };
-                head.spans.push(Span::styled(s.content.to_string(), st));
+                head.spans.push(LinkSpan::styled(s.content.to_string(), st).web(s.url.clone()));
             }
         }
-        out.extend(wrap_lines(head.spans, width.max(1), 2));
+        out.extend(wrap_link_lines(head.spans, width.max(1), 2));
         for col in 1..cols {
             let Some(cell) = row.cells.get(col).filter(|c| !line_plain(c).trim().is_empty()) else { continue };
             let mut field = MdLine::new(4);
             let name = headers.get(col).map(String::as_str).unwrap_or("");
-            field.spans.push(Span::styled(if name.is_empty() { "  ".into() } else { format!("  {name}：") }, Style::default().fg(p.dim)));
+            field.spans.push(LinkSpan::styled(if name.is_empty() { "  ".into() } else { format!("  {name}：") }, Style::default().fg(p.dim)));
             field.spans.extend(cell.iter().cloned());
-            out.extend(wrap_lines(field.spans, width.max(1), 4));
+            out.extend(wrap_link_lines(field.spans, width.max(1), 4));
         }
-        if ri + 1 < data.len() { out.push(Line::default()); }
+        if ri + 1 < data.len() { out.push(RenderLine::default()); }
     }
     out
 }
 
-fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bool) -> Vec<Line<'static>> {
+fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bool) -> Vec<RenderLine> {
     let (cols, _, widths) = table_widths(&table, width);
     if cols == 0 { return Vec::new(); }
     let (border, row_sep) = (Style::default().fg(ui.palette.dim), Style::default().fg(ui.palette.dim).add_modifier(Modifier::DIM));
@@ -566,7 +594,7 @@ fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bo
         for col in 0..cols {
             let mut spans = row.cells.get(col).cloned().unwrap_or_default();
             if row.is_header { for s in &mut spans { s.style = s.style.fg(ui.palette.summary).add_modifier(Modifier::BOLD); } }
-            let w = wrap_spans_hanging(spans, widths[col].max(1), 0);
+            let w = wrap_link_spans(spans, widths[col].max(1), 0);
             h = h.max(w.len().max(1));
             cells.push(w);
         }
@@ -577,20 +605,20 @@ fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bo
     let mut out = vec![border_line(&widths, '┌', '┬', '┐', border)];
     for (idx, (is_header, cells, h)) in wrapped.into_iter().enumerate() {
         for ln in 0..h {
-            let mut spans = vec![Span::styled("│", border)];
+            let mut spans = vec![LinkSpan::styled("│", border)];
             for col in 0..cols {
-                spans.push(Span::styled(" ", border));
+                spans.push(LinkSpan::styled(" ", border));
                 let content = cells[col].get(ln).cloned().unwrap_or_default();
                 let pad = widths[col].saturating_sub(span_width(&content));
                 let (lp, rp) = match table.alignments.get(col).copied().unwrap_or(Alignment::None) {
                     Alignment::Right => (pad, 0), Alignment::Center => (pad / 2, pad - pad / 2), _ => (0, pad),
                 };
-                if lp > 0 { spans.push(Span::raw(" ".repeat(lp))); }
+                if lp > 0 { spans.push(LinkSpan::raw(" ".repeat(lp))); }
                 spans.extend(content);
-                if rp > 0 { spans.push(Span::raw(" ".repeat(rp))); }
-                spans.push(Span::styled(" │", border));
+                if rp > 0 { spans.push(LinkSpan::raw(" ".repeat(rp))); }
+                spans.push(LinkSpan::styled(" │", border));
             }
-            out.push(Line::from(spans));
+            out.push(RenderLine::linked(spans));
         }
         if is_header { out.push(border_line(&widths, '├', '┼', '┤', border)); }
         else if multiline && idx + 1 < total { out.push(border_line(&widths, '├', '┼', '┤', row_sep)); }
@@ -599,21 +627,21 @@ fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bo
     out
 }
 
-fn border_line(widths: &[usize], left: char, mid: char, right: char, style: Style) -> Line<'static> {
+fn border_line(widths: &[usize], left: char, mid: char, right: char, style: Style) -> RenderLine {
     let mut text = String::from(left);
     for (i, w) in widths.iter().enumerate() {
         for _ in 0..(w + 2) { text.push('─'); }
         text.push(if i + 1 == widths.len() { right } else { mid });
     }
-    Line::from(Span::styled(text, style))
+    Line::styled(text, style).into()
 }
 
-fn bare_link_at(text: &str, at: usize) -> Option<(usize, bool)> {
+fn bare_link_at(text: &str, at: usize) -> Option<usize> {
     let rest = text.get(at..)?;
     if !(rest.starts_with("http://") || rest.starts_with("https://")) || text[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) { return None; }
-    let mut end = rest.find(|c: char| c.is_whitespace() || !c.is_ascii()).unwrap_or(rest.len());
+    let mut end = rest.find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`' | '，' | '。' | '、' | '）')).unwrap_or(rest.len());
     while let Some(ch) = rest[..end].chars().next_back().filter(|&c| ".,;:!?)]}".contains(c)) { end -= ch.len_utf8(); }
-    (end > "https://".len()).then_some((at + end, true))
+    web_url(&rest[..end]).map(|_| at + end)
 }
 
 fn short_url_label(url: &str) -> Cow<'_, str> {
@@ -681,8 +709,8 @@ mod tests {
     use super::*;
 
     fn ui() -> UiState { UiState::new(crate::theme::load(), "tester".into(), ".".into()) }
-    fn join(lines: &[Line<'_>]) -> String {
-        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    fn join(lines: &[RenderLine]) -> String {
+        lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
     }
 
     #[test]
@@ -708,6 +736,23 @@ mod tests {
         assert!(!join(&doc.lines).lines().any(|l| l.trim() == "口味"));
         assert_eq!(doc.toc.iter().map(|t| (t.level, t.title.as_str())).collect::<Vec<_>>(), vec![(2, "01 职责"), (3, "细节"), (2, "02 回话")]);
         assert_eq!(count_toc_headings(body, Some("guide-口味")), 1);
+    }
+
+    #[test]
+    fn full_web_targets_survive_short_labels_and_table_cells() {
+        let ui = ui();
+        let a = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
+        let b = "https://aide.example.test/?tenantCode=abc&sessionId=SES_99";
+        let text = format!("[相同]({a}) [相同]({b}) {a}\n\n| 项目 | 链接 |\n|---|---|\n| A | [`打开会话`]({b}) |");
+        let lines = render(&ui, &text, 70);
+        let urls: Vec<_> = lines.iter().flat_map(|line| line.web.iter().map(|(_, _, url)| url.as_ref())).collect();
+        assert_eq!(&urls[..3], &[a, b, a]);
+        assert!(urls[3..].contains(&b));
+        assert!(!join(&lines).contains("sessionId="));
+        let doc = render_doc(&ui, "笔记", &text, 20);
+        assert!(doc.lines.iter().any(|line| line.web.iter().any(|(_, _, url)| url.as_ref() == b)));
+        assert_eq!(render(&ui, &format!("- {a}"), 60).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
+        assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60).iter().all(|l| l.web.is_empty()));
     }
 
     #[test]

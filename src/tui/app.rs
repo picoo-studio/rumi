@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::text::Line;
 use rig_agent::agent::Agent;
 use rig_core::message::{CallId, Message};
 use serde::{Deserialize, Serialize};
@@ -18,6 +17,7 @@ use super::agent::spawn_turn;
 use super::clipboard;
 use super::detail::PanelState;
 use super::history;
+use super::links::RenderLine;
 use super::platform::hhmmss_now;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,17 +33,17 @@ pub(super) enum Entry {
 #[derive(Default)]
 pub(super) struct TranscriptCache {
     width: usize,
-    entries: Vec<Option<Vec<Line<'static>>>>,
+    entries: Vec<Option<Vec<RenderLine>>>,
     pub(super) stream_prefix_len: usize,
-    pub(super) stream_prefix_lines: Vec<Line<'static>>,
+    pub(super) stream_prefix_lines: Vec<RenderLine>,
 }
 
 impl TranscriptCache {
     pub(super) fn prepare(&mut self, width: usize) {
         if self.width != width { self.width = width; self.clear(); }
     }
-    pub(super) fn get(&self, idx: usize) -> Option<&[Line<'static>]> { self.entries.get(idx).and_then(|slot| slot.as_deref()) }
-    pub(super) fn set(&mut self, idx: usize, lines: Vec<Line<'static>>) {
+    pub(super) fn get(&self, idx: usize) -> Option<&[RenderLine]> { self.entries.get(idx).and_then(|slot| slot.as_deref()) }
+    pub(super) fn set(&mut self, idx: usize, lines: Vec<RenderLine>) {
         if self.entries.len() <= idx { self.entries.resize(idx + 1, None); }
         self.entries[idx] = Some(lines);
     }
@@ -51,12 +51,12 @@ impl TranscriptCache {
     pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_stream(); }
 }
 
-/// 屏幕上可点击的 `.md` 引用；每次绘制按可见行重建，点击时才做一次磁盘校验。
+/// 屏幕上可点击的链接；每次绘制按可见行重建，点击时才做一次磁盘校验。
 pub(super) struct LinkHit {
     pub(super) row: u16,
     pub(super) col: u16,
     pub(super) end: u16,
-    pub(super) path: String,
+    pub(super) path: std::sync::Arc<str>,
     pub(super) base_dir: Option<PathBuf>,
 }
 

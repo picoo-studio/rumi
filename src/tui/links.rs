@@ -1,0 +1,103 @@
+//! Web link metadata travels with text through wrapping and viewport clipping.
+
+use std::process::Stdio;
+use std::sync::Arc;
+
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+
+pub(super) fn web_url(url: &str) -> Option<&str> {
+    let authority = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    (!authority.starts_with(['/', '?', '#']) && !authority.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())).then_some(url)
+}
+
+#[derive(Clone)]
+pub(super) struct LinkSpan {
+    pub span: Span<'static>,
+    pub url: Option<Arc<str>>,
+}
+
+impl std::ops::Deref for LinkSpan {
+    type Target = Span<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.span
+    }
+}
+
+impl std::ops::DerefMut for LinkSpan {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.span
+    }
+}
+
+impl LinkSpan {
+    pub fn raw(text: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self::styled(text, Style::default())
+    }
+
+    pub fn styled(text: impl Into<std::borrow::Cow<'static, str>>, style: Style) -> Self {
+        Self { span: Span::styled(text, style), url: None }
+    }
+
+    pub fn web(mut self, url: Option<Arc<str>>) -> Self {
+        self.url = url;
+        self
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RenderLine {
+    pub line: Line<'static>,
+    pub web: Vec<(u16, u16, Arc<str>)>,
+}
+
+impl From<Line<'static>> for RenderLine {
+    fn from(line: Line<'static>) -> Self {
+        Self { line, web: Vec::new() }
+    }
+}
+
+impl RenderLine {
+    pub fn linked(spans: Vec<LinkSpan>) -> Self {
+        let mut col = 0u16;
+        let mut web = Vec::new();
+        let spans = spans
+            .into_iter()
+            .map(|s| {
+                let start = col;
+                col = col.saturating_add(s.span.width() as u16);
+                if let Some(url) = s.url.filter(|_| col > start) {
+                    web.push((start, col, url));
+                }
+                s.span
+            })
+            .collect::<Vec<_>>();
+        Self { line: Line::from(spans), web }
+    }
+
+    pub fn indent(mut self, prefix: &'static str) -> Self {
+        if !self.line.spans.is_empty() {
+            self.line.spans.insert(0, Span::raw(prefix));
+            for (start, end, _) in &mut self.web {
+                *start += prefix.len() as u16;
+                *end += prefix.len() as u16;
+            }
+        }
+        self
+    }
+}
+
+pub(super) async fn open_web(url: Arc<str>) -> Result<(), String> {
+    let url = web_url(&url).ok_or("仅支持 HTTP/HTTPS 链接")?;
+    let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+    let status = tokio::process::Command::new(opener)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|err| err.to_string())?;
+    if status.success() { Ok(()) } else { Err(status.to_string()) }
+}

@@ -5,6 +5,7 @@ mod app;
 mod clipboard;
 mod detail;
 pub(crate) mod history;
+mod links;
 mod markdown;
 mod paint;
 mod platform;
@@ -94,7 +95,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                         dirty = true;
                     }
                     Event::Mouse(mouse) => {
-                        if handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui) {
+                        if handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui, &tx) {
                             if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
                                 frame_gap = SCROLL_FRAME_MIN;
                             } else {
@@ -170,9 +171,9 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
     });
 }
 
-fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> bool {
+fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) -> bool {
     match kind {
-        MouseEventKind::Down(MouseButton::Left) => { open_link(col, row, ui); true }
+        MouseEventKind::Down(MouseButton::Left) => { open_link(col, row, ui, tx); true }
         MouseEventKind::ScrollUp => {
             if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP); }
             else { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(WHEEL_STEP); }
@@ -187,11 +188,20 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> b
     }
 }
 
-/// 点击对话或侧边栏里的标准 `.md` 引用（先按来源文档目录解析，再回退到 `cwd`）；窗口太窄时给提示。
-fn open_link(col: u16, row: u16, ui: &mut UiState) {
+/// 网页交给系统浏览器；本地文档优先相对于来源目录解析。
+fn open_link(col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
     let Some((raw, base_dir)) = ui.link_hits.iter()
         .find(|h| h.row == row && col >= h.col && col < h.end)
         .map(|h| (h.path.clone(), h.base_dir.clone())) else { return };
+    if links::web_url(&raw).is_some() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = links::open_web(raw).await {
+                let _ = tx.send(AgentMsg::BrowserOpenFailed(err));
+            }
+        });
+        return;
+    }
     let path = base_dir.as_deref()
         .and_then(|dir| markdown::resolve_md_target(&raw, dir))
         .or_else(|| markdown::resolve_md_target(&raw, &ui.cwd));

@@ -7,6 +7,8 @@ use ratatui::text::Span;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::links::LinkSpan;
+
 pub(super) const PROMPT: &str = "❯ ";
 /// 1 列内容间距 + 1 列滚动条（滚动条贴最右列，右边距归零）。
 pub(super) const SCROLLBAR_RESERVE: u16 = 2;
@@ -26,18 +28,24 @@ pub(super) fn scrollbar_always(frame: &mut Frame, area: Rect, content_length: us
 }
 
 pub(super) fn wrap_spans_hanging(spans: Vec<Span<'static>>, width: usize, hang: usize) -> Vec<Vec<Span<'static>>> {
-    if width == 0 { return vec![spans]; }
+    wrap_link_spans(spans.into_iter().map(|span| LinkSpan { span, url: None }), width, hang)
+        .into_iter().map(|row| row.into_iter().map(|s| s.span).collect()).collect()
+}
+
+pub(super) fn wrap_link_spans(spans: impl IntoIterator<Item = LinkSpan>, width: usize, hang: usize) -> Vec<Vec<LinkSpan>> {
+    if width == 0 { return vec![spans.into_iter().collect()]; }
     let hang = hang.min(width.saturating_sub(1));
     let (mut rows, mut row, mut buf, mut buf_style, mut used) = (Vec::new(), Vec::new(), String::new(), Style::default(), 0usize);
 
-    let flush = |row: &mut Vec<Span<'static>>, buf: &mut String, style: Style| {
+    let mut buf_url = None;
+    let flush = |row: &mut Vec<LinkSpan>, buf: &mut String, style: Style, url: &Option<std::sync::Arc<str>>| {
         if !buf.is_empty() {
-            row.push(Span::styled(std::mem::take(buf), style));
+            row.push(LinkSpan::styled(std::mem::take(buf), style).web(url.clone()));
         }
     };
-    let push_row = |rows: &mut Vec<Vec<Span<'static>>>, row: &mut Vec<Span<'static>>| -> usize {
+    let push_row = |rows: &mut Vec<Vec<LinkSpan>>, row: &mut Vec<LinkSpan>| -> usize {
         rows.push(std::mem::take(row));
-        if hang > 0 { row.push(Span::raw(" ".repeat(hang))); hang } else { 0 }
+        if hang > 0 { row.push(LinkSpan::raw(" ".repeat(hang))); hang } else { 0 }
     };
 
     for span in spans {
@@ -48,34 +56,36 @@ pub(super) fn wrap_spans_hanging(spans: Vec<Span<'static>>, width: usize, hang: 
                     .or_else(|| kinsoku_break_at(&buf, !row.is_empty(), ch, cw, width, hang))
                 {
                     let tail = buf.split_off(i);
-                    flush(&mut row, &mut buf, buf_style);
+                    flush(&mut row, &mut buf, buf_style, &buf_url);
                     used = push_row(&mut rows, &mut row) + UnicodeWidthStr::width(tail.as_str());
                     buf = tail;
                 } else if buf.is_empty() && is_no_line_start(ch) {
-                    if let Some((prev_ch, prev_style, prev_w)) = pop_kinsoku(&mut row, cw, width, hang) {
+                    if let Some((prev_ch, prev_style, prev_w, prev_url)) = pop_kinsoku(&mut row, cw, width, hang) {
                         used = push_row(&mut rows, &mut row) + prev_w;
                         buf.push(prev_ch);
                         buf_style = prev_style;
+                        buf_url = prev_url;
                     } else {
-                        flush(&mut row, &mut buf, buf_style);
+                        flush(&mut row, &mut buf, buf_style, &buf_url);
                         used = push_row(&mut rows, &mut row);
                     }
                 } else {
-                    flush(&mut row, &mut buf, buf_style);
+                    flush(&mut row, &mut buf, buf_style, &buf_url);
                     used = push_row(&mut rows, &mut row);
                 }
             }
-            if !buf.is_empty() && span.style != buf_style {
-                flush(&mut row, &mut buf, buf_style);
+            if buf.is_empty() || span.style != buf_style || match (&span.url, &buf_url) { (None, None) => false, (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b), _ => true } {
+                flush(&mut row, &mut buf, buf_style, &buf_url);
+                buf_style = span.style;
+                buf_url.clone_from(&span.url);
             }
-            buf_style = span.style;
             buf.push(ch);
             used += cw;
         }
     }
-    flush(&mut row, &mut buf, buf_style);
+    flush(&mut row, &mut buf, buf_style, &buf_url);
     if row.is_empty() && rows.is_empty() {
-        row.push(Span::raw(String::new()));
+        row.push(LinkSpan::raw(String::new()));
     }
     if !row.is_empty() {
         rows.push(row);
@@ -103,7 +113,7 @@ fn kinsoku_break_at(buf: &str, row_has: bool, ch: char, cw: usize, width: usize,
     (hang + prev_w + cw <= width).then_some(idx)
 }
 
-fn pop_kinsoku(row: &mut Vec<Span<'static>>, cw: usize, width: usize, hang: usize) -> Option<(char, Style, usize)> {
+fn pop_kinsoku(row: &mut Vec<LinkSpan>, cw: usize, width: usize, hang: usize) -> Option<(char, Style, usize, Option<std::sync::Arc<str>>)> {
     let last = row.last()?;
     if last.content.chars().all(|c| c == ' ') || (row.len() == 1 && last.content.chars().count() <= 1) {
         return None;
@@ -112,13 +122,14 @@ fn pop_kinsoku(row: &mut Vec<Span<'static>>, cw: usize, width: usize, hang: usiz
     let prev_w = UnicodeWidthChar::width(prev).unwrap_or(0).max(1);
     if hang + prev_w + cw > width { return None; }
     let style = last.style;
+    let url = last.url.clone();
     let last_mut = row.last_mut()?;
     last_mut.content.to_mut().pop();
     if last_mut.content.is_empty() { row.pop(); }
-    Some((prev, style, prev_w))
+    Some((prev, style, prev_w, url))
 }
 
-pub(super) fn span_width(spans: &[Span]) -> usize { spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum() }
+pub(super) fn span_width(spans: &[LinkSpan]) -> usize { spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum() }
 
 pub(super) fn fit(s: &str, max: usize) -> String {
     if max == 0 { return String::new(); }

@@ -12,6 +12,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use super::links::RenderLine;
 use super::markdown::{self, TocEntry};
 use super::paint::{self, scrollbar_always};
 use super::UiState;
@@ -63,7 +64,7 @@ pub(super) fn panel_width(total: u16) -> u16 {
         .min(total.saturating_sub(MIN_TRANSCRIPT))
 }
 
-struct DetailView { kind_tag: &'static str, title: String, summary: Option<Line<'static>>, body: Vec<Line<'static>>, toc: Vec<TocEntry> }
+struct DetailView { kind_tag: &'static str, title: String, summary: Option<Line<'static>>, body: Vec<RenderLine>, toc: Vec<TocEntry> }
 
 fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     let sidebar = has_toc && text_width >= TOC_SIDEBAR_MIN_TEXT;
@@ -115,8 +116,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     });
     if !cache_hit {
         let (mut view, toc_sidebar, toc_w, toc_take, body_w) = build_view(ui, text_width);
-        if !view.body.is_empty() && !view.body.last().is_some_and(|l| l.spans.is_empty()) {
-            view.body.push(Line::default());
+        if !view.body.is_empty() && !view.body.last().is_some_and(|l| l.line.spans.is_empty()) {
+            view.body.push(RenderLine::default());
         }
         ui.panel.cache = Some(CachedDetail {
             target: ui.panel.target.clone(), text_width,
@@ -159,20 +160,13 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let body_area = Rect::new(body_x, top_y, body_w as u16, remain_h);
     if !body_area.is_empty() {
         let doc_dir = match &cached.target {
-            Target::Doc(path) => path.parent().map(PathBuf::from),
+            Target::Doc(path) => path.parent(),
             Target::Closed => None,
         };
-        let visible: Vec<Line<'static>> = cached.view.body.iter().skip(start).take(height).cloned().collect();
-        ui.link_hits.extend(visible.iter().enumerate().flat_map(|(i, line)| {
-            let dir = doc_dir.clone();
-            super::view::scan_md_links(line, &palette).into_iter().map(move |(col, end, path)| super::app::LinkHit {
-                row: body_area.y + i as u16,
-                col: body_area.x + col,
-                end: body_area.x + end,
-                path,
-                base_dir: dir.clone(),
-            })
-        }));
+        let visible: Vec<_> = cached.view.body.iter().skip(start).take(height).enumerate().map(|(i, line)| {
+            super::view::line_hits(line, &palette, body_area, i, doc_dir, &mut ui.link_hits);
+            line.line.clone()
+        }).collect();
         frame.render_widget(Paragraph::new(visible), body_area);
     }
     scrollbar_always(frame, inner, total, start, &palette);

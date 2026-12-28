@@ -11,13 +11,14 @@ use crate::theme::Palette;
 
 use super::app::{Entry, LinkHit, UiState};
 use super::detail;
+use super::links::RenderLine;
 use super::markdown::{self, wrap_lines};
 use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
 const INPUT_MAX_ROWS: usize = 6;
 const BODY_INDENT: &str = "  ";
 
-enum BlockRef<'a> { Cached(usize), Owned(Vec<Line<'a>>) }
+enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width;
@@ -50,11 +51,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let view_h = area.height as usize;
 
     let mut cache = std::mem::take(&mut ui.transcript_cache); cache.prepare(width);
-    let mut blocks: Vec<BlockRef<'static>> = Vec::new(); let mut total = 0usize;
+    let mut blocks: Vec<BlockRef> = Vec::new(); let mut total = 0usize;
 
     if ui.entries.is_empty() && !ui.running {
         let welcome = vec![Line::default(), Line::styled(format!("  rumi · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
-        total = welcome.len(); blocks.push(BlockRef::Owned(welcome));
+        total = welcome.len(); blocks.push(BlockRef::Owned(welcome.into_iter().map(RenderLine::from).collect()));
     } else {
         let p = ui.palette;
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
@@ -78,7 +79,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 inline_active_shown |= show_tail;
                 let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref());
                 total += 2;
-                blocks.push(BlockRef::Owned(vec![line, Line::default()]));
+                blocks.push(BlockRef::Owned(vec![line.into(), RenderLine::default()]));
                 continue;
             }
             if cache.get(i).is_none() {
@@ -89,21 +90,21 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             b.push(line.right_aligned());
                         }
                         b.push(Line::default());
-                        b
+                        b.into_iter().map(RenderLine::from).collect()
                     }
                     Entry::Assistant { text, ts } => {
                         let mut b = vec![Line::from(vec![
                             Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD)),
                             Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
-                        ])];
+                        ]).into()];
                         b.extend(render_assistant_body(ui, text, width));
-                        b.push(Line::default());
+                        b.push(RenderLine::default());
                         b
                     }
                     Entry::System { text } => {
                         let mut b = wrap_lines(vec![Span::raw(BODY_INDENT), Span::styled(text.clone(), Style::default().fg(p.dim))], width, BODY_INDENT.len());
                         b.push(Line::default());
-                        b
+                        b.into_iter().map(RenderLine::from).collect()
                     }
                     Entry::Error { text } => {
                         let mut b = wrap_lines(vec![
@@ -112,13 +113,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             Span::styled(text.clone(), Style::default().fg(p.err)),
                         ], width, BODY_INDENT.len() + 2);
                         b.push(Line::default());
-                        b
+                        b.into_iter().map(RenderLine::from).collect()
                     }
                     Entry::Tool { .. } => unreachable!(),
                 };
                 cache.set(i, block);
             }
-            total += cache.get(i).map_or(0, <[Line<'static>]>::len);
+            total += cache.get(i).map_or(0, <[RenderLine]>::len);
             blocks.push(BlockRef::Cached(i));
         }
 
@@ -127,12 +128,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             if split < cache.stream_prefix_len { cache.clear_stream(); }
             if split > cache.stream_prefix_len {
                 let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width);
-                prefix.push(Line::default());
+                prefix.push(RenderLine::default());
                 cache.stream_prefix_len = split;
                 cache.stream_prefix_lines = prefix;
             }
             let mut stream = Vec::with_capacity(1 + cache.stream_prefix_lines.len() + 8);
-            stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))));
+            stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
             stream.extend(cache.stream_prefix_lines.iter().cloned());
             stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width));
             total += stream.len();
@@ -144,7 +145,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             total += 1;
             let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
             spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref())));
-            blocks.push(BlockRef::Owned(vec![Line::from(spans)]));
+            blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
         }
     }
 
@@ -152,9 +153,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     ui.scroll_from_bottom = ui.scroll_from_bottom.min(max_scroll);
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let dim_style = Style::default().fg(ui.palette.dim);
+    let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
     let mut visible = Vec::with_capacity(view_h); let mut cursor = 0usize;
     for block in blocks {
-        let slice: &[Line<'static>] = match &block {
+        let slice: &[RenderLine] = match &block {
             BlockRef::Cached(idx) => cache.get(*idx).unwrap_or(&[]),
             BlockRef::Owned(lines) => lines,
         };
@@ -163,11 +165,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let lo = top.saturating_sub(cursor);
             let hi = (bottom - cursor).min(slice.len());
             for line in &slice[lo..hi] {
+                let mut row = line.line.clone();
+                line_hits(line, &ui.palette, body_area, visible.len(), None, &mut ui.link_hits);
                 if backdrop {
-                    visible.push(Line::from(line.spans.iter().map(|s| Span::styled(s.content.clone(), dim_style)).collect::<Vec<_>>()));
-                } else {
-                    visible.push(line.clone());
+                    for span in &mut row.spans { span.style = dim_style; }
                 }
+                visible.push(row);
             }
         }
         cursor = end;
@@ -175,11 +178,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     }
     ui.transcript_cache = cache;
 
-    let palette = ui.palette;
-    ui.link_hits = visible.iter().enumerate()
-        .flat_map(|(i, line)| scan_md_links(line, &palette).into_iter().map(move |(col, end, path)| LinkHit { row: area.y + i as u16, col: area.x + col, end: area.x + end, path, base_dir: None }))
-        .collect();
-    frame.render_widget(Paragraph::new(visible), Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area });
+    frame.render_widget(Paragraph::new(visible), body_area);
     scrollbar_always(frame, area, total, top, &ui.palette);
 }
 
@@ -281,15 +280,9 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
     Line::from(spans)
 }
 
-fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<Line<'static>> {
+fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
     let body_w = width.min(96).saturating_sub(BODY_INDENT.len()).max(12);
-    markdown::render(ui, text, body_w).into_iter().map(|line| {
-        if line.spans.is_empty() { return line; }
-        let mut spans = Vec::with_capacity(line.spans.len() + 1);
-        spans.push(Span::raw(BODY_INDENT));
-        spans.extend(line.spans);
-        Line::from(spans)
-    }).collect()
+    markdown::render(ui, text, body_w).into_iter().map(|line| line.indent(BODY_INDENT)).collect()
 }
 
 /// 按光标位置分段构造 Span（每行 O(1) 次堆分配，而非逐字符分配）。
@@ -372,6 +365,32 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: usize, base_dir: Option<&std::path::Path>, hits: &mut Vec<LinkHit>) {
+    let shift = match line.line.alignment {
+        Some(ratatui::layout::Alignment::Right) => area.width.saturating_sub(line.line.width() as u16),
+        Some(ratatui::layout::Alignment::Center) => area.width.saturating_sub(line.line.width() as u16) / 2,
+        _ => 0,
+    };
+    let bounds = |start: u16, end: u16| {
+        let col = shift.saturating_add(start);
+        let end = shift.saturating_add(end).min(area.width);
+        (col < end).then_some((area.x + col, area.x + end))
+    };
+    let row = area.y + row as u16;
+    for (start, end, url) in &line.web {
+        if let Some((col, end)) = bounds(*start, *end) {
+            hits.push(LinkHit { row, col, end, path: url.clone(), base_dir: None });
+        }
+    }
+    for (start, end, path) in scan_md_links(&line.line, palette) {
+        if !line.web.iter().any(|(a, b, _)| start < *b && end > *a) {
+            if let Some((col, end)) = bounds(start, end) {
+                hits.push(LinkHit { row, col, end, path: path.into(), base_dir: base_dir.map(std::path::Path::to_path_buf) });
+            }
+        }
+    }
+}
+
 const LINK_SEP: &str = " \t()[]{}<>`\"'、，。；：！？,;:（）「」『』《》【】|";
 
 /// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按标准 `.md` 路径 token 扫。
@@ -423,6 +442,23 @@ fn md_target(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_hits_follow_wrapped_labels_and_stay_inside_viewport() {
+        let palette = crate::theme::load();
+        let ui = UiState::new(palette, "tester".into(), ".".into());
+        let url = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
+        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14);
+        assert!(lines.len() > 1);
+        for (i, line) in lines.iter().enumerate() {
+            let mut hits = Vec::new();
+            line_hits(line, &palette, Rect::new(5, 3, 10, 4), i, None, &mut hits);
+            let hit = hits.first().expect("each visible wrapped fragment links to the same URL");
+            assert_eq!(hit.path.as_ref(), url);
+            assert_eq!(hit.row, 3 + i as u16);
+            assert!(hit.col >= 7 && hit.end <= 15);
+        }
+    }
 
     #[test]
     fn scans_paths_and_link_spans() {
