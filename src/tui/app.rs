@@ -242,7 +242,10 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
         KeyCode::End => ui.cursor = ui.input.len(),
         KeyCode::Up if !ui.input.contains('\n') => ui.hist_prev(),
         KeyCode::Down if !ui.input.contains('\n') => ui.hist_next(),
-        KeyCode::Char(c) if !ctrl && !alt => ui.insert_char(c),
+        KeyCode::Char(c) if !ctrl && !alt => {
+            ui.insert_char(c);
+            if matches!(c, 'M' | 'm') { strip_sgr_mouse_tail(&mut ui.input, &mut ui.cursor); }
+        }
         _ => {}
     }
 }
@@ -296,4 +299,33 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         _ => return false,
     }
     true
+}
+
+fn strip_sgr_mouse_tail(input: &mut String, cursor: &mut usize) {
+    let head = &input[..*cursor];
+    let Some(start) = head.rfind("[<") else { return };
+    let body = &head[start + 2..head.len() - 1];
+    let parts: Vec<&str> = body.split(';').collect();
+    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        input.drain(start..*cursor);
+        *cursor = start;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_leaked_sgr_mouse_sequence() {
+        let mut s = "hi [<64;136;40M".to_string();
+        let mut cur = s.len();
+        strip_sgr_mouse_tail(&mut s, &mut cur);
+        assert_eq!(s, "hi ");
+        assert_eq!(cur, 3);
+        let mut normal = "hello [world]m".to_string();
+        let mut nc = normal.len();
+        strip_sgr_mouse_tail(&mut normal, &mut nc);
+        assert_eq!(normal, "hello [world]m");
+    }
 }
