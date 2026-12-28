@@ -3,3 +3,4 @@
 /tmp
 /.worktrees
 .env
+third_party/
