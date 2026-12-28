@@ -52,7 +52,7 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
     ui.load_history();
     let mut events = EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut paste_poll = tokio::time::interval(Duration::from_millis(40));
     let poll_macos_paste = cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none();
     let mut cmd_v_was_down = false;
@@ -101,7 +101,7 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
                     tokio::time::sleep_until(at.into()).await;
                 }
             }, if flush_deadline.is_some() => {}
-            _ = tick.tick(), if ui.toast.is_some() => dirty = true,
+            _ = tick.tick(), if ui.running || ui.toast.is_some() => dirty = true,
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();
                 if down && !cmd_v_was_down && !clipboard::has_text() {

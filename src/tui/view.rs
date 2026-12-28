@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -147,10 +147,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
         if ui.running && !inline_active_shown {
             total += 1;
-            blocks.push(BlockRef::Owned(vec![Line::from(vec![
-                Span::styled("· ", Style::default().fg(p.dim)),
-                Span::styled(status_text(ui.active_tool.as_deref()), Style::default().fg(p.mist)),
-            ])]));
+            let mut spans = vec![Span::styled("· ", Style::default().fg(p.dim))];
+            spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref())));
+            blocks.push(BlockRef::Owned(vec![Line::from(spans)]));
         }
     }
 
@@ -203,6 +202,29 @@ fn status_text(active_tool: Option<&str>) -> String {
     active_tool.map_or_else(|| "正在思考中".into(), |t| format!("正在 {t}"))
 }
 
+/// Spotlight sweep: 80ms per cell, bright core sweeps left-to-right across the text.
+fn spotlight_spans(palette: &Palette, text: &str) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let period = chars.len() + 8;
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let center = ((ms / 80) as usize % period.max(1)) as isize - 4;
+    let mut out: Vec<(Color, String)> = Vec::new();
+    for (i, ch) in chars.iter().enumerate() {
+        let color = match (i as isize - center).unsigned_abs() {
+            0 | 1 => palette.self_corner,
+            2 => palette.body,
+            3 => palette.summary,
+            4 => palette.mist,
+            _ => palette.dim,
+        };
+        match out.last_mut() {
+            Some((c, s)) if *c == color => s.push(*ch),
+            _ => out.push((color, ch.to_string())),
+        }
+    }
+    out.into_iter().map(|(color, s)| Span::styled(s, Style::default().fg(color))).collect()
+}
+
 fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inline_active: bool, trailing: Option<&str>) -> Line<'static> {
     let mut done: Vec<(&str, usize, usize)> = Vec::new();
     let (mut last_hint, mut active_last, mut active_n) = ("", None, 0usize);
@@ -242,7 +264,8 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
     } else { trailing.map(str::to_string) };
     if let Some(label) = status {
         spans.push(Span::styled(if spans.is_empty() { "· " } else { " · " }, Style::default().fg(palette.dim)));
-        spans.push(Span::styled(label, Style::default().fg(palette.mist)));
+        if inline_active { spans.extend(spotlight_spans(palette, &label)); }
+        else { spans.push(Span::styled(label, Style::default().fg(palette.mist))); }
     }
     Line::from(spans)
 }
