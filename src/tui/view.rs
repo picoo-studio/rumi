@@ -75,7 +75,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     } else { break; }
                 }
                 let show_tail = ui.running && end == ui.entries.len() && ui.streaming.is_empty();
-                let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref()));
+                let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref(), false));
                 inline_active_shown |= show_tail;
                 let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref());
                 total += 2;
@@ -136,6 +136,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
             stream.extend(cache.stream_prefix_lines.iter().cloned());
             stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width));
+            // 与已完成的助手消息一样，在正文和状态提示之间保留一个空行。
+            if ui.running { stream.push(RenderLine::default()); }
             total += stream.len();
             blocks.push(BlockRef::Owned(stream));
         } else if cache.stream_prefix_len > 0 {
@@ -144,7 +146,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         if ui.running && !inline_active_shown {
             total += 1;
             let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
-            spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref())));
+            spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty())));
             blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
         }
     }
@@ -195,8 +197,12 @@ fn stream_split_at(text: &str) -> usize {
     last
 }
 
-fn status_text(active_tool: Option<&str>) -> String {
-    active_tool.map_or_else(|| "正在思考中".into(), |t| format!("正在 {t}"))
+fn status_text(active_tool: Option<&str>, streaming: bool) -> String {
+    match active_tool {
+        Some(t) => format!("正在 {t}"),
+        None if streaming => "正在回复…".into(),
+        None => "正在思考中".into(),
+    }
 }
 
 /// 渲染顺序：工具组后紧跟 rumi 答复时把答复块提前 —— 工具行落在答复内容尾部，不挂在下一块顶部。
@@ -442,6 +448,35 @@ fn md_target(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_status_is_separated_and_distinguishes_thinking_and_tools() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.running = true;
+        ui.streaming = "正在输出的正文".into();
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12).map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < 58 {
+                let symbol = buffer[(x, y)].symbol();
+                row.push_str(symbol);
+                x += UnicodeWidthStr::width(symbol).max(1) as u16;
+            }
+            row
+        }).collect();
+        let body = rows.iter().position(|row| row.contains("正在输出的正文")).unwrap();
+        let status = rows.iter().position(|row| row.contains("正在回复…")).unwrap();
+        assert_eq!(status, body + 2, "{rows:?}");
+        assert!(rows[body + 1].trim().is_empty());
+        assert_eq!(status_text(None, false), "正在思考中");
+        assert_eq!(status_text(Some("read"), false), "正在 read");
+        assert_eq!(status_text(Some("read"), true), "正在 read");
+    }
 
     #[test]
     fn web_hits_follow_wrapped_labels_and_stay_inside_viewport() {
