@@ -25,9 +25,9 @@ struct PersistedHistory {
 }
 
 #[derive(Default)]
-pub(super) struct LoadedHistory {
+pub(crate) struct LoadedHistory {
     pub(super) entries: Vec<Entry>,
-    pub(super) messages: Vec<Message>,
+    pub(crate) messages: Vec<Message>,
     pub(super) input_hist: Vec<String>,
 }
 
@@ -44,7 +44,7 @@ pub(super) fn path_for(cwd: &Path) -> PathBuf {
     crate::data_dir().map(|d| d.join("history").join(format!("{}.json", workspace_key(cwd)))).unwrap_or_else(|| cwd.join(".rumi/history.json"))
 }
 
-pub(super) fn load(cwd: &Path) -> LoadedHistory { load_from(&path_for(cwd)) }
+pub(crate) fn load(cwd: &Path) -> LoadedHistory { load_from(&path_for(cwd)) }
 
 fn load_from(path: &Path) -> LoadedHistory {
     let Some(parsed) = fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<PersistedHistory>(&s).ok()) else {

@@ -8,7 +8,7 @@ use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
 use rig::tool::rmcp::{McpConnection, client_config};
 use rig_agent::tool::server::{ToolServer, ToolServerHandle};
-use rig_core::{message::ToolName, tool::{DynamicTool, ToolExecutionError, ToolOutput}};
+use rig_core::{message::{AssistantContent, Message, ToolName}, tool::{DynamicTool, ToolExecutionError, ToolOutput}};
 use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace};
 use rmcp::{ServiceExt, transport::{StreamableHttpClientTransport, TokioChildProcess}};
 use tokio::process::Command;
@@ -95,6 +95,39 @@ async fn expand_server(server: &str, cfg: &serde_json::Value, handle: &ToolServe
     Ok(names)
 }
 
+/// 从历史消息里提取实际调用过的 MCP server 前缀（如 `aide__send` → `aide`），保持首次出现顺序且去重。
+fn used_mcp_servers(messages: &[Message]) -> Vec<String> {
+    let mut out = Vec::new();
+    for msg in messages {
+        let Message::Assistant(assistant) = msg else { continue };
+        for item in &assistant.content {
+            let AssistantContent::ToolCall(call) = item else { continue };
+            let Some((server, _)) = call.function.name.as_str().split_once("__") else { continue };
+            if !server.is_empty() && !out.iter().any(|s| s == server) {
+                out.push(server.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 后台静默恢复当前工作区历史里用过的 MCP server，避免重启后首轮调用 `<server>__<tool>` 报错。
+fn spawn_mcp_restore(handle: ToolServerHandle, cwd: PathBuf) {
+    tokio::spawn(async move {
+        let messages = tui::history::load(&cwd).messages;
+        let used = used_mcp_servers(&messages);
+        if used.is_empty() { return; }
+        let servers = mcp_servers();
+        for name in used {
+            let prefix = format!("{name}__");
+            if handle.toolset().iter().any(|(n, _)| n.starts_with(&prefix)) { continue; }
+            if let Some(cfg) = servers.get(&name) {
+                let _ = expand_server(&name, cfg, &handle).await;
+            }
+        }
+    });
+}
+
 async fn connect_mcp<T, E, A>(info: rmcp::model::ClientConfig, transport: T) -> Result<Vec<rig::tool::rmcp::McpTool>, String>
 where T: rmcp::transport::IntoTransport<rmcp::RoleClient, E, A>, E: std::error::Error + Send + Sync + 'static {
     let client = tokio::time::timeout(Duration::from_secs(5), info.serve(transport)).await
@@ -125,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
     shell.launcher.cwd = Some(cwd.clone());
 
     let handle = ToolServer::new().owner("rumi").run();
+    spawn_mcp_restore(handle.clone(), cwd.clone());
     let steer = tui::SteerQueue::default();
     let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
     let agent = AgentBuilder::new(client.completion(&model_name))
@@ -156,5 +190,21 @@ mod tests {
         assert!(out.contains("- lesson 11\n"));
         assert!(out.contains("- lesson 50"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn used_mcp_servers_extracts_unique_prefixes() {
+        use rig_core::message::{AssistantMessage, CallId, ToolCall, ToolFunction};
+        use rig_core::serde_json::Map;
+        let tc = |name: &str| AssistantContent::ToolCall(ToolCall {
+            id: CallId::from_wire("c1"),
+            function: ToolFunction { name: ToolName::new(name).unwrap(), arguments: Map::new(), invalid_arguments: None },
+            native: None,
+        });
+        let msgs = vec![
+            Message::Assistant(AssistantMessage::new(vec![tc("read"), tc("aide__send"), tc("aide__get_session"), tc("note__list")])),
+            Message::Assistant(AssistantMessage::new(vec![tc("tasks__board"), tc("aide__send")])),
+        ];
+        assert_eq!(used_mcp_servers(&msgs), vec!["aide", "note", "tasks"]);
     }
 }

@@ -4,7 +4,7 @@ mod agent;
 mod app;
 mod clipboard;
 mod detail;
-mod history;
+pub(crate) mod history;
 mod markdown;
 mod paint;
 mod platform;
