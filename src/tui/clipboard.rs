@@ -33,21 +33,24 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
     Err("截图临时文件已排满，先清理旧文件".into())
 }
 
-/// 剪贴板此刻有没有文字类型。有文字时 Terminal 自己会处理 Cmd+V（走 Event::Paste），
-/// 本机按键自检必须让开，否则一次 Cmd+V 粘两遍。
-pub(super) fn has_text() -> bool {
-    Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some()
+/// 剪贴板此刻有没有文字类型（有则让 Terminal 自己走 Event::Paste，避免粘两遍）。
+pub(super) fn has_text() -> bool { Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some() }
+
+fn read_remote_png() -> Option<Vec<u8>> {
+    let cmd = std::env::var("RUMI_CLIPBOARD_PNG_CMD").ok().filter(|s| !s.is_empty())?;
+    let out = std::process::Command::new("sh").args(["-c", &cmd]).output().ok()?;
+    (out.status.success() && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(out.stdout)
 }
 
 pub(super) fn read() -> Result<Content, String> {
+    if let Some(png) = read_remote_png() { return Ok(Content::Png(png)); }
     let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
     if let Ok(text) = clipboard.get_text() { return Ok(Content::Text(text)); }
     let image = clipboard.get_image().map_err(|_| "剪贴板没有可粘贴的文字或图片".to_string())?;
     encode_png(&image).map(Content::Png)
 }
 
-/// arboard 交出来的是紧密排列的 RGBA8，这里写成最小的合法 PNG：
-/// 每行前补一个 filter 0 字节，IDAT 用 zlib 压缩，块校验按 PNG 规范。
+/// arboard RGBA8 → 最小合法 PNG（每行 filter 0 + zlib IDAT + CRC）。
 pub(super) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Vec<u8>, String> {
     let (width, height) = (image.width, image.height);
     let row = width * 4;
@@ -59,25 +62,15 @@ pub(super) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Vec<u8>, Stri
     let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     zlib.write_all(&raw).map_err(|e| format!("图片压缩失败: {e}"))?;
     let idat = zlib.finish().map_err(|e| format!("图片压缩失败: {e}"))?;
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    push_chunk(&mut png, b"IHDR", &ihdr);
-    push_chunk(&mut png, b"IDAT", &idat);
-    push_chunk(&mut png, b"IEND", &[]);
+    let (mut png, mut ihdr) = (b"\x89PNG\r\n\x1a\n".to_vec(), Vec::with_capacity(13));
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes()); ihdr.extend_from_slice(&(height as u32).to_be_bytes()); ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr); push_chunk(&mut png, b"IDAT", &idat); push_chunk(&mut png, b"IEND", &[]);
     Ok(png)
 }
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(body);
-    let mut crc = flate2::Crc::new();
-    crc.update(kind);
-    crc.update(body);
-    out.extend_from_slice(&crc.sum().to_be_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes()); out.extend_from_slice(kind); out.extend_from_slice(body);
+    let mut crc = flate2::Crc::new(); crc.update(kind); crc.update(body); out.extend_from_slice(&crc.sum().to_be_bytes());
 }
 
 #[cfg(test)]
