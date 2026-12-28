@@ -1,9 +1,13 @@
 # Rumi 架构（极简内核）
 
-单进程本地 Rig Agent TUI（总代码硬上限 **3,000 行**，当前 **2,982 行 / 13 文件**）。旧版多设备 Hub / RPC / 账本架构文档已归档至 `docs/archive/`。
+单进程本地 Rig Agent TUI（当前规模与硬上限见「约束」）。旧版多设备 Hub / RPC / 账本架构文档已归档至 `docs/archive/`。
+
+> 本文件是**事实的唯一来源**：模块职责、机制、当前规模与必留功能清单。做事规则（性能门槛、取舍优先级、验证流程）见 `AGENTS.md`，两处不重复。
 
 ## 入口与配置
-- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），直连 OpenAI 兼容网关（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`），根目录为启动 `cwd`；MCP 工具从 `~/.rumi/mcp.json`（`RUMI_MCP_CONFIG`）启动时**并行**握手，`tools` 白名单（`*` 为全量，缺省为全量）过滤后一次性注册。
+- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），直连 OpenAI 兼容网关（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`）+ 1 个 `mcp` 网关，根目录为启动 `cwd`。
+- **MCP 接入**：客户端能力来自 `rig = { features = ["rmcp"] }`（`rig::tool::rmcp::{McpConnection, client_config}` + `rmcp::transport::TokioChildProcess`）。配置统一读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`），不硬编码具体 server 名或路径；实现内联在 `src/main.rs`（`mcp_servers()` / `mcp_gateway()` / `expand_server()`），只有引入 Streamable HTTP 或热更新（`McpClientHandler`）时才拆独立模块。
+- **MCP 懒加载**：启动只读配置进内存、不握手任何 server、不注册任何 MCP 工具；模型调 `mcp{"server":"<名>"}` 时才握手（单次 5s 超时）、按每 server 的 `tools` 白名单（`*` 为全量，缺省为全量）把工具经 `ToolServerHandle::add_dynamic_tool` 注册进运行期可变注册表（命名 `<server>__<tool>`，下一轮请求生效；`AgentBuilder::dynamic_tools` 只在 build 前一次性生效）。已展开的 server 只查注册表内存，不重连、不重复读盘。
 - `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`。
 - `src/update.rs`：从 `current_exe()` 反推主仓（找不到再回落 `cwd`），检查干净 `main`，并行 `git fetch` 与 `cargo build --release`，校验 SHA 后原子替换二进制。
 
@@ -22,5 +26,7 @@
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- 代码量硬上限：`wc -l src/*.rs src/tui/*.rs` 总计不超过 **3,000 行**。
-- 右侧详情面板、历史持久化、图片粘贴、自更新均为必留功能。
+- **代码量**：`wc -l src/*.rs src/tui/*.rs` 总计不超过 **3,000 行**（当前 2,999 行 / 13 文件，余量 1 行）。
+- **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、自更新。
+- **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
+- **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染。

@@ -2,12 +2,13 @@ mod theme;
 mod tui;
 mod update;
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
 use rig::tool::rmcp::{McpConnection, client_config};
-use rig_core::{message::ToolName, tool::DynamicTool};
+use rig_agent::tool::server::{ToolServer, ToolServerHandle};
+use rig_core::{message::ToolName, tool::{DynamicTool, ToolExecutionError, ToolOutput}};
 use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace};
 use rmcp::{ServiceExt, transport::{StreamableHttpClientTransport, TokioChildProcess}};
 use tokio::process::Command;
@@ -25,50 +26,64 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 所有 server 并行握手；`tools` 白名单（支持 `*`，缺省全量）收窄注册进 agent 的工具集。
-async fn load_mcp_tools() -> Vec<DynamicTool> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
+/// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；启动时读一次，之后不再碰磁盘。
+fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Default::default() };
     let path = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| home.join(".rumi/mcp.json"));
-    let Ok(raw) = std::fs::read_to_string(&path) else { return Vec::new() };
-    let val: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => { eprintln!("[rumi] mcp.json 解析失败：{e}"); return Vec::new(); }
-    };
-    let Some(servers) = val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object) else { return Vec::new() };
+    let Ok(raw) = std::fs::read_to_string(&path) else { return Default::default() };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| eprintln!("[rumi] mcp.json 解析失败：{e}")) else { return Default::default() };
     let on = |cfg: &serde_json::Value| cfg.get("disabled").and_then(serde_json::Value::as_bool) != Some(true) && cfg.get("enabled").and_then(serde_json::Value::as_bool) != Some(false);
-    let live = servers.iter().filter(|(_, cfg)| on(cfg)).map(|(server, cfg)| connect_server(server, cfg));
-    let mut out = Vec::new();
-    for (server, allow, res) in futures::future::join_all(live).await {
-        match res {
-            Ok(tools) => {
-                let before = out.len();
-                out.extend(tools.into_iter().filter(|t| allow.is_empty() || allow.iter().any(|p| p == "*" || p.eq_ignore_ascii_case(t.name())))
-                    .filter_map(|t| { let name = ToolName::new(format!("{server}__{}", t.name())).ok()?; DynamicTool::try_from(t.with_name(name)).ok() }));
-                if out.len() == before && !allow.is_empty() { eprintln!("[rumi] MCP {server}：tools 白名单未匹配到任何工具"); }
-            }
-            Err(err) => eprintln!("[rumi] MCP {server} 加载失败：{err}"),
-        }
-    }
-    out
+    val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object)
+        .map(|servers| servers.iter().filter(|(_, cfg)| on(cfg)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
-/// 单个 server 的握手；返回 `(server, tools 白名单, 连接结果)`，便于并行后统一过滤。
-async fn connect_server(server: &str, cfg: &serde_json::Value) -> (String, Vec<String>, Result<Vec<rig::tool::rmcp::McpTool>, String>) {
+/// MCP 懒加载网关：启动不握手任何 server；模型点名 `server` 才连接一次，按 `tools` 白名单把该 server 的工具注册进注册表（`<server>__<tool>`），已加载时只回注册表里的名字（内存查表，不重连）。
+fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
+    let servers = Arc::new(mcp_servers());
+    let desc = format!("MCP 工具按需加载：传 server 名（{}）即连接该 server 并注册它的工具，命名 <server>__<tool>，本轮之后可直接调用。", servers.keys().map(String::as_str).collect::<Vec<_>>().join("、"));
+    DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), desc, serde_json::json!({
+        "type": "object", "properties": { "server": { "type": "string" } }, "required": ["server"], "additionalProperties": false,
+    }), move |args| {
+        let (servers, handle) = (servers.clone(), handle.clone());
+        Box::pin(async move {
+            let pick = args.get("server").and_then(serde_json::Value::as_str).unwrap_or_default().trim().to_string();
+            let prefix = format!("{pick}__");
+            let names: Vec<String> = handle.toolset().iter().filter(|(n, _)| n.starts_with(&prefix)).map(|(n, _)| n.to_string()).collect();
+            if !names.is_empty() { return Ok(ToolOutput::text(format!("{pick} 已加载：{}", names.join(" ")))); }
+            let Some(cfg) = servers.get(&pick) else {
+                return Err(ToolExecutionError::invalid_args(format!("未配置 MCP server `{pick}`；可用：{}", servers.keys().map(String::as_str).collect::<Vec<_>>().join("、"))));
+            };
+            match expand_server(&pick, cfg, &handle).await {
+                Ok(names) if names.is_empty() => Ok(ToolOutput::text(format!("{pick}：tools 白名单未匹配到任何工具"))),
+                Ok(names) => Ok(ToolOutput::text(format!("{pick} 已加载 {} 个工具，此后可直接调用：{}", names.len(), names.join(" ")))),
+                Err(err) => Ok(ToolOutput::text(format!("{pick} 加载失败：{err}"))),
+            }
+        })
+    })
+}
+
+/// 单个 server 的握手：连上后按 `tools` 白名单把它的工具注册进注册表，返回注册出的名字（`<server>__<tool>`）。
+async fn expand_server(server: &str, cfg: &serde_json::Value, handle: &ToolServerHandle) -> Result<Vec<String>, String> {
     let allow: Vec<String> = cfg.get("tools").and_then(serde_json::Value::as_array)
         .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     let info = client_config("rumi", env!("CARGO_PKG_VERSION"));
-    let res = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+    let tools = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
         connect_mcp(info, StreamableHttpClientTransport::from_uri(url)).await
     } else if let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) {
         let mut cmd = Command::new(program);
         if let Some(args) = cfg.get("args").and_then(serde_json::Value::as_array) { cmd.args(args.iter().filter_map(serde_json::Value::as_str)); }
         if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
-        match TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() {
-            Ok((t, _)) => connect_mcp(info, t).await,
-            Err(e) => Err(e.to_string()),
+        match TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() { Ok((t, _)) => connect_mcp(info, t).await, Err(e) => Err(e.to_string()) }
+    } else { Err("缺少 url 或 command".to_string()) }?;
+    let mut names = Vec::new();
+    for tool in tools.into_iter().filter(|t| allow.is_empty() || allow.iter().any(|p| p == "*" || p.eq_ignore_ascii_case(t.name()))) {
+        let name = format!("{server}__{}", tool.name());
+        if let Some(dynamic) = ToolName::new(name.clone()).ok().and_then(|n| DynamicTool::try_from(tool.with_name(n)).ok()) {
+            handle.add_dynamic_tool(dynamic);
+            names.push(name);
         }
-    } else { Err("缺少 url 或 command".to_string()) };
-    (server.to_string(), allow, res)
+    }
+    Ok(names)
 }
 
 async fn connect_mcp<T, E, A>(info: rmcp::model::ClientConfig, transport: T) -> Result<Vec<rig::tool::rmcp::McpTool>, String>
@@ -100,13 +115,15 @@ async fn main() -> anyhow::Result<()> {
     let mut shell = Shell::default();
     shell.launcher.cwd = Some(cwd.clone());
 
-    let mcp_tools = load_mcp_tools().await;
-    let mut builder = AgentBuilder::new(client.completion(&model_name))
-        .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
+    let handle = ToolServer::new().owner("rumi").run();
+    let agent = AgentBuilder::new(client.completion(&model_name))
+        .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
+        .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
         .tool(List { root: root.clone() }).tool(Delete { root }).tool(shell)
-        .default_max_turns(128);
-    if !mcp_tools.is_empty() { builder = builder.dynamic_tools(mcp_tools); }
-    tui::run(builder.build(), model_name, cwd).await
+        .dynamic_tool(mcp_gateway(handle))
+        .default_max_turns(128)
+        .build();
+    tui::run(agent, model_name, cwd).await
 }

@@ -4,7 +4,7 @@ Minimal `rumi`-styled TUI (`ratatui` + `crossterm`) wired directly in-process to
 
 ## Architecture
 
-- `src/main.rs` — CLI entry (`rumi` / `rumi update`), wires `rig` agent and `rig-tools`
+- `src/main.rs` — CLI entry (`rumi` / `rumi update`), wires `rig` agent, `rig-tools`, and the lazy `mcp` gateway
 - `src/theme.rs` — palette and terminal color fallback
 - `src/update.rs` — self-update helper (parallel `git fetch` + release build, atomic binary swap)
 - `src/tui/` — self-contained TUI module:
@@ -23,6 +23,7 @@ Minimal `rumi`-styled TUI (`ratatui` + `crossterm`) wired directly in-process to
 - Inline grouped tool status with `CallId` matching and static left-aligned status line (`正在思考中` / `正在 <tool>`)
 - Text & screenshot paste (`Ctrl/Alt/Super+V`, bracketed paste, macOS `Cmd+V` image fallback)
 - Built-in `rig-tools`: `read`, `write`, `edit`, `search`, `list`, `delete`, `shell`
+- Lazy MCP: servers from `~/.rumi/mcp.json` (`RUMI_MCP_CONFIG`) are not connected at startup; the model calls the `mcp` gateway tool with a `server` name to connect once and register that server's tools as `<server>__<tool>` (`tools` whitelist, `*` = all)
 
 ## Run
 

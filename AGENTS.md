@@ -1,30 +1,30 @@
 # Rumi Agent 工作指引
 
-每次修改本仓库前，先完成以下动作，再动手改代码：
+本文件只写**做事规则**。模块职责、机制、当前代码量、必留功能清单等**事实**记录在 `docs/ARCHITECTURE.md`，两边不重复；需要事实时去查它，不要在此复述。
 
-## 1. 必读文档
-- 先读 `docs/ARCHITECTURE.md`，理解当前极简内核结构与模块职责（`docs/archive/` 是旧版多设备 Hub 归档，不要按旧架构设计）。
-- 若涉及代码结构或增删模块，同步更新 `docs/ARCHITECTURE.md` 中的文件表与行数。
+每轮流程：先读架构 → 判断落点 → 在 `.worktrees` 里开分支 → 改代码 → 验证 → 合入 `main` → 清理 worktree。
 
-## 2. Rig 与 MCP 约定
-- 动手前先看 `Cargo.toml` 锁定的 `rig` / `rmcp` 版本（当前为 `rig 0.47.x`、`rmcp 3.x`）。
-- **以实际依赖源码为准，不凭记忆或旧文档写 API**：网上文档可能停在旧版本（例如 `rig 0.44` 的 `McpTool::from_mcp_server`），修改前应直接查看 `~/.cargo/registry/src/*/rig-*/` 下的 `README.md` 与源码签名。
-- **优先复用 Rig 官方能力，不重复造轮子**：
-  - MCP 客户端统一走 `rig = { features = ["rmcp"] }` → `rig::tool::rmcp::{McpConnection, client_config}` + `rmcp::transport::TokioChildProcess`，不要手写 JSON-RPC / `std::process::Command` 协议层。
-  - MCP server 统一从 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）通用加载，不硬编码具体 server 名或路径；内联在 `src/main.rs::load_mcp_tools()`，只有引入 Streamable HTTP 或热更新（`McpClientHandler`）时再拆独立模块。每个 server 可配 `tools` 白名单（`*` 为全量，缺省为全量），启动时各 server 并行握手、单个 5s 超时，不做运行期懒加载（rig 的 `dynamic_tools` 只在 build 前生效）。
-  - 本地工具复用 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`）。
+## 1. 先读架构
+- 必读 `docs/ARCHITECTURE.md`（`docs/archive/` 是旧版多设备 Hub 归档，不要按旧架构设计）。
+- 改动前先确认它落在哪个模块、是否跨越模块边界，写代码前先说出这个判断，不凭印象改架构。
+- 增删模块或调整结构时，同步更新 `docs/ARCHITECTURE.md` 的模块表与行数。
 
-## 3. 规模与性能硬约束
-- **方案取舍优先级**：架构完整（不破坏模块边界、不留半成品语义）→ 架构极简（不引入新抽象层）→ 性能最优 → 代码最少。新功能先在这把尺子上过一遍，再动手。
-- **代码总量硬上限**：`wc -l src/*.rs src/tui/*.rs` 总计不超过 **3,000 行**（当前 **2,982 行 / 13 文件**）。新增代码前先确认是否可复用/合并/精简现有逻辑。
-- **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、自更新。
-- **性能底线**：
-  - 渲染热路径不做逐项磁盘 IO（如笔记存在性检查统一构建 `HashSet` 查表）。
-  - 避免每帧整篇 `clone()`：对话流与详情面板按视口切片渲染。
-  - 输入框按光标分段构造 `Span`，不做逐字符堆分配。
-  - 详情面板通过轻量标题预扫确定 TOC 布局，避免双倍读盘与双倍渲染。
+## 2. 代码只在 `.worktrees` 里改
+- 主仓根目录是干净 `main`，**不直接在主仓改代码**；每个任务在 `.worktrees/<id>` 建独立 worktree + 独立分支（`.worktrees` 已在 `.gitignore` 里，不要提交进去）。
+- 分支命名：开发用 `task/<id>`，流转/集成用 `merge/<id>-<名字>` 或 `integrate/<id>`。
+- 合入 `main` 保持线性历史：先在 worktree 内 `git rebase main` 并在最新基线上通过验证，再 `--ff-only` 合入，不用 merge 提交。
+- **合入后立即清理**：`git worktree remove .worktrees/<id>` + `git branch -d <分支>`；`git worktree list` 应只剩主仓与在办任务。未合入的改动不许留在 `.worktrees` 里当长期存货，确认已失效的残留用 `git worktree prune` 收掉。
 
-## 4. 验证
-- 每次改动后运行：
-  - `cargo test`（确保零 warning 且全部通过）
-  - `wc -l src/*.rs src/tui/*.rs`（确认未突破 3,000 行）
+## 3. 依赖与 MCP 约定
+- 以 `Cargo.toml` 锁定的 `rig` / `rmcp` 版本为准，直接查 `~/.cargo/registry/src/*/rig-*/` 的 README 与源码签名；网上文档可能停在旧版本（如 `rig 0.44` 的 `McpTool::from_mcp_server`），不凭记忆写 API。
+- 优先复用 Rig 官方能力，不重复造轮子：MCP 客户端走 `rig` + `rmcp` 官方 transport，不手写 JSON-RPC / `std::process::Command` 协议层；本地工具复用 `rig-tools`。具体接法见 `docs/ARCHITECTURE.md`。
+
+## 4. 硬门槛：性能与规模
+- **性能最优是必达规则，不是加分项**：新增/改动路径要能说清复杂度、IO 次数与分配次数；拿不出说法就不能写。性能退化等同缺陷，先修再提交。底线清单见 `docs/ARCHITECTURE.md`「性能底线」。
+- 要拿性能换功能时，先给实测或量级对比并说明代价，用户明确同意后才可妥协，不得以"功能优先"或"代码更少"自行放过。
+- **方案取舍优先级**（性能已单列硬门槛，不在本序列内）：架构完整（不破模块边界、不留半成品语义）→ 架构极简（不引入新抽象层）→ 代码最少。
+- **代码量与其上限见 `docs/ARCHITECTURE.md`「约束」**：新增代码前先腾空间，优先复用/合并/精简；不得删除必留功能。
+
+## 5. 验证
+- 每次改动后在 worktree 内跑 `cargo test`（零 warning、全部通过）+ `wc -l src/*.rs src/tui/*.rs`（确认未超上限）。
+- 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支。
