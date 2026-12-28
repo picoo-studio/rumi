@@ -74,7 +74,7 @@ pub(super) struct UiState {
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
-    pub(super) steer: super::agent::SteerQueue,
+    pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) should_quit: bool,
 }
 
@@ -87,7 +87,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), toast: None,
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), screen_width: 0, input_cursor: None,
-            steer: Default::default(), want_update: false, update_running: false, should_quit: false,
+            steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, should_quit: false,
         }
     }
 
@@ -215,7 +215,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     }
 
     match key.code {
-        KeyCode::Char('c') if ctrl => { if ui.running { ui.cancel_active(); } else { ui.should_quit = true; } }
+        KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.set_toast("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
         KeyCode::Esc => { if ui.panel.is_open() { ui.panel.close(); } else if ui.running { ui.cancel_active(); } }
         KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
