@@ -49,9 +49,10 @@ pub(crate) type StatsHandle = Arc<Mutex<Stats>>;
 
 /// 触发裁剪后一次收到预算的这个比例：请求前缀在后续若干次调用里保持不变，provider 的 prompt cache 才能命中。
 const KEEP_RATIO: f64 = 0.55;
-/// 历史预算，按估算 token 计：96k 给 128k 窗口的模型（preamble、工具定义、本轮 prompt 另占一成左右）。
-/// 想宽想省用 `RUMI_CONTEXT_TOKENS` 覆盖。
-const DEFAULT_BUDGET: usize = 96_000;
+/// 历史预算，按估算 token 计。96k 看着宽安全，但每轮 prefill 就得多算这么多 token：实测每多 1k 输入
+/// 约多 26µs/次调用（53k 前缀 2.3s/次 vs 4k 前缀 1.0s/次），所以默认砍到 24k，代价是老细节忘得快。
+/// 要在同一二进制上 A/B，用 `RUMI_CONTEXT_TOKENS=96000` 跑回旧值。
+const DEFAULT_BUDGET: usize = 24_000;
 /// 旧轮被压掉后留下的那行提示的开头，用来认出并替换旧的同一条。
 const TRIM_NOTE: &str = "[更早的对话已压缩";
 /// 助手的旧长回复削到这个字数：它最可再生，先拿它换地方。
