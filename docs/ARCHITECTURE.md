@@ -5,7 +5,7 @@
 > 本文件是**事实的唯一来源**：模块职责、机制、当前规模与必留功能清单。做事规则（性能门槛、取舍优先级、验证流程）见 `AGENTS.md`，两处不重复。
 
 ## 入口与配置
-- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），直连 OpenAI 兼容网关（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`）+ 1 个 `mcp` 网关，根目录为启动 `cwd`。
+- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），提供 `data_dir()` 收口 `~/.rumi` 路径，启动时经 `load_lessons()` 注入 `~/.rumi/lessons.md` 末尾 40 条非空行进 `preamble`；直连 OpenAI 兼容网关（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`）+ 1 个 `mcp` 网关，根目录为启动 `cwd`。
 - **MCP 接入**：客户端能力来自 `rig = { features = ["rmcp"] }`（`rig::tool::rmcp::{McpConnection, client_config}` + `rmcp::transport::TokioChildProcess`）。配置统一读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`），不硬编码具体 server 名或路径；实现内联在 `src/main.rs`（`mcp_servers()` / `mcp_gateway()` / `expand_server()`），只有引入 Streamable HTTP 或热更新（`McpClientHandler`）时才拆独立模块。
 - **MCP 懒加载**：启动不握手任何 server、不注册任何 MCP 工具；模型调 `mcp{"server":"<名>"}` 时才握手（单次 5s 超时）、按每 server 的 `tools` 白名单（`*` 为全量，缺省为全量）把工具经 `ToolServerHandle::add_dynamic_tool` 注册进运行期可变注册表（命名 `<server>__<tool>`，下一轮请求生效；`AgentBuilder::dynamic_tools` 只在 build 前一次性生效）。已展开的 server 只查注册表内存，不重连；**`mcp.json` 每次网关调用重读一次（单次小文件读，无缓存），因此改配置无需重启 TUI**；`mcp{}`（省略 `server`）回当前可用名单。
 - `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`。
@@ -14,19 +14,20 @@
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
 |---|---|
-| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标滚轮滚动、点击对话里的 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update` |
-| `app.rs` | `UiState`、键盘分发、斜杠命令（`/clear`、`/update`、`/help`） |
-| `agent.rs` | 调用 `agent.prompt(...).history(...).stream()`，流式文本增量、按 `CallId` 匹配工具状态、图片附件 |
+| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标滚轮滚动、点击对话里的 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
+| `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话）、斜杠命令（`/clear`、`/lesson`、`/update`、`/restart`、`/help`） |
+| `agent.rs` | 调用 `agent.prompt(...).history(...).stream()`，流式文本增量、按 `CallId` 匹配工具状态、图片附件、`SteerHook` / `SteerQueue`（复用 `AgentHook::on_completion_call` 注入生成中插话）、`tool_arg_hint`（剥离 `set -e` 前缀，shell 72 / path & search 48） |
 | `history.rs` | 按工作目录 FNV-1a 哈希持久化到 `~/.rumi/history/<hash>.json`（`version: 1`），原子写；`/clear` 删除 |
-| `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部（非下一块顶部） |
+| `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部，运行中工具名单独扫光高亮、参数弱化分开显示；`scroll_from_bottom` 钳制至 `max_scroll` |
 | `paint.rs` | 软换行、悬挂缩进、中文避头点、滚动条、截断工具函数 |
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
 | `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
-| `clipboard.rs` | 剪贴板文字与 PNG 截图粘贴（存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
+| `clipboard.rs` | 剪贴板文字与 PNG 截图粘贴（支持 `RUMI_CLIPBOARD_PNG_CMD` 外部钩子读远端剪贴板，存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：`wc -l src/*.rs src/tui/*.rs` 总计不超过 **3,000 行**（当前 3,000 行 / 13 文件，余量 0 行）。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 2,791` 行（核心骨架 `main+agent+app+mod+history` 合计 **836 / 1,000 行**）、`test = 247` 行（13 文件，13 个测试）。单文件超过 ~500 行（目前仅 `markdown.rs` 735 prod）继续加功能前先评估抽重复或拆分。
+- **外部胶水脚本**：双机 `tmux` 无缝会话与 SMC `Cmd+V` 贴图桥接脚本归档在 `scripts/`（不进 Rust 二进制内核）。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
 - **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染。
