@@ -116,8 +116,10 @@ async fn main() -> anyhow::Result<()> {
     shell.launcher.cwd = Some(cwd.clone());
 
     let handle = ToolServer::new().owner("rumi").run();
+    let steer = tui::SteerQueue::default();
     let agent = AgentBuilder::new(client.completion(&model_name))
         .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
+        .add_hook(tui::SteerHook(steer.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
@@ -125,5 +127,5 @@ async fn main() -> anyhow::Result<()> {
         .dynamic_tool(mcp_gateway(handle))
         .default_max_turns(128)
         .build();
-    tui::run(agent, model_name, cwd).await
+    tui::run(agent, steer, model_name, cwd).await
 }

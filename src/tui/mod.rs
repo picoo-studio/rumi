@@ -24,6 +24,7 @@ use rig_agent::agent::Agent;
 use tokio::sync::mpsc;
 
 use agent::{AgentMsg, apply_agent_msg};
+pub(crate) use agent::{SteerHook, SteerQueue};
 use app::{UiState, handle_key, insert_text, paste_from_clipboard};
 use platform::{macos_cmd_down, macos_v_key_down};
 
@@ -39,7 +40,7 @@ impl Drop for TermGuard {
     }
 }
 
-pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Result<()> {
+pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf) -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
@@ -49,6 +50,7 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
     terminal.clear()?;
 
     let mut ui = UiState::new(crate::theme::load(), model_name, cwd);
+    ui.steer = steer;
     ui.load_history();
     let mut events = EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();
@@ -68,22 +70,16 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
             dirty = false;
         }
         let flush_deadline = dirty.then(|| last_draw + FRAME_MIN);
-
         tokio::select! {
             maybe_ev = events.next() => {
                 let Some(Ok(ev)) = maybe_ev else { break; };
                 match ev {
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
-                        if ui.want_update {
-                            ui.want_update = false;
-                            spawn_update(&mut ui, &tx);
-                        }
+                        if ui.want_update { ui.want_update = false; spawn_update(&mut ui, &tx); }
                         dirty = true;
                     }
-                    Event::Mouse(mouse) => {
-                        dirty |= handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui);
-                    }
+                    Event::Mouse(mouse) => dirty |= handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui),
                     Event::Resize(_, _) => dirty = true,
                     Event::Paste(text) => {
                         if text.is_empty() { paste_from_clipboard(&mut ui); } else { insert_text(&mut ui, &text); }
@@ -95,6 +91,10 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
             maybe_msg = rx.recv() => {
                 if let Some(msg) = maybe_msg {
                     apply_agent_msg(msg, &mut ui);
+                    if !ui.running {
+                        let rest: Vec<String> = ui.steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+                        if !rest.is_empty() { agent::spawn_turn(rest.join("\n"), &mut ui, &agent, &tx); }
+                    }
                     dirty = true;
                 }
             }

@@ -1,19 +1,31 @@
 //! Agent turn spawning, streaming events, and `CallId`-matched tool state updates.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use rig::memory::recent::{TokenBudget, view};
-use rig_agent::agent::{Agent, MultiTurnStreamItem};
-use rig_core::message::{
-    DocumentSourceKind, Image, ImageMediaType, Message, Text, ToolCall, ToolResult, UserContent,
-};
+use rig_agent::agent::{Agent, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, MultiTurnStreamItem, RequestPatch};
+use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message, Text, ToolCall, ToolResult, UserContent};
 use rig_core::streaming::{Item, StreamEvent};
 use tokio::sync::mpsc;
 
 use super::app::{Entry, UiState};
 use super::platform::hhmmss_now;
+
+pub(crate) type SteerQueue = Arc<Mutex<Vec<String>>>;
+
+pub(crate) struct SteerHook(pub(crate) SteerQueue);
+
+impl AgentHook for SteerHook {
+    async fn on_completion_call(&self, _ctx: &HookContext, event: CompletionCallEvent<'_>) -> CompletionCallAction {
+        let pending: Vec<String> = self.0.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        if pending.is_empty() { return CompletionCallAction::Continue; }
+        let mut history = event.history.to_vec();
+        for msg in pending { history.push(Arc::new(Message::from(format!("[用户插话] {msg}")))); }
+        CompletionCallAction::Patch(RequestPatch::new().history(history))
+    }
+}
 
 pub(super) enum AgentMsg {
     TextDelta(String),
@@ -32,10 +44,7 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
         .map(|(_, path)| path)
         .collect();
     ui.entries.push(Entry::User { text: prompt.clone(), ts: hhmmss_now() });
-    ui.streaming.clear();
-    ui.active_tool = None;
-    ui.scroll_from_bottom = 0;
-    ui.running = true;
+    ui.streaming.clear(); ui.active_tool = None; ui.scroll_from_bottom = 0; ui.running = true;
 
     let budget = std::env::var("RUMI_CONTEXT_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(64_000usize);
     let wrapped: Vec<Arc<Message>> = ui.history.iter().cloned().map(Arc::new).collect();
@@ -91,8 +100,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::TextDelta(delta) => ui.streaming.push_str(&delta),
         AgentMsg::ToolStart(call) => {
             ui.flush_streaming();
-            let name = call.function.name.to_string();
-            let hint = tool_arg_hint(&name, &call.function.arguments);
+            let name = call.function.name.to_string(); let hint = tool_arg_hint(&name, &call.function.arguments);
             ui.active_tool = Some(name.clone());
             ui.entries.push(Entry::Tool { call_id: Some(call.id), name, hint, done: false, is_err: false });
         }
@@ -101,28 +109,19 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             let matched = ui.entries.iter()
                 .rposition(|e| matches!(e, Entry::Tool { call_id: Some(id), done: false, .. } if id == &result.call))
                 .or_else(|| ui.entries.iter().rposition(|e| matches!(e, Entry::Tool { name: n, done: false, .. } if n == &name)));
-            if let Some(Entry::Tool { done, is_err, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) {
-                *done = true; *is_err = result.is_error;
-            } else {
-                ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error });
-            }
-            ui.active_tool = ui.entries.iter().rev().find_map(|e| match e {
-                Entry::Tool { name, done: false, .. } => Some(name.clone()),
-                _ => None,
-            });
+            if let Some(Entry::Tool { done, is_err, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) { *done = true; *is_err = result.is_error; }
+            else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error }); }
+            ui.active_tool = ui.entries.iter().rev().find_map(|e| match e { Entry::Tool { name, done: false, .. } => Some(name.clone()), _ => None });
         }
         AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; }
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.streaming.clear();
             if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output, ts: hhmmss_now() }); }
-            ui.history.extend(messages);
-            ui.save_history();
+            ui.history.extend(messages); ui.save_history();
         }
         AgentMsg::Failed(err) => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None;
-            ui.flush_streaming();
-            ui.entries.push(Entry::Error { text: err });
-            ui.save_history();
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.flush_streaming();
+            ui.entries.push(Entry::Error { text: err }); ui.save_history();
         }
         AgentMsg::UpdateDone(result) => {
             ui.update_running = false;

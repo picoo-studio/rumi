@@ -74,9 +74,8 @@ pub(super) struct UiState {
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
-    pub(super) want_update: bool,
-    pub(super) update_running: bool,
-    pub(super) should_quit: bool,
+    pub(super) steer: super::agent::SteerQueue,
+    pub(super) want_update: bool, pub(super) update_running: bool, pub(super) should_quit: bool,
 }
 
 impl UiState {
@@ -88,7 +87,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), toast: None,
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), screen_width: 0, input_cursor: None,
-            want_update: false, update_running: false, should_quit: false,
+            steer: Default::default(), want_update: false, update_running: false, should_quit: false,
         }
     }
 
@@ -128,6 +127,7 @@ impl UiState {
 
     pub(super) fn cancel_active(&mut self) {
         if let Some(handle) = self.active_task.take() { handle.abort(); }
+        self.steer.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !self.running { return; }
         self.running = false;
         self.active_tool = None;
@@ -224,9 +224,14 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
         KeyCode::Char('j') if ctrl => ui.insert_char('\n'),
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
         KeyCode::Enter => {
-            if ui.running { return; }
             let text = ui.take_input();
-            if text.is_empty() || handle_command(&text, ui) { return; }
+            if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
+            if ui.running {
+                ui.entries.push(Entry::User { text: text.clone(), ts: hhmmss_now() });
+                ui.steer.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+                ui.set_toast("已插话（下一轮生效）");
+                return;
+            }
             spawn_turn(text, ui, agent, tx);
         }
         KeyCode::Backspace => ui.backspace(),
