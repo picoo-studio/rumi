@@ -2,18 +2,14 @@ mod theme;
 mod tui;
 mod update;
 
-use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::Duration;
+use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
 use rig::tool::rmcp::{McpConnection, client_config};
-use rig_core::message::ToolName;
-use rig_core::tool::DynamicTool;
+use rig_core::{message::ToolName, tool::DynamicTool};
 use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace};
-use rmcp::ServiceExt;
-use rmcp::transport::TokioChildProcess;
+use rmcp::{ServiceExt, transport::TokioChildProcess};
 use tokio::process::Command;
 
 fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
@@ -29,21 +25,29 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn load_aide_tools() -> Vec<DynamicTool> {
-    if std::env::var_os("RUMI_AIDE_DISABLE").is_some_and(|v| v == "1" || v == "true") { return Vec::new(); }
+async fn load_mcp_tools() -> Vec<DynamicTool> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
-    let env_or = |k, rel| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| home.join(rel));
-    let (script, config) = (env_or("RUMI_AIDE_MCP_SCRIPT", ".rumi/executors/aide/mcp.py"), env_or("RUMI_AIDE_CONFIG", ".rumi/executors/aide/config.json"));
-    if !script.is_file() || !config.is_file() { return Vec::new(); }
-    let mut cmd = Command::new("python3");
-    cmd.arg("-B").arg(script).arg(config);
-    let Ok((transport, _)) = TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() else { return Vec::new() };
-    let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(5), client_config("rumi", env!("CARGO_PKG_VERSION")).serve(transport)).await else { return Vec::new() };
-    let Ok(tools) = McpConnection::new(client).tools().await else { return Vec::new() };
-    tools.into_iter().filter_map(|t| {
-        let name = ToolName::new(format!("aide__{}", t.name())).ok()?;
-        DynamicTool::try_from(t.with_name(name)).ok()
-    }).collect()
+    let path = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| home.join(".rumi/mcp.json"));
+    let Ok(raw) = std::fs::read_to_string(&path) else { return Vec::new() };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return Vec::new() };
+    let Some(servers) = val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (server, cfg) in servers {
+        if cfg.get("disabled").and_then(serde_json::Value::as_bool) == Some(true)
+            || cfg.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) { continue; }
+        let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) else { continue };
+        let mut cmd = Command::new(program);
+        if let Some(args) = cfg.get("args").and_then(serde_json::Value::as_array) { cmd.args(args.iter().filter_map(serde_json::Value::as_str)); }
+        if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
+        let Ok((transport, _)) = TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() else { continue };
+        let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(5), client_config("rumi", env!("CARGO_PKG_VERSION")).serve(transport)).await else { continue };
+        let Ok(tools) = McpConnection::new(client).tools().await else { continue };
+        out.extend(tools.into_iter().filter_map(|t| {
+            let name = ToolName::new(format!("{server}__{}", t.name())).ok()?;
+            DynamicTool::try_from(t.with_name(name)).ok()
+        }));
+    }
+    out
 }
 
 #[tokio::main]
@@ -66,16 +70,12 @@ async fn main() -> anyhow::Result<()> {
     let mut shell = Shell::default();
     shell.launcher.cwd = Some(cwd.clone());
 
-    let mcp_tools = load_aide_tools().await;
+    let mcp_tools = load_mcp_tools().await;
     let mut builder = AgentBuilder::new(client.completion(&model_name))
-        .preamble("You are a concise assistant with access to local file, shell, and optional aide__* MCP tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
-        .tool(Read { root: root.clone(), seen: seen.clone() })
-        .tool(Write { root: root.clone(), seen: seen.clone() })
-        .tool(Edit { root: root.clone(), seen })
-        .tool(Search { root: root.clone() })
-        .tool(List { root: root.clone() })
-        .tool(Delete { root })
-        .tool(shell)
+        .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
+        .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
+        .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
+        .tool(List { root: root.clone() }).tool(Delete { root }).tool(shell)
         .default_max_turns(128);
     if !mcp_tools.is_empty() { builder = builder.dynamic_tools(mcp_tools); }
     tui::run(builder.build(), model_name, cwd).await
