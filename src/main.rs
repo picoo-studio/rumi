@@ -2,7 +2,7 @@ mod theme;
 mod tui;
 mod update;
 
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
@@ -26,7 +26,7 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；启动时读一次，之后不再碰磁盘。
+/// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；网关每次调用都读一次（小文件，几微秒），故改配置无需重启。
 fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Default::default() };
     let path = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| home.join(".rumi/mcp.json"));
@@ -37,16 +37,16 @@ fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
         .map(|servers| servers.iter().filter(|(_, cfg)| on(cfg)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
-/// MCP 懒加载网关：启动不握手任何 server；模型点名 `server` 才连接一次，按 `tools` 白名单把该 server 的工具注册进注册表（`<server>__<tool>`），已加载时只回注册表里的名字（内存查表，不重连）。
+/// MCP 懒加载网关：启动不握手任何 server；模型点名 `server` 才连接一次，按 `tools` 白名单把该 server 的工具注册进注册表（`<server>__<tool>`），已加载时只回注册表里的名字（内存查表，不重连）。每次调用重读 `mcp.json`，改配置无需重启；省略 `server` 列出当前可用。
 fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
-    let servers = Arc::new(mcp_servers());
-    let desc = format!("MCP 工具按需加载：传 server 名（{}）即连接该 server 并注册它的工具，命名 <server>__<tool>，本轮之后可直接调用。", servers.keys().map(String::as_str).collect::<Vec<_>>().join("、"));
-    DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), desc, serde_json::json!({
-        "type": "object", "properties": { "server": { "type": "string" } }, "required": ["server"], "additionalProperties": false,
+    DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), "MCP 工具按需加载：传 server 名即连接该 server 并注册它的工具，命名 <server>__<tool>，本轮之后可直接调用；配置以 ~/.rumi/mcp.json 为准，每次调用重读，改完无需重启；省略 server 则列出当前可用 server。", serde_json::json!({
+        "type": "object", "properties": { "server": { "type": "string" } }, "additionalProperties": false,
     }), move |args| {
-        let (servers, handle) = (servers.clone(), handle.clone());
+        let handle = handle.clone();
         Box::pin(async move {
+            let servers = mcp_servers();
             let pick = args.get("server").and_then(serde_json::Value::as_str).unwrap_or_default().trim().to_string();
+            if pick.is_empty() { return Ok(ToolOutput::text(format!("可用 MCP server：{}", servers.keys().map(String::as_str).collect::<Vec<_>>().join("、")))); }
             let prefix = format!("{pick}__");
             let names: Vec<String> = handle.toolset().iter().filter(|(n, _)| n.starts_with(&prefix)).map(|(n, _)| n.to_string()).collect();
             if !names.is_empty() { return Ok(ToolOutput::text(format!("{pick} 已加载：{}", names.join(" ")))); }
