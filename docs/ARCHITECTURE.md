@@ -9,7 +9,7 @@
 - **MCP 接入**：客户端能力来自 `rig = { features = ["rmcp"] }`（`rig::tool::rmcp::{McpConnection, client_config}` + `rmcp::transport::TokioChildProcess`）。配置统一读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`），不硬编码具体 server 名或路径；实现内联在 `src/main.rs`（`mcp_servers()` / `mcp_gateway()` / `expand_server()`），只有引入 Streamable HTTP 或热更新（`McpClientHandler`）时才拆独立模块。
 - **MCP 懒加载**：启动不握手任何 server、不注册任何 MCP 工具；模型调 `mcp{"server":"<名>"}` 时才握手（单次 5s 超时）、按每 server 的 `tools` 白名单（`*` 为全量，缺省为全量）把工具经 `ToolServerHandle::add_dynamic_tool` 注册进运行期可变注册表（命名 `<server>__<tool>`，下一轮请求生效；`AgentBuilder::dynamic_tools` 只在 build 前一次性生效）。已展开的 server 只查注册表内存，不重连；**`mcp.json` 每次网关调用重读一次（单次小文件读，无缓存），因此改配置无需重启 TUI**；`mcp{}`（省略 `server`）回当前可用名单。
 - `src/cli.rs`：解析 `run --headless` 和 `send`；无界面单轮不读写对话历史，只将最终答复写到 stdout，失败返回非零退出码。
-- `src/turn.rs`：TUI 与 headless 共用 Rig 流式执行、终态与失败事件；有工具调用或可见输出后不重试整轮。**上下文压缩**只在 `ContextHook` 里：`on_completion_call` 每次模型调用（含 run 内几十轮工具调用）前用 `rig::memory::HeuristicTokenCounter` 从尾往回算预算（`RUMI_CONTEXT_TOKENS`，默认 32000），装得下就不动以保住 provider 的 prompt cache，装不下就一次收到 55%，最新一条无论多大都留，切点经 `safe_start` 保证 tool_call/result 成对；取窗口只克隆 `Arc` 引用，不深拷贝消息；插话（`SteerQueue`）在同一个 hook 里追到尾部，避免两个 history patch 互相覆盖。`on_outcome` 用 provider 报的 `usage.input_tokens` 反推自适应比例（吸收中文按字节低估与 preamble/工具定义开销）。`seed()` 每用户轮只深拷贝窗口尾部并把图片折成占位符，`compact_stored()` 在落盘历史超两倍预算时丢掉最老若干轮、留一行指向 `~/.rumi/notes` 的提示。
+- `src/turn.rs`：TUI 与 headless 共用 Rig 流式执行、终态与失败事件；有工具调用或可见输出后不重试整轮。**上下文压缩**只在 `ContextHook` 里：`on_completion_call` 每次模型调用（含 run 内几十轮工具调用）前用 `rig::memory::HeuristicTokenCounter` 从尾往回算预算（`RUMI_CONTEXT_TOKENS`，默认 96000，按 128k 窗口留出 preamble/工具定义/prompt 的余量），装得下就不动以保住 provider 的 prompt cache，装不下先削旧内容（旧助手回复削到 400 字、旧工具输出削到 1500 字，当前这一轮不削），还装不下才整轮砍到 55%，最新一条无论多大都留，切点经 `safe_start` 保证 tool_call/result 成对；取窗口只克隆 `Arc` 引用，不深拷贝消息；插话（`SteerQueue`）在同一个 hook 里追到尾部，避免两个 history patch 互相覆盖。`on_outcome` 用 provider 报的 `usage.input_tokens` 反推自适应比例（吸收中文按字节低估与 preamble/工具定义开销）。`seed()` 每用户轮只深拷贝窗口尾部并把图片折成占位符，`compact_stored()` 在落盘历史超两倍预算时丢掉最老若干轮、留一行指向 `~/.rumi/notes` 的提示。
 - `src/inbox.rs`：同用户私有 Unix socket，按工作区哈希寻址，文件锁保证同一历史只有一个在线 TUI。接收发件方消息后放入最多 16 条的内存队列；空闲才取下一条。有消息才执行，不做定时轮询，不承诺离线投递或持久化。
 - `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`。
 - `src/update.rs`：主仓定位依次试 `current_exe()` 反推（装在 `target/release/` 里）、二进制旁的 `rumi.source-repo` 标记（安装时写入，装在仓库外时靠它，TUI 的 `/update` 用的是随手的工作目录）、`cwd` 回落；检查干净 `main`，`git fetch` + `cargo build --release`，校验 SHA 后原子替换二进制并写标记。
@@ -30,7 +30,7 @@
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,471` 行（核心骨架 `main+agent+app+mod+history` 合计 **951 / 1,000 行**）、17 个 Rust 源文件、31 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 706 prod）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,584` 行（核心骨架 `main+agent+app+mod+history` 合计 **950 / 1,000 行**）、17 个 Rust 源文件、33 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 706 prod）继续加功能前先评估抽重复或拆分。
 - **外部胶水脚本**：双机 `tmux` 无缝会话与 SMC `Cmd+V` 贴图桥接脚本归档在 `scripts/`（不进 Rust 二进制内核）。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
