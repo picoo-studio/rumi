@@ -2,7 +2,7 @@
 
 本文件只写**做事规则**。模块职责、机制、当前代码量、必留功能清单等**事实**记录在 `docs/ARCHITECTURE.md`，两边不重复；需要事实时去查它，不要在此复述。
 
-每轮流程：先读架构 → 判断落点 → 在 `.worktrees` 里开分支 → 改代码 → 验证 → 合入 `main` → 清理 worktree。
+每轮流程：先读架构 → 判断落点 → 在 `.worktrees` 里开分支 → 改代码 → 验证 → 合入 `main` → 清理 worktree → 推送到 `origin/main`（没推到远端不算结束）。
 
 ## 1. 先读架构
 - 必读 `docs/ARCHITECTURE.md`（`docs/archive/` 是旧版多设备 Hub 归档，不要按旧架构设计）。
@@ -27,4 +27,4 @@
 
 ## 5. 验证
 - 每次改动后在 worktree 内跑 `cargo test`（零 warning、全部通过）+ `wc -l src/*.rs src/tui/*.rs`（确认未超上限）。
-- 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支。
+- 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支；`git push origin main`，确认 `origin/main` 已含该提交（`git rev-list --count origin/main..main` 为 0）才算做完。
