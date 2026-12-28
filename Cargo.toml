@@ -20,3 +20,10 @@ rig-tools = "0.47.1"
 rmcp = { version = "3.9", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"
+
+# 改一个文件后重编 release 必须快（`/update` 的编译段）：牺牲一点峰值性能，
+# 换几百毫秒级的增量重编。参数固定在仓库里，避免换个参数就触发全量重编。
+[profile.release]
+opt-level = 2
+codegen-units = 256
+incremental = true

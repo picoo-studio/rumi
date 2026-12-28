@@ -17,7 +17,7 @@ use rmcp::{ServiceExt, transport::{StreamableHttpClientTransport, TokioChildProc
 use tokio::process::Command;
 
 fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
-    for arg in args {
+    if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" => { println!("用法: rumi update\n从 origin/main 拉取、编译 release 并原子替换二进制。"); return Ok(()); }
             other if other.starts_with('-') => anyhow::bail!("update 不支持参数 {other}"),
