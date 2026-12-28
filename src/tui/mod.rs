@@ -114,22 +114,20 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             }
         }
 
-        if ui.should_quit {
-            ui.cancel_active();
-            break;
-        }
+        if ui.should_quit { ui.cancel_active(); break; }
     }
-
+    let want_restart = ui.want_restart;
+    drop(_guard);
+    if want_restart {
+        use std::os::unix::process::CommandExt;
+        return Err(std::process::Command::new(std::env::current_exe()?).args(std::env::args_os().skip(1)).exec().into());
+    }
     Ok(())
 }
 
 fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    if ui.update_running {
-        ui.set_toast("更新仍在执行");
-        return;
-    }
-    ui.update_running = true;
-    ui.set_toast("在编译");
+    if ui.update_running { ui.set_toast("更新仍在执行"); return; }
+    ui.update_running = true; ui.set_toast("在编译");
     let tx = tx.clone();
     let cwd = ui.cwd.clone();
     tokio::spawn(async move {

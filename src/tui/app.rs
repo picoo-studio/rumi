@@ -75,7 +75,7 @@ pub(super) struct UiState {
     pub(super) link_hits: Vec<LinkHit>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
-    pub(super) want_update: bool, pub(super) update_running: bool, pub(super) should_quit: bool,
+    pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool,
 }
 
 impl UiState {
@@ -87,7 +87,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), toast: None,
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, should_quit: false,
+            steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false,
         }
     }
 
@@ -278,8 +278,9 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.set_toast("已清空对话");
         }
         "/update" => ui.want_update = true,
+        "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/help" | "/?" => ui.entries.push(Entry::System {
-            text: "点击对话里的 .md 链接可在右侧打开 · /clear 清空 · /update 更新 · /help 帮助".into(),
+            text: "点击对话里的 .md 链接可在右侧打开 · /clear 清空 · /update 更新 · /restart 重启 · /help 帮助".into(),
         }),
         _ if cmd.starts_with('/') => ui.set_toast(format!("未知命令：{cmd}（输入 /help 查看）")),
         _ => return false,
