@@ -1,6 +1,6 @@
 //! UI state, transcript render cache, keyboard handling, and slash commands.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,7 +15,7 @@ use crate::theme::Palette;
 
 use super::agent::{AgentMsg, spawn_turn};
 use super::clipboard;
-use super::detail::{self, PanelState, Target};
+use super::detail::PanelState;
 use super::history;
 use super::platform::hhmmss_now;
 
@@ -50,6 +50,9 @@ impl TranscriptCache {
     pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_stream(); }
 }
 
+/// 屏幕上可点击的 `.md` 引用；每次绘制按可见行重建，点击时才做一次磁盘校验。
+pub(super) struct LinkHit { pub(super) row: u16, pub(super) col: u16, pub(super) end: u16, pub(super) path: String }
+
 pub(super) struct UiState {
     pub(super) palette: Palette,
     pub(super) model_name: String,
@@ -69,6 +72,8 @@ pub(super) struct UiState {
     pub(super) panel: PanelState,
     pub(super) toast: Option<(String, Instant)>,
     pub(super) transcript_cache: TranscriptCache,
+    pub(super) link_hits: Vec<LinkHit>,
+    pub(super) screen_width: u16,
     pub(super) want_update: bool,
     pub(super) update_running: bool,
     pub(super) should_quit: bool,
@@ -82,7 +87,7 @@ impl UiState {
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), toast: None,
-            transcript_cache: TranscriptCache::default(),
+            transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), screen_width: 0,
             want_update: false, update_running: false, should_quit: false,
         }
     }
@@ -203,23 +208,6 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     if ui.panel.is_open() && ui.input.is_empty() {
         match key.code {
             KeyCode::Esc => { ui.panel.close(); return; }
-            KeyCode::Left => if let Target::Doc(p) = &ui.panel.target {
-                let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| detail::default_doc_dir(&ui.cwd));
-                ui.panel.switch(Target::Dir(dir));
-                return;
-            },
-            KeyCode::Up => if matches!(ui.panel.target, Target::Dir(_)) {
-                ui.panel.selected = ui.panel.selected.saturating_sub(1); return;
-            },
-            KeyCode::Down => if let Target::Dir(dir) = &ui.panel.target {
-                let n = detail::list_md(dir).len();
-                if n > 0 { ui.panel.selected = (ui.panel.selected + 1).min(n - 1); }
-                return;
-            },
-            KeyCode::Enter => if let Target::Dir(dir) = &ui.panel.target {
-                if let Some(path) = detail::list_md(dir).get(ui.panel.selected).cloned() { ui.panel.switch(Target::Doc(path)); }
-                return;
-            },
             KeyCode::PageUp => { ui.panel.scroll = ui.panel.scroll.saturating_sub(10); return; }
             KeyCode::PageDown => { ui.panel.scroll = ui.panel.scroll.saturating_add(10); return; }
             _ => {}
@@ -277,29 +265,16 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
 }
 
 fn handle_command(text: &str, ui: &mut UiState) -> bool {
-    let mut parts = text.splitn(2, char::is_whitespace);
-    let cmd = parts.next().unwrap_or("");
-    let arg = parts.next().unwrap_or("").trim();
+    let cmd = text.split_whitespace().next().unwrap_or("");
     match cmd {
-        "/exit" | "/quit" | "exit" | "quit" => ui.should_quit = true,
         "/clear" => {
             ui.entries.clear(); ui.transcript_cache.clear(); ui.streaming.clear();
             ui.history.clear(); ui.scroll_from_bottom = 0; history::clear(&ui.cwd);
             ui.set_toast("已清空对话");
         }
-        "/open" | "/o" => match detail::resolve_target(&ui.cwd, arg) {
-            Some(target) if arg.is_empty() => ui.panel.open(target),
-            Some(target) => ui.panel.switch(target),
-            None => ui.set_toast(format!("未找到文档：{arg}")),
-        },
-        "/find" | "/f" => match ui.panel.find_next(arg) {
-            Some(line) => ui.set_toast(format!("跳至第 {line} 行")),
-            None if !ui.panel.is_open() => ui.set_toast("先打开面板再搜索"),
-            None => ui.set_toast(format!("未找到：{arg}")),
-        },
         "/update" => ui.want_update = true,
         "/help" | "/?" => ui.entries.push(Entry::System {
-            text: "/open [路径|名] 打开 md/目录 · /find <词> 面板搜索 · /update 更新 · /clear 清空 · /exit 退出".into(),
+            text: "点击对话里的 .md 链接可在右侧打开 · /clear 清空 · /update 更新 · /help 帮助".into(),
         }),
         _ if cmd.starts_with('/') => ui.set_toast(format!("未知命令：{cmd}（输入 /help 查看）")),
         _ => return false,

@@ -1,6 +1,8 @@
 //! TUI Markdown 统一渲染器（含 frontmatter、双链、表格与阅读视图）。
 
 use std::borrow::Cow;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream};
 use ratatui::style::{Color, Modifier, Style};
@@ -126,7 +128,7 @@ struct MdBuilder<'a> {
     ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize,
     lines: Vec<MdLine>, out: Vec<Line<'static>>,
     toc: Vec<TocEntry>, styles: Vec<Style>, lists: Vec<ListState>,
-    quote_depth: usize, item_depth: usize, in_code: bool, in_link: bool, in_url: bool,
+    quote_depth: usize, item_depth: usize, in_code: bool, in_link: bool, in_url: bool, md_dest: Option<String>,
     at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<String>,
     seen_body: bool, after_h: bool, item_loose: Vec<bool>, list_loose: Vec<bool>,
     pending_gap: bool, h2_count: usize, item_kw: bool,
@@ -137,7 +139,7 @@ impl<'a> MdBuilder<'a> {
         Self {
             ui, reader, skip_h1, width, lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
-            quote_depth: 0, item_depth: 0, in_code: false, in_link: false, in_url: false,
+            quote_depth: 0, item_depth: 0, in_code: false, in_link: false, in_url: false, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
             h2_count: 0, item_kw: false,
@@ -270,6 +272,7 @@ impl<'a> MdBuilder<'a> {
                 Event::Start(tag) => self.on_start(tag),
                 Event::End(tag) => self.on_end(tag),
                 Event::Text(t) => {
+                    if self.md_dest.is_some() { continue; }
                     if !t.trim().is_empty() { self.seen_body = true; }
                     let style = self.style();
                     let display = if self.reader && self.active_h.is_none() && self.in_url
@@ -323,6 +326,14 @@ impl<'a> MdBuilder<'a> {
                 self.item_kw = false; self.in_link = true;
                 let d = dest_url.trim().trim_matches(|c| c == '<' || c == '>');
                 self.in_url = d.starts_with("http://") || d.starts_with("https://");
+                if !self.in_url {
+                    if let Some(name) = d.strip_prefix("rumi-doc:") {
+                        let name = name.trim();
+                        if !name.is_empty() { self.md_dest = Some(format!("[[{name}]]")); self.seen_body = true; }
+                    } else if let Some(display) = md_display(d, &self.ui.cwd) {
+                        self.md_dest = Some(display); self.seen_body = true;
+                    }
+                }
                 self.styles.push(self.style().fg(p.mention).add_modifier(Modifier::UNDERLINED));
             }
             Tag::Heading { level, .. } => {
@@ -398,8 +409,14 @@ impl<'a> MdBuilder<'a> {
     fn on_end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::CodeBlock => {
+                if matches!(tag, TagEnd::Link) {
+                    if let Some(dest) = self.md_dest.take() {
+                        let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
+                        self.push_spans(vec![Span::styled(dest, st)]);
+                    }
+                    self.in_link = false; self.in_url = false;
+                }
                 if self.styles.len() > 1 { self.styles.pop(); }
-                if matches!(tag, TagEnd::Link) { self.in_link = false; self.in_url = false; }
                 if matches!(tag, TagEnd::CodeBlock) {
                     self.in_code = false;
                     if self.table.is_none() { self.start_line(0, false); if self.lists.is_empty() { self.ensure_gap(); } }
@@ -642,6 +659,80 @@ fn heading_matches_name(heading: &str, name: &str) -> bool {
     !h.is_empty() && !n.is_empty() && (h == n || n.ends_with(&format!("-{h}")))
 }
 
+/// 去掉 `#锚点`、`:行号` 与引号/尾部标点，返回路径本体。
+pub(super) fn base_path(raw: &str) -> &str {
+    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let s = s.split(['#', '?']).next().unwrap_or(s);
+    s.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(':').trim_end_matches('.').trim()
+}
+
+fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
+fn notes_dir() -> Option<PathBuf> { home_dir().map(|h| h.join(".rumi").join("notes")) }
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn note_files() -> Vec<PathBuf> {
+    let Some(dir) = notes_dir() else { return Vec::new() };
+    let mut files: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))).collect();
+    files.sort();
+    files
+}
+
+/// 按笔记名在 `~/.rumi/notes` 里找：全名 → 后缀 → 包含。
+fn find_note(name: &str) -> Option<PathBuf> {
+    let raw = name.trim().trim_matches(['[', ']']).trim();
+    let wanted = raw.strip_suffix(".md").unwrap_or(raw).to_lowercase();
+    if wanted.is_empty() { return None; }
+    let files = note_files();
+    let stem = |p: &PathBuf| p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_lowercase();
+    files.iter().find(|p| stem(p) == wanted)
+        .or_else(|| files.iter().find(|p| stem(p).ends_with(&wanted)))
+        .or_else(|| files.iter().find(|p| stem(p).contains(&wanted)))
+        .cloned()
+}
+
+/// 把 `~/…`、绝对路径、cwd 相对路径或 `[[笔记名]]` 解成真实文件；找不到再退到笔记目录按名找。
+pub(super) fn resolve_md_target(text: &str, cwd: &Path) -> Option<PathBuf> {
+    let t = text.trim();
+    let wiki = t.starts_with("[[") && t.ends_with("]]");
+    let base = if wiki { t.trim_matches(['[', ']']).trim() } else { base_path(t) };
+    if base.is_empty() { return None; }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if !wiki {
+        if let Some(rest) = base.strip_prefix("~/") {
+            if let Some(home) = home_dir() { cands.push(lexical_clean(&home.join(rest))); }
+        } else if Path::new(base).is_absolute() {
+            cands.push(lexical_clean(Path::new(base)));
+        } else {
+            cands.push(lexical_clean(&cwd.join(base)));
+        }
+        if let Some(dir) = notes_dir() { cands.push(dir.join(base.rsplit('/').next().unwrap_or(base))); }
+    }
+    if let Some(hit) = cands.into_iter().find(|p| p.is_file()) { return Some(hit); }
+    find_note(base)
+}
+
+/// 渲染时把本地 `.md` 链接写成标准路径：仓库内相对 cwd、家目录用 `~/`、其余绝对路径。
+fn md_display(dest: &str, cwd: &Path) -> Option<String> {
+    let base = base_path(dest);
+    if base.len() <= 3 || base.contains("//") || !base.to_ascii_lowercase().ends_with(".md") { return None; }
+    let abs = resolve_md_target(base, cwd).unwrap_or_else(|| lexical_clean(&cwd.join(base)));
+    if let Ok(rel) = abs.strip_prefix(cwd) { return Some(rel.display().to_string()); }
+    let home_hit = home_dir().and_then(|h| abs.strip_prefix(&h).ok().map(|rel| format!("~/{}", rel.display())));
+    Some(home_hit.unwrap_or_else(|| abs.display().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +740,20 @@ mod tests {
     fn ui() -> UiState { UiState::new(crate::theme::load(), "tester".into(), ".".into()) }
     fn join(lines: &[Line<'_>]) -> String {
         lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn resolves_relative_paths_and_note_names() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rumi-md-{n}"));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.md"), "x").unwrap();
+        assert_eq!(resolve_md_target("docs/a.md", &root), Some(root.join("docs/a.md")));
+        assert_eq!(resolve_md_target("./docs/a.md#sec", &root), Some(root.join("docs/a.md")));
+        assert_eq!(md_display("docs/a.md", &root).as_deref(), Some("docs/a.md"));
+        assert_eq!(md_display("no-such.md", &root).as_deref(), Some("no-such.md"));
+        assert_eq!(md_display("https://x/y.md", &root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

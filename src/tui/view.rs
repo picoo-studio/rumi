@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Palette;
 
-use super::app::{Entry, UiState};
+use super::app::{Entry, LinkHit, UiState};
 use super::detail;
 use super::markdown::{self, wrap_lines};
 use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
@@ -21,6 +21,7 @@ enum BlockRef<'a> { Cached(usize), Owned(Vec<Line<'a>>) }
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area();
+    ui.screen_width = area.width;
     let composer = composer_lines(ui, area.width.saturating_sub(2) as usize);
     let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
 
@@ -46,6 +47,7 @@ fn draw_rule(frame: &mut Frame, area: Rect, palette: Palette) {
 }
 
 fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bool) {
+    ui.link_hits.clear();
     if area.is_empty() { return; }
     let width = (area.width.saturating_sub(SCROLLBAR_RESERVE) as usize).max(12);
     let view_h = area.height as usize;
@@ -181,6 +183,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     }
     ui.transcript_cache = cache;
 
+    let palette = ui.palette;
+    ui.link_hits = visible.iter().enumerate()
+        .flat_map(|(i, line)| scan_md_links(line, &palette).into_iter().map(move |(col, end, path)| LinkHit { row: area.y + i as u16, col: area.x + col, end: area.x + end, path }))
+        .collect();
     frame.render_widget(Paragraph::new(visible), Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area });
     scrollbar_always(frame, area, total, top, &ui.palette);
 }
@@ -356,11 +362,79 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let mut spans = vec![Span::raw(" ")];
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
-    } else if area.width >= 8 {
-        spans.push(Span::styled("/", Style::default().fg(p.accent)));
-        spans.push(Span::styled(" 命令 · ", Style::default().fg(p.dim)));
-        spans.push(Span::styled("/open", Style::default().fg(p.accent)));
-        spans.push(Span::styled(" 浏览 md", Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+const LINK_SEP: &str = " \t()[]{}<>`\"'、，。；：！？,;:（）「」『』《》【】|";
+
+/// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按 token / `[[笔记]]` 扫。
+fn scan_md_links(line: &Line<'_>, palette: &Palette) -> Vec<(u16, u16, String)> {
+    let mut out = Vec::new();
+    let mut col = 0u16;
+    for span in &line.spans {
+        let w = span.content.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0).max(1) as u16).sum::<u16>();
+        let linked = span.style.add_modifier.contains(Modifier::UNDERLINED) && span.style.fg == Some(palette.mention);
+        if let Some(t) = linked.then(|| md_target(&span.content)).flatten() {
+            out.push((col, col + w, t));
+        } else {
+            out.extend(scan_plain(&span.content).into_iter().map(|(a, b, t)| (col + a, col + b, t)));
+        }
+        col += w;
+    }
+    out
+}
+
+fn scan_plain(text: &str) -> Vec<(u16, u16, String)> {
+    let (mut cols, mut col) = (Vec::with_capacity(text.len() + 1), 0u16);
+    for (i, ch) in text.char_indices() {
+        cols.push((i, col));
+        col += UnicodeWidthChar::width(ch).unwrap_or(0).max(1) as u16;
+    }
+    cols.push((text.len(), col));
+    let at = |byte: usize| cols.iter().rev().find(|(b, _)| *b <= byte).map_or(col, |(_, c)| *c);
+
+    let (mut out, mut masked, mut from) = (Vec::new(), Vec::new(), 0usize);
+    while let Some(open) = text[from..].find("[[").map(|r| from + r) {
+        let Some(close) = text[open + 2..].find("]]").map(|r| open + 4 + r) else { break };
+        if close - open > 4 { out.push((at(open), at(close), text[open..close].to_string())); masked.push((open, close)); }
+        from = close;
+    }
+    let hidden = |i: usize| masked.iter().any(|(a, b)| i >= *a && i < *b);
+    let (mut start, mut buf) = (0usize, String::new());
+    for (i, ch) in text.char_indices() {
+        if !(ch.is_whitespace() || LINK_SEP.contains(ch) || hidden(i)) {
+            if buf.is_empty() { start = i; }
+            buf.push(ch);
+            continue;
+        }
+        if let Some(t) = md_target(&buf) { out.push((at(start), at(i), t)); }
+        buf.clear();
+    }
+    if let Some(t) = md_target(&buf) { out.push((at(start), at(text.len()), t)); }
+    out.sort_by_key(|h| h.0);
+    out
+}
+
+fn md_target(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if s.len() > 4 && s.starts_with("[[") && s.ends_with("]]") { return Some(s.to_string()); }
+    let base = markdown::base_path(s);
+    (base.len() > 3 && !base.contains("//") && base.to_ascii_lowercase().ends_with(".md")).then(|| base.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_paths_link_spans_and_wiki_targets() {
+        let palette = crate::theme::load();
+        let line = Line::from(vec![Span::raw("见 "), Span::raw("docs/ARCHITECTURE.md"), Span::raw(" 与 [[A-Rumi-术语表]] 和 https://x/y.md")]);
+        let hits = scan_md_links(&line, &palette);
+        assert_eq!(hits.iter().map(|h| h.2.as_str()).collect::<Vec<_>>(), vec!["docs/ARCHITECTURE.md", "[[A-Rumi-术语表]]"]);
+        assert_eq!((hits[0].0, hits[0].1), (3, 23));
+        let link = Line::from(Span::styled("~/.rumi/notes/My Note.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
+        assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "~/.rumi/notes/My Note.md".to_string())));
+    }
 }

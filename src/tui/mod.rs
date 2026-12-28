@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, MouseEventKind};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, MouseButton, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use futures::StreamExt;
@@ -141,8 +141,9 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
     });
 }
 
-fn handle_mouse(kind: MouseEventKind, _col: u16, _row: u16, ui: &mut UiState) -> bool {
+fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> bool {
     match kind {
+        MouseEventKind::Down(MouseButton::Left) => { open_link(col, row, ui); true }
         MouseEventKind::ScrollUp => {
             if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP); }
             else { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(WHEEL_STEP); }
@@ -155,4 +156,18 @@ fn handle_mouse(kind: MouseEventKind, _col: u16, _row: u16, ui: &mut UiState) ->
         }
         _ => false,
     }
+}
+
+/// 点击对话里的 `.md` 引用：`~/.rumi/notes` 按名兼容，窗口太窄时给提示。
+fn open_link(col: u16, row: u16, ui: &mut UiState) {
+    let Some(raw) = ui.link_hits.iter().find(|h| h.row == row && col >= h.col && col < h.end).map(|h| h.path.clone()) else { return };
+    let Some(path) = markdown::resolve_md_target(&raw, &ui.cwd) else {
+        ui.set_toast(format!("未找到文档：{raw}"));
+        return;
+    };
+    if ui.screen_width < detail::MIN_TOTAL_WIDTH {
+        ui.set_toast("窗口太窄，拉宽后才能打开侧边栏");
+        return;
+    }
+    ui.panel.switch(detail::Target::Doc(path));
 }
