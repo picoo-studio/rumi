@@ -28,6 +28,14 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
 
 pub(crate) fn data_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rumi")) }
 
+fn load_lessons(dir: Option<PathBuf>) -> String {
+    let Some(raw) = dir.and_then(|d| std::fs::read_to_string(d.join("lessons.md")).ok()) else { return String::new() };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() { return String::new() }
+    let start = lines.len().saturating_sub(40);
+    format!("\n\nLessons learned:\n{}", lines[start..].join("\n"))
+}
+
 /// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；网关每次调用都读一次（小文件，几微秒），故改配置无需重启。
 fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).or_else(|| data_dir().map(|d| d.join("mcp.json"))) else { return Default::default() };
@@ -118,8 +126,9 @@ async fn main() -> anyhow::Result<()> {
 
     let handle = ToolServer::new().owner("rumi").run();
     let steer = tui::SteerQueue::default();
+    let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
     let agent = AgentBuilder::new(client.completion(&model_name))
-        .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
+        .preamble(&preamble)
         .add_hook(tui::SteerHook(steer.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
@@ -129,4 +138,23 @@ async fn main() -> anyhow::Result<()> {
         .default_max_turns(128)
         .build();
     tui::run(agent, steer, model_name, cwd).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_lessons_caps_to_last_40_lines() {
+        let dir = std::env::temp_dir().join(format!("rumi-lessons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = (1..=50).map(|i| format!("- lesson {i}\n")).collect::<String>();
+        std::fs::write(dir.join("lessons.md"), body).unwrap();
+        let out = load_lessons(Some(dir.clone()));
+        assert!(!out.contains("- lesson 10\n"));
+        assert!(out.contains("- lesson 11\n"));
+        assert!(out.contains("- lesson 50"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

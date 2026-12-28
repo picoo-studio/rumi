@@ -277,10 +277,20 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.history.clear(); ui.scroll_from_bottom = 0; history::clear(&ui.cwd);
             ui.set_toast("已清空对话");
         }
+        "/lesson" => {
+            let note = text.trim_start().strip_prefix("/lesson").unwrap_or("").trim();
+            let Some(dir) = crate::data_dir() else { ui.set_toast("找不到 HOME 目录"); return true; };
+            let path = dir.join("lessons.md");
+            if note.is_empty() { ui.entries.push(Entry::System { text: format!("用法：/lesson <一句经验>（文件：{}）", path.display()) }); return true; }
+            let _ = std::fs::create_dir_all(&dir);
+            let res = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, format!("- {note}\n").as_bytes()));
+            ui.set_toast(match res { Ok(()) => "已记入 lessons.md（/restart 生效）".into(), Err(e) => format!("写入失败：{e}") });
+        }
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/help" | "/?" => ui.entries.push(Entry::System {
-            text: "点击对话里的 .md 链接可在右侧打开 · /clear 清空 · /update 更新 · /restart 重启 · /help 帮助".into(),
+            text: "点击对话里的 .md 链接可在右侧打开 · /clear 清空 · /lesson 记经验 · /update 更新 · /restart 重启 · /help 帮助".into(),
         }),
         _ if cmd.starts_with('/') => ui.set_toast(format!("未知命令：{cmd}（输入 /help 查看）")),
         _ => return false,
