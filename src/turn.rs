@@ -2,7 +2,7 @@
 
 use std::borrow::Borrow;
 use std::sync::{Arc, Mutex};
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, time::Instant};
 
 use futures::StreamExt;
 use rig::memory::HeuristicTokenCounter;
@@ -29,6 +29,23 @@ const MAX_PROVIDER_RETRIES: usize = 2;
 
 /// 一轮生成中间插的话，由 [`ContextHook`] 在下一次模型调用前追到历史尾部。
 pub(crate) type SteerQueue = Arc<Mutex<Vec<String>>>;
+
+/// 一次 run 的机器可读统计（`run --trace` 落盘就是它）：模型调用数/耗时、上下文前缀、provider 实报 token。
+/// 每次模型调用必定先经 [`ContextHook`]，故在 hook 里累加，不在流式事件里重复计数。
+#[derive(Default)]
+pub(crate) struct Stats {
+    pub(crate) calls: usize,
+    pub(crate) model_ms: u64,
+    pub(crate) clipped_calls: usize,
+    /// 最近一次提交给模型的历史估算（不含 preamble 与工具定义）。
+    pub(crate) prefix_tokens: usize,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    /// 上一次模型调用的开始时刻，用来算 `model_ms`。
+    pub(crate) pending_at: Option<Instant>,
+}
+
+pub(crate) type StatsHandle = Arc<Mutex<Stats>>;
 
 /// 触发裁剪后一次收到预算的这个比例：请求前缀在后续若干次调用里保持不变，provider 的 prompt cache 才能命中。
 const KEEP_RATIO: f64 = 0.55;
@@ -61,11 +78,12 @@ struct ContextState {
 pub(crate) struct ContextHook {
     steer: SteerQueue,
     state: Mutex<ContextState>,
+    stats: StatsHandle,
 }
 
 impl ContextHook {
-    pub(crate) fn new(steer: SteerQueue) -> Self {
-        Self { steer, state: Mutex::new(ContextState { scale: 1.0, start: 0, clipped: false, sent: 0 }) }
+    pub(crate) fn new(steer: SteerQueue, stats: StatsHandle) -> Self {
+        Self { steer, state: Mutex::new(ContextState { scale: 1.0, start: 0, clipped: false, sent: 0 }), stats }
     }
 }
 
@@ -217,23 +235,43 @@ impl AgentHook for ContextHook {
         }
         let fitted = fit(event.history, budget(), state.scale, state.start, state.clipped);
         (state.start, state.clipped) = (fitted.start, fitted.clipped);
-        if fitted.start == 0 && !fitted.clipped && pending.is_empty() {
+        let patch = if fitted.start == 0 && !fitted.clipped && pending.is_empty() {
             state.sent = fitted.kept;
-            return CompletionCallAction::Continue;
+            None
+        } else {
+            let mut out = fitted.out;
+            for text in pending {
+                out.push(Arc::new(Message::from(format!("[用户插话] {text}"))));
+            }
+            let counter = HeuristicTokenCounter::default();
+            let scale = state.scale;
+            state.sent = out.iter().map(|msg| tokens(&counter, scale, msg)).sum();
+            Some(out)
+        };
+        {
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            s.calls += 1;
+            s.prefix_tokens = state.sent;
+            s.clipped_calls += usize::from(state.clipped);
+            s.pending_at = Some(Instant::now());
         }
-        let mut out = fitted.out;
-        for text in pending {
-            out.push(Arc::new(Message::from(format!("[用户插话] {text}"))));
+        match patch {
+            Some(out) => CompletionCallAction::Patch(RequestPatch::new().history(out)),
+            None => CompletionCallAction::Continue,
         }
-        let counter = HeuristicTokenCounter::default();
-        let scale = state.scale;
-        state.sent = out.iter().map(|msg| tokens(&counter, scale, msg)).sum();
-        CompletionCallAction::Patch(RequestPatch::new().history(out))
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let actual = event.completion().and_then(|resp| resp.usage.input_tokens).filter(|n| *n > 0);
-        if let Some(actual) = actual {
+        let Some(resp) = event.completion() else { return OutcomeAction::proceed() };
+        {
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = s.pending_at.take() {
+                s.model_ms += at.elapsed().as_millis() as u64;
+            }
+            s.input_tokens += resp.usage.input_tokens.unwrap_or(0);
+            s.output_tokens += resp.usage.output_tokens.unwrap_or(0);
+        }
+        if let Some(actual) = resp.usage.input_tokens.filter(|n| *n > 0) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.sent > 0 {
                 let fitted = state.scale * actual as f64 / state.sent as f64;

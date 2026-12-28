@@ -164,7 +164,7 @@ async fn main() -> anyhow::Result<()> {
     let client = OpenAIConfig::new(opt("MAGPIE_API_KEY", "api_key").unwrap_or_default()).with_base_url(base_url).with_route(Route::Chat).client();
 
     let cwd = match headless.as_ref() {
-        Some((cwd, _)) => cwd.clone(),
+        Some((cwd, _, _)) => cwd.clone(),
         None => std::env::current_dir()?,
     };
     let root = workspace::Root { base: Some(cwd.clone()), ..Default::default() };
@@ -175,10 +175,11 @@ async fn main() -> anyhow::Result<()> {
     let handle = ToolServer::new().owner("rumi").run();
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
+    let stats = turn::StatsHandle::default();
     let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
     let agent = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
-        .add_hook(turn::ContextHook::new(steer.clone()))
+        .add_hook(turn::ContextHook::new(steer.clone(), stats.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
@@ -187,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
         .default_max_turns(128)
         .build();
     match headless {
-        Some((_, prompt)) => cli::headless(&agent, prompt).await,
+        Some((_, trace, prompt)) => cli::headless(&agent, prompt, &model_name, trace.as_deref(), &stats).await,
         None => tui::run(agent, steer, model_name, cwd).await,
     }
 }
