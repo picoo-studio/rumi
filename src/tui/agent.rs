@@ -1,6 +1,7 @@
 //! Agent turn spawning, streaming events, and `CallId`-matched tool state updates.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use rig_agent::agent::Agent;
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message, Text, UserContent};
@@ -24,7 +25,7 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
 
 pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
     ui.entries.push(Entry::User { text: prompt.clone(), ts: hhmmss_now() });
-    ui.streaming.clear(); ui.active_tool = None; ui.scroll_from_bottom = 0; ui.running = true;
+    ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; ui.scroll_from_bottom = 0; ui.running = true;
 
     let history = turn::seed(&ui.history);
     let (agent, tx) = (agent.clone(), tx.clone());
@@ -54,7 +55,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::ToolStart(call) => {
             ui.flush_streaming();
             let name = call.function.name.to_string(); let hint = tool_arg_hint(&name, &call.function.arguments);
-            ui.active_tool = Some(name.clone());
+            ui.active_tool = Some(name.clone()); ui.active_since = Some(Instant::now());
             ui.entries.push(Entry::Tool { call_id: Some(call.id), name, hint, done: false, is_err: false });
         }
         AgentMsg::ToolDone(result) => {
@@ -65,15 +66,16 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             if let Some(Entry::Tool { done, is_err, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) { *done = true; *is_err = result.is_error; }
             else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error }); }
             ui.active_tool = ui.entries.iter().rev().find_map(|e| match e { Entry::Tool { name, done: false, .. } => Some(name.clone()), _ => None });
+            ui.active_since = ui.active_tool.is_some().then(Instant::now);
         }
-        AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; }
+        AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; }
         AgentMsg::Finished { output, messages } => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.streaming.clear();
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
             if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output, ts: hhmmss_now() }); }
             ui.history.extend(messages); turn::compact_stored(&mut ui.history); ui.save_history();
         }
         AgentMsg::Failed(err) => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.flush_streaming();
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming();
             ui.entries.push(Entry::Error { text: err }); ui.save_history();
         }
         AgentMsg::BrowserOpenFailed(err) => ui.push_notice(format!("无法打开浏览器：{err}")),

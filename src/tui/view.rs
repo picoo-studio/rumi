@@ -1,5 +1,7 @@
 //! Main TUI rendering: transcript (viewport-sliced cache), composer, and footer.
 
+use std::time::Duration;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -75,7 +77,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     } else { break; }
                 }
                 let show_tail = ui.running && end == ui.entries.len() && ui.streaming.is_empty();
-                let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref(), false));
+                let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref(), false, ui.active_since.map(|t| t.elapsed())));
                 inline_active_shown |= show_tail;
                 let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref());
                 total += 2;
@@ -146,7 +148,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         if ui.running && !inline_active_shown {
             total += 1;
             let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
-            spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty())));
+            spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
             blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
         }
     }
@@ -197,9 +199,13 @@ fn stream_split_at(text: &str) -> usize {
     last
 }
 
-fn status_text(active_tool: Option<&str>, streaming: bool) -> String {
+fn status_text(active_tool: Option<&str>, streaming: bool, elapsed: Option<Duration>) -> String {
     match active_tool {
-        Some(t) => format!("正在 {t}"),
+        // 长命令（如构建）期间把已跑秒数写出来，等的人至少知道在等什么、等多久。
+        Some(t) => match elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2) {
+            Some(secs) => format!("正在 {t}（{secs}s）"),
+            None => format!("正在 {t}"),
+        },
         None if streaming => "正在回复…".into(),
         None => "正在思考中".into(),
     }
@@ -473,9 +479,10 @@ mod tests {
         let status = rows.iter().position(|row| row.contains("正在回复…")).unwrap();
         assert_eq!(status, body + 2, "{rows:?}");
         assert!(rows[body + 1].trim().is_empty());
-        assert_eq!(status_text(None, false), "正在思考中");
-        assert_eq!(status_text(Some("read"), false), "正在 read");
-        assert_eq!(status_text(Some("read"), true), "正在 read");
+        assert_eq!(status_text(None, false, None), "正在思考中");
+        assert_eq!(status_text(Some("read"), false, None), "正在 read");
+        assert_eq!(status_text(Some("read"), true, None), "正在 read");
+        assert_eq!(status_text(Some("shell"), false, Some(Duration::from_secs(9))), "正在 shell（9s）");
     }
 
     #[test]

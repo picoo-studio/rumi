@@ -67,6 +67,8 @@ pub(super) struct UiState {
     pub(super) entries: Vec<Entry>,
     pub(super) streaming: String,
     pub(super) active_tool: Option<String>,
+    /// 当前正在跑的那个工具是什么时候开始的；仅用于在状态行上显示已跑秒数。
+    pub(super) active_since: Option<Instant>,
     pub(super) history: Vec<Message>,
     pub(super) input: String,
     pub(super) cursor: usize,
@@ -89,7 +91,7 @@ impl UiState {
     pub(super) fn new(palette: Palette, model_name: String, cwd: PathBuf) -> Self {
         Self {
             palette, model_name, cwd, entries: Vec::new(), streaming: String::new(),
-            active_tool: None, history: Vec::new(), input: String::new(), cursor: 0,
+            active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), toast: None,
@@ -148,6 +150,7 @@ impl UiState {
         if !self.running { return; }
         self.running = false;
         self.active_tool = None;
+        self.active_since = None;
         for entry in &mut self.entries {
             if let Entry::Tool { done, is_err, .. } = entry {
                 if !*done { *done = true; *is_err = true; }
