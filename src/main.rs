@@ -138,6 +138,19 @@ where T: rmcp::transport::IntoTransport<rmcp::RoleClient, E, A>, E: std::error::
     McpConnection::new(client).tools().await.map_err(|e| e.to_string())
 }
 
+/// 轮次与输出预算：`llm.json`（或 `RUMI_MAX_TURNS` / `RUMI_MAX_TOKENS`）可调，`params` 原样透传给网关。
+struct Knobs { max_turns: usize, max_tokens: Option<u64>, params: Option<serde_json::Value> }
+
+fn knobs_of(llm: &serde_json::Value) -> Knobs {
+    let num = |env: &str, key: &str| std::env::var(env).ok().and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| llm.get(key).and_then(serde_json::Value::as_u64)).filter(|n| *n > 0);
+    Knobs {
+        max_turns: num("RUMI_MAX_TURNS", "max_turns").unwrap_or(128) as usize,
+        max_tokens: num("RUMI_MAX_TOKENS", "max_tokens"),
+        params: llm.get("params").filter(|v| v.is_object()).cloned(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -161,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
     let opt = |env, key| std::env::var(env).ok().or_else(|| llm.get(key).and_then(|v| v.as_str()).map(str::to_string)).filter(|s| !s.is_empty());
     let base_url = opt("MAGPIE_BASE_URL", "url").ok_or_else(|| anyhow::anyhow!("缺少 LLM 地址：请配置 ~/.rumi/llm.json 的 url 或 MAGPIE_BASE_URL"))?.trim_end_matches('/').trim_end_matches("/chat/completions").to_string();
     let model_name = opt("MAGPIE_MODEL", "model").ok_or_else(|| anyhow::anyhow!("缺少模型名：请配置 ~/.rumi/llm.json 的 model 或 MAGPIE_MODEL"))?;
+    let knobs = knobs_of(&llm);
     let client = OpenAIConfig::new(opt("MAGPIE_API_KEY", "api_key").unwrap_or_default()).with_base_url(base_url).with_route(Route::Chat).client();
 
     let cwd = match headless.as_ref() {
@@ -177,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
     let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
-    let agent = AgentBuilder::new(client.completion(&model_name))
+    let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
         .add_hook(turn::ContextHook::new(steer.clone(), stats.clone()))
         .tool_server_handle(handle.clone())
@@ -185,8 +199,10 @@ async fn main() -> anyhow::Result<()> {
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
         .tool(List { root: root.clone() }).tool(Delete { root }).tool(shell)
         .dynamic_tool(mcp_gateway(handle))
-        .default_max_turns(128)
-        .build();
+        .default_max_turns(knobs.max_turns);
+    if let Some(n) = knobs.max_tokens { builder = builder.max_tokens(n); }
+    if let Some(p) = knobs.params { builder = builder.additional_params(p); }
+    let agent = builder.build();
     match headless {
         Some((_, trace, prompt)) => cli::headless(&agent, prompt, &model_name, trace.as_deref(), &stats).await,
         None => tui::run(agent, steer, model_name, cwd).await,
