@@ -101,15 +101,16 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b
                     }
                     Entry::System { text } => {
-                        let mut b = wrap_lines(vec![Span::styled(text.clone(), Style::default().fg(p.dim))], width, 2);
+                        let mut b = wrap_lines(vec![Span::raw(BODY_INDENT), Span::styled(text.clone(), Style::default().fg(p.dim))], width, BODY_INDENT.len());
                         b.push(Line::default());
                         b
                     }
                     Entry::Error { text } => {
                         let mut b = wrap_lines(vec![
+                            Span::raw(BODY_INDENT),
                             Span::styled("✗ ", Style::default().fg(p.err)),
                             Span::styled(text.clone(), Style::default().fg(p.err)),
-                        ], width, 2);
+                        ], width, BODY_INDENT.len() + 2);
                         b.push(Line::default());
                         b
                     }
