@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, MouseButton, MouseEventKind};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use futures::StreamExt;
@@ -24,8 +24,7 @@ use rig_agent::agent::Agent;
 use tokio::sync::mpsc;
 
 use agent::{AgentMsg, apply_agent_msg};
-use app::{BadgeKind, UiState, handle_key, insert_text, paste_from_clipboard};
-use detail::Target;
+use app::{UiState, handle_key, insert_text, paste_from_clipboard};
 use platform::{macos_cmd_down, macos_v_key_down};
 
 const WHEEL_STEP: usize = 3;
@@ -142,7 +141,7 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
     });
 }
 
-fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> bool {
+fn handle_mouse(kind: MouseEventKind, _col: u16, _row: u16, ui: &mut UiState) -> bool {
     match kind {
         MouseEventKind::ScrollUp => {
             if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP); }
@@ -152,13 +151,6 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> b
         MouseEventKind::ScrollDown => {
             if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); }
             else { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); }
-            true
-        }
-        MouseEventKind::Down(MouseButton::Left) => {
-            let Some(hit) = ui.status_hits.iter().find(|h| row == h.y && col >= h.x && col < h.x + h.w) else {
-                return false;
-            };
-            ui.panel.open(match hit.kind { BadgeKind::Tasks => Target::Tasks, BadgeKind::Notes => Target::Notes });
             true
         }
         _ => false,

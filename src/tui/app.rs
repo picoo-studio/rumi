@@ -1,6 +1,6 @@
 //! UI state, transcript render cache, keyboard handling, and slash commands.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -28,12 +28,6 @@ pub(super) enum Entry {
     System { text: String },
     Error { text: String },
 }
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum BadgeKind { Tasks, Notes }
-
-#[derive(Clone, Debug)]
-pub(super) struct StatusHit { pub(super) x: u16, pub(super) y: u16, pub(super) w: u16, pub(super) kind: BadgeKind }
 
 #[derive(Default)]
 pub(super) struct TranscriptCache {
@@ -73,9 +67,7 @@ pub(super) struct UiState {
     pub(super) running: bool,
     pub(super) active_task: Option<JoinHandle<()>>,
     pub(super) panel: PanelState,
-    pub(super) status_hits: Vec<StatusHit>,
     pub(super) toast: Option<(String, Instant)>,
-    cached_counts: Option<((usize, usize, usize), Instant)>,
     pub(super) transcript_cache: TranscriptCache,
     pub(super) want_update: bool,
     pub(super) update_running: bool,
@@ -89,20 +81,10 @@ impl UiState {
             active_tool: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
-            panel: PanelState::default(), status_hits: Vec::new(), toast: None,
-            cached_counts: None, transcript_cache: TranscriptCache::default(),
+            panel: PanelState::default(), toast: None,
+            transcript_cache: TranscriptCache::default(),
             want_update: false, update_running: false, should_quit: false,
         }
-    }
-
-    pub(super) fn footer_counts(&mut self) -> (usize, usize, usize) {
-        if let Some((counts, fetched_at)) = self.cached_counts {
-            if fetched_at.elapsed() < Duration::from_secs(2) { return counts; }
-        }
-        let (decision, active) = detail::task_counts(&self.cwd);
-        let counts = (decision, active, detail::list_notes(&self.cwd).len());
-        self.cached_counts = Some((counts, Instant::now()));
-        counts
     }
 
     pub(super) fn set_toast(&mut self, msg: impl Into<String>) {
@@ -221,19 +203,23 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     if ui.panel.is_open() && ui.input.is_empty() {
         match key.code {
             KeyCode::Esc => { ui.panel.close(); return; }
-            KeyCode::Left if matches!(ui.panel.target, Target::Note(_)) => { ui.panel.switch(Target::Notes); return; }
-            KeyCode::Up if matches!(ui.panel.target, Target::Notes) => {
+            KeyCode::Left => if let Target::Doc(p) = &ui.panel.target {
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| detail::default_doc_dir(&ui.cwd));
+                ui.panel.switch(Target::Dir(dir));
+                return;
+            },
+            KeyCode::Up => if matches!(ui.panel.target, Target::Dir(_)) {
                 ui.panel.selected = ui.panel.selected.saturating_sub(1); return;
-            }
-            KeyCode::Down if matches!(ui.panel.target, Target::Notes) => {
-                let n = detail::list_notes(&ui.cwd).len();
+            },
+            KeyCode::Down => if let Target::Dir(dir) = &ui.panel.target {
+                let n = detail::list_md(dir).len();
                 if n > 0 { ui.panel.selected = (ui.panel.selected + 1).min(n - 1); }
                 return;
-            }
-            KeyCode::Enter if matches!(ui.panel.target, Target::Notes) => {
-                if let Some(path) = detail::list_notes(&ui.cwd).get(ui.panel.selected).cloned() { ui.panel.switch(Target::Note(path)); }
+            },
+            KeyCode::Enter => if let Target::Dir(dir) = &ui.panel.target {
+                if let Some(path) = detail::list_md(dir).get(ui.panel.selected).cloned() { ui.panel.switch(Target::Doc(path)); }
                 return;
-            }
+            },
             KeyCode::PageUp => { ui.panel.scroll = ui.panel.scroll.saturating_sub(10); return; }
             KeyCode::PageDown => { ui.panel.scroll = ui.panel.scroll.saturating_add(10); return; }
             _ => {}
@@ -301,12 +287,11 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.history.clear(); ui.scroll_from_bottom = 0; history::clear(&ui.cwd);
             ui.set_toast("已清空对话");
         }
-        "/tasks" | "/t" => ui.panel.open(Target::Tasks),
-        "/notes" | "/n" | "/note" => {
-            if arg.is_empty() { ui.panel.open(Target::Notes); }
-            else if let Some(path) = detail::find_note(&ui.cwd, arg) { ui.panel.switch(Target::Note(path)); }
-            else { ui.set_toast(format!("未找到笔记：{arg}")); }
-        }
+        "/open" | "/o" => match detail::resolve_target(&ui.cwd, arg) {
+            Some(target) if arg.is_empty() => ui.panel.open(target),
+            Some(target) => ui.panel.switch(target),
+            None => ui.set_toast(format!("未找到文档：{arg}")),
+        },
         "/find" | "/f" => match ui.panel.find_next(arg) {
             Some(line) => ui.set_toast(format!("跳至第 {line} 行")),
             None if !ui.panel.is_open() => ui.set_toast("先打开面板再搜索"),
@@ -314,7 +299,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         },
         "/update" => ui.want_update = true,
         "/help" | "/?" => ui.entries.push(Entry::System {
-            text: "/tasks 任务 · /notes 笔记 · /note <名> 打开 · /find <词> 面板搜索 · /update 更新 · /clear 清空 · /exit 退出".into(),
+            text: "/open [路径|名] 打开 md/目录 · /find <词> 面板搜索 · /update 更新 · /clear 清空 · /exit 退出".into(),
         }),
         _ if cmd.starts_with('/') => ui.set_toast(format!("未知命令：{cmd}（输入 /help 查看）")),
         _ => return false,

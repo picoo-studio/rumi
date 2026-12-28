@@ -1,6 +1,6 @@
 //! 右侧详情面板：固定顶栏（徽章 + 标题 + 关闭 + 元信息 + 细分割线）+ 可滚动正文（可选左侧目录）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,10 +31,7 @@ const TOC_COL_MAX: usize = 22;
 const READ_WIDTH_MAX: usize = 96;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) enum Target { #[default] Closed, Tasks, Notes, Note(PathBuf) }
-
-#[derive(Clone, Debug)]
-pub(super) struct TaskSummary { pub(super) title: String, pub(super) status: String, pub(super) conclusion: String, pub(super) todos: Vec<(bool, String)> }
+pub(super) enum Target { #[default] Closed, Dir(PathBuf), Doc(PathBuf) }
 
 struct CachedDetail {
     target: Target, selected: usize, text_width: usize, fetched_at: Instant,
@@ -80,56 +77,36 @@ pub(super) fn panel_width(total: u16) -> u16 {
         .min(total.saturating_sub(MIN_TRANSCRIPT))
 }
 
-pub(super) fn notes_dir(cwd: &Path) -> Option<PathBuf> {
+pub(super) fn default_doc_dir(cwd: &Path) -> PathBuf {
     let local = cwd.join("notes");
-    if local.is_dir() { return Some(local); }
-    let rumi_notes = PathBuf::from(std::env::var_os("HOME")?).join(".rumi").join("notes");
-    rumi_notes.is_dir().then_some(rumi_notes)
+    if local.is_dir() { return local; }
+    if let Some(home) = std::env::var_os("HOME") {
+        let global = PathBuf::from(home).join(".rumi").join("notes");
+        if global.is_dir() { return global; }
+    }
+    cwd.to_path_buf()
 }
 
-pub(super) fn list_notes(cwd: &Path) -> Vec<PathBuf> {
-    let Some(dir) = notes_dir(cwd) else { return Vec::new() };
+pub(super) fn list_md(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut files: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md")).collect();
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))).collect();
     files.sort();
     files
 }
 
-fn known_note_stems(notes: &[PathBuf]) -> HashSet<String> {
-    notes.iter().filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_lowercase)).collect()
-}
-
-pub(super) fn find_note(cwd: &Path, query: &str) -> Option<PathBuf> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() { return None; }
-    let notes = list_notes(cwd);
-    let eq = |p: &&PathBuf| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase() == q);
-    let has = |p: &&PathBuf| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase().contains(&q));
-    notes.iter().find(eq).or_else(|| notes.iter().find(has)).cloned()
-}
-
-pub(super) fn load_tasks(cwd: &Path) -> Vec<TaskSummary> {
-    let Ok(raw) = fs::read_to_string(cwd.join("tasks.json")) else { return Vec::new() };
-    let Ok(val) = rig_core::serde_json::from_str::<rig_core::serde_json::Value>(&raw) else { return Vec::new() };
-    let Some(arr) = val.as_array() else { return Vec::new() };
-    arr.iter().map(|item| {
-        let s = |k, def| item.get(k).and_then(|v| v.as_str()).unwrap_or(def).to_string();
-        let todos = item.get("todos").and_then(|v| v.as_array()).map(|list| {
-            list.iter().map(|t| (
-                t.get("done").and_then(|v| v.as_bool()).unwrap_or(false),
-                t.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            )).collect()
-        }).unwrap_or_default();
-        TaskSummary { title: s("title", "(无标题)"), status: s("status", "在办"), conclusion: s("conclusion", ""), todos }
-    }).collect()
-}
-
-pub(super) fn task_counts(cwd: &Path) -> (usize, usize) {
-    let tasks = load_tasks(cwd);
-    let decision = tasks.iter().filter(|t| t.status.contains("决定") || t.status == "waiting").count();
-    let active = tasks.iter().filter(|t| t.status.contains("在办") || matches!(t.status.as_str(), "doing" | "todo" | "running")).count();
-    (decision, active)
+pub(super) fn resolve_target(cwd: &Path, query: &str) -> Option<Target> {
+    let q = query.trim();
+    if q.is_empty() { return Some(Target::Dir(default_doc_dir(cwd))); }
+    let raw = PathBuf::from(q);
+    let cand = if raw.is_absolute() { raw } else { cwd.join(&raw) };
+    if cand.is_dir() { return Some(Target::Dir(cand)); }
+    if cand.is_file() { return Some(Target::Doc(cand)); }
+    let files = list_md(&default_doc_dir(cwd));
+    let ql = q.to_lowercase();
+    let eq = |p: &&PathBuf| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase() == ql);
+    let has = |p: &&PathBuf| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase().contains(&ql));
+    files.iter().find(eq).or_else(|| files.iter().find(has)).cloned().map(Target::Doc)
 }
 
 struct DetailView { kind_tag: &'static str, title: String, summary: Option<Line<'static>>, body: Vec<Line<'static>>, toc: Vec<TocEntry>, has_back: bool }
@@ -145,56 +122,18 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
 fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, usize, usize) {
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
-    let bold_title = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD);
-    let notes = list_notes(&ui.cwd);
-    let known = known_note_stems(&notes);
-
     let (view, has_toc) = match ui.panel.target.clone() {
         Target::Closed => (DetailView { kind_tag: "", title: String::new(), summary: None, body: Vec::new(), toc: Vec::new(), has_back: false }, false),
-        Target::Tasks => {
-            let tasks = load_tasks(&ui.cwd);
-            let (_, _, _, body_w) = toc_layout(tasks.len() >= TOC_MIN, text_width);
-            let inner_w = body_w.saturating_sub(2).max(1);
-            let (mut body, mut toc) = (Vec::new(), Vec::new());
-            if tasks.is_empty() {
-                body.push(Line::styled("当前目录没有 tasks.json。", dim));
-            } else {
-                let push_md = |body: &mut Vec<Line<'static>>, ui: &UiState, text: &str| {
-                    for row in markdown::render_markdown_lines(ui, text, inner_w, &known) {
-                        let mut spans = Vec::with_capacity(row.spans.len() + 1);
-                        spans.push(Span::raw("  "));
-                        spans.extend(row.spans);
-                        body.push(Line::from(spans));
-                    }
-                };
-                for task in &tasks {
-                    toc.push(TocEntry { level: 1, title: task.title.clone(), line: body.len() });
-                    let st_color = if task.status.contains("决定") { p.gold }
-                        else if task.status.contains("结束") || task.status.contains("完成") { p.dim }
-                        else { p.summary };
-                    body.push(Line::from(vec![
-                        Span::styled("▍", Style::default().fg(p.accent)),
-                        Span::styled(format!(" {}", task.title), bold_title),
-                        Span::styled(format!("  {}", task.status), Style::default().fg(st_color)),
-                    ]));
-                    for (done, todo) in &task.todos { push_md(&mut body, ui, &format!("{}{todo}", if *done { "✓ " } else { "○ " })); }
-                    if !task.conclusion.is_empty() { push_md(&mut body, ui, &format!("结论：{}", task.conclusion)); }
-                    body.push(Line::default());
-                }
-            }
-            let has_toc = toc.len() >= TOC_MIN;
-            (DetailView { kind_tag: " 任务 ", title: "任务清单".into(), summary: Some(Line::styled(format!("{} 条", tasks.len()), dim)), body, toc, has_back: false }, has_toc)
-        }
-        Target::Notes => {
-            let dir_label = notes_dir(&ui.cwd).map(|d| d.display().to_string()).unwrap_or_else(|| "未找到 notes/".into());
+        Target::Dir(dir) => {
+            let files = list_md(&dir);
             let mut body = Vec::new();
-            if notes.is_empty() {
-                body.push(Line::styled("未找到 Markdown 笔记（支持 ./notes/ 或 ~/.rumi/notes/）。", dim));
+            if files.is_empty() {
+                body.push(Line::styled("目录下没有 Markdown 文件。", dim));
             } else {
-                let clamped = ui.panel.selected.min(notes.len().saturating_sub(1));
+                let clamped = ui.panel.selected.min(files.len().saturating_sub(1));
                 ui.panel.selected = clamped;
-                for (i, path) in notes.iter().enumerate() {
-                    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
+                for (i, path) in files.iter().enumerate() {
+                    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
                     let (prefix, style) = if i == clamped { ("▍ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)) }
                         else { ("  ", Style::default().fg(p.body)) };
                     body.push(Line::styled(format!("{prefix}{name}"), style));
@@ -202,18 +141,18 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
                 body.push(Line::default());
                 body.push(Line::styled("↑/↓ 选择 · Enter 打开 · Esc 关闭", dim));
             }
-            (DetailView { kind_tag: " 笔记 ", title: "笔记目录".into(), summary: Some(Line::styled(format!("{} 篇 · {dir_label}", notes.len()), dim)), body, toc: Vec::new(), has_back: false }, false)
+            (DetailView { kind_tag: " MD ", title: "文档目录".into(), summary: Some(Line::styled(format!("{} 篇 · {}", files.len(), dir.display()), dim)), body, toc: Vec::new(), has_back: false }, false)
         }
-        Target::Note(path) => {
-            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("note").to_string();
+        Target::Doc(path) => {
+            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc").to_string();
             let content = fs::read_to_string(&path).unwrap_or_else(|e| format!("读取失败：{e}"));
             let (_, body_raw) = markdown::strip_frontmatter(&content);
             let est_toc = markdown::count_toc_headings(body_raw, Some(&name)) >= TOC_MIN;
             let (_, _, _, body_w) = toc_layout(est_toc, text_width);
-            let doc = markdown::render_note_doc(ui, &name, &content, body_w, &known);
+            let doc = markdown::render_doc(ui, &name, &content, body_w);
             let has_toc = doc.toc.len() >= TOC_MIN;
             let summary = doc.frontmatter.summary_text().map(|t| Line::styled(t, dim));
-            (DetailView { kind_tag: " 笔记 ", title: name, summary, body: doc.lines, toc: doc.toc, has_back: true }, has_toc)
+            (DetailView { kind_tag: " MD ", title: name, summary, body: doc.lines, toc: doc.toc, has_back: true }, has_toc)
         }
     };
     let (sidebar, toc_w, toc_take, body_w) = toc_layout(has_toc, text_width);

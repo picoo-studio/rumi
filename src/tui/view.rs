@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Palette;
 
-use super::app::{BadgeKind, Entry, StatusHit, UiState};
+use super::app::{Entry, UiState};
 use super::detail;
 use super::markdown::{self, wrap_lines};
 use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
@@ -329,42 +329,15 @@ fn draw_composer(frame: &mut Frame, area: Rect, rows: &[Line<'static>]) {
 }
 
 fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
-    ui.status_hits.clear();
     let p = ui.palette;
-    let cols = area.width as usize;
-    let (mut spans, mut used, mut need_dot) = (vec![Span::raw(" ")], 1usize, false);
-
+    let mut spans = vec![Span::raw(" ")];
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-        return;
-    }
-
-    let push_dot = |spans: &mut Vec<Span<'static>>, need: &mut bool, used: &mut usize| {
-        if *need { spans.push(Span::styled(" · ", Style::default().fg(p.dim))); *used += 3; }
-        *need = true;
-    };
-    if used + 6 <= cols {
+    } else if area.width >= 8 {
         spans.push(Span::styled("/", Style::default().fg(p.accent)));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("命令", Style::default().fg(p.dim)));
-        used += 6; need_dot = true;
-    }
-
-    let (decision, active, notes) = ui.footer_counts();
-    for (count, label, style, kind) in [
-        (decision, "等你决定", Style::default().fg(p.gold).add_modifier(Modifier::BOLD), BadgeKind::Tasks),
-        (active, "在办", Style::default().fg(p.summary), BadgeKind::Tasks),
-        (notes, "笔记", Style::default().fg(p.dim), BadgeKind::Notes),
-    ] {
-        if count == 0 { continue; }
-        let text = format!("{label} {count}");
-        let w = UnicodeWidthStr::width(text.as_str());
-        if used + usize::from(need_dot) * 3 + w > cols { break; }
-        push_dot(&mut spans, &mut need_dot, &mut used);
-        ui.status_hits.push(StatusHit { x: area.x.saturating_add(used as u16), y: area.y, w: w as u16, kind });
-        spans.push(Span::styled(text, style));
-        used += w;
+        spans.push(Span::styled(" 命令 · ", Style::default().fg(p.dim)));
+        spans.push(Span::styled("/open", Style::default().fg(p.accent)));
+        spans.push(Span::styled(" 浏览 md", Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
