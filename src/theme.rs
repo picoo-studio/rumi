@@ -25,9 +25,9 @@ pub struct Palette {
     pub reply: Color,
 }
 
-const ACCENT: (u8, u8, u8) = (186, 154, 255);
-const YOU: (u8, u8, u8) = (126, 214, 168);
 const PEER: (u8, u8, u8) = (126, 196, 232);
+const ACCENT: (u8, u8, u8) = PEER;
+const YOU: (u8, u8, u8) = (126, 214, 168);
 const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
 const BODY: (u8, u8, u8) = (232, 234, 240);
 const DIM: (u8, u8, u8) = (128, 128, 140);
@@ -36,7 +36,7 @@ const MIST: (u8, u8, u8) = (168, 170, 178);
 const SUMMARY: (u8, u8, u8) = (211, 212, 216);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
-const RULE: (u8, u8, u8) = (189, 147, 249);
+const RULE: (u8, u8, u8) = PEER;
 const MENTION: (u8, u8, u8) = (90, 170, 255);
 const REPLY: (u8, u8, u8) = (168, 168, 168);
 const CODE_BG: (u8, u8, u8) = (48, 48, 58);
