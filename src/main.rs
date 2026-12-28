@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
 
     let handle = ToolServer::new().owner("rumi").run();
     let agent = AgentBuilder::new(client.completion(&model_name))
-        .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Notes and tasks live in the MCP server `rumi` (task_list / task_add / task_update / note_list / note_read / note_write / note_search, registered as `rumi__<tool>` once loaded): load it with `mcp` when the user asks about tasks, notes, or the to-do list. Read files before editing them. Answer directly and accurately based on tool outputs.")
+        .preamble("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.")
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
