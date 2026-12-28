@@ -266,16 +266,16 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         }
     }
 
-    let status = if inline_active {
-        active_last.map(|(name, hint)| {
-            let base = if hint.is_empty() { format!("正在 {name}") } else { format!("正在 {name} {hint}") };
-            if active_n > 1 { format!("{base} 等 {active_n} 项") } else { base }
-        })
-    } else { trailing.map(str::to_string) };
-    if let Some(label) = status {
+    if inline_active {
+        if let Some((name, hint)) = active_last {
+            spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
+            spans.extend(spotlight_spans(palette, &format!("正在 {name}")));
+            if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), Style::default().fg(palette.dim))); }
+            if active_n > 1 { spans.push(Span::styled(format!(" 等 {active_n} 项"), Style::default().fg(palette.dim))); }
+        }
+    } else if let Some(label) = trailing {
         spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
-        if inline_active { spans.extend(spotlight_spans(palette, &label)); }
-        else { spans.push(Span::styled(label, Style::default().fg(palette.mist))); }
+        spans.push(Span::styled(label.to_string(), Style::default().fg(palette.mist)));
     }
     Line::from(spans)
 }

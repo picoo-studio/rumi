@@ -252,7 +252,7 @@ pub(super) fn insert_text(ui: &mut UiState, text: &str) {
 }
 
 pub(super) fn paste_from_clipboard(ui: &mut UiState) {
-    let data_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rumi")).unwrap_or_else(|| ui.cwd.clone());
+    let data_dir = crate::data_dir().unwrap_or_else(|| ui.cwd.clone());
     match clipboard::read() {
         Ok(clipboard::Content::Text(text)) => insert_text(ui, &text),
         Ok(clipboard::Content::Png(png)) => match clipboard::save(&clipboard::dir(&data_dir), &png) {

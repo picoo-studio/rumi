@@ -667,7 +667,7 @@ pub(super) fn base_path(raw: &str) -> &str {
 }
 
 fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
-fn notes_dir() -> Option<PathBuf> { home_dir().map(|h| h.join(".rumi").join("notes")) }
+fn notes_dir() -> Option<PathBuf> { crate::data_dir().map(|d| d.join("notes")) }
 
 fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();

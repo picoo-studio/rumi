@@ -41,9 +41,7 @@ fn workspace_key(cwd: &Path) -> String {
 }
 
 pub(super) fn path_for(cwd: &Path) -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".rumi/history").join(format!("{}.json", workspace_key(cwd))))
-        .unwrap_or_else(|| cwd.join(".rumi/history.json"))
+    crate::data_dir().map(|d| d.join("history").join(format!("{}.json", workspace_key(cwd)))).unwrap_or_else(|| cwd.join(".rumi/history.json"))
 }
 
 pub(super) fn load(cwd: &Path) -> LoadedHistory { load_from(&path_for(cwd)) }

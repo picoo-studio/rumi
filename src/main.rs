@@ -26,10 +26,11 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn data_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rumi")) }
+
 /// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；网关每次调用都读一次（小文件，几微秒），故改配置无需重启。
 fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Default::default() };
-    let path = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| home.join(".rumi/mcp.json"));
+    let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).or_else(|| data_dir().map(|d| d.join("mcp.json"))) else { return Default::default() };
     let Ok(raw) = std::fs::read_to_string(&path) else { return Default::default() };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| eprintln!("[rumi] mcp.json 解析失败：{e}")) else { return Default::default() };
     let on = |cfg: &serde_json::Value| cfg.get("disabled").and_then(serde_json::Value::as_bool) != Some(true) && cfg.get("enabled").and_then(serde_json::Value::as_bool) != Some(false);
@@ -103,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let llm: serde_json::Value = std::env::var_os("HOME").and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".rumi/llm.json")).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let llm: serde_json::Value = data_dir().and_then(|d| std::fs::read_to_string(d.join("llm.json")).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let opt = |env, key| std::env::var(env).ok().or_else(|| llm.get(key).and_then(|v| v.as_str()).map(str::to_string)).filter(|s| !s.is_empty());
     let base_url = opt("MAGPIE_BASE_URL", "url").ok_or_else(|| anyhow::anyhow!("缺少 LLM 地址：请配置 ~/.rumi/llm.json 的 url 或 MAGPIE_BASE_URL"))?.trim_end_matches('/').trim_end_matches("/chat/completions").to_string();
     let model_name = opt("MAGPIE_MODEL", "model").ok_or_else(|| anyhow::anyhow!("缺少模型名：请配置 ~/.rumi/llm.json 的 model 或 MAGPIE_MODEL"))?;

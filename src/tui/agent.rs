@@ -145,11 +145,14 @@ fn tool_arg_hint(name: &str, value: &rig_core::serde_json::Map<String, rig_core:
     match name {
         "read" | "write" | "edit" | "delete" | "list" => get("path").map(|p| {
             let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-            if parts.len() <= 2 { truncate_chars(p, 32) }
-            else { truncate_chars(&format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]), 32) }
+            if parts.len() <= 2 { truncate_chars(p, 48) }
+            else { truncate_chars(&format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]), 48) }
         }).unwrap_or_default(),
-        "search" => get("pattern").map(|p| truncate_chars(p, 24)).unwrap_or_default(),
-        "shell" => get("command").map(|c| truncate_chars(c, 32)).unwrap_or_default(),
+        "search" => get("pattern").map(|p| truncate_chars(p, 48)).unwrap_or_default(),
+        "shell" => get("command").map(|c| {
+            let t = c.trim_start();
+            truncate_chars(t.strip_prefix("set -euo pipefail;").or_else(|| t.strip_prefix("set -e;")).or_else(|| t.strip_prefix("set -e\n")).unwrap_or(t), 72)
+        }).unwrap_or_default(),
         _ => String::new(),
     }
 }
