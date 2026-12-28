@@ -247,7 +247,7 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         } else { active_n += 1; active_last = Some((name, hint)); }
     }
 
-    let mut spans = Vec::new();
+    let mut spans = vec![Span::raw(BODY_INDENT)];
     let total_done: usize = done.iter().map(|(_, c, _)| *c).sum();
     if total_done > 0 {
         let any_err = done.iter().any(|(_, _, e)| *e > 0);
@@ -273,7 +273,7 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         })
     } else { trailing.map(str::to_string) };
     if let Some(label) = status {
-        spans.push(Span::styled(if spans.is_empty() { "· " } else { " · " }, Style::default().fg(palette.dim)));
+        spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
         if inline_active { spans.extend(spotlight_spans(palette, &label)); }
         else { spans.push(Span::styled(label, Style::default().fg(palette.mist))); }
     }
@@ -456,6 +456,6 @@ mod tests {
         let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
         let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
         assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
-        assert_eq!(tool_order(&e[..3]), [0, 1]);
+        assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
     }
 }
