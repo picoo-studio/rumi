@@ -20,24 +20,21 @@ const BODY_INDENT: &str = "  ";
 enum BlockRef<'a> { Cached(usize), Owned(Vec<Line<'a>>) }
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
-    let area = frame.area();
-    ui.screen_width = area.width;
-    let composer = composer_lines(ui, area.width.saturating_sub(2) as usize);
-    let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
+    let area = frame.area(); ui.screen_width = area.width;
+    let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
 
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
-        let pw = detail::panel_width(chunks[0].width);
-        let lw = chunks[0].width.saturating_sub(pw);
+        let pw = detail::panel_width(chunks[0].width); let lw = chunks[0].width.saturating_sub(pw);
         (lw, Some(Rect { x: chunks[0].x.saturating_add(lw), y: chunks[0].y, width: pw, height: chunks[0].height }))
     } else { (chunks[0].width, None) };
 
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
-    draw_rule(frame, chunks[1], ui.palette);
-    draw_composer(frame, chunks[2], &composer);
+    draw_rule(frame, chunks[1], ui.palette); draw_composer(frame, chunks[2], &composer);
+    ui.input_cursor = Some((chunks[2].x.saturating_add(caret.0), chunks[2].y.saturating_add(caret.1)));
     draw_rule(frame, chunks[3], ui.palette);
     draw_footer_hint(frame, chunks[4], ui);
 }
@@ -52,15 +49,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let width = (area.width.saturating_sub(SCROLLBAR_RESERVE) as usize).max(12);
     let view_h = area.height as usize;
 
-    let mut cache = std::mem::take(&mut ui.transcript_cache);
-    cache.prepare(width);
-    let mut blocks: Vec<BlockRef<'static>> = Vec::new();
-    let mut total = 0usize;
+    let mut cache = std::mem::take(&mut ui.transcript_cache); cache.prepare(width);
+    let mut blocks: Vec<BlockRef<'static>> = Vec::new(); let mut total = 0usize;
 
     if ui.entries.is_empty() && !ui.running {
         let welcome = vec![Line::default(), Line::styled(format!("  rumi · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
-        total = welcome.len();
-        blocks.push(BlockRef::Owned(welcome));
+        total = welcome.len(); blocks.push(BlockRef::Owned(welcome));
     } else {
         let p = ui.palette;
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
@@ -155,11 +149,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     }
 
     let max_scroll = total.saturating_sub(view_h);
-    let top = max_scroll.saturating_sub(ui.scroll_from_bottom.min(max_scroll));
-    let bottom = top + view_h;
+    let top = max_scroll.saturating_sub(ui.scroll_from_bottom.min(max_scroll)); let bottom = top + view_h;
     let dim_style = Style::default().fg(ui.palette.dim);
-    let mut visible = Vec::with_capacity(view_h);
-    let mut cursor = 0usize;
+    let mut visible = Vec::with_capacity(view_h); let mut cursor = 0usize;
     for block in blocks {
         let slice: &[Line<'static>] = match &block {
             BlockRef::Cached(idx) => cache.get(*idx).unwrap_or(&[]),
@@ -300,26 +292,26 @@ fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<Line<'st
 }
 
 /// 按光标位置分段构造 Span（每行 O(1) 次堆分配，而非逐字符分配）。
-fn composer_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
+fn composer_lines(ui: &UiState, cols: usize) -> (Vec<Line<'static>>, (u16, u16)) {
     let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
     let room = cols.saturating_sub(prompt_w).max(1);
     let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
     if ui.input.is_empty() {
-        return vec![Line::from(vec![
+        return (vec![Line::from(vec![
             Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
             Span::styled(" ", cursor_style),
             Span::styled(if ui.running { "生成中" } else { "说点什么" }, Style::default().fg(ui.palette.dim)),
-        ])];
+        ])], (prompt_w as u16, 0));
     }
 
-    let (mut rows, mut cur, mut run, mut used, mut cursor_row) = (Vec::new(), Vec::new(), String::new(), 0usize, 0usize);
+    let (mut rows, mut cur, mut run, mut used, mut cursor_row, mut cursor_col) = (Vec::new(), Vec::new(), String::new(), 0usize, 0usize, 0usize);
     let flush = |cur: &mut Vec<Span<'static>>, run: &mut String| {
         if !run.is_empty() { cur.push(Span::raw(std::mem::take(run))); }
     };
     for (idx, ch) in ui.input.char_indices() {
         if ch == '\n' {
             flush(&mut cur, &mut run);
-            if idx == ui.cursor { cursor_row = rows.len(); cur.push(Span::styled(" ", cursor_style)); }
+            if idx == ui.cursor { cursor_row = rows.len(); cursor_col = 0; cur.push(Span::styled(" ", cursor_style)); }
             rows.push(std::mem::take(&mut cur));
             used = 0;
             continue;
@@ -332,7 +324,7 @@ fn composer_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
         }
         if idx == ui.cursor {
             flush(&mut cur, &mut run);
-            cursor_row = rows.len();
+            cursor_row = rows.len(); cursor_col = used;
             cur.push(Span::styled(ch.to_string(), cursor_style));
         } else {
             run.push(ch);
@@ -341,8 +333,8 @@ fn composer_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     }
     flush(&mut cur, &mut run);
     if ui.cursor == ui.input.len() {
-        if used + 1 > room && used > 0 { rows.push(std::mem::take(&mut cur)); }
-        cursor_row = rows.len();
+        if used + 1 > room && used > 0 { rows.push(std::mem::take(&mut cur)); used = 0; }
+        cursor_row = rows.len(); cursor_col = used;
         cur.push(Span::styled(" ", cursor_style));
     }
     rows.push(cur);
@@ -350,7 +342,7 @@ fn composer_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let total = rows.len();
     let show = INPUT_MAX_ROWS.min(total);
     let start = if total <= show { 0 } else { cursor_row.saturating_sub(show - 1).min(total - show) };
-    rows.into_iter().enumerate().skip(start).take(show).map(|(i, row)| {
+    let lines: Vec<Line<'static>> = rows.into_iter().enumerate().skip(start).take(show).map(|(i, row)| {
         let mut spans = Vec::with_capacity(row.len() + 1);
         if i == 0 {
             spans.push(Span::styled(PROMPT, Style::default().fg(ui.palette.accent)));
@@ -361,7 +353,8 @@ fn composer_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
         }
         spans.extend(row);
         Line::from(spans)
-    }).collect()
+    }).collect();
+    (lines, ((prompt_w + cursor_col) as u16, (cursor_row - start) as u16))
 }
 
 fn draw_composer(frame: &mut Frame, area: Rect, rows: &[Line<'static>]) {
@@ -448,6 +441,13 @@ mod tests {
         assert_eq!((hits[0].0, hits[0].1), (3, 23));
         let link = Line::from(Span::styled("~/.rumi/notes/My Note.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
         assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "~/.rumi/notes/My Note.md".to_string())));
+    }
+
+    #[test]
+    fn caret_follows_input_cursor() {
+        let mut ui = UiState::new(crate::theme::load(), "m".into(), "/".into());
+        ui.input = "ab\n中c".into(); ui.cursor = 6; assert_eq!(composer_lines(&ui, 40).1, (4, 1));
+        ui.input = "abcd".into(); ui.cursor = 4; assert_eq!(composer_lines(&ui, 4).1, (2, 2));
     }
 
     #[test]

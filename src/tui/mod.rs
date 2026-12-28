@@ -10,7 +10,7 @@ mod paint;
 mod platform;
 mod view;
 
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ pub async fn run(agent: Agent, model_name: String, cwd: PathBuf) -> anyhow::Resu
     loop {
         if dirty && last_draw.elapsed() >= FRAME_MIN {
             terminal.draw(|frame| view::draw(frame, &mut ui))?;
+            // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
+            if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; terminal.backend_mut().flush()?; }
             last_draw = Instant::now();
             dirty = false;
         }
