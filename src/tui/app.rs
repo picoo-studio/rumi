@@ -39,21 +39,21 @@ pub(super) struct StatusHit { pub(super) x: u16, pub(super) y: u16, pub(super) w
 pub(super) struct TranscriptCache {
     width: usize,
     entries: Vec<Option<Vec<Line<'static>>>>,
+    pub(super) stream_prefix_len: usize,
+    pub(super) stream_prefix_lines: Vec<Line<'static>>,
 }
 
 impl TranscriptCache {
     pub(super) fn prepare(&mut self, width: usize) {
-        if self.width != width {
-            self.width = width;
-            self.entries.clear();
-        }
+        if self.width != width { self.width = width; self.clear(); }
     }
     pub(super) fn get(&self, idx: usize) -> Option<&[Line<'static>]> { self.entries.get(idx).and_then(|slot| slot.as_deref()) }
     pub(super) fn set(&mut self, idx: usize, lines: Vec<Line<'static>>) {
         if self.entries.len() <= idx { self.entries.resize(idx + 1, None); }
         self.entries[idx] = Some(lines);
     }
-    pub(super) fn clear(&mut self) { self.entries.clear(); }
+    pub(super) fn clear_stream(&mut self) { self.stream_prefix_len = 0; self.stream_prefix_lines.clear(); }
+    pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_stream(); }
 }
 
 pub(super) struct UiState {

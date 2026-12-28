@@ -37,6 +37,7 @@ impl MdLine {
     fn dim_missing_notes(&mut self, dim: Color, known: Option<&HashSet<String>>) {
         let Some(known) = known else { return };
         let text = line_plain(&self.spans);
+        if !text.contains('-') { return; }
         let mut ranges = text.char_indices().filter_map(|(s, _)| {
             let (e, name) = note_name_at(&text, s)?;
             (!known.contains(&name.strip_suffix(".md").unwrap_or(name).to_lowercase())).then_some((s, e))
@@ -44,17 +45,15 @@ impl MdLine {
         if ranges.peek().is_none() { return; }
         let (mut off, spans) = (0, std::mem::take(&mut self.spans));
         for span in spans {
-            let (content, end, mut at) = (span.content.as_ref(), off + span.content.len(), off);
+            let (c, end, mut at) = (span.content.as_ref(), off + span.content.len(), off);
             while let Some(&(start, stop)) = ranges.peek().filter(|(s, _)| *s < end) {
-                if at < start { self.spans.push(Span::styled(content[at - off..start - off].to_owned(), span.style)); }
-                let from = at.max(start);
-                at = stop.min(end);
-                if from < at { self.spans.push(Span::styled(content[from - off..at - off].to_owned(), span.style.fg(dim))); }
+                if at < start { self.spans.push(Span::styled(c[at - off..start - off].to_owned(), span.style)); }
+                let from = at.max(start); at = stop.min(end);
+                if from < at { self.spans.push(Span::styled(c[from - off..at - off].to_owned(), span.style.fg(dim))); }
                 if stop > end { break; }
                 ranges.next();
             }
-            if at == off { self.spans.push(span); }
-            else if at < end { self.spans.push(Span::styled(content[at - off..].to_owned(), span.style)); }
+            if at == off { self.spans.push(span); } else if at < end { self.spans.push(Span::styled(c[at - off..].to_owned(), span.style)); }
             off = end;
         }
     }
@@ -85,31 +84,25 @@ pub(super) fn wrap_lines(spans: Vec<Span<'static>>, width: usize, hang: usize) -
 }
 
 pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<Line<'static>> {
-    let w = width.max(12);
-    let mut b = MdBuilder::new(ui, false, None, false, w, None);
-    b.run(text);
-    while b.lines.last().is_some_and(|l| l.spans.is_empty()) && b.lines.len() > 1 { b.lines.pop(); }
-    b.lines.into_iter().flat_map(|l| if l.spans.is_empty() { vec![Line::default()] } else { wrap_lines(l.spans, w, l.hang) }).collect()
+    render_with(ui, text, width.max(12), false, None, false, None).0
 }
 
 pub(super) fn render_note_doc(ui: &UiState, note_name: &str, text: &str, width: usize, known: &HashSet<String>) -> RenderedDoc {
     let (frontmatter, body) = strip_frontmatter(text);
-    let (lines, toc) = render_reader(ui, body, width, Some(note_name), false, known);
+    let (lines, toc) = render_with(ui, body, width.max(1), true, Some(note_name), false, Some(known));
     RenderedDoc { frontmatter, lines, toc }
 }
 
 pub(super) fn render_markdown_lines(ui: &UiState, text: &str, width: usize, known: &HashSet<String>) -> Vec<Line<'static>> {
-    render_reader(ui, text, width, None, true, known).0
+    render_with(ui, text, width.max(1), true, None, true, Some(known)).0
 }
 
-fn render_reader(ui: &UiState, text: &str, width: usize, skip_h1: Option<&str>, nested: bool, known: &HashSet<String>) -> (Vec<Line<'static>>, Vec<TocEntry>) {
-    let mut b = MdBuilder::new(ui, true, skip_h1, nested, width.max(1), Some(known));
-    b.out = Some(Vec::new());
+fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>, nested: bool, known: Option<&HashSet<String>>) -> (Vec<Line<'static>>, Vec<TocEntry>) {
+    let mut b = MdBuilder::new(ui, reader, skip_h1, nested, width, known);
     b.run(text);
-    b.flush_reader();
-    let mut out = b.out.unwrap_or_default();
-    while out.last().is_some_and(|l| l.spans.is_empty()) { out.pop(); }
-    (out, b.toc)
+    b.flush();
+    while b.out.last().is_some_and(|l| l.spans.is_empty()) { b.out.pop(); }
+    (b.out, b.toc)
 }
 
 /// 轻量预扫正文标题数，让详情面板在一次渲染前决定是否开启 TOC 侧边栏。
@@ -159,7 +152,7 @@ pub(super) fn strip_frontmatter(text: &str) -> (Frontmatter, &str) {
 
 struct MdBuilder<'a> {
     ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, nested: bool, width: usize,
-    known: Option<&'a HashSet<String>>, lines: Vec<MdLine>, out: Option<Vec<Line<'static>>>,
+    known: Option<&'a HashSet<String>>, lines: Vec<MdLine>, out: Vec<Line<'static>>,
     toc: Vec<TocEntry>, styles: Vec<Style>, lists: Vec<ListState>,
     quote_depth: usize, item_depth: usize, in_code: bool, in_link: bool, in_url: bool,
     at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<String>,
@@ -170,7 +163,7 @@ struct MdBuilder<'a> {
 impl<'a> MdBuilder<'a> {
     fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, nested: bool, width: usize, known: Option<&'a HashSet<String>>) -> Self {
         Self {
-            ui, reader, skip_h1, nested, width, known, lines: vec![MdLine::new(0)], out: None,
+            ui, reader, skip_h1, nested, width, known, lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, in_url: false,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
@@ -182,36 +175,38 @@ impl<'a> MdBuilder<'a> {
     fn hang(&self) -> usize { self.lists.last().map_or(0, |l| l.item_hang) }
 
     fn start_line(&mut self, hang: usize, force_new: bool) {
-        if (force_new && !self.at_start) || self.lines.last().is_none_or(|l| !l.spans.is_empty()) {
-            self.lines.push(MdLine::new(hang));
-        } else if let Some(l) = self.lines.last_mut() {
-            l.hang = hang;
-        }
+        if (force_new && !self.at_start) || self.lines.last().is_none_or(|l| !l.spans.is_empty()) { self.lines.push(MdLine::new(hang)); }
+        else if let Some(l) = self.lines.last_mut() { l.hang = hang; }
         self.at_start = true;
     }
-    fn ensure_nl(&mut self, hang: usize) { self.start_line(hang, false); }
+    fn flush_gap(&mut self) {
+        self.seen_body = true; self.after_h = false;
+        if self.pending_gap && !self.lists.is_empty() { self.ensure_gap(); }
+        self.pending_gap = false;
+    }
     fn ensure_gap(&mut self) {
         if !self.lines.iter().any(|l| !l.spans.is_empty()) { return; }
         let trailing = self.lines.iter().rev().take_while(|l| l.spans.is_empty()).count();
         if trailing < 2 { self.lines.push(MdLine::new(0)); } else { self.lines.truncate(self.lines.len() - (trailing - 2)); }
     }
-    fn flush_reader(&mut self) {
-        let Some(out) = self.out.as_mut() else { return };
+    fn flush(&mut self) {
         let mut trimmed = std::mem::take(&mut self.lines);
         self.lines.push(MdLine::new(0));
         while trimmed.last().is_some_and(|l| l.spans.is_empty()) { trimmed.pop(); }
         let dim = self.ui.palette.dim;
         for mut line in trimmed {
             if line.spans.is_empty() {
-                if !out.last().is_some_and(|l| l.spans.is_empty()) { out.push(Line::default()); }
+                if !self.out.last().is_some_and(|l| l.spans.is_empty()) { self.out.push(Line::default()); }
                 continue;
             }
-            line.dim_missing_notes(dim, self.known);
-            if let Some(level) = line.heading_level.filter(|&l| l <= 3) {
-                let title = line_plain(&line.spans).trim().trim_start_matches(['▍', '▸']).trim().to_string();
-                if !title.is_empty() { self.toc.push(TocEntry { level, title, line: out.len() }); }
+            if self.reader {
+                line.dim_missing_notes(dim, self.known);
+                if let Some(level) = line.heading_level.filter(|&l| l <= 3) {
+                    let title = line_plain(&line.spans).trim().trim_start_matches(['▍', '▸']).trim().to_string();
+                    if !title.is_empty() { self.toc.push(TocEntry { level, title, line: self.out.len() }); }
+                }
             }
-            out.extend(wrap_lines(line.spans, self.width.max(1), line.hang));
+            self.out.extend(wrap_lines(line.spans, self.width.max(1), line.hang));
         }
         self.at_start = true;
     }
@@ -262,7 +257,7 @@ impl<'a> MdBuilder<'a> {
             if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, style, self.reader)); }
             if parts.peek().is_some() { self.lines.push(MdLine::new(hang)); self.at_start = true; }
         }
-        if ends_nl { self.ensure_nl(hang); }
+        if ends_nl { self.start_line(hang, false); }
     }
 
     fn append_code(&mut self, raw: &str) {
@@ -297,11 +292,9 @@ impl<'a> MdBuilder<'a> {
                         self.after_h = false;
                         if !title.trim().is_empty() && !self.skip_h1.is_some_and(|n| heading_matches_note_name(&title, n)) {
                             self.seen_body = true;
-                            if let Some(out) = self.out.as_mut() {
-                                let t = title.trim().to_string();
-                                self.toc.push(TocEntry { level: 1, title: t.clone(), line: out.len() });
-                                out.extend(wrap_lines(vec![Span::styled(t, Style::default().fg(self.ui.palette.accent).add_modifier(Modifier::BOLD))], self.width, 0));
-                            }
+                            let t = title.trim().to_string();
+                            self.toc.push(TocEntry { level: 1, title: t.clone(), line: self.out.len() });
+                            self.out.extend(wrap_lines(vec![Span::styled(t, Style::default().fg(self.ui.palette.accent).add_modifier(Modifier::BOLD))], self.width, 0));
                             self.after_h = true;
                         }
                     }
@@ -333,13 +326,13 @@ impl<'a> MdBuilder<'a> {
                 Event::Code(c) => { self.seen_body = true; self.item_kw = false; self.append_code(c.as_ref()); }
                 Event::SoftBreak | Event::HardBreak => {
                     if let Some(t) = self.table.as_mut() { t.current_cell.push(Span::raw("\n")); }
-                    else { self.ensure_nl(if self.in_code && matches!(event, Event::SoftBreak) { 0 } else { self.hang() }); }
+                    else { self.start_line(if self.in_code && matches!(event, Event::SoftBreak) { 0 } else { self.hang() }, false); }
                 }
                 Event::Rule if self.table.is_none() => {
                     self.seen_body = true;
                     self.start_line(0, true);
                     if let Some(l) = self.lines.last_mut() { l.spans.push(Span::styled("─".repeat(12), Style::default().fg(self.ui.palette.dim))); }
-                    self.ensure_nl(0);
+                    self.start_line(0, false);
                 }
                 Event::TaskListMarker(checked) => {
                     self.seen_body = true;
@@ -374,17 +367,17 @@ impl<'a> MdBuilder<'a> {
                     return;
                 }
                 self.seen_body = true; self.after_h = false; self.pending_gap = false; self.item_kw = false;
-                if self.out.is_none() {
+                if !self.reader {
                     self.start_line(0, true);
-                    if self.lines.iter().any(|l| !l.spans.is_empty()) { self.ensure_gap(); }
+                    if self.lines.iter().any(|l| !l.spans.is_empty()) || !self.out.is_empty() { self.ensure_gap(); }
                     self.styles.push(self.style().fg(p.summary).add_modifier(Modifier::BOLD));
                     return;
                 }
-                self.flush_reader();
+                self.flush();
                 let lvl = match level { HeadingLevel::H1 => 1, HeadingLevel::H2 => 2, HeadingLevel::H3 => 3, HeadingLevel::H4 => 4, HeadingLevel::H5 => 5, HeadingLevel::H6 => 6 };
-                let had = self.out.as_ref().is_some_and(|o| !o.is_empty() && !o.last().is_some_and(|l| l.spans.is_empty()));
-                if had { self.out.as_mut().unwrap().push(Line::default()); }
-                if lvl == 2 && had && !self.nested { self.out.as_mut().unwrap().push(Line::default()); }
+                let had = !self.out.is_empty() && !self.out.last().is_some_and(|l| l.spans.is_empty());
+                if had { self.out.push(Line::default()); }
+                if lvl == 2 && had && !self.nested { self.out.push(Line::default()); }
                 self.active_h = Some(lvl);
                 if let Some(line) = self.lines.last_mut() {
                     line.heading_level = Some(lvl);
@@ -409,47 +402,29 @@ impl<'a> MdBuilder<'a> {
                 if self.pending_gap && !self.lists.is_empty() { self.ensure_gap(); }
                 self.pending_gap = false;
             }
-            Tag::BlockQuote(_) => {
-                self.seen_body = true; self.after_h = false;
-                if self.pending_gap && !self.lists.is_empty() { self.ensure_gap(); }
-                self.pending_gap = false;
-                self.start_line(self.hang(), true);
-                self.quote_depth += 1;
-            }
+            Tag::BlockQuote(_) => { self.flush_gap(); self.start_line(self.hang(), true); self.quote_depth += 1; }
             Tag::List(start) => {
                 self.seen_body = true;
                 if self.lists.is_empty() {
                     self.start_line(0, true);
-                    let has_prev = self.lines.iter().any(|l| !l.spans.is_empty()) || self.out.as_ref().is_some_and(|o| !o.is_empty());
-                    if !self.after_h && has_prev { self.ensure_gap(); }
+                    if !self.after_h && (self.lines.iter().any(|l| !l.spans.is_empty()) || !self.out.is_empty()) { self.ensure_gap(); }
                 }
-                self.after_h = false; self.pending_gap = false;
-                self.list_loose.push(false);
+                self.after_h = false; self.pending_gap = false; self.list_loose.push(false);
                 self.lists.push(ListState { ordered: start.is_some(), next: start.unwrap_or(1), item_hang: 0 });
                 self.start_line(self.hang(), true);
             }
             Tag::Item => {
-                self.seen_body = true; self.after_h = false;
-                self.start_line(0, true);
+                self.seen_body = true; self.after_h = false; self.start_line(0, true);
                 if self.list_loose.last().copied().unwrap_or(false) { self.ensure_gap(); }
                 self.pending_gap = false; self.item_depth += 1; self.item_loose.push(false);
                 self.write_prefix(true); self.at_start = false; self.item_kw = self.reader;
             }
             Tag::CodeBlock(_) => {
-                self.seen_body = true; self.after_h = false;
-                if self.pending_gap && !self.lists.is_empty() { self.ensure_gap(); }
-                self.pending_gap = false;
+                self.flush_gap();
                 if self.table.is_none() { self.start_line(0, true); }
-                self.in_code = true;
-                self.styles.push(self.style().fg(p.summary));
+                self.in_code = true; self.styles.push(self.style().fg(p.summary));
             }
-            Tag::Table(alignments) => {
-                self.seen_body = true; self.after_h = false;
-                if self.pending_gap && !self.lists.is_empty() { self.ensure_gap(); }
-                self.pending_gap = false;
-                if self.out.is_some() { self.flush_reader(); } else { self.start_line(0, true); }
-                self.table = Some(TableBuild::new(alignments));
-            }
+            Tag::Table(alignments) => { self.flush_gap(); self.flush(); self.table = Some(TableBuild::new(alignments)); }
             Tag::TableHead => if let Some(t) = self.table.as_mut() { t.in_head = true; },
             Tag::TableRow => if let Some(t) = self.table.as_mut() { t.current_row.clear(); },
             Tag::TableCell => if let Some(t) = self.table.as_mut() { t.current_cell.clear(); },
@@ -464,35 +439,35 @@ impl<'a> MdBuilder<'a> {
                 if matches!(tag, TagEnd::Link) { self.in_link = false; self.in_url = false; }
                 if matches!(tag, TagEnd::CodeBlock) {
                     self.in_code = false;
-                    if self.table.is_none() { self.ensure_nl(0); if self.lists.is_empty() { self.ensure_gap(); } }
+                    if self.table.is_none() { self.start_line(0, false); if self.lists.is_empty() { self.ensure_gap(); } }
                 }
             }
             TagEnd::Heading(_) => {
                 if self.styles.len() > 1 { self.styles.pop(); }
                 self.active_h = None;
-                if self.out.is_some() { self.flush_reader(); } else { self.ensure_nl(0); }
+                self.flush();
                 self.after_h = true;
             }
             TagEnd::Paragraph if self.table.is_none() => {
-                self.ensure_nl(self.hang());
+                self.start_line(self.hang(), false);
                 if self.lists.is_empty() { self.ensure_gap(); }
                 else { if let Some(l) = self.item_loose.last_mut() { *l = true; } self.pending_gap = true; }
             }
             TagEnd::BlockQuote(_) => {
                 self.quote_depth = self.quote_depth.saturating_sub(1);
-                self.ensure_nl(self.hang());
+                self.start_line(self.hang(), false);
                 if self.lists.is_empty() { self.ensure_gap(); }
             }
             TagEnd::Item => {
                 self.item_kw = false; self.item_depth = self.item_depth.saturating_sub(1);
-                self.ensure_nl(self.hang());
+                self.start_line(self.hang(), false);
                 let loose = self.item_loose.pop().unwrap_or(false);
                 if let Some(f) = self.list_loose.last_mut() { *f |= loose; }
                 self.pending_gap = false;
             }
             TagEnd::List(_) => {
                 self.lists.pop(); self.list_loose.pop();
-                self.ensure_nl(self.hang());
+                self.start_line(self.hang(), false);
                 if self.lists.is_empty() { self.ensure_gap(); }
             }
             TagEnd::TableCell => if let Some(t) = self.table.as_mut() { t.current_row.push(std::mem::take(&mut t.current_cell)); },
@@ -500,19 +475,10 @@ impl<'a> MdBuilder<'a> {
             TagEnd::TableHead => if let Some(t) = self.table.as_mut() { if !t.current_row.is_empty() { t.push_row(); } t.in_head = false; },
             TagEnd::Table => if let Some(mut built) = self.table.take() {
                 built.push_row();
-                if let Some(out) = self.out.as_mut() {
-                    if !self.after_h && !out.is_empty() && !out.last().is_some_and(|l| l.spans.is_empty()) { out.push(Line::default()); }
-                    out.extend(render_table_adaptive(self.ui, built, self.width, self.known));
-                    if !out.last().is_some_and(|l| l.spans.is_empty()) { out.push(Line::default()); }
-                    self.after_h = false;
-                } else {
-                    for line in render_table_boxed(self.ui, built, self.width, false, self.known) {
-                        self.start_line(0, true);
-                        if let Some(l) = self.lines.last_mut() { l.spans = line.spans; l.hang = 0; }
-                        self.at_start = false; self.ensure_nl(0);
-                    }
-                    self.ensure_gap();
-                }
+                if !self.after_h && !self.out.is_empty() && !self.out.last().is_some_and(|l| l.spans.is_empty()) { self.out.push(Line::default()); }
+                self.out.extend(if self.reader { render_table_adaptive(self.ui, built, self.width, self.known) } else { render_table_boxed(self.ui, built, self.width, false, self.known) });
+                if !self.out.last().is_some_and(|l| l.spans.is_empty()) { self.out.push(Line::default()); }
+                self.after_h = false;
             },
             _ => {}
         }
@@ -531,6 +497,9 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
 }
 
 fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<Span<'static>> {
+    if !text.contains('【') && (!autolink || (!text.contains('-') && !text.contains("://"))) {
+        return vec![Span::styled(text.to_string(), base)];
+    }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
     let term_st = base.add_modifier(Modifier::UNDERLINED);
     let url_st = base.fg(ui.palette.mention).add_modifier(Modifier::UNDERLINED);
@@ -709,13 +678,15 @@ fn normalize_note_links(text: &str) -> Cow<'_, str> {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") { in_fence = !in_fence; out.push_str(line); continue; }
         if in_fence { out.push_str(line); continue; }
-        let mut rest = line;
+        let (mut rest, mut in_code) = (line, false);
         while let Some(open) = rest.find("[[") {
+            let prefix = &rest[..open];
+            if prefix.bytes().filter(|&b| b == b'`').count() % 2 == 1 { in_code = !in_code; }
+            if in_code { out.push_str(&rest[..open + 2]); rest = &rest[open + 2..]; continue; }
             let Some(close) = rest[open + 2..].find("]]") else { break };
             let name = rest[open + 2..open + 2 + close].trim();
             if name.is_empty() || name.contains(['[', ']', '\n', '\r']) { out.push_str(&rest[..open + 2]); rest = &rest[open + 2..]; continue; }
-            out.push_str(&rest[..open]);
-            out.push_str(&format!("[{name}](<rumi-note:{name}>)"));
+            out.push_str(prefix); out.push_str(&format!("[{name}](<rumi-note:{name}>)"));
             rest = &rest[open + 2 + close + 2..];
         }
         out.push_str(rest);
@@ -762,6 +733,7 @@ mod tests {
         assert_eq!(doc.toc.iter().map(|t| (t.level, t.title.as_str())).collect::<Vec<_>>(), vec![(2, "01 职责"), (3, "细节"), (2, "02 回话")]);
         assert_eq!(count_toc_headings(body, Some("R-Rumi-口味")), 1);
         assert!(normalize_note_links("~~~md\n[[示例]]\n~~~").contains("[[示例]]"));
+        assert_eq!(normalize_note_links("反引号 `[[示例]]` 保留"), "反引号 `[[示例]]` 保留");
         assert!(normalize_note_links("见 [[规则 A]]").contains("rumi-note:规则 A"));
     }
 

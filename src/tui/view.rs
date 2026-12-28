@@ -128,10 +128,22 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
 
         if !ui.streaming.is_empty() {
-            let mut stream = vec![Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD)))];
-            stream.extend(render_assistant_body(ui, &ui.streaming, width));
+            let split = stream_split_at(&ui.streaming);
+            if split < cache.stream_prefix_len { cache.clear_stream(); }
+            if split > cache.stream_prefix_len {
+                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width);
+                prefix.push(Line::default());
+                cache.stream_prefix_len = split;
+                cache.stream_prefix_lines = prefix;
+            }
+            let mut stream = Vec::with_capacity(1 + cache.stream_prefix_lines.len() + 8);
+            stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))));
+            stream.extend(cache.stream_prefix_lines.iter().cloned());
+            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width));
             total += stream.len();
             blocks.push(BlockRef::Owned(stream));
+        } else if cache.stream_prefix_len > 0 {
+            cache.clear_stream();
         }
         if ui.running && !inline_active_shown {
             total += 1;
@@ -172,6 +184,19 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
 
     frame.render_widget(Paragraph::new(visible), Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area });
     scrollbar_always(frame, area, total, top, &ui.palette);
+}
+
+fn stream_split_at(text: &str) -> usize {
+    let (mut in_fence, mut off, mut last, mut prev_empty) = (false, 0usize, 0usize, false);
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") { in_fence = !in_fence; }
+        let empty = line.trim().is_empty() && line.ends_with('\n');
+        if !in_fence && empty && !prev_empty { last = off + line.len(); }
+        prev_empty = empty;
+        off += line.len();
+    }
+    last
 }
 
 fn status_text(active_tool: Option<&str>) -> String {
