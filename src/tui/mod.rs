@@ -10,13 +10,13 @@ mod paint;
 mod platform;
 mod view;
 
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, MouseButton, MouseEventKind};
-use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::{execute, queue};
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -30,6 +30,7 @@ use platform::{macos_cmd_down, macos_v_key_down};
 
 const WHEEL_STEP: usize = 3;
 const FRAME_MIN: Duration = Duration::from_millis(16);
+const SCROLL_FRAME_MIN: Duration = Duration::from_millis(33);
 
 struct TermGuard;
 
@@ -59,17 +60,26 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let poll_macos_paste = cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none();
     let mut cmd_v_was_down = false;
     let mut last_draw = Instant::now() - FRAME_MIN;
+    let mut frame_gap = FRAME_MIN;
     let mut dirty = true;
 
     loop {
-        if dirty && last_draw.elapsed() >= FRAME_MIN {
-            terminal.draw(|frame| view::draw(frame, &mut ui))?;
-            // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
-            if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; terminal.backend_mut().flush()?; }
+        if dirty && last_draw.elapsed() >= frame_gap {
+            queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+            let draw_res = (|| -> io::Result<()> {
+                terminal.draw(|frame| view::draw(frame, &mut ui))?;
+                // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
+                if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; }
+                Ok(())
+            })();
+            let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+            draw_res?;
+            end_res?;
             last_draw = Instant::now();
+            frame_gap = FRAME_MIN;
             dirty = false;
         }
-        let flush_deadline = dirty.then(|| last_draw + FRAME_MIN);
+        let flush_deadline = dirty.then(|| last_draw + frame_gap);
         tokio::select! {
             maybe_ev = events.next() => {
                 let Some(Ok(ev)) = maybe_ev else { break; };
@@ -77,12 +87,23 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
                         if ui.want_update { ui.want_update = false; spawn_update(&mut ui, &tx); }
+                        frame_gap = FRAME_MIN;
                         dirty = true;
                     }
-                    Event::Mouse(mouse) => dirty |= handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui),
-                    Event::Resize(_, _) => dirty = true,
+                    Event::Mouse(mouse) => {
+                        if handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui) {
+                            if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                                frame_gap = SCROLL_FRAME_MIN;
+                            } else {
+                                frame_gap = FRAME_MIN;
+                            }
+                            dirty = true;
+                        }
+                    }
+                    Event::Resize(_, _) => { frame_gap = FRAME_MIN; dirty = true; }
                     Event::Paste(text) => {
                         if text.is_empty() { paste_from_clipboard(&mut ui); } else { insert_text(&mut ui, &text); }
+                        frame_gap = FRAME_MIN;
                         dirty = true;
                     }
                     _ => {}
@@ -150,9 +171,9 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState) -> b
             true
         }
         MouseEventKind::ScrollDown => {
-            if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); }
-            else { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); }
-            true
+            if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
+            else if ui.scroll_from_bottom > 0 { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); true }
+            else { false }
         }
         _ => false,
     }
