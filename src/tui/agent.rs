@@ -126,8 +126,8 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::UpdateDone(result) => {
             ui.update_running = false;
             match result {
-                Ok(msg) => { ui.set_toast(msg.clone()); ui.entries.push(Entry::System { text: msg }); }
-                Err(err) => { ui.set_toast(err.clone()); ui.entries.push(Entry::Error { text: err }); }
+                Ok(msg) => ui.push_notice(msg),
+                Err(err) => ui.push_error(err),
             }
         }
     }

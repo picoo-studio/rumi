@@ -147,8 +147,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
 }
 
 fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    if ui.update_running { ui.set_toast("更新仍在执行"); return; }
-    ui.update_running = true; ui.set_toast("在编译");
+    if ui.update_running { ui.push_notice("更新仍在执行"); return; }
+    ui.update_running = true; ui.push_notice("正在编译更新…");
     let tx = tx.clone();
     let cwd = ui.cwd.clone();
     tokio::spawn(async move {
@@ -188,11 +188,11 @@ fn open_link(col: u16, row: u16, ui: &mut UiState) {
         .and_then(|dir| markdown::resolve_md_target(&raw, dir))
         .or_else(|| markdown::resolve_md_target(&raw, &ui.cwd));
     let Some(path) = path else {
-        ui.set_toast(format!("未找到文档：{raw}"));
+        ui.push_notice(format!("未找到文档：{raw}"));
         return;
     };
     if ui.screen_width < detail::MIN_TOTAL_WIDTH {
-        ui.set_toast("窗口太窄，拉宽后才能打开侧边栏");
+        ui.push_notice("窗口太窄，拉宽后才能打开侧边栏");
         return;
     }
     ui.panel.switch(detail::Target::Doc(path));
