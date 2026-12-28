@@ -61,7 +61,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         let mut inline_active_shown = false;
         let order = tool_order(&ui.entries);
 
-        for (pos, &i) in order.iter().enumerate() {
+        for i in order {
             if let Entry::Tool { .. } = &ui.entries[i] {
                 let mut end = i;
                 let mut group = Vec::new();
@@ -81,7 +81,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 blocks.push(BlockRef::Owned(vec![line, Line::default()]));
                 continue;
             }
-            let next_is_tool = order.get(pos + 1).is_some_and(|&j| matches!(ui.entries[j], Entry::Tool { .. }));
             if cache.get(i).is_none() {
                 let block = match &ui.entries[i] {
                     Entry::User { text, ts } => {
@@ -98,7 +97,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
                         ])];
                         b.extend(render_assistant_body(ui, text, width));
-                        if !next_is_tool { b.push(Line::default()); }  // 紧跟工具组时不留空行，工具行贴住答复
+                        b.push(Line::default());
                         b
                     }
                     Entry::System { text } => {
