@@ -190,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
-    let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
+    let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs. Speed rules: put every independent tool call in the same reply (parallel calls, never one per turn); never re-read what you already saw; lead with the answer and stop, no recap of tool output.{}", load_lessons(data_dir()));
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
         .add_hook(turn::ContextHook::new(steer.clone(), stats.clone()))
