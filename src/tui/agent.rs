@@ -1,8 +1,10 @@
 //! Agent turn spawning, streaming events, and `CallId`-matched tool state updates.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::StreamExt;
+use rig::memory::recent::{TokenBudget, view};
 use rig_agent::agent::{Agent, MultiTurnStreamItem};
 use rig_core::message::{
     DocumentSourceKind, Image, ImageMediaType, Message, Text, ToolCall, ToolResult, UserContent,
@@ -35,7 +37,10 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
     ui.scroll_from_bottom = 0;
     ui.running = true;
 
-    let (agent, history, tx) = (agent.clone(), ui.history.clone(), tx.clone());
+    let budget = std::env::var("RUMI_CONTEXT_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(64_000usize);
+    let wrapped: Vec<Arc<Message>> = ui.history.iter().cloned().map(Arc::new).collect();
+    let history: Vec<Message> = view(&wrapped, &TokenBudget::new(budget)).iter().map(|m| (**m).clone()).collect();
+    let (agent, tx) = (agent.clone(), tx.clone());
     ui.active_task = Some(tokio::spawn(async move {
         let user_msg: Message = if attached.is_empty() {
             prompt.into()

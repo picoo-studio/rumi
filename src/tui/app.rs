@@ -221,9 +221,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     if ui.panel.is_open() && ui.input.is_empty() {
         match key.code {
             KeyCode::Esc => { ui.panel.close(); return; }
-            KeyCode::Left if matches!(ui.panel.target, Target::Note(_)) => {
-                ui.panel.target = Target::Notes; ui.panel.scroll = 0; return;
-            }
+            KeyCode::Left if matches!(ui.panel.target, Target::Note(_)) => { ui.panel.switch(Target::Notes); return; }
             KeyCode::Up if matches!(ui.panel.target, Target::Notes) => {
                 ui.panel.selected = ui.panel.selected.saturating_sub(1); return;
             }
@@ -233,9 +231,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
                 return;
             }
             KeyCode::Enter if matches!(ui.panel.target, Target::Notes) => {
-                if let Some(path) = detail::list_notes(&ui.cwd).get(ui.panel.selected).cloned() {
-                    ui.panel.target = Target::Note(path); ui.panel.scroll = 0;
-                }
+                if let Some(path) = detail::list_notes(&ui.cwd).get(ui.panel.selected).cloned() { ui.panel.switch(Target::Note(path)); }
                 return;
             }
             KeyCode::PageUp => { ui.panel.scroll = ui.panel.scroll.saturating_sub(10); return; }
@@ -308,12 +304,17 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         "/tasks" | "/t" => ui.panel.open(Target::Tasks),
         "/notes" | "/n" | "/note" => {
             if arg.is_empty() { ui.panel.open(Target::Notes); }
-            else if let Some(path) = detail::find_note(&ui.cwd, arg) { ui.panel.target = Target::Note(path); ui.panel.scroll = 0; }
+            else if let Some(path) = detail::find_note(&ui.cwd, arg) { ui.panel.switch(Target::Note(path)); }
             else { ui.set_toast(format!("未找到笔记：{arg}")); }
         }
+        "/find" | "/f" => match ui.panel.find_next(arg) {
+            Some(line) => ui.set_toast(format!("跳至第 {line} 行")),
+            None if !ui.panel.is_open() => ui.set_toast("先打开面板再搜索"),
+            None => ui.set_toast(format!("未找到：{arg}")),
+        },
         "/update" => ui.want_update = true,
         "/help" | "/?" => ui.entries.push(Entry::System {
-            text: "/tasks 任务面板 · /notes 笔记面板 · /note <名> 打开笔记 · /update 更新并编译 · /clear 清空 · /exit 退出".into(),
+            text: "/tasks 任务 · /notes 笔记 · /note <名> 打开 · /find <词> 面板搜索 · /update 更新 · /clear 清空 · /exit 退出".into(),
         }),
         _ if cmd.starts_with('/') => ui.set_toast(format!("未知命令：{cmd}（输入 /help 查看）")),
         _ => return false,

@@ -1,6 +1,6 @@
 //! 右侧详情面板：固定顶栏（徽章 + 标题 + 关闭 + 元信息 + 细分割线）+ 可滚动正文（可选左侧目录）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ const TOC_COL_MIN: usize = 16;
 const TOC_COL_MAX: usize = 22;
 const READ_WIDTH_MAX: usize = 96;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Target { #[default] Closed, Tasks, Notes, Note(PathBuf) }
 
 #[derive(Clone, Debug)]
@@ -43,19 +43,35 @@ struct CachedDetail {
 
 #[derive(Default)]
 pub(super) struct PanelState {
-    pub(super) target: Target,
-    pub(super) scroll: usize,
-    pub(super) selected: usize,
-    cache: Option<CachedDetail>,
+    pub(super) target: Target, pub(super) scroll: usize, pub(super) selected: usize,
+    scroll_memo: HashMap<Target, usize>, cache: Option<CachedDetail>,
 }
 
 impl PanelState {
     pub(super) fn is_open(&self) -> bool { self.target != Target::Closed }
-    pub(super) fn open(&mut self, target: Target) {
-        if self.target == target { self.target = Target::Closed; return; }
-        self.target = target; self.scroll = 0; self.selected = 0; self.cache = None;
+    pub(super) fn switch(&mut self, target: Target) {
+        if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
+        self.scroll = self.scroll_memo.get(&target).copied().unwrap_or(0);
+        self.target = target; self.cache = None;
     }
-    pub(super) fn close(&mut self) { self.target = Target::Closed; self.scroll = 0; self.cache = None; }
+    pub(super) fn open(&mut self, target: Target) {
+        if self.target == target { self.close(); return; }
+        self.selected = 0; self.switch(target);
+    }
+    pub(super) fn close(&mut self) {
+        if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
+        self.target = Target::Closed; self.scroll = 0; self.cache = None;
+    }
+    pub(super) fn find_next(&mut self, query: &str) -> Option<usize> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() { return None; }
+        let body = &self.cache.as_ref()?.view.body;
+        let hit = |l: &Line<'_>| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().to_lowercase().contains(&q);
+        let start = self.scroll.saturating_add(1).min(body.len());
+        let idx = body[start..].iter().position(hit).map(|i| start + i).or_else(|| body[..start].iter().position(hit))?;
+        self.scroll = idx;
+        Some(idx + 1)
+    }
 }
 
 pub(super) fn panel_width(total: u16) -> u16 {

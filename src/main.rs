@@ -9,7 +9,7 @@ use rig::providers::openai::{OpenAIConfig, Route};
 use rig::tool::rmcp::{McpConnection, client_config};
 use rig_core::{message::ToolName, tool::DynamicTool};
 use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace};
-use rmcp::{ServiceExt, transport::TokioChildProcess};
+use rmcp::{ServiceExt, transport::{StreamableHttpClientTransport, TokioChildProcess}};
 use tokio::process::Command;
 
 fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
@@ -29,25 +29,42 @@ async fn load_mcp_tools() -> Vec<DynamicTool> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
     let path = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| home.join(".rumi/mcp.json"));
     let Ok(raw) = std::fs::read_to_string(&path) else { return Vec::new() };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return Vec::new() };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("[rumi] mcp.json 解析失败：{e}"); return Vec::new(); }
+    };
     let Some(servers) = val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object) else { return Vec::new() };
     let mut out = Vec::new();
     for (server, cfg) in servers {
-        if cfg.get("disabled").and_then(serde_json::Value::as_bool) == Some(true)
-            || cfg.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) { continue; }
-        let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) else { continue };
-        let mut cmd = Command::new(program);
-        if let Some(args) = cfg.get("args").and_then(serde_json::Value::as_array) { cmd.args(args.iter().filter_map(serde_json::Value::as_str)); }
-        if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
-        let Ok((transport, _)) = TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() else { continue };
-        let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(5), client_config("rumi", env!("CARGO_PKG_VERSION")).serve(transport)).await else { continue };
-        let Ok(tools) = McpConnection::new(client).tools().await else { continue };
-        out.extend(tools.into_iter().filter_map(|t| {
-            let name = ToolName::new(format!("{server}__{}", t.name())).ok()?;
-            DynamicTool::try_from(t.with_name(name)).ok()
-        }));
+        if cfg.get("disabled").and_then(serde_json::Value::as_bool) == Some(true) || cfg.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) { continue; }
+        let info = client_config("rumi", env!("CARGO_PKG_VERSION"));
+        let res = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+            connect_mcp(info, StreamableHttpClientTransport::from_uri(url)).await
+        } else if let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) {
+            let mut cmd = Command::new(program);
+            if let Some(args) = cfg.get("args").and_then(serde_json::Value::as_array) { cmd.args(args.iter().filter_map(serde_json::Value::as_str)); }
+            if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
+            match TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() {
+                Ok((t, _)) => connect_mcp(info, t).await,
+                Err(e) => Err(e.to_string()),
+            }
+        } else { continue };
+        match res {
+            Ok(tools) => out.extend(tools.into_iter().filter_map(|t| {
+                let name = ToolName::new(format!("{server}__{}", t.name())).ok()?;
+                DynamicTool::try_from(t.with_name(name)).ok()
+            })),
+            Err(err) => eprintln!("[rumi] MCP {server} 加载失败：{err}"),
+        }
     }
     out
+}
+
+async fn connect_mcp<T, E, A>(info: rmcp::model::ClientConfig, transport: T) -> Result<Vec<rig::tool::rmcp::McpTool>, String>
+where T: rmcp::transport::IntoTransport<rmcp::RoleClient, E, A>, E: std::error::Error + Send + Sync + 'static {
+    let client = tokio::time::timeout(Duration::from_secs(5), info.serve(transport)).await
+        .map_err(|_| "连接超时".to_string())?.map_err(|e| e.to_string())?;
+    McpConnection::new(client).tools().await.map_err(|e| e.to_string())
 }
 
 #[tokio::main]
