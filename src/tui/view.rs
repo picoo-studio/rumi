@@ -141,7 +141,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
         if ui.running && !inline_active_shown {
             total += 1;
-            let mut spans = vec![Span::styled("· ", Style::default().fg(p.dim))];
+            let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
             spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref())));
             blocks.push(BlockRef::Owned(vec![Line::from(spans)]));
         }
