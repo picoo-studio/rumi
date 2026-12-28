@@ -25,6 +25,7 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 所有 server 并行握手；`tools` 白名单（支持 `*`，缺省全量）收窄注册进 agent 的工具集。
 async fn load_mcp_tools() -> Vec<DynamicTool> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
     let path = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).unwrap_or_else(|| home.join(".rumi/mcp.json"));
@@ -34,30 +35,40 @@ async fn load_mcp_tools() -> Vec<DynamicTool> {
         Err(e) => { eprintln!("[rumi] mcp.json 解析失败：{e}"); return Vec::new(); }
     };
     let Some(servers) = val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object) else { return Vec::new() };
+    let on = |cfg: &serde_json::Value| cfg.get("disabled").and_then(serde_json::Value::as_bool) != Some(true) && cfg.get("enabled").and_then(serde_json::Value::as_bool) != Some(false);
+    let live = servers.iter().filter(|(_, cfg)| on(cfg)).map(|(server, cfg)| connect_server(server, cfg));
     let mut out = Vec::new();
-    for (server, cfg) in servers {
-        if cfg.get("disabled").and_then(serde_json::Value::as_bool) == Some(true) || cfg.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) { continue; }
-        let info = client_config("rumi", env!("CARGO_PKG_VERSION"));
-        let res = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
-            connect_mcp(info, StreamableHttpClientTransport::from_uri(url)).await
-        } else if let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) {
-            let mut cmd = Command::new(program);
-            if let Some(args) = cfg.get("args").and_then(serde_json::Value::as_array) { cmd.args(args.iter().filter_map(serde_json::Value::as_str)); }
-            if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
-            match TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() {
-                Ok((t, _)) => connect_mcp(info, t).await,
-                Err(e) => Err(e.to_string()),
-            }
-        } else { continue };
+    for (server, allow, res) in futures::future::join_all(live).await {
         match res {
-            Ok(tools) => out.extend(tools.into_iter().filter_map(|t| {
-                let name = ToolName::new(format!("{server}__{}", t.name())).ok()?;
-                DynamicTool::try_from(t.with_name(name)).ok()
-            })),
+            Ok(tools) => {
+                let before = out.len();
+                out.extend(tools.into_iter().filter(|t| allow.is_empty() || allow.iter().any(|p| p == "*" || p.eq_ignore_ascii_case(t.name())))
+                    .filter_map(|t| { let name = ToolName::new(format!("{server}__{}", t.name())).ok()?; DynamicTool::try_from(t.with_name(name)).ok() }));
+                if out.len() == before && !allow.is_empty() { eprintln!("[rumi] MCP {server}：tools 白名单未匹配到任何工具"); }
+            }
             Err(err) => eprintln!("[rumi] MCP {server} 加载失败：{err}"),
         }
     }
     out
+}
+
+/// 单个 server 的握手；返回 `(server, tools 白名单, 连接结果)`，便于并行后统一过滤。
+async fn connect_server(server: &str, cfg: &serde_json::Value) -> (String, Vec<String>, Result<Vec<rig::tool::rmcp::McpTool>, String>) {
+    let allow: Vec<String> = cfg.get("tools").and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let info = client_config("rumi", env!("CARGO_PKG_VERSION"));
+    let res = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+        connect_mcp(info, StreamableHttpClientTransport::from_uri(url)).await
+    } else if let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) {
+        let mut cmd = Command::new(program);
+        if let Some(args) = cfg.get("args").and_then(serde_json::Value::as_array) { cmd.args(args.iter().filter_map(serde_json::Value::as_str)); }
+        if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
+        match TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() {
+            Ok((t, _)) => connect_mcp(info, t).await,
+            Err(e) => Err(e.to_string()),
+        }
+    } else { Err("缺少 url 或 command".to_string()) };
+    (server.to_string(), allow, res)
 }
 
 async fn connect_mcp<T, E, A>(info: rmcp::model::ClientConfig, transport: T) -> Result<Vec<rig::tool::rmcp::McpTool>, String>

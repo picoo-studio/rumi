@@ -1,9 +1,9 @@
 # Rumi 架构（极简内核）
 
-单进程本地 Rig Agent TUI（总代码硬上限 **3,000 行**，当前 **2,971 行 / 13 文件**）。旧版多设备 Hub / RPC / 账本架构文档已归档至 `docs/archive/`。
+单进程本地 Rig Agent TUI（总代码硬上限 **3,000 行**，当前 **2,982 行 / 13 文件**）。旧版多设备 Hub / RPC / 账本架构文档已归档至 `docs/archive/`。
 
 ## 入口与配置
-- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），直连 OpenAI 兼容网关（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`），根目录为启动 `cwd`。
+- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），直连 OpenAI 兼容网关（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`），根目录为启动 `cwd`；MCP 工具从 `~/.rumi/mcp.json`（`RUMI_MCP_CONFIG`）启动时**并行**握手，`tools` 白名单（`*` 为全量，缺省为全量）过滤后一次性注册。
 - `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`。
 - `src/update.rs`：从 `current_exe()` 反推主仓（找不到再回落 `cwd`），检查干净 `main`，并行 `git fetch` 与 `cargo build --release`，校验 SHA 后原子替换二进制。
 
