@@ -37,6 +37,20 @@ pub(super) enum Target { #[default] Closed, Doc(PathBuf) }
 struct CachedDetail {
     target: Target, text_width: usize, fetched_at: Instant,
     view: DetailView, body_w: usize, toc_sidebar: bool, toc_w: usize, toc_take: usize,
+    /// 上次建视图时读到的文件戳（mtime + 长度）；只有它变了才值得重新解析。
+    stamp: Option<FileStamp>,
+}
+
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(target: &Target) -> Option<FileStamp> {
+    match target {
+        Target::Doc(path) => {
+            let md = fs::metadata(path).ok()?;
+            Some((md.modified().ok()?, md.len()))
+        }
+        Target::Closed => None,
+    }
 }
 
 #[derive(Default)]
@@ -110,11 +124,15 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 
     let text_w = inner.width.saturating_sub(TEXT_RESERVE).max(1);
     let text_width = text_w as usize;
+    // 每 2s 复查一次文件，但只有时间戳/长度真的变了才重读并重排整篇 markdown。
+    let poll_due = ui.panel.cache.as_ref().is_some_and(|c| c.fetched_at.elapsed() >= Duration::from_secs(2));
     let cache_hit = ui.panel.cache.as_ref().is_some_and(|c| {
         c.target == ui.panel.target && c.text_width == text_width
-            && c.fetched_at.elapsed() < Duration::from_secs(2)
+            && (!poll_due || file_stamp(&c.target) == c.stamp)
     });
-    if !cache_hit {
+    if cache_hit {
+        if poll_due { if let Some(c) = ui.panel.cache.as_mut() { c.fetched_at = Instant::now(); } }
+    } else {
         let (mut view, toc_sidebar, toc_w, toc_take, body_w) = build_view(ui, text_width);
         if !view.body.is_empty() && !view.body.last().is_some_and(|l| l.line.spans.is_empty()) {
             view.body.push(RenderLine::default());
@@ -122,6 +140,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         ui.panel.cache = Some(CachedDetail {
             target: ui.panel.target.clone(), text_width,
             fetched_at: Instant::now(), view, body_w, toc_sidebar, toc_w, toc_take,
+            stamp: file_stamp(&ui.panel.target),
         });
     }
     let cached = ui.panel.cache.as_ref().unwrap();
