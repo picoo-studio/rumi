@@ -148,7 +148,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     }
 
     let max_scroll = total.saturating_sub(view_h);
-    let top = max_scroll.saturating_sub(ui.scroll_from_bottom.min(max_scroll)); let bottom = top + view_h;
+    ui.scroll_from_bottom = ui.scroll_from_bottom.min(max_scroll);
+    let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let dim_style = Style::default().fg(ui.palette.dim);
     let mut visible = Vec::with_capacity(view_h); let mut cursor = 0usize;
     for block in blocks {
