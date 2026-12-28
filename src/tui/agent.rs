@@ -1,5 +1,6 @@
 //! Agent turn spawning, streaming events, and `CallId`-matched tool state updates.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -86,7 +87,7 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
                     let _ = tx.send(AgentMsg::Finished { output, messages: resp.messages });
                 }
                 Ok(_) => {}
-                Err(err) => { let _ = tx.send(AgentMsg::Failed(err.to_string())); return; }
+                Err(err) => { let _ = tx.send(AgentMsg::Failed(format_agent_err(&err))); return; }
             }
         }
         if !final_seen {
@@ -157,11 +158,56 @@ fn tool_arg_hint(name: &str, value: &rig_core::serde_json::Map<String, rig_core:
     }
 }
 
+fn format_agent_err<E: std::error::Error + std::fmt::Debug>(err: &E) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && parts.last().map(|s| s.as_str()) != Some(msg.as_str()) {
+            parts.push(format!("caused by: {msg}"));
+        }
+        cur = src.source();
+    }
+    let log_path = log_agent_err(err);
+    let mut out = parts.join(" | ");
+    if let Some(path) = log_path {
+        out.push_str(&format!(" | log: {}", path.display()));
+    }
+    out
+}
+
+fn log_agent_err<E: std::error::Error + std::fmt::Debug>(err: &E) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".rumi").join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("error.log");
+    let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    writeln!(fh, "[{}] {}\n{:#?}\n---", hhmmss_now(), err, err).ok()?;
+    Some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rig_core::message::{CallId, ToolFunction, ToolName};
     use rig_core::serde_json::Map;
+
+    #[derive(Debug)]
+    struct DummyErr { msg: &'static str, src: Option<Box<DummyErr>> }
+    impl std::fmt::Display for DummyErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.msg) }
+    }
+    impl std::error::Error for DummyErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.src.as_deref().map(|e| e as _) }
+    }
+
+    #[test]
+    fn format_agent_err_expands_source_chain() {
+        let err = DummyErr { msg: "outer", src: Some(Box::new(DummyErr { msg: "inner root cause", src: None })) };
+        let text = format_agent_err(&err);
+        assert!(text.contains("outer"));
+        assert!(text.contains("caused by: inner root cause"));
+    }
 
     #[test]
     fn tool_done_matches_by_call_id_out_of_order() {
