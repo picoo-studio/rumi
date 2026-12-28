@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 
 use crate::turn::AgentMsg;
 
+pub(crate) use agent::SteerQueue;
 use agent::apply_agent_msg;
-pub(crate) use agent::{SteerHook, SteerQueue};
 use app::{UiState, handle_key, insert_text, paste_from_clipboard};
 use platform::{macos_cmd_down, macos_v_key_down};
 

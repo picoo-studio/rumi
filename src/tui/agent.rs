@@ -1,9 +1,8 @@
 //! Agent turn spawning, streaming events, and `CallId`-matched tool state updates.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
-use rig_agent::agent::{Agent, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, RequestPatch};
+use rig_agent::agent::Agent;
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message, Text, UserContent};
 use tokio::sync::mpsc;
 
@@ -12,19 +11,7 @@ use crate::turn::{self, AgentMsg};
 use super::app::{Entry, UiState};
 use super::platform::hhmmss_now;
 
-pub(crate) type SteerQueue = Arc<Mutex<Vec<String>>>;
-
-pub(crate) struct SteerHook(pub(crate) SteerQueue);
-
-impl AgentHook for SteerHook {
-    async fn on_completion_call(&self, _ctx: &HookContext, event: CompletionCallEvent<'_>) -> CompletionCallAction {
-        let pending: Vec<String> = self.0.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
-        if pending.is_empty() { return CompletionCallAction::Continue; }
-        let mut history = event.history.to_vec();
-        for msg in pending { history.push(Arc::new(Message::from(format!("[用户插话] {msg}")))); }
-        CompletionCallAction::Patch(RequestPatch::new().history(history))
-    }
-}
+pub(crate) use crate::turn::SteerQueue;
 
 pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
     let attached: Vec<PathBuf> = std::mem::take(&mut ui.pending_images)
@@ -39,7 +26,7 @@ pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiStat
     ui.entries.push(Entry::User { text: prompt.clone(), ts: hhmmss_now() });
     ui.streaming.clear(); ui.active_tool = None; ui.scroll_from_bottom = 0; ui.running = true;
 
-    let history = turn::request_history(&ui.history);
+    let history = turn::seed(&ui.history);
     let (agent, tx) = (agent.clone(), tx.clone());
     ui.active_task = Some(tokio::spawn(async move {
         let user_msg: Message = if attached.is_empty() {
@@ -83,7 +70,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.streaming.clear();
             if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output, ts: hhmmss_now() }); }
-            ui.history.extend(messages); ui.save_history();
+            ui.history.extend(messages); turn::compact_stored(&mut ui.history); ui.save_history();
         }
         AgentMsg::Failed(err) => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.flush_streaming();

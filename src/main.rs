@@ -178,7 +178,7 @@ async fn main() -> anyhow::Result<()> {
     let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
     let agent = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
-        .add_hook(tui::SteerHook(steer.clone()))
+        .add_hook(turn::ContextHook::new(steer.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
