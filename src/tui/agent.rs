@@ -38,6 +38,32 @@ pub(super) enum AgentMsg {
     UpdateDone(Result<String, String>),
 }
 
+const MAX_PROVIDER_RETRIES: usize = 2;
+
+fn strip_historical_images(history: Vec<Message>) -> Vec<Message> {
+    history
+        .into_iter()
+        .map(|msg| match msg {
+            Message::User { content } => Message::User {
+                content: content
+                    .into_iter()
+                    .map(|part| match part {
+                        UserContent::Image(_) => UserContent::Text(Text::new("[Earlier image omitted]")),
+                        other => other,
+                    })
+                    .collect(),
+            },
+            other => other,
+        })
+        .collect()
+}
+
+fn is_retryable_provider_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("provider finish_reason: error")
+        || lower.contains("stream ended without final response")
+}
+
 pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
     let attached: Vec<PathBuf> = std::mem::take(&mut ui.pending_images)
         .into_iter()
@@ -49,7 +75,9 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
 
     let budget = std::env::var("RUMI_CONTEXT_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(64_000usize);
     let wrapped: Vec<Arc<Message>> = ui.history.iter().cloned().map(Arc::new).collect();
-    let history: Vec<Message> = view(&wrapped, &TokenBudget::new(budget)).iter().map(|m| (**m).clone()).collect();
+    let history: Vec<Message> = strip_historical_images(
+        view(&wrapped, &TokenBudget::new(budget)).iter().map(|m| (**m).clone()).collect(),
+    );
     let (agent, tx) = (agent.clone(), tx.clone());
     ui.active_task = Some(tokio::spawn(async move {
         let user_msg: Message = if attached.is_empty() {
@@ -67,31 +95,59 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
             }
             Message::User { content: parts }
         };
-        let mut stream = agent.prompt(user_msg).history(history).stream();
-        let mut final_seen = false;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text { text, .. }))) => {
-                    let _ = tx.send(AgentMsg::TextDelta(text));
+        for attempt in 0..=MAX_PROVIDER_RETRIES {
+            let mut stream = agent.prompt(user_msg.clone()).history(history.clone()).stream();
+            let mut final_seen = false;
+            let mut saw_output = false;
+            let mut saw_tool = false;
+            let mut retry_reason: Option<String> = None;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text { text, .. }))) => {
+                        if !text.is_empty() { saw_output = true; }
+                        let _ = tx.send(AgentMsg::TextDelta(text));
+                    }
+                    Ok(MultiTurnStreamItem::ToolExecutionStarted { tool_call }) => {
+                        saw_tool = true;
+                        let _ = tx.send(AgentMsg::ToolStart(tool_call));
+                    }
+                    Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
+                        let _ = tx.send(AgentMsg::ToolDone(tool_result));
+                    }
+                    Ok(MultiTurnStreamItem::ModelTurnRetried { .. }) => { let _ = tx.send(AgentMsg::Retried); }
+                    Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
+                        final_seen = true;
+                        let output = resp.output();
+                        let _ = tx.send(AgentMsg::Finished { output, messages: resp.messages });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        if attempt < MAX_PROVIDER_RETRIES && !saw_output && !saw_tool && is_retryable_provider_error(&err_str) {
+                            retry_reason = Some(err_str);
+                            break;
+                        }
+                        let _ = tx.send(AgentMsg::Failed(format_agent_err(&err)));
+                        return;
+                    }
                 }
-                Ok(MultiTurnStreamItem::ToolExecutionStarted { tool_call }) => {
-                    let _ = tx.send(AgentMsg::ToolStart(tool_call));
-                }
-                Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
-                    let _ = tx.send(AgentMsg::ToolDone(tool_result));
-                }
-                Ok(MultiTurnStreamItem::ModelTurnRetried { .. }) => { let _ = tx.send(AgentMsg::Retried); }
-                Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
-                    final_seen = true;
-                    let output = resp.output();
-                    let _ = tx.send(AgentMsg::Finished { output, messages: resp.messages });
-                }
-                Ok(_) => {}
-                Err(err) => { let _ = tx.send(AgentMsg::Failed(format_agent_err(&err))); return; }
             }
-        }
-        if !final_seen {
-            let _ = tx.send(AgentMsg::Failed("stream ended without final response".into()));
+            if final_seen {
+                return;
+            }
+            if retry_reason.is_none() {
+                let msg = "stream ended without final response";
+                if attempt < MAX_PROVIDER_RETRIES && !saw_output && !saw_tool {
+                    retry_reason = Some(msg.to_string());
+                } else {
+                    let _ = tx.send(AgentMsg::Failed(msg.into()));
+                    return;
+                }
+            }
+            if retry_reason.is_some() {
+                let _ = tx.send(AgentMsg::Retried);
+                tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1))).await;
+            }
         }
     }));
 }
@@ -199,6 +255,36 @@ mod tests {
     }
     impl std::error::Error for DummyErr {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.src.as_deref().map(|e| e as _) }
+    }
+
+    #[test]
+    fn strip_historical_images_replaces_only_images() {
+        let hist = vec![Message::User {
+            content: vec![
+                UserContent::Text(Text::new("look at this")),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::Raw(vec![1, 2, 3, 4]),
+                    media_type: Some(ImageMediaType::PNG),
+                    ..Default::default()
+                }),
+            ],
+        }];
+        let stripped = strip_historical_images(hist);
+        match &stripped[0] {
+            Message::User { content } => {
+                assert_eq!(content.len(), 2);
+                assert!(matches!(&content[0], UserContent::Text(t) if t.text == "look at this"));
+                assert!(matches!(&content[1], UserContent::Text(t) if t.text == "[Earlier image omitted]"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retryable_provider_error_matches_finish_reason_error() {
+        assert!(is_retryable_provider_error("ResponseError: the provider failed the turn without an answer: Provider finish_reason: error"));
+        assert!(is_retryable_provider_error("stream ended without final response"));
+        assert!(!is_retryable_provider_error("401 Unauthorized"));
     }
 
     #[test]
