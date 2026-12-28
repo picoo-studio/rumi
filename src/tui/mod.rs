@@ -23,7 +23,9 @@ use ratatui::backend::CrosstermBackend;
 use rig_agent::agent::Agent;
 use tokio::sync::mpsc;
 
-use agent::{AgentMsg, apply_agent_msg};
+use crate::turn::AgentMsg;
+
+use agent::apply_agent_msg;
 pub(crate) use agent::{SteerHook, SteerQueue};
 use app::{UiState, handle_key, insert_text, paste_from_clipboard};
 use platform::{macos_cmd_down, macos_v_key_down};
@@ -42,6 +44,7 @@ impl Drop for TermGuard {
 }
 
 pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf) -> anyhow::Result<()> {
+    let mut inbox = crate::inbox::Inbox::open(&history::workspace_key(&cwd))?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
@@ -109,6 +112,10 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     _ => {}
                 }
             }
+            Some(prompt) = inbox.rx.recv(), if !ui.running => {
+                agent::start_turn(prompt, Vec::new(), &mut ui, &agent, &tx);
+                dirty = true;
+            }
             maybe_msg = rx.recv() => {
                 if let Some(msg) = maybe_msg {
                     apply_agent_msg(msg, &mut ui);
@@ -139,6 +146,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     }
     let want_restart = ui.want_restart;
     drop(_guard);
+    drop(inbox);
     if want_restart {
         use std::os::unix::process::CommandExt;
         return Err(std::process::Command::new(std::env::current_exe()?).args(std::env::args_os().skip(1)).exec().into());

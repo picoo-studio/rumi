@@ -12,6 +12,7 @@
   - `/lesson <一句话>` — 追加经验到 `~/.rumi/lessons.md`（重启后自动注入末尾 40 条）
   - `/update` — 后台拉主线、编 release 并原子替换二进制
   - `/restart` — 原地 `exec` 重启当前二进制（不断 `tmux` / SSH）
+  - `/session` — 显示当前工作区的会话 ID，供 `rumi send` 使用
   - `/help`（`/?`）— 显示本速览
 - **退出 / 停止**：`Ctrl+C` 运行中立即停止本轮，空闲时 2 秒内连按两次退出；输入为空且空闲时 `Ctrl+D` 直接退出
 
@@ -21,6 +22,20 @@
 cargo run            # 开发运行
 rumi update          # 自更新（拉 origin/main 并原子替换 release）
 ```
+
+### 无界面执行与投递
+
+```bash
+# 独立执行一轮，最终答复写 stdout；不读写 TUI 历史。
+rumi run --headless --cwd /path/to/workspace -- '查 QA 批次，只返回状态，不改任何数据'
+
+# 先在目标 Rumi 窗口执行 /session，填入显示的 ID。
+rumi send --session <会话ID> -- '继续跟进当前任务，只读核查并汇报'
+```
+
+`send` 只投递到同机、同一用户下在线的 TUI。忙时消息排队，当前轮结束后再开新一轮；成功仅表示已入队。队列在内存中，关闭 TUI 不保留未执行的消息；目标离线会报错，不偷偷启动新会话。会话 ID 基于工作目录，同一工作目录只能有一个在线 TUI。
+
+由 cron 调用时请使用 `rumi` 的绝对路径；需要 UI 关闭后仍能执行时，用 `run --headless`，不是 `send`。Rumi 不创建定时任务，也不自动重发确认不明的投递。
 
 环境变量 / `~/.rumi/llm.json`：
 ```bash

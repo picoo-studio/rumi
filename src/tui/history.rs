@@ -32,7 +32,7 @@ pub(crate) struct LoadedHistory {
 }
 
 /// Stable FNV-1a 64-bit hash so each workspace gets its own history file across runs.
-fn workspace_key(cwd: &Path) -> String {
+pub(crate) fn workspace_key(cwd: &Path) -> String {
     let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let h = canonical.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, b| {
         (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)

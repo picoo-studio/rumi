@@ -1,5 +1,8 @@
+mod cli;
+mod inbox;
 mod theme;
 mod tui;
+mod turn;
 mod update;
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -138,12 +141,21 @@ where T: rmcp::transport::IntoTransport<rmcp::RoleClient, E, A>, E: std::error::
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let headless = match args.first().map(String::as_str) {
+        None => None,
+        Some("run") => {
+            if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") { println!("{}", cli::RUN_HELP); return Ok(()); }
+            Some(cli::run_args(&args[1..])?)
+        }
+        Some("send") => {
+            if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") { println!("{}", cli::SEND_HELP); return Ok(()); }
+            return cli::send(&args[1..]);
+        }
         Some("update") => return run_update_cli(&args[1..]),
         Some("-V" | "--version") => { println!("rumi {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
-        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本"); return Ok(()); }
-        _ => {}
-    }
+        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n  {}\n  {}\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本", cli::RUN_HELP.trim_start_matches("用法: "), cli::SEND_HELP.trim_start_matches("用法: ")); return Ok(()); }
+        Some(other) => anyhow::bail!("未知命令：{other}（运行 rumi --help）"),
+    };
 
     let llm: serde_json::Value = data_dir().and_then(|d| std::fs::read_to_string(d.join("llm.json")).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let opt = |env, key| std::env::var(env).ok().or_else(|| llm.get(key).and_then(|v| v.as_str()).map(str::to_string)).filter(|s| !s.is_empty());
@@ -151,14 +163,17 @@ async fn main() -> anyhow::Result<()> {
     let model_name = opt("MAGPIE_MODEL", "model").ok_or_else(|| anyhow::anyhow!("缺少模型名：请配置 ~/.rumi/llm.json 的 model 或 MAGPIE_MODEL"))?;
     let client = OpenAIConfig::new(opt("MAGPIE_API_KEY", "api_key").unwrap_or_default()).with_base_url(base_url).with_route(Route::Chat).client();
 
-    let cwd = std::env::current_dir()?;
+    let cwd = match headless.as_ref() {
+        Some((cwd, _)) => cwd.clone(),
+        None => std::env::current_dir()?,
+    };
     let root = workspace::Root { base: Some(cwd.clone()), ..Default::default() };
     let seen = Seen::default();
     let mut shell = Shell::default();
     shell.launcher.cwd = Some(cwd.clone());
 
     let handle = ToolServer::new().owner("rumi").run();
-    spawn_mcp_restore(handle.clone(), cwd.clone());
+    if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let preamble = format!("You are a concise assistant with access to local file, shell, and optional MCP tools; load an MCP server with the `mcp` tool before calling its tools. Read files before editing them. Answer directly and accurately based on tool outputs.{}", load_lessons(data_dir()));
     let agent = AgentBuilder::new(client.completion(&model_name))
@@ -171,7 +186,10 @@ async fn main() -> anyhow::Result<()> {
         .dynamic_tool(mcp_gateway(handle))
         .default_max_turns(128)
         .build();
-    tui::run(agent, steer, model_name, cwd).await
+    match headless {
+        Some((_, prompt)) => cli::headless(&agent, prompt).await,
+        None => tui::run(agent, steer, model_name, cwd).await,
+    }
 }
 
 #[cfg(test)]

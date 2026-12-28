@@ -18,5 +18,5 @@ rig-agent = "0.47.1"
 rig-core = "0.47.1"
 rig-tools = "0.47.1"
 rmcp = { version = "3.9", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"

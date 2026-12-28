@@ -12,8 +12,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::theme::Palette;
+use crate::turn::AgentMsg;
 
-use super::agent::{AgentMsg, spawn_turn};
+use super::agent::spawn_turn;
 use super::clipboard;
 use super::detail::PanelState;
 use super::history;
@@ -309,6 +310,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
                 Err(e) => ui.push_error(format!("写入失败：{e}")),
             }
         }
+        "/session" => ui.push_notice(format!("Rumi 会话：{}（在线时可用 rumi send --session 投递）", history::workspace_key(&ui.cwd))),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/help" | "/?" => {
