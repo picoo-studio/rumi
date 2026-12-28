@@ -1,5 +1,5 @@
-//! Shared CLI/TUI self-update: locate primary repo from `current_exe()` (fallback `cwd`),
-//! verify clean `main`, fetch + build `--release`, and atomically replace when needed.
+//! Shared CLI/TUI self-update: locate the primary repo via `current_exe()`, the install
+//! marker beside the binary, or `cwd`; verify clean `main`, fetch + build `--release`, and atomically replace when needed.
 
 use std::ffi::OsStr;
 use std::io;
@@ -8,6 +8,10 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const RUMI_BIN_NAME: &str = "rumi";
+
+/// 装在仓库外的二进制（如 `~/.local/libexec/rumi/rumi`）靠安装时写在它旁边的这行字找回主仓：
+/// TUI 的 `/update` 用的是随手的工作目录，往往不在仓库里。
+const REPO_MARKER: &str = "rumi.source-repo";
 
 fn short_sha(sha: &str) -> &str { &sha[..sha.len().min(7)] }
 
@@ -75,10 +79,26 @@ fn exe_repo_candidate(exe: &Path) -> Option<PathBuf> {
 
 fn primary_repo_root(cwd: &Path) -> Result<PathBuf, String> {
     if let Some(root) = std::env::current_exe().ok()
-        .and_then(|e| exe_repo_candidate(&e))
+        .and_then(|e| exe_repo_candidate(&e).or_else(|| repo_from_marker(&e)))
         .and_then(|c| primary_repo_root_at(&c).ok())
     { return Ok(root); }
     primary_repo_root_at(cwd)
+}
+
+fn marker_path(bin: &Path) -> Option<PathBuf> {
+    Some(bin.parent()?.join(REPO_MARKER))
+}
+
+/// 读安装时记下的主仓位置；文件没了或仓库已不在本地就当作没有。
+fn repo_from_marker(bin: &Path) -> Option<PathBuf> {
+    let root = PathBuf::from(std::fs::read_to_string(marker_path(bin)?).ok()?.trim());
+    (root.join("Cargo.toml").is_file() && root.join(".git").exists()).then_some(root)
+}
+
+fn write_marker(bin: &Path, repo: &Path) {
+    if let Some(path) = marker_path(bin) {
+        let _ = std::fs::write(path, repo.display().to_string());
+    }
 }
 
 fn primary_repo_root_at(cwd: &Path) -> Result<PathBuf, String> {
@@ -175,7 +195,11 @@ fn install_binary(source: &Path, target: &Path) -> Result<bool, String> {
         std::fs::rename(&temp, &dst).map_err(|e| e.to_string())
     })();
     if res.is_err() { let _ = std::fs::remove_file(&temp); }
-    res.map(|()| true).map_err(|e| format!("原子替换 {} 失败: {e}", dst.display()))
+    res.map_err(|e| format!("原子替换 {} 失败: {e}", dst.display()))?;
+    if let Some(repo) = exe_repo_candidate(&src) {
+        write_marker(&dst, &repo);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -201,6 +225,23 @@ mod tests {
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"rumi\"\n").unwrap();
         std::fs::write(&bin, b"bin").unwrap();
         assert_eq!(exe_repo_candidate(&bin), Some(std::fs::canonicalize(&dir).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_round_trips_the_repo_next_to_the_binary() {
+        let dir = temp_dir("marker");
+        let bin = dir.join("libexec/rumi");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"bin").unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"rumi\"\n").unwrap();
+        assert_eq!(repo_from_marker(&bin), None, "no marker yet");
+        write_marker(&bin, &repo);
+        assert_eq!(repo_from_marker(&bin), Some(repo.clone()), "marker points at the repo");
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(repo_from_marker(&bin), None, "a stale marker is ignored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
