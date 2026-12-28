@@ -14,9 +14,7 @@ pub(super) enum Content {
 }
 
 /// 粘贴截图的临时文件目录：数据目录下的 `cache/clipboard`（默认 `~/.rumi/cache/clipboard`）。
-pub(super) fn dir(data: &Path) -> PathBuf {
-    data.join("cache/clipboard")
-}
+pub(super) fn dir(data: &Path) -> PathBuf { data.join("cache/clipboard") }
 
 /// 把一张 PNG 写成递增编号的临时文件，永不覆盖已有文件。
 pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {

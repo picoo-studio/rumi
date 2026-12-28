@@ -93,9 +93,7 @@ fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize) -> O
     (start > 0 && hang + UnicodeWidthStr::width(&buf[start..]) + cw <= width).then_some(start)
 }
 
-fn is_no_line_start(ch: char) -> bool {
-    matches!(ch, '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〕' | '〉' | '”' | '’')
-}
+fn is_no_line_start(ch: char) -> bool { matches!(ch, '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〕' | '〉' | '”' | '’') }
 
 fn kinsoku_break_at(buf: &str, row_has: bool, ch: char, cw: usize, width: usize, hang: usize) -> Option<usize> {
     if !is_no_line_start(ch) { return None; }
@@ -120,9 +118,7 @@ fn pop_kinsoku(row: &mut Vec<Span<'static>>, cw: usize, width: usize, hang: usiz
     Some((prev, style, prev_w))
 }
 
-pub(super) fn span_width(spans: &[Span]) -> usize {
-    spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum()
-}
+pub(super) fn span_width(spans: &[Span]) -> usize { spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum() }
 
 pub(super) fn fit(s: &str, max: usize) -> String {
     if max == 0 { return String::new(); }

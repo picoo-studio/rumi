@@ -31,9 +31,7 @@ pub(super) fn macos_v_key_down() -> bool {
 
 pub(super) fn hhmmss_now() -> String {
     // Local clock formatting via libc localtime_r for crisp HH:MM:SS without extra crates.
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()) as i64;
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
     let rem = secs.rem_euclid(86_400);
     #[cfg(unix)]
     unsafe {
@@ -42,27 +40,13 @@ pub(super) fn hhmmss_now() -> String {
         }
         #[repr(C)]
         struct Tm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            tm_gmtoff: i64,
-            tm_zone: *const i8,
+            tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32, tm_mon: i32, tm_year: i32,
+            tm_wday: i32, tm_yday: i32, tm_isdst: i32, tm_gmtoff: i64, tm_zone: *const i8,
         }
         let mut tm = std::mem::zeroed::<Tm>();
         if !localtime_r(&secs, &mut tm).is_null() {
             return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
         }
     }
-    format!(
-        "{:02}:{:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
 }

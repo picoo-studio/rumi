@@ -65,9 +65,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         let p = ui.palette;
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
         let mut inline_active_shown = false;
-        let mut i = 0;
+        let order = tool_order(&ui.entries);
 
-        while i < ui.entries.len() {
+        for (pos, &i) in order.iter().enumerate() {
             if let Entry::Tool { .. } = &ui.entries[i] {
                 let mut end = i;
                 let mut group = Vec::new();
@@ -83,11 +83,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref()));
                 inline_active_shown |= show_tail;
                 let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref());
-                total += 1;
-                blocks.push(BlockRef::Owned(vec![line]));
-                i = end;
+                total += 2;
+                blocks.push(BlockRef::Owned(vec![line, Line::default()]));
                 continue;
             }
+            let next_is_tool = order.get(pos + 1).is_some_and(|&j| matches!(ui.entries[j], Entry::Tool { .. }));
             if cache.get(i).is_none() {
                 let block = match &ui.entries[i] {
                     Entry::User { text, ts } => {
@@ -104,7 +104,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
                         ])];
                         b.extend(render_assistant_body(ui, text, width));
-                        b.push(Line::default());
+                        if !next_is_tool { b.push(Line::default()); }  // 紧跟工具组时不留空行，工具行贴住答复
                         b
                     }
                     Entry::System { text } => {
@@ -126,7 +126,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             }
             total += cache.get(i).map_or(0, <[Line<'static>]>::len);
             blocks.push(BlockRef::Cached(i));
-            i += 1;
         }
 
         if !ui.streaming.is_empty() {
@@ -206,6 +205,19 @@ fn stream_split_at(text: &str) -> usize {
 
 fn status_text(active_tool: Option<&str>) -> String {
     active_tool.map_or_else(|| "正在思考中".into(), |t| format!("正在 {t}"))
+}
+
+/// 渲染顺序：工具组后紧跟 rumi 答复时把答复块提前 —— 工具行落在答复内容尾部，不挂在下一块顶部。
+fn tool_order(e: &[Entry]) -> Vec<usize> {
+    let (mut order, mut k) = (Vec::with_capacity(e.len()), 0usize);
+    while k < e.len() {
+        let end = k + e[k..].iter().take_while(|x| matches!(x, Entry::Tool { .. })).count();
+        let hoist = end > k && matches!(e.get(end), Some(Entry::Assistant { .. }));
+        order.extend(hoist.then_some(end));
+        order.push(k);
+        k = if hoist { end + 1 } else { end.max(k + 1) };
+    }
+    order
 }
 
 /// Spotlight sweep: 80ms per cell, bright core sweeps left-to-right across the text.
@@ -436,5 +448,14 @@ mod tests {
         assert_eq!((hits[0].0, hits[0].1), (3, 23));
         let link = Line::from(Span::styled("~/.rumi/notes/My Note.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
         assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "~/.rumi/notes/My Note.md".to_string())));
+    }
+
+    #[test]
+    fn tool_groups_trail_the_assistant_reply() {
+        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
+        let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
+        let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
+        assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
+        assert_eq!(tool_order(&e[..3]), [0, 1]);
     }
 }
