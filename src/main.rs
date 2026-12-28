@@ -72,7 +72,8 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("update") => return run_update_cli(&args[1..]),
-        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update"); return Ok(()); }
+        Some("-V" | "--version") => { println!("rumi {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
+        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本"); return Ok(()); }
         _ => {}
     }
 
