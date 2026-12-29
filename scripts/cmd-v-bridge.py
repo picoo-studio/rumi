@@ -44,7 +44,7 @@ def main():
                 if frontmost_is_terminal() and clipboard_is_image_only():
                     subprocess.Popen(
                         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-                         "briefguo@100.83.197.97", "/opt/homebrew/bin/tmux send-keys -t rumi C-v"],
+                         "-p", "9802", "briefguo@wt.picoo.studio", "/opt/homebrew/bin/tmux send-keys -t rumi C-v"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
             except Exception:

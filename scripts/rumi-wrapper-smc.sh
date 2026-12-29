@@ -11,8 +11,10 @@ if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
         wpid=$!
         trap '[ -n "$wpid" ] && kill "$wpid" 2>/dev/null || true' EXIT INT TERM HUP
     fi
-    ssh -t -o ConnectTimeout=5 briefguo@100.83.197.97 'RUMI_CLIPBOARD_PNG_CMD="$HOME/.rumi/bin/remote-clipboard-png.sh" /opt/homebrew/bin/tmux new-session -A -s rumi -c "$HOME" "$HOME/Documents/GitHub/rumi/target/release/rumi"'
-    rc=$?
+    ATTACH='RUMI_CLIPBOARD_PNG_CMD="$HOME/.rumi/bin/remote-clipboard-png.sh" /opt/homebrew/bin/tmux new-session -A -s rumi -c "$HOME" "$HOME/Documents/GitHub/rumi/target/release/rumi"'
+    # 直连公网入口：wt.picoo.studio:9802（家门口路由器端口映射到本机 sshd 22）；连不上（ssh 255）才退回 Tailscale
+    ssh -t -o ConnectTimeout=5 -p 9802 briefguo@wt.picoo.studio "$ATTACH"; rc=$?
+    if [ "$rc" -eq 255 ]; then ssh -t -o ConnectTimeout=5 briefguo@100.83.197.97 "$ATTACH"; rc=$?; fi
     [ -n "$wpid" ] && kill "$wpid" 2>/dev/null || true
     exit $rc
 fi
