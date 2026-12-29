@@ -87,12 +87,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             if cache.get(i).is_none() {
                 let block = match &ui.entries[i] {
                     Entry::User { text, ts } => {
-                        let mut b = vec![Line::from(Span::styled(ts.clone(), Style::default().fg(p.dim))).right_aligned()];
-                        for line in wrap_lines(vec![Span::styled(text.clone(), Style::default().fg(p.self_corner))], bubble_cap, 0) {
-                            b.push(line.right_aligned());
-                        }
-                        b.push(Line::default());
-                        b.into_iter().map(RenderLine::from).collect()
+                        let mut b = vec![RenderLine::from(Line::from(Span::styled(ts.clone(), Style::default().fg(p.dim))).right_aligned())];
+                        let bubble: Vec<Line<'static>> = wrap_lines(vec![Span::styled(text.clone(), Style::default().fg(p.self_corner))], bubble_cap, 0).into_iter().map(Line::right_aligned).collect();
+                        b.extend(wrapped_lines(bubble));
+                        b.push(RenderLine::default());
+                        b
                     }
                     Entry::Assistant { text, ts } => {
                         let mut b = vec![Line::from(vec![
@@ -104,18 +103,18 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b
                     }
                     Entry::System { text } => {
-                        let mut b = wrap_lines(vec![Span::raw(BODY_INDENT), Span::styled(text.clone(), Style::default().fg(p.dim))], width, BODY_INDENT.len());
-                        b.push(Line::default());
-                        b.into_iter().map(RenderLine::from).collect()
+                        let mut b = wrapped_lines(wrap_lines(vec![Span::raw(BODY_INDENT), Span::styled(text.clone(), Style::default().fg(p.dim))], width, BODY_INDENT.len()));
+                        b.push(RenderLine::default());
+                        b
                     }
                     Entry::Error { text } => {
-                        let mut b = wrap_lines(vec![
+                        let mut b = wrapped_lines(wrap_lines(vec![
                             Span::raw(BODY_INDENT),
                             Span::styled("✗ ", Style::default().fg(p.err)),
                             Span::styled(text.clone(), Style::default().fg(p.err)),
-                        ], width, BODY_INDENT.len() + 2);
-                        b.push(Line::default());
-                        b.into_iter().map(RenderLine::from).collect()
+                        ], width, BODY_INDENT.len() + 2));
+                        b.push(RenderLine::default());
+                        b
                     }
                     Entry::Tool { .. } => unreachable!(),
                 };
@@ -158,7 +157,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let dim_style = Style::default().fg(ui.palette.dim);
     let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
-    let mut visible = Vec::with_capacity(view_h); let mut cursor = 0usize;
+    let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
     for block in blocks {
         let slice: &[RenderLine] = match &block {
             BlockRef::Cached(idx) => cache.get(*idx).unwrap_or(&[]),
@@ -175,6 +174,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     for span in &mut row.spans { span.style = dim_style; }
                 }
                 visible.push(row);
+                wrapped.push(line.wrapped);
             }
         }
         cursor = end;
@@ -182,6 +182,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     }
     ui.transcript_cache = cache;
 
+    // 鼠标选中/复制都基于屏上这几行（含右对齐偏移与折行延续标记）。
+    let running = ui.running;
+    ui.select.observe(body_area, &visible, &wrapped, running);
+    ui.select.paint(&mut visible, &ui.palette);
     frame.render_widget(Paragraph::new(visible), body_area);
     scrollbar_always(frame, area, total, top, &ui.palette);
 }
@@ -290,6 +294,15 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         spans.push(Span::styled(label.to_string(), Style::default().fg(palette.mist)));
     }
     Line::from(spans)
+}
+
+/// 折行结果 → RenderLine，除首行外都标成延续行（鼠标复制时接上不换行）。
+fn wrapped_lines(lines: Vec<Line<'static>>) -> Vec<RenderLine> {
+    lines.into_iter().enumerate().map(|(i, line)| {
+        let mut row = RenderLine::from(line);
+        row.wrapped = i > 0;
+        row
+    }).collect()
 }
 
 fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {

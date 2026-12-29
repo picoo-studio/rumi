@@ -50,11 +50,13 @@ impl LinkSpan {
 pub(super) struct RenderLine {
     pub line: Line<'static>,
     pub web: Vec<(u16, u16, Arc<str>)>,
+    /// 软折行的延续行：鼠标复制时接在上一行后面，不插换行。
+    pub wrapped: bool,
 }
 
 impl From<Line<'static>> for RenderLine {
     fn from(line: Line<'static>) -> Self {
-        Self { line, web: Vec::new() }
+        Self { line, web: Vec::new(), wrapped: false }
     }
 }
 
@@ -73,7 +75,7 @@ impl RenderLine {
                 s.span
             })
             .collect::<Vec<_>>();
-        Self { line: Line::from(spans), web }
+        Self { line: Line::from(spans), web, wrapped: false }
     }
 
     pub fn indent(mut self, prefix: &'static str) -> Self {

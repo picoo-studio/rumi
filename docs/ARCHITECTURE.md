@@ -17,22 +17,23 @@
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
 |---|---|
-| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标滚轮滚动、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
-| `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话）、斜杠命令（`/clear`、`/copy`、`/lesson`、`/update`、`/restart`、`/help`） |
+| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标事件分发（左键选中交给 `select.rs`，松开且未拖动才算点击链接）、滚轮滚动、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
+| `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话、`Ctrl+Y` 复制上一条回复）、斜杠命令（`/clear`、`/copy`、`/lesson`、`/update`、`/restart`、`/help`） |
 | `agent.rs` | UI 侧的流式文本增量、按 `CallId` 匹配工具状态、图片附件、`tool_arg_hint`（剥离 `set -e` 前缀，shell 72 / path & search 48）；`SteerQueue` 由 `agent.rs` 转出、消费在 `turn::ContextHook` |
 | `history.rs` | 按工作目录 FNV-1a 哈希持久化到 `~/.rumi/history/<hash>.json`（`version: 1`），原子写；`/clear` 删除 |
-| `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部，运行中工具名单独扫光高亮、参数弱化分开显示；`scroll_from_bottom` 钳制至 `max_scroll` |
+| `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部，运行中工具名单独扫光高亮、参数弱化分开显示；`scroll_from_bottom` 钳制至 `max_scroll`；每帧把可见行（原文 + 折行延续标记）交给 `select.rs` |
 | `paint.rs` | 软换行、悬挂缩进、中文避头点、滚动条、截断工具函数 |
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
 | `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
 | `links.rs` | 网页目标与显示文本独立保存；折行、表格和视口命中保留完整 URL，按需异步调用系统浏览器 |
-| `clipboard.rs` | 剪贴板文字与 PNG 截图双向：`/copy` 写文字，粘贴读文字或 PNG（支持 `RUMI_CLIPBOARD_PNG_CMD` 外部钩子读远端剪贴板，存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
+| `clipboard.rs` | 剪贴板文字与 PNG 截图双向：`/copy` 与鼠标选中写文字，粘贴读文字或 PNG（支持 `RUMI_CLIPBOARD_PNG_CMD` 外部钩子读远端剪贴板，存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
+| `select.rs` | 鼠标选中对话记录并复制：拖选、双击选词（字母数字/下划线连排，标点单选）、三击整行（含折行延续）；松开即写剪贴板并发 toast；生成中/滚动/`Esc`/单击清选区；只映射视口可见行 |
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,596` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,026 / 1,000 行**，已超软上限，待抽瘦）、17 个 Rust 源文件、30 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 706 prod）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,848` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,032 / 1,000 行**，已超软上限，待抽瘦）、18 个 Rust 源文件、34 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 706 prod）继续加功能前先评估抽重复或拆分。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：双机 `tmux` 无缝会话与 SMC `Cmd+V` 贴图桥接脚本归档在 `scripts/`（不进 Rust 二进制内核）。
-- **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（`/copy`）、自更新。
+- **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
-- **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染。
+- **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染；鼠标选中只映射视口可见行（O(可见行字符数)，不扫整段历史），无选区时不高亮拆 span。

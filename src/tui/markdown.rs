@@ -63,7 +63,11 @@ pub(super) fn wrap_lines(spans: Vec<Span<'static>>, width: usize, hang: usize) -
 }
 
 fn wrap_link_lines(spans: Vec<LinkSpan>, width: usize, hang: usize) -> Vec<RenderLine> {
-    wrap_link_spans(spans, width, hang).into_iter().map(RenderLine::linked).collect()
+    wrap_link_spans(spans, width, hang).into_iter().enumerate().map(|(i, row)| {
+        let mut line = RenderLine::linked(row);
+        line.wrapped = i > 0;
+        line
+    }).collect()
 }
 
 pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {

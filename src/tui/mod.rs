@@ -9,6 +9,7 @@ mod links;
 mod markdown;
 mod paint;
 mod platform;
+mod select;
 mod view;
 
 use std::io;
@@ -173,16 +174,20 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
 
 fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) -> bool {
     match kind {
-        MouseEventKind::Down(MouseButton::Left) => { open_link(col, row, ui, tx); true }
+        MouseEventKind::Down(MouseButton::Left) => { select::down(col, row, ui); true }
+        MouseEventKind::Drag(MouseButton::Left) => { select::drag(col, row, ui); true }
+        // 单击（没拖过）才算点击链接：拖选不应把链接打开。
+        MouseEventKind::Up(MouseButton::Left) => { if select::up(col, row, ui) { open_link(col, row, ui, tx); } true }
         MouseEventKind::ScrollUp => {
+            ui.select.clear();
             if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP); }
             else { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(WHEEL_STEP); }
             true
         }
         MouseEventKind::ScrollDown => {
-            if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
-            else if ui.scroll_from_bottom > 0 { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); true }
-            else { false }
+            if ui.panel.is_open() { ui.select.clear(); ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
+            else if ui.scroll_from_bottom > 0 { ui.select.clear(); ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); true }
+            else { ui.select.clear() }
         }
         _ => false,
     }

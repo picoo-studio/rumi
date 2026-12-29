@@ -79,6 +79,7 @@ pub(super) struct UiState {
     pub(super) running: bool,
     pub(super) active_task: Option<JoinHandle<()>>,
     pub(super) panel: PanelState,
+    pub(super) select: super::select::State,
     pub(super) toast: Option<(String, Instant)>,
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
@@ -94,7 +95,7 @@ impl UiState {
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
-            panel: PanelState::default(), toast: None,
+            panel: PanelState::default(), select: Default::default(), toast: None,
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false,
         }
@@ -237,7 +238,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     match key.code {
         KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.set_toast("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
-        KeyCode::Esc => { if ui.panel.is_open() { ui.panel.close(); } else if ui.running { ui.cancel_active(); } }
+        KeyCode::Esc => { ui.select.clear(); if ui.panel.is_open() { ui.panel.close(); } else if ui.running { ui.cancel_active(); } }
         KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
         KeyCode::PageDown => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10),
         KeyCode::Enter if shift || alt => ui.insert_char('\n'),
