@@ -29,5 +29,6 @@
   3. **复杂度红线**：`Cargo.toml` 新增依赖必须说明为何无法复用现有 `rig` / `std`；能用外部脚本、钩子或组合解决的，不塞进内核常驻进程/线程；新增路径时同步删掉旧路，不叠兼容层。
 
 ## 5. 验证
+- 构建缓存共享：`.cargo/config.toml` 把 `target-dir` 固定到主仓 `target/`，worktree 直接复用依赖产物（不再各自冷编译）；多 worktree 同时构建会在 cargo 文件锁上排队。
 - 每次改动后在 worktree 内跑 `cargo test`（全部通过）+ `cargo clippy --all-targets`（不引入新 warning）+ 核对非测试代码行数（排除 `#[cfg(test)]` 段，确认未超上限且未靠压行凑预算）。
 - 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支；`git push origin main`，确认 `origin/main` 已含该提交（`git rev-list --count origin/main..main` 为 0）才算做完。
