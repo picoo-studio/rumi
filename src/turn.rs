@@ -41,15 +41,24 @@ pub(crate) struct Stats {
 
 pub(crate) type StatsHandle = Arc<Mutex<Stats>>;
 
-/// 每次模型调用前把排队中的插话追到历史尾部，并收集调用统计；不改历史的内容与长度。
+/// 每次模型调用前把排队中的插话追到历史尾部，把已加载 MCP server 的 instructions 拼到 preamble 后面，并收集调用统计。
 pub(crate) struct ContextHook {
     steer: SteerQueue,
     stats: StatsHandle,
+    /// 基础 preamble（启动时那份）；有 server instructions 时以它为头拼接，没有就原样不发 patch。
+    preamble: String,
 }
 
 impl ContextHook {
-    pub(crate) fn new(steer: SteerQueue, stats: StatsHandle) -> Self {
-        Self { steer, stats }
+    pub(crate) fn new(steer: SteerQueue, stats: StatsHandle, preamble: String) -> Self {
+        Self { steer, stats, preamble }
+    }
+
+    /// 把已加载 server 的 instructions 追到 preamble 后面；没有说明时返回 `None`，不覆盖 agent 默认 preamble。
+    fn patched_preamble(&self) -> Option<String> {
+        let block = crate::mcp_instructions_block();
+        if block.is_empty() { return None; }
+        Some(format!("{}{}", self.preamble, block))
     }
 
     /// 有插话时把它们接在历史尾部返回完整历史；没有插话返回 `None`，请求原样发出。
@@ -66,16 +75,18 @@ impl ContextHook {
 
 impl AgentHook for ContextHook {
     async fn on_completion_call(&self, _ctx: &HookContext, event: CompletionCallEvent<'_>) -> CompletionCallAction {
-        let patch = self.steered(event.history);
+        let steered = self.steered(event.history);
+        let preamble = self.patched_preamble();
         {
             let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.calls += 1;
             s.pending_at = Some(Instant::now());
         }
-        match patch {
-            Some(out) => CompletionCallAction::Patch(RequestPatch::new().history(out)),
-            None => CompletionCallAction::Continue,
-        }
+        if steered.is_none() && preamble.is_none() { return CompletionCallAction::Continue; }
+        let mut patch = RequestPatch::new();
+        if let Some(out) = steered { patch = patch.history(out); }
+        if let Some(text) = preamble { patch = patch.preamble(text); }
+        CompletionCallAction::Patch(patch)
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -265,13 +276,22 @@ mod tests {
     #[test]
     fn steered_appends_pending_and_leaves_history_alone() {
         let steer: SteerQueue = Arc::new(Mutex::new(vec!["换个话题".into()]));
-        let hook = ContextHook::new(steer, StatsHandle::default());
+        let hook = ContextHook::new(steer, StatsHandle::default(), "基础 preamble".into());
         let history = vec![Arc::new(Message::user("hi"))];
         let out = hook.steered(&history).expect("pending steer is appended");
         assert_eq!(out.len(), 2);
         assert_eq!(user_text(&out[0]), "hi");
         assert_eq!(user_text(&out[1]), "[用户插话] 换个话题");
         assert!(hook.steered(&history).is_none(), "队列已空，请求原样发出");
+    }
+
+    #[test]
+    fn patched_preamble_appends_loaded_server_instructions() {
+        let hook = ContextHook::new(SteerQueue::default(), StatsHandle::default(), "基础 preamble".into());
+        crate::remember_instructions("hooktest", Some("派单前先读 §6"));
+        let text = hook.patched_preamble().expect("有 server 说明就发 preamble patch");
+        assert!(text.starts_with("基础 preamble"), "基础 preamble 保留在前：{text}");
+        assert!(text.contains("### hooktest\n派单前先读 §6"), "说明拼在后面：{text}");
     }
 
     #[test]

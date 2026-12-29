@@ -5,7 +5,7 @@ mod tui;
 mod turn;
 mod update;
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::{Mutex, OnceLock}, time::Duration};
 
 use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
@@ -39,6 +39,47 @@ fn load_lessons(dir: Option<PathBuf>) -> String {
     format!("\n\nLessons learned:\n{}", lines[start..].join("\n"))
 }
 
+/// MCP server 握手 `instructions` 的寄存处：server 名 → 说明正文（去空白、超长截断）。
+/// 懒加载网关在 [`expand_server`] 连上时写入；[`mcp_instructions_block`] 每轮拼到 preamble 后面，
+/// 让 server 自带的说明（如 aide 的 duty.md）真正进到模型眼前，而不是握手完就丢。
+static SERVER_INSTRUCTIONS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+
+/// 单个 server 说明的上限字数，防止某个 server 的 instructions 挤占上下文。
+const MAX_INSTRUCTION_CHARS: usize = 6000;
+
+fn instructions_registry() -> &'static Mutex<BTreeMap<String, String>> {
+    SERVER_INSTRUCTIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 记下某个 server 的 instructions；空白丢弃，超长截断（末尾标注截断）。
+pub(crate) fn remember_instructions(server: &str, raw: Option<&str>) {
+    let Some(text) = raw.map(str::trim).filter(|t| !t.is_empty()) else { return };
+    let capped = if text.chars().count() > MAX_INSTRUCTION_CHARS {
+        let mut out: String = text.chars().take(MAX_INSTRUCTION_CHARS).collect();
+        out.push_str("\n…（已截断）");
+        out
+    } else {
+        text.to_string()
+    };
+    instructions_registry().lock().unwrap_or_else(|e| e.into_inner()).insert(server.to_string(), capped);
+}
+
+/// 已加载 server 的说明字数；该 server 没有说明时返回 `None`。
+fn instruction_chars(server: &str) -> Option<usize> {
+    instructions_registry().lock().unwrap_or_else(|e| e.into_inner()).get(server).map(|t| t.chars().count())
+}
+
+/// 所有已加载 server 的 instructions 拼成一段，供每轮 preamble 追加；没有则空串。
+pub(crate) fn mcp_instructions_block() -> String {
+    let map = instructions_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() { return String::new(); }
+    let mut out = String::from("\n\nMCP server instructions（各 server 握手时自带的说明，按其执行）：");
+    for (server, text) in map.iter() {
+        out.push_str(&format!("\n\n### {server}\n{text}"));
+    }
+    out
+}
+
 /// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；网关每次调用都读一次（小文件，几微秒），故改配置无需重启。
 fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).or_else(|| data_dir().map(|d| d.join("mcp.json"))) else { return Default::default() };
@@ -67,7 +108,11 @@ fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
             };
             match expand_server(&pick, cfg, &handle).await {
                 Ok(names) if names.is_empty() => Ok(ToolOutput::text(format!("{pick}：tools 白名单未匹配到任何工具"))),
-                Ok(names) => Ok(ToolOutput::text(format!("{pick} 已加载 {} 个工具，此后可直接调用：{}", names.len(), names.join(" ")))),
+                Ok(names) => {
+                    let mut msg = format!("{pick} 已加载 {} 个工具，此后可直接调用：{}", names.len(), names.join(" "));
+                    if let Some(n) = instruction_chars(&pick) { msg.push_str(&format!("（该 server 的 instructions 共 {n} 字，已注入系统提示，按其执行）")); }
+                    Ok(ToolOutput::text(msg))
+                }
                 Err(err) => Ok(ToolOutput::text(format!("{pick} 加载失败：{err}"))),
             }
         })
@@ -79,7 +124,7 @@ async fn expand_server(server: &str, cfg: &serde_json::Value, handle: &ToolServe
     let allow: Vec<String> = cfg.get("tools").and_then(serde_json::Value::as_array)
         .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     let info = client_config("rumi", env!("CARGO_PKG_VERSION"));
-    let tools = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+    let (tools, instructions) = if let Some(url) = cfg.get("url").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
         connect_mcp(info, StreamableHttpClientTransport::from_uri(url)).await
     } else if let Some(program) = cfg.get("command").and_then(serde_json::Value::as_str) {
         let mut cmd = Command::new(program);
@@ -87,6 +132,7 @@ async fn expand_server(server: &str, cfg: &serde_json::Value, handle: &ToolServe
         if let Some(env) = cfg.get("env").and_then(serde_json::Value::as_object) { for (k, v) in env { if let Some(s) = v.as_str() { cmd.env(k, s); } } }
         match TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn() { Ok((t, _)) => connect_mcp(info, t).await, Err(e) => Err(e.to_string()) }
     } else { Err("缺少 url 或 command".to_string()) }?;
+    remember_instructions(server, instructions.as_deref());
     let mut names = Vec::new();
     for tool in tools.into_iter().filter(|t| allow.is_empty() || allow.iter().any(|p| p == "*" || p.eq_ignore_ascii_case(t.name()))) {
         let name = format!("{server}__{}", tool.name());
@@ -131,11 +177,15 @@ fn spawn_mcp_restore(handle: ToolServerHandle, cwd: PathBuf) {
     });
 }
 
-async fn connect_mcp<T, E, A>(info: rmcp::model::ClientConfig, transport: T) -> Result<Vec<rig::tool::rmcp::McpTool>, String>
+async fn connect_mcp<T, E, A>(info: rmcp::model::ClientConfig, transport: T) -> Result<(Vec<rig::tool::rmcp::McpTool>, Option<String>), String>
 where T: rmcp::transport::IntoTransport<rmcp::RoleClient, E, A>, E: std::error::Error + Send + Sync + 'static {
     let client = tokio::time::timeout(Duration::from_secs(5), info.serve(transport)).await
         .map_err(|_| "连接超时".to_string())?.map_err(|e| e.to_string())?;
-    McpConnection::new(client).tools().await.map_err(|e| e.to_string())
+    let conn = McpConnection::new(client);
+    // 握手回执里 server 自带的 instructions（MCP `initialize.instructions`），取不到就是没写。
+    let instructions = conn.peer().peer_info().and_then(|info| info.instructions.clone());
+    let tools = conn.tools().await.map_err(|e| e.to_string())?;
+    Ok((tools, instructions))
 }
 
 /// 轮次与输出预算：`llm.json`（或 `RUMI_MAX_TURNS` / `RUMI_MAX_TOKENS`）可调，`params` 原样透传给网关。
@@ -193,7 +243,7 @@ async fn main() -> anyhow::Result<()> {
     let preamble = format!("你是rumi，可访问本地文件、shell 与可选 MCP 工具；调用某个 MCP 工具前先用 `mcp` 工具加载它的 server。改文件前先读。依据工具输出直接、准确作答。速度规则：互相独立的工具调用放在同一条回复里一起发（并行，别一轮一个）；看过的内容不要重读；先给答案就收尾，不复述工具输出。{}", load_lessons(data_dir()));
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
-        .add_hook(turn::ContextHook::new(steer.clone(), stats.clone()))
+        .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
@@ -241,5 +291,20 @@ mod tests {
             Message::Assistant(AssistantMessage::new(vec![tc("tasks__board"), tc("aide__send")])),
         ];
         assert_eq!(used_mcp_servers(&msgs), vec!["aide", "note", "tasks"]);
+    }
+
+    #[test]
+    fn mcp_instructions_reach_the_model_preamble() {
+        assert!(mcp_instructions_block().is_empty(), "无事前为空");
+        remember_instructions("aide", Some("  用 send 前先读 §6。\n"));
+        remember_instructions("note", Some("   "));
+        remember_instructions("tasks", None);
+        remember_instructions("big", Some(&"字".repeat(MAX_INSTRUCTION_CHARS + 10)));
+        let block = mcp_instructions_block();
+        assert!(block.contains("### aide\n用 send 前先读 §6。"), "说明去空白后按 server 分段注入：{block}");
+        assert!(!block.contains("### note") && !block.contains("### tasks"), "空白/缺失的说明不注入");
+        assert!(block.contains("（已截断）"), "超长说明截断");
+        assert_eq!(instruction_chars("aide"), Some("用 send 前先读 §6。".chars().count()));
+        assert_eq!(instruction_chars("note"), None);
     }
 }
