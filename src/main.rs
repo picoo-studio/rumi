@@ -36,7 +36,7 @@ fn load_lessons(dir: Option<PathBuf>) -> String {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() { return String::new() }
     let start = lines.len().saturating_sub(40);
-    format!("\n\nLessons learned:\n{}", lines[start..].join("\n"))
+    format!("\n\nLessons learned:\n{}", turn::redact_home(&lines[start..].join("\n"), turn::home_dir().as_deref()))
 }
 
 /// MCP server 握手 `instructions` 的寄存处：server 名 → 说明正文（去空白、超长截断）。
@@ -51,15 +51,15 @@ fn instructions_registry() -> &'static Mutex<BTreeMap<String, String>> {
     SERVER_INSTRUCTIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// 记下某个 server 的 instructions；空白丢弃，超长截断（末尾标注截断）。
+/// 记下某个 server 的 instructions；空白丢弃、家目录脱敏、超长截断（末尾标注截断）。
 pub(crate) fn remember_instructions(server: &str, raw: Option<&str>) {
-    let Some(text) = raw.map(str::trim).filter(|t| !t.is_empty()) else { return };
+    let Some(text) = raw.map(str::trim).filter(|t| !t.is_empty()).map(|t| turn::redact_home(t, turn::home_dir().as_deref())) else { return };
     let capped = if text.chars().count() > MAX_INSTRUCTION_CHARS {
         let mut out: String = text.chars().take(MAX_INSTRUCTION_CHARS).collect();
         out.push_str("\n…（已截断，细节读该执行器目录的 duty 文档）");
         out
     } else {
-        text.to_string()
+        text
     };
     instructions_registry().lock().unwrap_or_else(|e| e.into_inner()).insert(server.to_string(), capped);
 }
@@ -246,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
     let preamble = format!(
         "{}\n工作目录：{}\n可用 MCP server：{}\n{}",
         include_str!("preamble.md").trim_end(),
-        cwd.display(),
+        turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
         mcp_list,
         load_lessons(data_dir()),
     );

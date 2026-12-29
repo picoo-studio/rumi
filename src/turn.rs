@@ -41,6 +41,16 @@ pub(crate) struct Stats {
 
 pub(crate) type StatsHandle = Arc<Mutex<Stats>>;
 
+/// 家目录（`$HOME`）；提示词脱敏要用，拿不到时返回 `None`。
+pub(crate) fn home_dir() -> Option<String> { std::env::var("HOME").ok() }
+
+/// 把文本里的家目录前缀换成 `~`：进提示词的路径不带出用户名与本机绝对路径（工具的 `~/` 本身可解析）。
+/// 只在启动拼 preamble 与 MCP 握手时各跑一次，不在每轮热路径；文本里没有家目录前缀时原样返回。
+pub(crate) fn redact_home(text: &str, home: Option<&str>) -> String {
+    let Some(home) = home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) else { return text.to_string() };
+    if text.contains(home) { text.replace(home, "~") } else { text.to_string() }
+}
+
 /// 每次模型调用前把排队中的插话追到历史尾部，把已加载 MCP server 的 instructions 拼到 preamble 后面，并收集调用统计。
 pub(crate) struct ContextHook {
     steer: SteerQueue,
@@ -292,6 +302,18 @@ mod tests {
         let text = hook.patched_preamble().expect("有 server 说明就发 preamble patch");
         assert!(text.starts_with("基础 preamble"), "基础 preamble 保留在前：{text}");
         assert!(text.contains("### hooktest\n派单前先读 §6"), "说明拼在后面：{text}");
+    }
+
+    #[test]
+    fn redact_home_masks_username_prefix() {
+        let text = "工作目录：/Users/someone/Documents/x\n见 /Users/someone/.rumi/executors/aide/duty.md";
+        assert_eq!(
+            redact_home(text, Some("/Users/someone/")),
+            "工作目录：~/Documents/x\n见 ~/.rumi/executors/aide/duty.md",
+            "家目录前缀（含末尾斜杠）换成 ~，用户名不留在提示词里"
+        );
+        assert_eq!(redact_home("无路径", Some("/Users/someone")), "无路径", "不含家目录前缀原样返回");
+        assert_eq!(redact_home("/Users/someone/x", None), "/Users/someone/x", "拿不到 HOME 时不改");
     }
 
     #[test]
