@@ -52,13 +52,13 @@ const KEEP_RATIO: f64 = 0.55;
 /// 历史预算，按估算 token 计。96k 看着宽安全，但每轮 prefill 就得多算这么多 token：实测每多 1k 输入
 /// 约多 26µs/次调用（53k 前缀 2.3s/次 vs 4k 前缀 1.0s/次），所以默认砍到 24k，代价是老细节忘得快。
 /// 要在同一二进制上 A/B，用 `RUMI_CONTEXT_TOKENS=96000` 跑回旧值。
-const DEFAULT_BUDGET: usize = 24_000;
+const DEFAULT_BUDGET: usize = 128_000;
 /// 旧轮被压掉后留下的那行提示的开头，用来认出并替换旧的同一条。
 const TRIM_NOTE: &str = "[更早的对话已压缩";
 /// 助手的旧长回复削到这个字数：它最可再生，先拿它换地方。
-const ASSISTANT_HEAD: usize = 400;
+const ASSISTANT_HEAD: usize = 4000;
 /// 旧工具输出再削时留的头部字数：够认出「跑了什么、看到哪段」，细节让模型重跑。
-const TOOL_HEAD: usize = 1_500;
+const TOOL_HEAD: usize = 10_500;
 
 fn budget() -> usize {
     std::env::var("RUMI_CONTEXT_TOKENS").ok().and_then(|s| s.parse().ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_BUDGET)
