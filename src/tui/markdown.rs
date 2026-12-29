@@ -207,7 +207,7 @@ impl<'a> MdBuilder<'a> {
                 let m = if list.ordered { let n = list.next; list.next += 1; format!("{n}. ") }
                     else if depth % 2 == 1 { "- ".into() } else { "• ".into() };
                 hang += UnicodeWidthStr::width(m.as_str());
-                line.spans.push(LinkSpan::styled(m, Style::default().fg(self.ui.palette.summary)));
+                line.spans.push(LinkSpan::styled(m, Style::default().fg(self.ui.palette.dim)));
                 list.item_hang = hang;
             }
         } else if self.item_depth > 0 {
@@ -251,7 +251,8 @@ impl<'a> MdBuilder<'a> {
             return;
         }
         let p = self.ui.palette;
-        let fg = if self.reader { p.mist } else { p.summary };
+        // 明度阶梯：加粗白（重要）> 正文 > summary/mist（次要：表头、行内代码、md 路径）> dim（补充：引用、列表标记、边框）。
+        let fg = if self.quote_depth > 0 { p.dim } else if self.reader { p.mist } else { p.summary };
         let style = if self.reader || matches!(p.code_bg, Color::Reset) { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
         // 不额外加空格（间距由原文决定），并标记整块不拆：折行时放得下就整块移行。
         self.push_spans(vec![LinkSpan::styled(raw.to_string(), style).keep()]);
@@ -325,7 +326,7 @@ impl<'a> MdBuilder<'a> {
                 }
                 Event::TaskListMarker(checked) => {
                     self.seen_body = true;
-                    self.append_text(if checked { "[x] " } else { "[ ] " }, self.style().fg(self.ui.palette.summary));
+                    self.append_text(if checked { "[x] " } else { "[ ] " }, self.style().fg(self.ui.palette.dim));
                 }
                 Event::Html(raw) | Event::InlineHtml(raw) => { self.seen_body = true; self.append_text(raw.as_ref(), self.style()); }
                 Event::InlineMath(m) | Event::DisplayMath(m) => self.append_text(m.as_ref(), self.style().fg(self.ui.palette.summary)),
@@ -364,7 +365,7 @@ impl<'a> MdBuilder<'a> {
                 if !self.reader {
                     self.start_line(0, true);
                     if self.lines.iter().any(|l| !l.spans.is_empty()) || !self.out.is_empty() { self.ensure_gap(); }
-                    self.styles.push(self.style().fg(p.summary).add_modifier(Modifier::BOLD));
+                    self.styles.push(self.style().fg(p.self_corner).add_modifier(Modifier::BOLD));
                     return;
                 }
                 self.flush();
@@ -395,7 +396,7 @@ impl<'a> MdBuilder<'a> {
                 if self.pending_gap && !self.lists.is_empty() { self.ensure_gap(); }
                 self.pending_gap = false;
             }
-            Tag::BlockQuote(_) => { self.flush_gap(); self.start_line(self.hang(), true); self.quote_depth += 1; }
+            Tag::BlockQuote(_) => { self.flush_gap(); self.start_line(self.hang(), true); self.quote_depth += 1; self.styles.push(self.style().fg(p.dim)); }
             Tag::List(start) => {
                 self.seen_body = true;
                 if self.lists.is_empty() {
@@ -430,7 +431,7 @@ impl<'a> MdBuilder<'a> {
             TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::CodeBlock => {
                 if matches!(tag, TagEnd::Link) {
                     if let Some(dest) = self.md_dest.take() {
-                        let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
+                        let st = Style::default().fg(self.ui.palette.mist).add_modifier(Modifier::UNDERLINED);
                         self.push_spans(vec![LinkSpan::styled(dest, st)]);
                     }
                     self.in_link = false; self.url = None;
@@ -454,6 +455,7 @@ impl<'a> MdBuilder<'a> {
             }
             TagEnd::BlockQuote(_) => {
                 self.quote_depth = self.quote_depth.saturating_sub(1);
+                if self.styles.len() > 1 { self.styles.pop(); }
                 self.start_line(self.hang(), false);
                 if self.lists.is_empty() { self.ensure_gap(); }
             }
@@ -708,6 +710,7 @@ mod tests {
     use super::*;
 
     fn ui() -> UiState { UiState::new(crate::theme::load(), "tester".into(), ".".into()) }
+    fn truecolor_ui() -> UiState { UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "tester".into(), ".".into()) }
     fn join(lines: &[RenderLine]) -> String {
         lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
     }
@@ -763,6 +766,22 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
         assert!(rows.iter().all(|r| !r.contains("  ")), "代码块两侧不再叠空格：{rows:?}");
         assert!(lines.iter().flat_map(|l| &l.line.spans).all(|s| !(s.content.trim().is_empty() && s.style.bg.is_some())), "不应有只包着背景色的空格 span");
+    }
+
+    #[test]
+    fn luminance_tiers_rank_bold_white_over_body_over_aside() {
+        let ui = truecolor_ui();
+        let p = ui.palette;
+        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文\n\n见 [路径](x.md)", 60);
+        let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
+        assert_eq!(span("引用说明").style.fg, Some(p.dim), "引用块正文落最暗一档");
+        assert_eq!(span("• ").style.fg, Some(p.dim), "列表标记落最暗一档");
+        assert_eq!(span("重点").style.fg, Some(p.self_corner), "加粗维持白");
+        assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
+        assert_eq!(span("x.md").style.fg, Some(p.mist), "本地 md 路径降为次要灰");
+        let h = render(&ui, "## 标题\n正文", 40);
+        let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
+        assert_eq!(h1.style.fg, Some(p.self_corner), "聊天里的标题与加粗同为白");
     }
 
     #[test]
