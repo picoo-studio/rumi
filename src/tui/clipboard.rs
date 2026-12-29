@@ -36,6 +36,12 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
 /// 剪贴板此刻有没有文字类型（有则让 Terminal 自己走 Event::Paste，避免粘两遍）。
 pub(super) fn has_text() -> bool { Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some() }
 
+/// 写文字到系统剪贴板（`/copy` 用）。
+pub(super) fn write(text: &str) -> Result<(), String> {
+    let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
+    clipboard.set_text(text.to_string()).map_err(|e| format!("写剪贴板失败: {e}"))
+}
+
 fn read_remote_png() -> Option<Vec<u8>> {
     let cmd = std::env::var("RUMI_CLIPBOARD_PNG_CMD").ok().filter(|s| !s.is_empty())?;
     let out = std::process::Command::new("sh").args(["-c", &cmd]).output().ok()?;

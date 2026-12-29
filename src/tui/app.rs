@@ -243,6 +243,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
         KeyCode::Enter if shift || alt => ui.insert_char('\n'),
         KeyCode::Char('j') if ctrl => ui.insert_char('\n'),
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
+        KeyCode::Char('y') if ctrl => copy_to_clipboard("", ui),
         KeyCode::Enter => {
             let text = ui.take_input();
             if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
@@ -292,6 +293,12 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
     }
 }
 
+fn copy_to_clipboard(arg: &str, ui: &mut UiState) {
+    let text = history::copy_text(arg, &ui.entries);
+    if text.trim().is_empty() { ui.push_notice("没有可复制的内容"); return; }
+    match clipboard::write(&text) { Ok(()) => ui.set_toast(format!("已复制 {} 字", text.chars().count())), Err(err) => ui.push_error(err) }
+}
+
 fn handle_command(text: &str, ui: &mut UiState) -> bool {
     let cmd = text.split_whitespace().next().unwrap_or("");
     match cmd {
@@ -300,6 +307,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.history.clear(); ui.scroll_from_bottom = 0; history::clear(&ui.cwd);
             ui.set_toast("已清空对话");
         }
+        "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
         "/lesson" => {
             let note = text.trim_start().strip_prefix("/lesson").unwrap_or("").trim();
             let Some(dir) = crate::data_dir() else { ui.push_error("找不到 HOME 目录"); return true; };

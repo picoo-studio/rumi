@@ -112,9 +112,34 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
 
 pub(super) fn clear(cwd: &Path) { let _ = fs::remove_file(path_for(cwd)); }
 
+/// `/copy` 要复制的文字：`all` 取整段对话，数字取倒数第 n 条 rumi 回复（缺省 1）。
+/// 取内存里的原始 Markdown，而不是屏上重排过的样子；工具行不进剪贴板。
+pub(super) fn copy_text(arg: &str, entries: &[Entry]) -> String {
+    if arg == "all" {
+        return entries.iter().filter_map(|e| match e {
+            Entry::User { text, .. } => Some(format!("我：{text}")),
+            Entry::Assistant { text, .. } => Some(format!("rumi：{text}")),
+            Entry::System { text } | Entry::Error { text } => Some(format!("· {text}")),
+            Entry::Tool { .. } => None,
+        }).collect::<Vec<_>>().join("\n\n");
+    }
+    let n = arg.parse::<usize>().unwrap_or(1).max(1);
+    entries.iter().rev().filter_map(|e| match e { Entry::Assistant { text, .. } => Some(text.as_str()), _ => None }).nth(n - 1).unwrap_or("").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_text_takes_last_reply_or_whole_transcript() {
+        let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
+        let e = [Entry::User { text: "问".into(), ts: "09:59:00".into() }, Entry::Tool { call_id: None, name: "shell".into(), hint: "ls".into(), done: true, is_err: false }, a("一"), a("二")];
+        assert_eq!(copy_text("", &e), "二");
+        assert_eq!(copy_text("2", &e), "一");
+        assert_eq!(copy_text("9", &e), "");
+        assert_eq!(copy_text("all", &e), "我：问\n\nrumi：一\n\nrumi：二");
+    }
 
     #[test]
     fn round_trips_and_rejects_bad_files() {

@@ -6,9 +6,11 @@
 
 - **对话**：`Enter` 发送；`Shift/Alt+Enter` 或 `Ctrl+J` 换行；`↑`/`↓` 历史输入；`PgUp`/`PgDn` 或滚轮翻阅
 - **生成中插话**：直接按 `Enter` 平滑调整方向（不中断当前工具，下一轮请求生效）
+- **复制**：`Ctrl+Y` 或 `/copy` 把上一条 rumi 回复的原始 Markdown 写进系统剪贴板（`/copy 2` 倒数第二条、`/copy all` 整段对话）
 - **贴图与链接**：`Ctrl/Alt/Super+V` 贴文字或截图；左键点击 HTTP/HTTPS 链接，在 Rumi 所在机器的默认浏览器打开；点击 `.md` / `[[笔记名]]` 链接在右侧打开面板（`Esc` 关闭）
 - **斜杠命令**：
   - `/clear` — 清空当前工作区对话与历史
+  - `/copy [n|all]` — 复制上一条 rumi 回复（`/copy <n>` 倒数第 n 条、`/copy all` 整段对话）到系统剪贴板，粘出去是原始 Markdown
   - `/lesson <一句话>` — 追加经验到 `~/.rumi/lessons.md`（重启后自动注入末尾 40 条）
   - `/update` — 后台拉主线、编 release 并原子替换二进制
   - `/restart` — 原地 `exec` 重启当前二进制（不断 `tmux` / SSH）
