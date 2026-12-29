@@ -1,6 +1,6 @@
 # 20 题回答提速评测集与判分口径
 
-配套字段见 `docs/TRACE.md`；基线记录写在结果文件里（不入库，路径 `~/rumi-out/eval/`）。
+配套字段见 `docs/TRACE.md`；基线记录写在结果文件里（不入库，路径 `~/.rumi/executors/bench/data/`）。这套评测由 `bench` 执行器驱动（`~/.rumi/executors/bench/`，工具 `bench__cases/build/run/status/verdict/trace`，口径见其 `duty.md`）。
 
 ## 1. 目的与铁律
 
@@ -14,9 +14,9 @@
 
 ## 2. 夹具与环境（每次跑前重置）
 
-- 只读夹具：`git worktree add` 出 `aa8c08ba` 的干净副本（**若当轮 main 已前进，改用当轮 SHA 并写进结果文件头**），所有「读/搜索/跑测试」题目都打在这个副本上。
-- 写区：`~/rumi-out/eval/scratch/`，每题跑前清空重建，跑完检查后删除；写题只允许写这里。
-- 预置数据：`~/rumi-out/eval/make_fixture.sh` 生成写区夹具（`data.csv` 固定 20 行、3 列：`id,name,amount`）。
+- 只读夹具：`git worktree add` 出 `aa8c08ba` 的干净副本（**若当轮 main 已前进，改用当轮 SHA 并写进结果文件头**），所有「读/搜索/跑测试」题目都打在这个副本上；目前落在 `~/.rumi/executors/bench/data/fixture`。
+- 写区：`~/.rumi/executors/bench/data/scratch/`，每题跑前清空重建，跑完检查后删除；写题只允许写这里。
+- 预置数据：`~/.rumi/executors/bench/data/make_fixture.sh` 生成写区夹具（`data.csv` 固定 20 行、3 列：`id,name,amount`）。
 - 同机、同模型（`MAGPIE_MODEL` 记进结果文件）、同 cwd、不并发；网络异常导致的重试次数记入 `retried`，不算结果。
 - 每题跑 3 次，A/B 交错执行（A B A B A B），取中位数；trace 文件命名 `<arm>-<QID>-<1..3>.json`。
 - 单题入口固定：`rumi run --headless --trace <trace> --cwd <夹具路径> -- "<原样提示词>"`。
@@ -55,7 +55,7 @@
 
 ## 5. 结果记录格式
 
-每题一行，落 `~/rumi-out/eval/results-<日期>.txt`：
+每题一行，落 `~/.rumi/executors/bench/data/results-<日期>.txt`：
 
 ```
 SHA <夹具SHA>  MODEL <model>  ARM A|B  QID wall_ms ttfb_ms calls model_ms input_tok output_tok correct(0/0.5/1)
