@@ -44,8 +44,8 @@ fn load_lessons(dir: Option<PathBuf>) -> String {
 /// 让 server 自带的说明（如 aide 的 duty.md）真正进到模型眼前，而不是握手完就丢。
 static SERVER_INSTRUCTIONS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
 
-/// 单个 server 说明的上限字数，防止某个 server 的 instructions 挤占上下文。
-const MAX_INSTRUCTION_CHARS: usize = 6000;
+/// 单个 server 说明的上限字数：只留一句话简介与 duty 路径，细节让模型自己读文件，不挤占上下文。
+const MAX_INSTRUCTION_CHARS: usize = 600;
 
 fn instructions_registry() -> &'static Mutex<BTreeMap<String, String>> {
     SERVER_INSTRUCTIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -56,7 +56,7 @@ pub(crate) fn remember_instructions(server: &str, raw: Option<&str>) {
     let Some(text) = raw.map(str::trim).filter(|t| !t.is_empty()) else { return };
     let capped = if text.chars().count() > MAX_INSTRUCTION_CHARS {
         let mut out: String = text.chars().take(MAX_INSTRUCTION_CHARS).collect();
-        out.push_str("\n…（已截断）");
+        out.push_str("\n…（已截断，细节读该执行器目录的 duty 文档）");
         out
     } else {
         text.to_string()
@@ -73,7 +73,7 @@ fn instruction_chars(server: &str) -> Option<usize> {
 pub(crate) fn mcp_instructions_block() -> String {
     let map = instructions_registry().lock().unwrap_or_else(|e| e.into_inner());
     if map.is_empty() { return String::new(); }
-    let mut out = String::from("\n\nMCP server instructions（各 server 握手时自带的说明，按其执行）：");
+    let mut out = String::from("\n\nMCP server 简介（每个 server 一句话，按其执行；细则按其中的路径读文件）：");
     for (server, text) in map.iter() {
         out.push_str(&format!("\n\n### {server}\n{text}"));
     }
@@ -303,7 +303,7 @@ mod tests {
         let block = mcp_instructions_block();
         assert!(block.contains("### aide\n用 send 前先读 §6。"), "说明去空白后按 server 分段注入：{block}");
         assert!(!block.contains("### note") && !block.contains("### tasks"), "空白/缺失的说明不注入");
-        assert!(block.contains("（已截断）"), "超长说明截断");
+        assert!(block.contains("已截断"), "超长说明截断");
         assert_eq!(instruction_chars("aide"), Some("用 send 前先读 §6。".chars().count()));
         assert_eq!(instruction_chars("note"), None);
     }
