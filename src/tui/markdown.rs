@@ -414,7 +414,7 @@ impl<'a> MdBuilder<'a> {
                 self.seen_body = true; self.after_h = false; self.start_line(0, true);
                 if self.list_loose.last().copied().unwrap_or(false) { self.ensure_gap(); }
                 self.pending_gap = false; self.item_depth += 1; self.item_loose.push(false);
-                self.write_prefix(true); self.at_start = false; self.item_kw = self.reader;
+                self.write_prefix(true); self.at_start = false; self.item_kw = true;
             }
             Tag::CodeBlock(_) => {
                 self.flush_gap();
@@ -770,6 +770,19 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
         assert!(rows.iter().all(|r| !r.contains("  ")), "代码块两侧不再叠空格：{rows:?}");
         assert!(lines.iter().flat_map(|l| &l.line.spans).all(|s| !(s.content.trim().is_empty() && s.style.bg.is_some())), "不应有只包着背景色的空格 span");
+    }
+
+    #[test]
+    fn list_item_labels_auto_bold_in_chat() {
+        let ui = truecolor_ui();
+        let p = ui.palette;
+        let lines = render(&ui, "- 角色：负责调度\n- 说明文字没有标签\n\n段落里的 角色：不该自动加粗", 60);
+        let spans: Vec<_> = lines.iter().flat_map(|l| &l.line.spans).collect();
+        let kw = spans.iter().find(|s| s.content == "角色：").unwrap();
+        assert_eq!(kw.style.fg, Some(p.body), "对话里列表项标签也是正文色");
+        assert!(kw.style.add_modifier.contains(Modifier::BOLD), "且要加粗");
+        assert!(!spans.iter().find(|s| s.content.contains("负责调度")).unwrap().style.add_modifier.contains(Modifier::BOLD));
+        assert!(!spans.iter().find(|s| s.content.contains("段落里的")).unwrap().style.add_modifier.contains(Modifier::BOLD), "段落里的不自动加粗");
     }
 
     #[test]
