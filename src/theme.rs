@@ -1,6 +1,6 @@
 //! 配色与色深：默认彩色（TrueColor / Ansi256），`NO_COLOR` / `TERM=dumb` / `RUMI_COLOR=0` 退回无色。
-//! 灰度阶梯要拉得开才看得出分层：`SELF_CORNER`(255) → `BODY`(198) → `SUMMARY`(154) → `MIST`(122) → `DIM`(104)，
-//! 每步降约 20%，保证一档白粗、二档正文、三档补充之间有肉眼可见的跳变。
+//! 正文必须够白（对比度优先），层级靠「加粗纯白」与「把次要/补充压暗」拉开：
+//! `SELF_CORNER`(255) → `BODY`(232) → `SUMMARY`(154) → `MIST`(122) → `DIM`(104)。
 
 use ratatui::style::Color;
 
@@ -31,7 +31,7 @@ const PEER: (u8, u8, u8) = (126, 196, 232);
 const ACCENT: (u8, u8, u8) = PEER;
 const YOU: (u8, u8, u8) = (126, 214, 168);
 const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
-const BODY: (u8, u8, u8) = (198, 201, 211);
+const BODY: (u8, u8, u8) = (232, 234, 240);
 const DIM: (u8, u8, u8) = (104, 106, 118);
 const GOLD: (u8, u8, u8) = (214, 178, 92);
 const MIST: (u8, u8, u8) = (122, 125, 137);
@@ -77,7 +77,7 @@ impl Palette {
                        summary: r, err: r, online: r, ink: r, code_bg: r, rule: r, mention: r, reply: r }
             }
             ColorLevel::TrueColor => Self::mapped(rgb, rgb(BODY), rgb(CODE_BG), rgb(REPLY)),
-            ColorLevel::Ansi256 => Self::mapped(idx, Color::Indexed(250), Color::Indexed(237), Color::Indexed(248)),
+            ColorLevel::Ansi256 => Self::mapped(idx, Color::Indexed(252), Color::Indexed(237), Color::Indexed(248)),
         }
     }
 
@@ -107,11 +107,11 @@ mod tests {
     }
 
     #[test]
-    fn gray_ladder_descends_with_visible_steps() {
+    fn gray_ladder_keeps_body_white_and_aside_dark() {
         let p = Palette::resolve(ColorLevel::TrueColor);
         let ladder = [p.self_corner, p.body, p.summary, p.mist, p.dim].map(lum);
         assert!(ladder.windows(2).all(|w| w[0] > w[1]), "阶梯必须严格递减：{ladder:?}");
-        assert!(ladder[0] - ladder[1] >= 45.0, "一档（白粗）与二档（正文）要拉开：{ladder:?}");
-        assert!(ladder[1] - ladder[4] >= 45.0, "二档（正文）与三档（引用/补充）要拉开：{ladder:?}");
+        assert!(ladder[1] >= 210.0, "正文必须是白的（对比度优先，不能再压灰）：{ladder:?}");
+        assert!(ladder[1] - ladder[4] >= 80.0, "二档（正文）与三档（引用/补充）要拉得够开：{ladder:?}");
     }
 }

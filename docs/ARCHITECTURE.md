@@ -11,7 +11,7 @@
 - `src/cli.rs`：解析 `run --headless [--cwd <目录>] [--trace <文件>]` 和 `send`；无界面单轮不读写对话历史，只将最终答复写到 stdout，失败返回非零退出码。`--trace` 把这一轮的观测值写成一份 JSON（`docs/TRACE.md`）：端到端与模型耗时、调用数、实报 token、每个工具耗时与成败；模型侧统计由 `turn::Stats`（`ContextHook` 累加）提供。
 - `src/turn.rs`：TUI 与 headless 共用 Rig 流式执行、终态与失败事件；有工具调用或可见输出后不重试整轮。**历史不压缩不裁剪**：整段历史原样发给模型，上下文长度交给模型自己的窗口；`seed()` 每用户轮把落盘历史拷成 `Arc` 列表、只把图片折成占位符；`ContextHook::on_completion_call` 只在有插话（`SteerQueue`）或已加载 server 的 instructions 时发 `RequestPatch`（插话追到历史尾部、instructions 拼在 preamble 后），两者都没有则返回 `Continue`（请求原样发出，前缀不变）；`on_outcome` 累加 `Stats`（模型调用数/耗时、provider 实报 `usage.input_tokens`/`output_tokens`）供 `--trace` 落盘。
 - `src/inbox.rs`：同用户私有 Unix socket，按**会话 key**寻址（工作区哈希＋tmux 会话或 `RUMI_SESSION`）：同一工作区可并排多个会话，同一会话仍只允许一个在线 TUI（会话锁）；不同设备 `tmux attach` 同一 tmux 会话时用的是同一个进程、同一个会话。接收发件方消息后放入最多 16 条的内存队列；空闲才取下一条。有消息才执行，不做定时轮询，不承诺离线投递或持久化。
-- `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`；灰度阶梯必须拉得开（`SELF_CORNER` 255 → `BODY` 198 → `SUMMARY` 154 → `MIST` 122 → `DIM` 104），否则一档白粗/二档正文/三档补充分不出来。
+- `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`；正文必须保持白（对比度优先），层级靠加粗纯白与压暗次要/补充拉开（`SELF_CORNER` 255 → `BODY` 232 → `SUMMARY` 154 → `MIST` 122 → `DIM` 104），别再把 `BODY` 调灰。
 - `src/update.rs`：主仓定位依次试 `current_exe()` 反推（装在 `target/release/` 里）、二进制旁的 `rumi.source-repo` 标记（安装时写入，装在仓库外时靠它，TUI 的 `/update` 用的是随手的工作目录）、`cwd` 回落；检查干净 `main`，`git fetch` + `cargo build --release`，校验 SHA 后原子替换二进制并写标记。
 
 ## TUI 模块（`src/tui/`）
@@ -24,7 +24,7 @@
 | `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；用户提问那一句用二档正文色（不抢一档白粗）；工具行落在对应 rumi 答复内容尾部（`Group.hug`：紧贴它承接的那段，段与段之间与工具行之后仍空行），运行中工具名单独扫光高亮、参数弱化分开显示；同一回合的多段回复（正文 → 工具行 → 正文 …）并成一组，只首段带 `rumi 时间`（`reply_groups` + `Group.grouped`）；`scroll_from_bottom` 钳制至 `max_scroll`；每帧把可见行（原文 + 折行延续标记）交给 `select.rs` |
 | `paint.rs` | 软换行（ASCII 代码/路径按整块换行、行内代码整块移行、末行孤字把上一行末字挪下来）、悬挂缩进、中文避头点、滚动条、截断工具函数 |
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
-| `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；行内代码不额外加空格、折行时整块不拆；**三档明度**——一档 `self_corner` 加粗（标题、`**加粗**`、结论与关键词、表头）> 二档 `body`（论点解释、列表后续描述、行内代码与代码块、表格数据，代码靠 `code_bg` 区分）> 三档 `dim`（引用块、补充说明与本地 md 路径、列表与任务标记、表格边框、分隔线、卡片字段名）；只有真能跳的链接（网页 url、本地 `.md`）才染链接蓝+下划线，其余本地路径按正文排（形式跟随功能）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
+| `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；行内代码不额外加空格、折行时整块不拆；**三档明度**——一档 `self_corner` 白+加粗（标题、`**加粗**`、结论与关键词、表头）> 二档 `body` 白（论点解释、列表后续描述、行内代码与代码块、表格数据，代码靠 `code_bg` 区分；正文保持白，不压灰）> 三档 `dim`（引用块、补充说明与本地 md 路径、列表与任务标记、表格边框、分隔线、卡片字段名）；只有真能跳的链接（网页 url、本地 `.md`）才染链接蓝+下划线，其余本地路径按正文排（形式跟随功能）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
 | `links.rs` | 网页目标与显示文本独立保存；折行、表格和视口命中保留完整 URL，按需异步调用系统浏览器 |
 | `clipboard.rs` | 剪贴板文字与 PNG 截图双向：`/copy` 与鼠标选中写文字，粘贴读文字或 PNG（支持 `RUMI_CLIPBOARD_PNG_CMD` 外部钩子读远端剪贴板，存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
 | `select.rs` | 鼠标选中对话记录并复制：拖选、双击选词（字母数字/下划线连排，标点单选）、三击整行（含折行延续）；松开即写剪贴板并发 toast；生成中/滚动/`Esc`/单击清选区；只映射视口可见行 |
