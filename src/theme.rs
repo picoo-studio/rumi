@@ -1,4 +1,6 @@
 //! 配色与色深：默认彩色（TrueColor / Ansi256），`NO_COLOR` / `TERM=dumb` / `RUMI_COLOR=0` 退回无色。
+//! 灰度阶梯要拉得开才看得出分层：`SELF_CORNER`(255) → `BODY`(198) → `SUMMARY`(154) → `MIST`(122) → `DIM`(104)，
+//! 每步降约 20%，保证一档白粗、二档正文、三档补充之间有肉眼可见的跳变。
 
 use ratatui::style::Color;
 
@@ -29,11 +31,11 @@ const PEER: (u8, u8, u8) = (126, 196, 232);
 const ACCENT: (u8, u8, u8) = PEER;
 const YOU: (u8, u8, u8) = (126, 214, 168);
 const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
-const BODY: (u8, u8, u8) = (232, 234, 240);
-const DIM: (u8, u8, u8) = (128, 128, 140);
+const BODY: (u8, u8, u8) = (198, 201, 211);
+const DIM: (u8, u8, u8) = (104, 106, 118);
 const GOLD: (u8, u8, u8) = (214, 178, 92);
-const MIST: (u8, u8, u8) = (168, 170, 178);
-const SUMMARY: (u8, u8, u8) = (211, 212, 216);
+const MIST: (u8, u8, u8) = (122, 125, 137);
+const SUMMARY: (u8, u8, u8) = (154, 157, 168);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = PEER;
@@ -75,7 +77,7 @@ impl Palette {
                        summary: r, err: r, online: r, ink: r, code_bg: r, rule: r, mention: r, reply: r }
             }
             ColorLevel::TrueColor => Self::mapped(rgb, rgb(BODY), rgb(CODE_BG), rgb(REPLY)),
-            ColorLevel::Ansi256 => Self::mapped(idx, Color::Indexed(252), Color::Indexed(237), Color::Indexed(248)),
+            ColorLevel::Ansi256 => Self::mapped(idx, Color::Indexed(250), Color::Indexed(237), Color::Indexed(248)),
         }
     }
 
@@ -93,4 +95,23 @@ fn idx(c: (u8, u8, u8)) -> Color {
     const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let q = |n: u8| STEPS.iter().enumerate().min_by_key(|(_, s)| (n as i16 - **s as i16).unsigned_abs()).map_or(0, |(i, _)| i as u8);
     Color::Indexed(16 + 36 * q(c.0) + 6 * q(c.1) + q(c.2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lum(c: Color) -> f64 {
+        let Color::Rgb(r, g, b) = c else { panic!("需 TrueColor 才能量明度：{c:?}") };
+        0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
+    }
+
+    #[test]
+    fn gray_ladder_descends_with_visible_steps() {
+        let p = Palette::resolve(ColorLevel::TrueColor);
+        let ladder = [p.self_corner, p.body, p.summary, p.mist, p.dim].map(lum);
+        assert!(ladder.windows(2).all(|w| w[0] > w[1]), "阶梯必须严格递减：{ladder:?}");
+        assert!(ladder[0] - ladder[1] >= 45.0, "一档（白粗）与二档（正文）要拉开：{ladder:?}");
+        assert!(ladder[1] - ladder[4] >= 45.0, "二档（正文）与三档（引用/补充）要拉开：{ladder:?}");
+    }
 }
