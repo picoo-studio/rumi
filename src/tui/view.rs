@@ -151,7 +151,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let max_scroll = total.saturating_sub(view_h);
     ui.scroll_from_bottom = ui.scroll_from_bottom.min(max_scroll);
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
-    let dim_style = Style::default().fg(ui.palette.dim);
     let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
     let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
     for block in blocks {
@@ -170,7 +169,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 let mut row = line.line.clone();
                 line_hits(line, &ui.palette, body_area, visible.len(), None, &mut ui.link_hits);
                 if backdrop {
-                    for span in &mut row.spans { span.style = dim_style; }
+                    for span in &mut row.spans { span.style = backdrop_style(span.style, &ui.palette); }
                 }
                 visible.push(row);
                 wrapped.push(line.wrapped);
@@ -187,6 +186,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     ui.select.paint(&mut visible, &ui.palette);
     frame.render_widget(Paragraph::new(visible), body_area);
     scrollbar_always(frame, area, total, top, &ui.palette);
+}
+
+/// 右侧面板展开时左侧降一档：正文与装饰压 `dim`，可点链接（链接蓝+下划线）只降到正文白+下划线，保留可点提示。
+fn backdrop_style(style: Style, palette: &Palette) -> Style {
+    if is_link_style(&style, palette) { Style::default().fg(palette.body).add_modifier(Modifier::UNDERLINED) }
+    else { Style::default().fg(palette.dim) }
 }
 
 fn stream_split_at(text: &str) -> usize {
@@ -383,13 +388,17 @@ pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: u
 
 const LINK_SEP: &str = " \t()[]{}<>`\"'、，。；：！？,;:（）「」『』《》【】|";
 
+pub(super) fn is_link_style(style: &Style, palette: &Palette) -> bool {
+    style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.mention)
+}
+
 /// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按标准 `.md` 路径 token 扫。
 pub(super) fn scan_md_links(line: &Line<'_>, palette: &Palette) -> Vec<(u16, u16, String)> {
     let mut out = Vec::new();
     let mut col = 0u16;
     for span in &line.spans {
         let w = span.content.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0).max(1) as u16).sum::<u16>();
-        let linked = span.style.add_modifier.contains(Modifier::UNDERLINED) && span.style.fg == Some(palette.mention);
+        let linked = is_link_style(&span.style, palette);
         if let Some(t) = linked.then(|| md_target(&span.content)).flatten() {
             out.push((col, col + w, t));
         } else {
@@ -490,6 +499,27 @@ mod tests {
         assert_eq!((hits[0].0, hits[0].1), (3, 23));
         let link = Line::from(Span::styled("docs/My Doc.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
         assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "docs/My Doc.md".to_string())));
+    }
+
+    #[test]
+    fn open_panel_dims_the_body_but_keeps_links_white_and_underlined() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let mut ui = UiState::new(p, "t".into(), ".".into());
+        ui.entries = vec![
+            Entry::User { text: "q".into(), ts: "09:59:00".into() },
+            Entry::Assistant { text: "见 [MD](docs/a.md) 与 正文".into(), ts: "10:00:00".into() },
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<_> = (0..12u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer[(x, y)].clone()).collect();
+        let plain = cells.iter().find(|c| c.symbol() == "见").expect("正文没画出来");
+        assert_eq!(plain.fg, p.dim, "面板展开时正文压到三档");
+        assert!(!plain.modifier.contains(Modifier::UNDERLINED));
+        let links: Vec<_> = cells.iter().filter(|c| c.modifier.contains(Modifier::UNDERLINED)).collect();
+        assert!(!links.is_empty(), "可点链接丢了，仍要看得出可点");
+        assert!(links.iter().all(|c| c.fg == p.body), "面板展开时可点链接只降成正文白：{:?}", links[0].fg);
     }
 
     #[test]
