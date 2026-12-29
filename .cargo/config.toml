@@ -1,5 +1,4 @@
 # 主仓与所有 worktree 共用一份构建缓存，避免每个 worktree 冷编译 2GB 依赖。
-# 路径是本机绝对路径（换机器或换仓库目录时改这里，或用 CARGO_TARGET_DIR 覆盖）。
-# 多个 worktree 同时构建时会在 cargo 的文件锁上排队，属正常。
-[build]
-target-dir = "/Users/sm0397/Documents/GitHub/rumi/target"
+# 机器绝对路径不入库（换机即失效，cargo 也不展开 ~）：共享缓存由各机环境变量提供——
+#   export CARGO_TARGET_DIR=$HOME/Documents/GitHub/rumi/target
+# 未设时各 worktree 用自己的 target/；多个 worktree 同时构建会在 cargo 的文件锁上排队，属正常。

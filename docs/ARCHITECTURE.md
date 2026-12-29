@@ -31,7 +31,7 @@
 
 ## 约束
 - **代码量**：按 `AGENTS.md` 三条护栏管理——先 `cargo fmt --check` 再量**非测试代码**（`#[cfg(test)]` 单测不计入预算）；当前 `prod = 3,535` 行（核心骨架 `main+agent+app+mod+history` 合计 **972 / 1,000 行**）、17 个 Rust 源文件、29 个单测。单文件超过 ~500 行（目前仅 `markdown.rs` 706 prod）继续加功能前先评估抽重复或拆分。
-- **构建缓存**：`.cargo/config.toml` 把 `target-dir` 指到主仓 `target/`（本机绝对路径），worktree 复用主仓已编译的依赖产物，不各自冷编译。
+- **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：双机 `tmux` 无缝会话与 SMC `Cmd+V` 贴图桥接脚本归档在 `scripts/`（不进 Rust 二进制内核）。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
