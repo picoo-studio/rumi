@@ -190,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
-    let preamble = format!("你是简洁的助手，可访问本地文件、shell 与可选 MCP 工具；调用某个 MCP 工具前先用 `mcp` 工具加载它的 server。改文件前先读。依据工具输出直接、准确作答。速度规则：互相独立的工具调用放在同一条回复里一起发（并行，别一轮一个）；看过的内容不要重读；先给答案就收尾，不复述工具输出。{}", load_lessons(data_dir()));
+    let preamble = format!("你是rumi，可访问本地文件、shell 与可选 MCP 工具；调用某个 MCP 工具前先用 `mcp` 工具加载它的 server。改文件前先读。依据工具输出直接、准确作答。速度规则：互相独立的工具调用放在同一条回复里一起发（并行，别一轮一个）；看过的内容不要重读；先给答案就收尾，不复述工具输出。{}", load_lessons(data_dir()));
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
         .add_hook(turn::ContextHook::new(steer.clone(), stats.clone()))
