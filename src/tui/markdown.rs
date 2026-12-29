@@ -251,9 +251,9 @@ impl<'a> MdBuilder<'a> {
             return;
         }
         let p = self.ui.palette;
-        // 明度阶梯：加粗白（重要）> 正文 > summary/mist（次要：表头、行内代码、md 路径）> dim（补充：引用、列表标记、边框）。
-        let fg = if self.quote_depth > 0 { p.dim } else if self.reader { p.mist } else { p.summary };
-        let style = if self.reader || matches!(p.code_bg, Color::Reset) { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
+        // 只有三档：一档 `self_corner` 加粗（结论/标题/加粗）> 二档 `body`（论点/列表描述/行内代码）> 三档 `dim`（引用/补充说明/标记与边框）。
+        let fg = if self.quote_depth > 0 { p.dim } else { p.body };
+        let style = if matches!(p.code_bg, Color::Reset) { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
         // 不额外加空格（间距由原文决定），并标记整块不拆：折行时放得下就整块移行。
         self.push_spans(vec![LinkSpan::styled(raw.to_string(), style).keep()]);
     }
@@ -329,7 +329,7 @@ impl<'a> MdBuilder<'a> {
                     self.append_text(if checked { "[x] " } else { "[ ] " }, self.style().fg(self.ui.palette.dim));
                 }
                 Event::Html(raw) | Event::InlineHtml(raw) => { self.seen_body = true; self.append_text(raw.as_ref(), self.style()); }
-                Event::InlineMath(m) | Event::DisplayMath(m) => self.append_text(m.as_ref(), self.style().fg(self.ui.palette.summary)),
+                Event::InlineMath(m) | Event::DisplayMath(m) => self.append_text(m.as_ref(), self.style().fg(self.ui.palette.body)),
                 _ => {}
             }
         }
@@ -388,7 +388,7 @@ impl<'a> MdBuilder<'a> {
                         _ => {}
                     }
                 }
-                let fg = if lvl == 2 { p.self_corner } else if lvl == 1 { p.accent } else { p.summary };
+                let fg = p.self_corner;
                 self.styles.push(Style::default().fg(fg).add_modifier(Modifier::BOLD));
             }
             Tag::Paragraph => {
@@ -416,7 +416,7 @@ impl<'a> MdBuilder<'a> {
             Tag::CodeBlock(_) => {
                 self.flush_gap();
                 if self.table.is_none() { self.start_line(0, true); }
-                self.in_code = true; self.styles.push(self.style().fg(p.summary));
+                self.in_code = true; self.styles.push(self.style().fg(p.body));
             }
             Tag::Table(alignments) => { self.flush_gap(); self.flush(); self.table = Some(TableBuild::new(alignments)); }
             Tag::TableHead => if let Some(t) = self.table.as_mut() { t.in_head = true; },
@@ -431,7 +431,7 @@ impl<'a> MdBuilder<'a> {
             TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::CodeBlock => {
                 if matches!(tag, TagEnd::Link) {
                     if let Some(dest) = self.md_dest.take() {
-                        let st = Style::default().fg(self.ui.palette.mist).add_modifier(Modifier::UNDERLINED);
+                        let st = Style::default().fg(self.ui.palette.dim).add_modifier(Modifier::UNDERLINED);
                         self.push_spans(vec![LinkSpan::styled(dest, st)]);
                     }
                     self.in_link = false; self.url = None;
@@ -594,7 +594,7 @@ fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bo
         let (mut cells, mut h) = (Vec::with_capacity(cols), 1usize);
         for col in 0..cols {
             let mut spans = row.cells.get(col).cloned().unwrap_or_default();
-            if row.is_header { for s in &mut spans { s.style = s.style.fg(ui.palette.summary).add_modifier(Modifier::BOLD); } }
+            if row.is_header { for s in &mut spans { s.style = s.style.fg(ui.palette.self_corner).add_modifier(Modifier::BOLD); } }
             let w = wrap_link_spans(spans, widths[col].max(1), 0);
             h = h.max(w.len().max(1));
             cells.push(w);
@@ -772,16 +772,22 @@ mod tests {
     fn luminance_tiers_rank_bold_white_over_body_over_aside() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文\n\n见 [路径](x.md)", 60);
+        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](x.md)", 80);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         assert_eq!(span("引用说明").style.fg, Some(p.dim), "引用块正文落最暗一档");
         assert_eq!(span("• ").style.fg, Some(p.dim), "列表标记落最暗一档");
         assert_eq!(span("重点").style.fg, Some(p.self_corner), "加粗维持白");
         assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
-        assert_eq!(span("x.md").style.fg, Some(p.mist), "本地 md 路径降为次要灰");
+        assert_eq!(span("x.md").style.fg, Some(p.dim), "本地 md 路径是出处引用，落第三档");
+        assert_eq!(span("markdown.rs").style.fg, Some(p.body), "行内代码属二档正文，只靠背景块区分");
         let h = render(&ui, "## 标题\n正文", 40);
         let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
         assert_eq!(h1.style.fg, Some(p.self_corner), "聊天里的标题与加粗同为白");
+        let table = render(&ui, "| 项 | 值 |\n|---|---|\n| 行数 | 3,980 |", 40);
+        let head = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项")).unwrap();
+        assert_eq!(head.style.fg, Some(p.self_corner), "表头是列标题，落第一档");
+        let cell = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("3,980")).unwrap();
+        assert_eq!(cell.style.fg, Some(p.body), "表格数据落第二档");
     }
 
     #[test]

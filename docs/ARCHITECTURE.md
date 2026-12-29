@@ -24,7 +24,7 @@
 | `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部，运行中工具名单独扫光高亮、参数弱化分开显示；同一回合的多段回复（正文 → 工具行 → 正文 …）并成一组，只首段带 `rumi 时间`（`reply_groups` + `Group.grouped`）；`scroll_from_bottom` 钳制至 `max_scroll`；每帧把可见行（原文 + 折行延续标记）交给 `select.rs` |
 | `paint.rs` | 软换行（ASCII 代码/路径按整块换行、行内代码整块移行）、悬挂缩进、中文避头点、滚动条、截断工具函数 |
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
-| `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；行内代码不额外加空格、折行时整块不拆；**明度阶梯**——加粗/标题/关键词 `self_corner` 白 → 正文 `body` → 次要 `summary`/`mist`（表头、行内代码、本地 md 路径）→ 补充 `dim`（引用块、列表与任务标记、边框分割线）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
+| `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；行内代码不额外加空格、折行时整块不拆；**三档明度**——一档 `self_corner` 加粗（标题、`**加粗**`、结论与关键词、表头）> 二档 `body`（论点解释、列表后续描述、行内代码与代码块、表格数据，代码靠 `code_bg` 区分）> 三档 `dim`（引用块、补充说明与本地 md 路径、列表与任务标记、表格边框、分隔线、卡片字段名）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
 | `links.rs` | 网页目标与显示文本独立保存；折行、表格和视口命中保留完整 URL，按需异步调用系统浏览器 |
 | `clipboard.rs` | 剪贴板文字与 PNG 截图双向：`/copy` 与鼠标选中写文字，粘贴读文字或 PNG（支持 `RUMI_CLIPBOARD_PNG_CMD` 外部钩子读远端剪贴板，存 `~/.rumi/cache/clipboard/clipboard-N.png`） |
 | `select.rs` | 鼠标选中对话记录并复制：拖选、双击选词（字母数字/下划线连排，标点单选）、三击整行（含折行延续）；松开即写剪贴板并发 toast；生成中/滚动/`Esc`/单击清选区；只映射视口可见行 |
