@@ -92,7 +92,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 let block = match &ui.entries[i] {
                     Entry::User { text, ts } => {
                         let mut b = vec![RenderLine::from(Line::from(Span::styled(ts.clone(), Style::default().fg(p.dim))).right_aligned())];
-                        let bubble: Vec<Line<'static>> = wrap_lines(vec![Span::styled(text.clone(), Style::default().fg(p.self_corner))], bubble_cap, 0).into_iter().map(Line::right_aligned).collect();
+                        // 一轮对话的第一句（用户提问）也用二档正文色：不再抢一档白粗的位置。
+                        let bubble: Vec<Line<'static>> = wrap_lines(vec![Span::styled(text.clone(), Style::default().fg(p.body))], bubble_cap, 0).into_iter().map(Line::right_aligned).collect();
                         b.extend(wrapped_lines(bubble));
                         b.push(RenderLine::default());
                         b
@@ -653,5 +654,23 @@ mod tests {
         let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
         assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
         assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
+    }
+
+    #[test]
+    fn user_question_sits_in_the_body_tier_like_the_answer() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
+        let body = ui.palette.body;
+        ui.entries = vec![
+            Entry::User { text: "问句甲乙".into(), ts: "09:59:00".into() },
+            Entry::Assistant { text: "答句丙丁".into(), ts: "10:00:00".into() },
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let fg_of = |ch: &str| (0..10u16).flat_map(|y| (0..60u16).map(move |x| (x, y)))
+            .find(|&(x, y)| buffer[(x, y)].symbol() == ch).map(|(x, y)| buffer[(x, y)].fg);
+        assert_eq!(fg_of("问"), Some(body), "用户那一句落二档正文色");
+        assert_eq!(fg_of("答"), Some(body), "答复同样是二档正文色");
     }
 }
