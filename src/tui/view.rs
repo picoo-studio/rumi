@@ -164,7 +164,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             total += 1;
             let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
             spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
-            blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
+            blocks.push(BlockRef::Owned(vec![slanted(spans).into()]));
         }
     }
 
@@ -334,6 +334,12 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
         spans.push(Span::styled(label.to_string(), Style::default().fg(palette.dim)));
     }
+    slanted(spans)
+}
+
+/// 工具行（含「正在 xxx」扫光）整行斜体：它是旁白，不是正文。
+fn slanted(mut spans: Vec<Span<'static>>) -> Line<'static> {
+    for s in &mut spans { s.style = s.style.add_modifier(Modifier::ITALIC); }
     Line::from(spans)
 }
 
@@ -657,6 +663,27 @@ mod tests {
         let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
         assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
         assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
+    }
+
+    #[test]
+    fn tool_rows_and_running_status_are_italic() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let done = format_tool_group(&[("shell", "ls", true, false)], &p, false, None);
+        assert!(done.spans.iter().all(|s| s.style.add_modifier.contains(Modifier::ITALIC)), "已完成的工具行整行斜体：{:?}", done.spans);
+        let active = format_tool_group(&[("shell", "", false, false)], &p, true, None);
+        assert!(active.spans.iter().any(|s| s.content.contains("正在")));
+        assert!(active.spans.iter().all(|s| s.style.add_modifier.contains(Modifier::ITALIC)), "「正在 xxx」也斜体：{:?}", active.spans);
+
+        let mut ui = UiState::new(p, "t".into(), ".".into());
+        ui.running = true;
+        ui.active_tool = Some("shell".into());
+        let mut term = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        term.draw(|f| draw_transcript(f, f.area(), &mut ui, false)).unwrap();
+        let buf = term.backend().buffer();
+        let at = |ch: &str| (0..4u16).flat_map(|y| (0..40u16).map(move |x| (x, y))).find(|&(x, y)| buf[(x, y)].symbol() == ch);
+        let (x, y) = at("正").expect("应有运行中的工具状态行");
+        assert!(buf[(x, y)].modifier.contains(Modifier::ITALIC), "独立的「正在…」状态行也斜体");
     }
 
     #[test]
