@@ -16,6 +16,8 @@ pub(super) fn web_url(url: &str) -> Option<&str> {
 pub(super) struct LinkSpan {
     pub span: Span<'static>,
     pub url: Option<Arc<str>>,
+    /// 不可内部拆行（行内代码）：放得下一行时整块移到下一行，不拦腰切断。
+    pub keep: bool,
 }
 
 impl std::ops::Deref for LinkSpan {
@@ -38,11 +40,17 @@ impl LinkSpan {
     }
 
     pub fn styled(text: impl Into<std::borrow::Cow<'static, str>>, style: Style) -> Self {
-        Self { span: Span::styled(text, style), url: None }
+        Self { span: Span::styled(text, style), url: None, keep: false }
     }
 
     pub fn web(mut self, url: Option<Arc<str>>) -> Self {
         self.url = url;
+        self
+    }
+
+    /// 标记为行内代码：折行时整块保留。
+    pub fn keep(mut self) -> Self {
+        self.keep = true;
         self
     }
 }

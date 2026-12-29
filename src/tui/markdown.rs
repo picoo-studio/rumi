@@ -251,15 +251,10 @@ impl<'a> MdBuilder<'a> {
             return;
         }
         let p = self.ui.palette;
-        let spans = if self.reader {
-            vec![LinkSpan::styled(raw.to_string(), Style::default().fg(p.mist))]
-        } else if matches!(p.code_bg, Color::Reset) {
-            vec![LinkSpan::styled(raw.to_string(), self.style().fg(p.summary))]
-        } else {
-            let st = self.style().fg(p.summary).bg(p.code_bg);
-            vec![LinkSpan::styled(" ", st), LinkSpan::styled(raw.to_string(), st), LinkSpan::styled(" ", st)]
-        };
-        self.push_spans(spans);
+        let fg = if self.reader { p.mist } else { p.summary };
+        let style = if self.reader || matches!(p.code_bg, Color::Reset) { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
+        // 不额外加空格（间距由原文决定），并标记整块不拆：折行时放得下就整块移行。
+        self.push_spans(vec![LinkSpan::styled(raw.to_string(), style).keep()]);
     }
 
     fn run(&mut self, text: &str) {
@@ -757,6 +752,17 @@ mod tests {
         assert!(doc.lines.iter().any(|line| line.web.iter().any(|(_, _, url)| url.as_ref() == b)));
         assert_eq!(render(&ui, &format!("- {a}"), 60).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
         assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60).iter().all(|l| l.web.is_empty()));
+    }
+
+    #[test]
+    fn inline_code_stays_whole_and_keeps_source_spacing() {
+        let ui = ui();
+        let md = "前缀文字前缀文字前缀文字前缀文字 `#[tokio::test]` 后缀说明";
+        let lines = render(&ui, md, 40);
+        let rows: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
+        assert!(rows.iter().all(|r| !r.contains("  ")), "代码块两侧不再叠空格：{rows:?}");
+        assert!(lines.iter().flat_map(|l| &l.line.spans).all(|s| !(s.content.trim().is_empty() && s.style.bg.is_some())), "不应有只包着背景色的空格 span");
     }
 
     #[test]

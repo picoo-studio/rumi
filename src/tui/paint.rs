@@ -28,7 +28,7 @@ pub(super) fn scrollbar_always(frame: &mut Frame, area: Rect, content_length: us
 }
 
 pub(super) fn wrap_spans_hanging(spans: Vec<Span<'static>>, width: usize, hang: usize) -> Vec<Vec<Span<'static>>> {
-    wrap_link_spans(spans.into_iter().map(|span| LinkSpan { span, url: None }), width, hang)
+    wrap_link_spans(spans.into_iter().map(|span| LinkSpan { span, url: None, keep: false }), width, hang)
         .into_iter().map(|row| row.into_iter().map(|s| s.span).collect()).collect()
 }
 
@@ -49,10 +49,17 @@ pub(super) fn wrap_link_spans(spans: impl IntoIterator<Item = LinkSpan>, width: 
     };
 
     for span in spans {
+        if span.keep && used > hang {
+            let w = UnicodeWidthStr::width(span.content.as_ref());
+            if used + w > width && hang + w <= width {
+                flush(&mut row, &mut buf, buf_style, &buf_url);
+                used = push_row(&mut rows, &mut row);
+            }
+        }
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
             if used + cw > width && used > 0 {
-                if let Some(i) = word_break_at(&buf, ch, cw, width, hang)
+                if let Some(i) = word_break_at(&buf, ch, cw, width, hang, !row.is_empty())
                     .or_else(|| kinsoku_break_at(&buf, !row.is_empty(), ch, cw, width, hang))
                 {
                     let tail = buf.split_off(i);
@@ -93,14 +100,15 @@ pub(super) fn wrap_link_spans(spans: impl IntoIterator<Item = LinkSpan>, width: 
     rows
 }
 
-fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize) -> Option<usize> {
+/// ASCII 串（代码、路径、命令）按整块换行：退到当前非空白 ASCII 串的起点，不拦腰断词。
+fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize, row_has: bool) -> Option<usize> {
     if !ch.is_ascii_alphanumeric() { return None; }
     let bytes = buf.as_bytes();
     let end = bytes.len();
-    if end == 0 || !bytes[end - 1].is_ascii_alphanumeric() { return None; }
-    let mut start = end - 1;
-    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() { start -= 1; }
-    (start > 0 && hang + UnicodeWidthStr::width(&buf[start..]) + cw <= width).then_some(start)
+    if end == 0 || !bytes[end - 1].is_ascii() || bytes[end - 1].is_ascii_whitespace() { return None; }
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii() && !bytes[start - 1].is_ascii_whitespace() { start -= 1; }
+    ((start > 0 || row_has) && hang + UnicodeWidthStr::width(&buf[start..]) + cw <= width).then_some(start)
 }
 
 fn is_no_line_start(ch: char) -> bool { matches!(ch, '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〕' | '〉' | '”' | '’') }
@@ -169,6 +177,22 @@ mod tests {
     fn wrap_rows(text: &str, width: usize) -> Vec<String> {
         wrap_spans_hanging(vec![Span::raw(text.to_string())], width, 0)
             .iter().map(|row| row.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn keeps_code_spans_whole_and_breaks_ascii_tokens_at_boundaries() {
+        let rows = |spans: Vec<LinkSpan>, w: usize| -> Vec<String> {
+            wrap_link_spans(spans, w, 0).iter().map(|r| r.iter().map(|s| s.content.as_ref()).collect()).collect()
+        };
+        let kept = vec![
+            LinkSpan::raw("中文前缀中文前缀".to_string()),
+            LinkSpan::styled("spawn_mcp_restore()".to_string(), Style::default()).keep(),
+        ];
+        assert_eq!(rows(kept, 30), vec!["中文前缀中文前缀".to_string(), "spawn_mcp_restore()".to_string()]);
+
+        let tokens = rows(vec![LinkSpan::raw("看这个路径 src/main.rs:162-176 对吧".to_string())], 24);
+        assert!(tokens.iter().any(|r| r.trim() == "src/main.rs:162-176 对吧"), "路径/命令按整块换行：{tokens:?}");
+        assert!(tokens.iter().all(|r| UnicodeWidthStr::width(r.as_str()) <= 24), "{tokens:?}");
     }
 
     #[test]
