@@ -258,8 +258,6 @@ fn spotlight_spans(palette: &Palette, text: &str) -> Vec<Span<'static>> {
         let color = match (i as isize - center).unsigned_abs() {
             0 | 1 => palette.self_corner,
             2 => palette.body,
-            3 => palette.summary,
-            4 => palette.mist,
             _ => palette.dim,
         };
         match out.last_mut() {
@@ -334,7 +332,7 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         }
     } else if let Some(label) = trailing {
         spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
-        spans.push(Span::styled(label.to_string(), Style::default().fg(palette.mist)));
+        spans.push(Span::styled(label.to_string(), Style::default().fg(palette.dim)));
     }
     Line::from(spans)
 }

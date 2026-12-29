@@ -1,6 +1,5 @@
 //! 配色与色深：默认彩色（TrueColor / Ansi256），`NO_COLOR` / `TERM=dumb` / `RUMI_COLOR=0` 退回无色。
-//! 正文必须够白（对比度优先），层级靠「加粗纯白」与「把次要/补充压暗」拉开：
-//! `SELF_CORNER`(255) → `BODY`(232) → `SUMMARY`(154) → `MIST`(122) → `DIM`(104)。
+//! 灰度只留三档：`SELF_CORNER`(255 白+加粗) → `BODY`(232 白正文) → `DIM`(104 次要/补充)。
 
 use ratatui::style::Color;
 
@@ -16,8 +15,6 @@ pub struct Palette {
     pub body: Color,
     pub dim: Color,
     pub gold: Color,
-    pub mist: Color,
-    pub summary: Color,
     pub err: Color,
     pub online: Color,
     pub ink: Color,
@@ -34,8 +31,6 @@ const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
 const BODY: (u8, u8, u8) = (232, 234, 240);
 const DIM: (u8, u8, u8) = (104, 106, 118);
 const GOLD: (u8, u8, u8) = (214, 178, 92);
-const MIST: (u8, u8, u8) = (122, 125, 137);
-const SUMMARY: (u8, u8, u8) = (154, 157, 168);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = PEER;
@@ -73,8 +68,8 @@ impl Palette {
         match level {
             ColorLevel::None => {
                 let r = Color::Reset;
-                Self { accent: r, you: r, peer: r, self_corner: r, body: r, dim: r, gold: r, mist: r,
-                       summary: r, err: r, online: r, ink: r, code_bg: r, rule: r, mention: r, reply: r }
+                Self { accent: r, you: r, peer: r, self_corner: r, body: r, dim: r, gold: r,
+                       err: r, online: r, ink: r, code_bg: r, rule: r, mention: r, reply: r }
             }
             ColorLevel::TrueColor => Self::mapped(rgb, rgb(BODY), rgb(CODE_BG), rgb(REPLY)),
             ColorLevel::Ansi256 => Self::mapped(idx, Color::Indexed(252), Color::Indexed(237), Color::Indexed(248)),
@@ -84,7 +79,7 @@ impl Palette {
     fn mapped(f: fn((u8, u8, u8)) -> Color, body: Color, code_bg: Color, reply: Color) -> Self {
         Self {
             accent: f(ACCENT), you: f(YOU), peer: f(PEER), self_corner: f(SELF_CORNER),
-            body, dim: f(DIM), gold: f(GOLD), mist: f(MIST), summary: f(SUMMARY), err: f(ERR),
+            body, dim: f(DIM), gold: f(GOLD), err: f(ERR),
             online: f(ONLINE), ink: Color::Black, code_bg, rule: f(RULE), mention: f(MENTION), reply,
         }
     }
@@ -109,9 +104,9 @@ mod tests {
     #[test]
     fn gray_ladder_keeps_body_white_and_aside_dark() {
         let p = Palette::resolve(ColorLevel::TrueColor);
-        let ladder = [p.self_corner, p.body, p.summary, p.mist, p.dim].map(lum);
+        let ladder = [p.self_corner, p.body, p.dim].map(lum);
         assert!(ladder.windows(2).all(|w| w[0] > w[1]), "阶梯必须严格递减：{ladder:?}");
         assert!(ladder[1] >= 210.0, "正文必须是白的（对比度优先，不能再压灰）：{ladder:?}");
-        assert!(ladder[1] - ladder[4] >= 80.0, "二档（正文）与三档（引用/补充）要拉得够开：{ladder:?}");
+        assert!(ladder[1] - ladder[2] >= 80.0, "二档（正文）与三档（引用/补充）要拉得够开：{ladder:?}");
     }
 }
