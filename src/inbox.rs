@@ -1,4 +1,5 @@
 //! Local, bounded message inbox owned by the online workspace TUI.
+//! 按会话 key（工作区哈希＋tmux 会话或 `RUMI_SESSION`）寻址：同工作区可并排多个会话，同一会话只允许一个在线 TUI。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -54,7 +55,7 @@ impl Inbox {
     fn open_at(root: &Path, id: &str) -> anyhow::Result<Self> {
         let path = endpoint(root, id)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
-        lock.try_lock().context("此工作区的 Rumi 会话已在线，或无法取得会话锁")?;
+        lock.try_lock().context("此 Rumi 会话已在线，或无法取得会话锁（同一会话只允许一个 TUI；另开会话请换一个 tmux 会话或设 RUMI_SESSION）")?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
             Ok(_) => bail!("收件箱路径已被非 socket 文件占用"),

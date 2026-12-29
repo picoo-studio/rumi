@@ -45,7 +45,7 @@ impl Drop for TermGuard {
 }
 
 pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf) -> anyhow::Result<()> {
-    let mut inbox = crate::inbox::Inbox::open(&history::workspace_key(&cwd))?;
+    let mut inbox = crate::inbox::Inbox::open(&history::session_key(&cwd))?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;

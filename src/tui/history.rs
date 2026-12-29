@@ -34,17 +34,48 @@ pub(crate) struct LoadedHistory {
 /// Stable FNV-1a 64-bit hash so each workspace gets its own history file across runs.
 pub(crate) fn workspace_key(cwd: &Path) -> String {
     let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let h = canonical.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, b| {
-        (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
+    hash64(&canonical.to_string_lossy())
+}
+
+fn hash64(text: &str) -> String {
+    let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, b| (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{h:016x}")
 }
 
-pub(super) fn path_for(cwd: &Path) -> PathBuf {
-    crate::data_dir().map(|d| d.join("history").join(format!("{}.json", workspace_key(cwd)))).unwrap_or_else(|| cwd.join(".rumi/history.json"))
+/// 会话 key：同一工作区可以并排开多个会话——靠 tmux 会话或 `RUMI_SESSION` 区分；
+/// 两者都没设时退回工作区 key（与旧行为一致）。同一 tmux 会话里多设备 attach 的是同一个进程，自然同一个会话。
+pub(crate) fn session_key(cwd: &Path) -> String {
+    session_key_with(cwd, std::env::var("RUMI_SESSION").ok().as_deref(), std::env::var("TMUX").ok().as_deref())
 }
 
-pub(crate) fn load(cwd: &Path) -> LoadedHistory { load_from(&path_for(cwd)) }
+fn session_key_with(cwd: &Path, rumi_session: Option<&str>, tmux: Option<&str>) -> String {
+    let base = workspace_key(cwd);
+    let clean = |v: &str| v.trim().to_string();
+    if let Some(name) = rumi_session.map(clean).filter(|s| !s.is_empty()) {
+        return hash64(&format!("{base}|name:{name}"));
+    }
+    match tmux.map(clean).filter(|s| !s.is_empty()) {
+        Some(t) => hash64(&format!("{base}|tmux:{t}")),
+        None => base,
+    }
+}
+
+fn history_path(cwd: &Path, key: &str) -> PathBuf {
+    crate::data_dir().map(|d| d.join("history").join(format!("{key}.json"))).unwrap_or_else(|| cwd.join(".rumi/history.json"))
+}
+
+pub(super) fn path_for(cwd: &Path) -> PathBuf { history_path(cwd, &session_key(cwd)) }
+
+fn base_path(cwd: &Path) -> PathBuf { history_path(cwd, &workspace_key(cwd)) }
+
+/// 会话历史：先读本会话文件；新开的会话还没有自己的文件时，以工作区历史作底（换会话不丢旧对话）。
+pub(crate) fn load(cwd: &Path) -> LoadedHistory {
+    let path = path_for(cwd);
+    if path.exists() { return load_from(&path); }
+    let base = base_path(cwd);
+    if base != path { return load_from(&base); }
+    LoadedHistory::default()
+}
 
 fn load_from(path: &Path) -> LoadedHistory {
     let Some(parsed) = fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<PersistedHistory>(&s).ok()) else {
@@ -108,6 +139,12 @@ mod tests {
         assert!(load_from(&path).entries.is_empty());
         assert_eq!(workspace_key(Path::new(".")).len(), 16);
         assert_eq!(workspace_key(Path::new(".")), workspace_key(Path::new(".")));
+        assert_eq!(session_key_with(Path::new("."), None, None), workspace_key(Path::new(".")));
+        assert_ne!(session_key_with(Path::new("."), None, Some("/tmp/tmux-1/default,1,0")), workspace_key(Path::new(".")));
+        assert_eq!(session_key_with(Path::new("."), None, Some("a")), session_key_with(Path::new("."), None, Some("a")));
+        assert_ne!(session_key_with(Path::new("."), None, Some("a")), session_key_with(Path::new("."), None, Some("b")));
+        assert_eq!(session_key_with(Path::new("."), Some("x"), Some("a")), session_key_with(Path::new("."), Some("x"), None));
+        assert_eq!(session_key_with(Path::new("."), Some("x"), None).len(), 16);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

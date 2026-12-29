@@ -313,7 +313,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
                 Err(e) => ui.push_error(format!("写入失败：{e}")),
             }
         }
-        "/session" => ui.push_notice(format!("Rumi 会话：{}（在线时可用 rumi send --session 投递）", history::workspace_key(&ui.cwd))),
+        "/session" => ui.push_notice(format!("Rumi 会话：{}（在线时可用 rumi send --session 投递）", history::session_key(&ui.cwd))),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/help" | "/?" => {

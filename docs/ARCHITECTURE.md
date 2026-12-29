@@ -10,7 +10,7 @@
 - **MCP 懒加载**：启动不握手任何 server、不注册任何 MCP 工具；模型调 `mcp{"server":"<名>"}` 时才握手（单次 5s 超时）、按每 server 的 `tools` 白名单（`*` 为全量，缺省为全量）把工具经 `ToolServerHandle::add_dynamic_tool` 注册进运行期可变注册表（命名 `<server>__<tool>`，下一轮请求生效；`AgentBuilder::dynamic_tools` 只在 build 前一次性生效）。已展开的 server 只查注册表内存，不重连；**`mcp.json` 每次网关调用重读一次（单次小文件读，无缓存），因此改配置无需重启 TUI**；`mcp{}`（省略 `server`）回当前可用名单。
 - `src/cli.rs`：解析 `run --headless [--cwd <目录>] [--trace <文件>]` 和 `send`；无界面单轮不读写对话历史，只将最终答复写到 stdout，失败返回非零退出码。`--trace` 把这一轮的观测值写成一份 JSON（`docs/TRACE.md`）：端到端与模型耗时、调用数、实报 token、每个工具耗时与成败；模型侧统计由 `turn::Stats`（`ContextHook` 累加）提供。
 - `src/turn.rs`：TUI 与 headless 共用 Rig 流式执行、终态与失败事件；有工具调用或可见输出后不重试整轮。**历史不压缩不裁剪**：整段历史原样发给模型，上下文长度交给模型自己的窗口；`seed()` 每用户轮把落盘历史拷成 `Arc` 列表、只把图片折成占位符；`ContextHook::on_completion_call` 只在有插话（`SteerQueue`）时把插话追到历史尾部，没插话返回 `Continue`（请求原样发出，前缀不变）；`on_outcome` 累加 `Stats`（模型调用数/耗时、provider 实报 `usage.input_tokens`/`output_tokens`）供 `--trace` 落盘。
-- `src/inbox.rs`：同用户私有 Unix socket，按工作区哈希寻址，文件锁保证同一历史只有一个在线 TUI。接收发件方消息后放入最多 16 条的内存队列；空闲才取下一条。有消息才执行，不做定时轮询，不承诺离线投递或持久化。
+- `src/inbox.rs`：同用户私有 Unix socket，按**会话 key**寻址（工作区哈希＋tmux 会话或 `RUMI_SESSION`）：同一工作区可并排多个会话，同一会话仍只允许一个在线 TUI（会话锁）；不同设备 `tmux attach` 同一 tmux 会话时用的是同一个进程、同一个会话。接收发件方消息后放入最多 16 条的内存队列；空闲才取下一条。有消息才执行，不做定时轮询，不承诺离线投递或持久化。
 - `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`。
 - `src/update.rs`：主仓定位依次试 `current_exe()` 反推（装在 `target/release/` 里）、二进制旁的 `rumi.source-repo` 标记（安装时写入，装在仓库外时靠它，TUI 的 `/update` 用的是随手的工作目录）、`cwd` 回落；检查干净 `main`，`git fetch` + `cargo build --release`，校验 SHA 后原子替换二进制并写标记。
 
