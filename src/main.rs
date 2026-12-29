@@ -85,14 +85,12 @@ fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).or_else(|| data_dir().map(|d| d.join("mcp.json"))) else { return Default::default() };
     let Ok(raw) = std::fs::read_to_string(&path) else { return Default::default() };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| eprintln!("[rumi] mcp.json 解析失败：{e}")) else { return Default::default() };
-    let on = |cfg: &serde_json::Value| cfg.get("disabled").and_then(serde_json::Value::as_bool) != Some(true) && cfg.get("enabled").and_then(serde_json::Value::as_bool) != Some(false);
-    val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object)
-        .map(|servers| servers.iter().filter(|(_, cfg)| on(cfg)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+    val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object).cloned().unwrap_or_default()
 }
 
 /// MCP 懒加载网关：启动不握手任何 server；模型点名 `server` 才连接一次，按 `tools` 白名单把该 server 的工具注册进注册表（`<server>__<tool>`），已加载时只回注册表里的名字（内存查表，不重连）。每次调用重读 `mcp.json`，改配置无需重启；省略 `server` 列出当前可用。
 fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
-    DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), "MCP 工具按需加载：传 server 名即连接该 server 并注册它的工具，命名 <server>__<tool>，本轮之后可直接调用；配置以 ~/.rumi/mcp.json 为准，每次调用重读，改完无需重启；省略 server 则列出当前可用 server。", serde_json::json!({
+    DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), "按需加载 MCP server 的工具。", serde_json::json!({
         "type": "object", "properties": { "server": { "type": "string" } }, "additionalProperties": false,
     }), move |args| {
         let handle = handle.clone();
@@ -240,7 +238,18 @@ async fn main() -> anyhow::Result<()> {
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
-    let preamble = format!("你是rumi {}", load_lessons(data_dir()));
+    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、可用 MCP server 与 lessons；MCP server 简介由 ContextHook 每轮追在最后。
+    let mcp_list = {
+        let names: Vec<String> = mcp_servers().keys().cloned().collect();
+        if names.is_empty() { "（无）".to_string() } else { names.join("、") }
+    };
+    let preamble = format!(
+        "{}\n工作目录：{}\n可用 MCP server：{}\n{}",
+        include_str!("preamble.md").trim_end(),
+        cwd.display(),
+        mcp_list,
+        load_lessons(data_dir()),
+    );
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
         .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()))
