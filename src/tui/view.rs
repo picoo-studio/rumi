@@ -77,9 +77,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 let mut group = Vec::new();
                 let mut has_active = false;
                 while end < ui.entries.len() {
-                    if let Entry::Tool { name, hint, done, is_err, .. } = &ui.entries[end] {
+                    if let Entry::Tool { name, hint, done, is_err, ms, .. } = &ui.entries[end] {
                         has_active |= !*done;
-                        group.push((name.as_str(), hint.as_str(), *done, *is_err));
+                        group.push((name.as_str(), hint.as_str(), *done, *is_err, *ms));
                         end += 1;
                     } else { break; }
                 }
@@ -162,9 +162,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
         if ui.running && !inline_active_shown {
             total += 1;
-            let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
+            let mut spans = vec![Span::raw(BODY_INDENT), tool_marker(false, &p)];
             spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
-            blocks.push(BlockRef::Owned(vec![slanted(spans).into()]));
+            blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
         }
     }
 
@@ -292,12 +292,26 @@ fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
     out
 }
 
-fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inline_active: bool, trailing: Option<&str>) -> Line<'static> {
+/// 工具行的一项：(名字, 参数摘要, 是否结束, 是否出错, 耗时毫秒)。
+type ToolItem<'a> = (&'a str, &'a str, bool, bool, Option<u64>);
+
+/// 很淡的竖条前缀：工具行是旁白，记号不能抢眼。
+fn tool_marker(any_err: bool, palette: &Palette) -> Span<'static> {
+    if any_err { Span::styled("✗ ", Style::default().fg(palette.err)) }
+    else { Span::styled("▏ ", Style::default().fg(palette.dim).add_modifier(Modifier::DIM)) }
+}
+
+/// 耗时：不足 1s 写 ms，否则写 s（一位小数）。
+fn took_text(ms: u64) -> String {
+    if ms < 1000 { format!("{ms}ms") } else { format!("{:.1}s", ms as f64 / 1000.0) }
+}
+
+fn format_tool_group(group: &[ToolItem<'_>], palette: &Palette, inline_active: bool, trailing: Option<&str>) -> Line<'static> {
     let mut done: Vec<(&str, usize, usize)> = Vec::new();
-    let (mut last_hint, mut active_last, mut active_n) = ("", None, 0usize);
-    for &(name, hint, is_done, is_err) in group {
+    let (mut active_last, mut active_n, mut ms) = (None, 0usize, 0u64);
+    for &(name, hint, is_done, is_err, took) in group {
         if is_done {
-            last_hint = hint;
+            ms += took.unwrap_or(0);
             if let Some(slot) = done.iter_mut().find(|(n, _, _)| *n == name) {
                 slot.1 += 1; slot.2 += usize::from(is_err);
             } else { done.push((name, 1, usize::from(is_err))); }
@@ -306,40 +320,34 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
 
     let mut spans = vec![Span::raw(BODY_INDENT)];
     let total_done: usize = done.iter().map(|(_, c, _)| *c).sum();
+    let any_err = done.iter().any(|(_, _, e)| *e > 0);
+    // 出错的组整行提到正文色；健康的组留在三档灰。
+    let fg = if any_err { palette.body } else { palette.dim };
+    let mut started = false;
     if total_done > 0 {
-        let any_err = done.iter().any(|(_, _, e)| *e > 0);
-        spans.push(Span::styled(if any_err { "✗ " } else { "· " }, Style::default().fg(if any_err { palette.err } else { palette.dim })));
-        if total_done == 1 && !inline_active && trailing.is_none() {
-            let (name, _, errs) = done[0];
-            spans.push(Span::styled(name.to_string(), Style::default().fg(if errs > 0 { palette.err } else { palette.gold })));
-            if !last_hint.is_empty() { spans.push(Span::styled(format!(" {last_hint}"), Style::default().fg(palette.dim))); }
-        } else {
-            for (idx, (name, count, errs)) in done.iter().enumerate() {
-                if idx > 0 { spans.push(Span::styled(" · ", Style::default().fg(palette.dim))); }
-                spans.push(Span::styled((*name).to_string(), Style::default().fg(if *errs > 0 { palette.err } else { palette.dim })));
-                if *count > 1 { spans.push(Span::styled(format!("×{count}"), Style::default().fg(palette.dim))); }
-                if *errs > 0 { spans.push(Span::styled(format!("({errs}✗)"), Style::default().fg(palette.err))); }
+        spans.push(tool_marker(any_err, palette)); started = true;
+        for (idx, (name, count, errs)) in done.iter().enumerate() {
+            if idx > 0 { spans.push(Span::styled(" · ", Style::default().fg(fg))); }
+            spans.push(Span::styled((*name).to_string(), Style::default().fg(if *errs > 0 { palette.err } else { fg })));
+            if *count > 1 { spans.push(Span::styled(format!("×{count}"), Style::default().fg(fg))); }
+            if *errs > 0 { spans.push(Span::styled(format!("({errs}✗)"), Style::default().fg(palette.err))); }
+        }
+        if ms > 0 { spans.push(Span::styled(format!(" {}", took_text(ms)), Style::default().fg(fg))); }
+    }
+
+    let status = if inline_active { active_last.map(|(n, h)| (n, Some(h))) } else { trailing.map(|l| (l, None)) };
+    if let Some((text, hint)) = status {
+        if started { spans.push(Span::styled(" · ", Style::default().fg(fg))); } else { spans.push(tool_marker(false, palette)); }
+        match hint {
+            // 参数只在干活时看：真在跑那一瞬带出来，干完只留名字与计数。
+            Some(hint) => {
+                spans.extend(spotlight_spans(palette, &format!("正在 {text}")));
+                if !hint.is_empty() { spans.push(Span::styled(format!("：{hint}"), Style::default().fg(palette.dim))); }
+                if active_n > 1 { spans.push(Span::styled(format!(" 等 {active_n} 项"), Style::default().fg(palette.dim))); }
             }
+            None => spans.push(Span::styled(text.to_string(), Style::default().fg(palette.dim))),
         }
     }
-
-    if inline_active {
-        if let Some((name, hint)) = active_last {
-            spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
-            spans.extend(spotlight_spans(palette, &format!("正在 {name}")));
-            if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), Style::default().fg(palette.dim))); }
-            if active_n > 1 { spans.push(Span::styled(format!(" 等 {active_n} 项"), Style::default().fg(palette.dim))); }
-        }
-    } else if let Some(label) = trailing {
-        spans.push(Span::styled(if total_done == 0 { "· " } else { " · " }, Style::default().fg(palette.dim)));
-        spans.push(Span::styled(label.to_string(), Style::default().fg(palette.dim)));
-    }
-    slanted(spans)
-}
-
-/// 工具行（含「正在 xxx」扫光）整行斜体：它是旁白，不是正文。
-fn slanted(mut spans: Vec<Span<'static>>) -> Line<'static> {
-    for s in &mut spans { s.style = s.style.add_modifier(Modifier::ITALIC); }
     Line::from(spans)
 }
 
@@ -600,7 +608,7 @@ mod tests {
 
     #[test]
     fn multi_segment_reply_keeps_one_name_and_drops_the_bar() {
-        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
+        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false, ms: None };
         // 与真实历史一致的一回合：工具 → 正文 → 工具 → 正文（带工具行 hoist 后的实际顺序）。
         let entries = vec![
             Entry::User { text: "aide list".into(), ts: "20:42:52".into() },
@@ -643,7 +651,7 @@ mod tests {
         let entries = vec![
             Entry::User { text: "q".into(), ts: "09:59:00".into() },
             Entry::Assistant { text: "第一段。".into(), ts: "10:00:00".into() },
-            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false },
+            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false, ms: None },
         ];
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.entries = entries;
@@ -658,23 +666,39 @@ mod tests {
 
     #[test]
     fn tool_groups_trail_the_assistant_reply() {
-        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
+        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false, ms: None };
         let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
         let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
         assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
-        assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
+        assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false, None)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
     }
 
     #[test]
-    fn tool_rows_and_running_status_are_italic() {
+    fn tool_rows_are_faint_but_failures_stand_out() {
         use ratatui::{backend::TestBackend, Terminal};
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
-        let done = format_tool_group(&[("shell", "ls", true, false)], &p, false, None);
-        assert!(done.spans.iter().all(|s| s.style.add_modifier.contains(Modifier::ITALIC)), "已完成的工具行整行斜体：{:?}", done.spans);
-        let active = format_tool_group(&[("shell", "", false, false)], &p, true, None);
-        assert!(active.spans.iter().any(|s| s.content.contains("正在")));
-        assert!(active.spans.iter().all(|s| s.style.add_modifier.contains(Modifier::ITALIC)), "「正在 xxx」也斜体：{:?}", active.spans);
+        // 健康组：很淡的竖条 + 三档灰 + 无斜体；干完只留名字计数与耗时。
+        let ok = format_tool_group(&[("shell", "ls", true, false, Some(800)), ("read", "", true, false, Some(200))], &p, false, None);
+        let text: String = ok.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "  ▏ shell · read 1.0s", "{text}");
+        assert!(ok.spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)), "不要斜体");
+        let bar = ok.spans.iter().find(|s| s.content.starts_with('▏')).unwrap();
+        assert_eq!(bar.style.fg, Some(p.dim));
+        assert!(bar.style.add_modifier.contains(Modifier::DIM), "竖条要很淡");
+        assert!(ok.spans.iter().all(|s| !s.content.contains("ls")), "完成后不再带参数");
 
+        // 失败组：✗ 提亮整行到正文色，失败的名字用错误红。
+        let bad = format_tool_group(&[("shell", "", true, false, Some(10)), ("edit", "", true, true, Some(20))], &p, false, None);
+        assert!(bad.spans.iter().any(|s| s.content == "✗ "), "失败行的记号换成 ✗");
+        assert_eq!(bad.spans.iter().find(|s| s.content == "edit").unwrap().style.fg, Some(p.err));
+        assert_eq!(bad.spans.iter().find(|s| s.content == "shell").unwrap().style.fg, Some(p.body), "出错组里正常名字也提到正文色");
+
+        // 正在跑的才带参数。
+        let running = format_tool_group(&[("shell", "git status", false, false, None)], &p, true, None);
+        let t: String = running.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(t.contains("正在 shell：git status"), "{t}");
+
+        // 独立的「正在…」状态行：淡竖条、不斜体。
         let mut ui = UiState::new(p, "t".into(), ".".into());
         ui.running = true;
         ui.active_tool = Some("shell".into());
@@ -683,7 +707,7 @@ mod tests {
         let buf = term.backend().buffer();
         let at = |ch: &str| (0..4u16).flat_map(|y| (0..40u16).map(move |x| (x, y))).find(|&(x, y)| buf[(x, y)].symbol() == ch);
         let (x, y) = at("正").expect("应有运行中的工具状态行");
-        assert!(buf[(x, y)].modifier.contains(Modifier::ITALIC), "独立的「正在…」状态行也斜体");
+        assert!(!buf[(x, y)].modifier.contains(Modifier::ITALIC), "状态行不斜体");
     }
 
     #[test]
@@ -692,7 +716,7 @@ mod tests {
         ui.entries = vec![
             Entry::User { text: "q".into(), ts: "09:59:00".into() },
             Entry::Assistant { text: "先看一下。".into(), ts: "10:00:00".into() },
-            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false },
+            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false, ms: None },
             Entry::Assistant { text: "看完了。".into(), ts: "10:00:05".into() },
         ];
         let rows = screen_rows(&mut ui, 60, 16);

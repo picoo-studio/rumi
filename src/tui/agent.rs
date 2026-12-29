@@ -56,15 +56,16 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.flush_streaming();
             let name = call.function.name.to_string(); let hint = tool_arg_hint(&name, &call.function.arguments);
             ui.active_tool = Some(name.clone()); ui.active_since = Some(Instant::now());
-            ui.entries.push(Entry::Tool { call_id: Some(call.id), name, hint, done: false, is_err: false });
+            ui.entries.push(Entry::Tool { call_id: Some(call.id), name, hint, done: false, is_err: false, ms: None });
         }
         AgentMsg::ToolDone(result) => {
             let name = result.name.to_string();
+            let took = ui.active_since.map(|t| t.elapsed().as_millis() as u64);
             let matched = ui.entries.iter()
                 .rposition(|e| matches!(e, Entry::Tool { call_id: Some(id), done: false, .. } if id == &result.call))
                 .or_else(|| ui.entries.iter().rposition(|e| matches!(e, Entry::Tool { name: n, done: false, .. } if n == &name)));
-            if let Some(Entry::Tool { done, is_err, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) { *done = true; *is_err = result.is_error; }
-            else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error }); }
+            if let Some(Entry::Tool { done, is_err, ms, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) { *done = true; *is_err = result.is_error; *ms = took; }
+            else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error, ms: None }); }
             ui.active_tool = ui.entries.iter().rev().find_map(|e| match e { Entry::Tool { name, done: false, .. } => Some(name.clone()), _ => None });
             ui.active_since = ui.active_tool.is_some().then(Instant::now);
         }
@@ -134,8 +135,8 @@ mod tests {
         apply_agent_msg(AgentMsg::ToolStart(call("c1")), &mut ui);
         apply_agent_msg(AgentMsg::ToolStart(call("c2")), &mut ui);
         apply_agent_msg(AgentMsg::ToolDone(res("c1", true)), &mut ui);
-        assert!(matches!(&ui.entries[0], Entry::Tool { done: true, is_err: true, .. }));
-        assert!(matches!(&ui.entries[1], Entry::Tool { done: false, is_err: false, .. }));
+        assert!(matches!(&ui.entries[0], Entry::Tool { done: true, is_err: true, ms: Some(_), .. }), "完成时记下耗时");
+        assert!(matches!(&ui.entries[1], Entry::Tool { done: false, is_err: false, ms: None, .. }));
         assert_eq!(ui.active_tool.as_deref(), Some("read"));
         apply_agent_msg(AgentMsg::ToolDone(res("c2", false)), &mut ui);
         assert!(ui.active_tool.is_none());

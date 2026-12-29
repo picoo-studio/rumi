@@ -14,7 +14,6 @@ pub struct Palette {
     pub self_corner: Color,
     pub body: Color,
     pub dim: Color,
-    pub gold: Color,
     pub err: Color,
     pub online: Color,
     pub ink: Color,
@@ -30,7 +29,6 @@ const YOU: (u8, u8, u8) = (126, 214, 168);
 const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
 const BODY: (u8, u8, u8) = (232, 234, 240);
 const DIM: (u8, u8, u8) = (104, 106, 118);
-const GOLD: (u8, u8, u8) = (214, 178, 92);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = PEER;
@@ -68,7 +66,7 @@ impl Palette {
         match level {
             ColorLevel::None => {
                 let r = Color::Reset;
-                Self { accent: r, you: r, peer: r, self_corner: r, body: r, dim: r, gold: r,
+                Self { accent: r, you: r, peer: r, self_corner: r, body: r, dim: r,
                        err: r, online: r, ink: r, code_bg: r, rule: r, mention: r, reply: r }
             }
             ColorLevel::TrueColor => Self::mapped(rgb, rgb(BODY), rgb(CODE_BG), rgb(REPLY)),
@@ -79,7 +77,7 @@ impl Palette {
     fn mapped(f: fn((u8, u8, u8)) -> Color, body: Color, code_bg: Color, reply: Color) -> Self {
         Self {
             accent: f(ACCENT), you: f(YOU), peer: f(PEER), self_corner: f(SELF_CORNER),
-            body, dim: f(DIM), gold: f(GOLD), err: f(ERR),
+            body, dim: f(DIM), err: f(ERR),
             online: f(ONLINE), ink: Color::Black, code_bg, rule: f(RULE), mention: f(MENTION), reply,
         }
     }

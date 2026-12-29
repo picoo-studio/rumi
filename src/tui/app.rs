@@ -25,7 +25,8 @@ use super::platform::hhmmss_now;
 pub(super) enum Entry {
     User { text: String, ts: String },
     Assistant { text: String, ts: String },
-    Tool { #[serde(skip)] call_id: Option<CallId>, name: String, hint: String, done: bool, is_err: bool },
+    Tool { #[serde(skip)] call_id: Option<CallId>, name: String, hint: String, done: bool, is_err: bool,
+           #[serde(default, skip_serializing_if = "Option::is_none")] ms: Option<u64> },
     System { text: String },
     Error { text: String },
 }
