@@ -32,9 +32,9 @@ pub(super) enum Entry {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 /// 同一回合里 rumi 的多段回复（正文 → 工具行 → 正文 …）合并成一组：
-/// `bar` 组内行用连接线串起来，`named` 该段保留 `rumi 时间` 标题。
+/// `grouped` 该段属于合并组（组内只有首段带 `rumi 时间`），`named` 该段保留 `rumi 时间` 标题。
 pub(super) struct Group {
-    pub(super) bar: bool,
+    pub(super) grouped: bool,
     pub(super) named: bool,
 }
 
@@ -43,7 +43,7 @@ pub(super) struct TranscriptCache {
     width: usize,
     entries: Vec<Option<(Group, Vec<RenderLine>)>>,
     pub(super) stream_prefix_len: usize,
-    pub(super) stream_prefix_bar: bool,
+    pub(super) stream_prefix_grouped: bool,
     pub(super) stream_prefix_lines: Vec<RenderLine>,
 }
 
@@ -60,7 +60,7 @@ impl TranscriptCache {
         if self.entries.len() <= idx { self.entries.resize(idx + 1, None); }
         self.entries[idx] = Some((group, lines));
     }
-    pub(super) fn clear_stream(&mut self) { self.stream_prefix_len = 0; self.stream_prefix_bar = false; self.stream_prefix_lines.clear(); }
+    pub(super) fn clear_stream(&mut self) { self.stream_prefix_len = 0; self.stream_prefix_grouped = false; self.stream_prefix_lines.clear(); }
     pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_stream(); }
 }
 
