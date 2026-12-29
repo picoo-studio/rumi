@@ -354,7 +354,9 @@ impl<'a> MdBuilder<'a> {
                         self.md_dest = Some(display); self.seen_body = true;
                     }
                 }
-                self.styles.push(self.style().fg(p.mention).add_modifier(Modifier::UNDERLINED));
+                // 只有真能跳的链接（网页 url 或本地 .md）才染链接色；其余本地路径按正文排，不冒充可点。
+                let st = if self.url.is_some() || self.md_dest.is_some() { self.style().fg(p.mention).add_modifier(Modifier::UNDERLINED) } else { self.style() };
+                self.styles.push(st);
             }
             Tag::Heading { level, .. } => {
                 if self.reader && !self.seen_body && level == HeadingLevel::H1 && self.skip_h1.is_some() {
@@ -766,6 +768,19 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
         assert!(rows.iter().all(|r| !r.contains("  ")), "代码块两侧不再叠空格：{rows:?}");
         assert!(lines.iter().flat_map(|l| &l.line.spans).all(|s| !(s.content.trim().is_empty() && s.style.bg.is_some())), "不应有只包着背景色的空格 span");
+    }
+
+    #[test]
+    fn only_resolvable_links_take_the_link_color() {
+        let ui = truecolor_ui();
+        let p = ui.palette;
+        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](x.md) [网页](https://a.test)", 80);
+        let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
+        let dead = span("view.rs:95");
+        assert_eq!(dead.style.fg, Some(p.body), "本地 .rs 路径点不开，不该染链接蓝");
+        assert!(!dead.style.add_modifier.contains(Modifier::UNDERLINED), "也不该带下划线");
+        assert!(span("x.md").style.add_modifier.contains(Modifier::UNDERLINED), "本地 .md 仍可点");
+        assert_eq!(span("网页").style.fg, Some(p.mention), "网页链接保持蓝");
     }
 
     #[test]

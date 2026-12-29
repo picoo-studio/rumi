@@ -97,7 +97,25 @@ pub(super) fn wrap_link_spans(spans: impl IntoIterator<Item = LinkSpan>, width: 
     if !row.is_empty() {
         rows.push(row);
     }
+    pull_widow(&mut rows, hang);
     rows
+}
+
+/// 末行只剩一个字时，把上一行末字挪下来：宁可上一行短一列，也不要孤字行。
+fn pull_widow(rows: &mut [Vec<LinkSpan>], hang: usize) {
+    if rows.len() < 2 { return; }
+    let (prev, last) = rows.split_at_mut(rows.len() - 1);
+    let (prev, last) = (&mut prev[prev.len() - 1], &mut last[0]);
+    if span_width(last).saturating_sub(hang) > 2 { return; }
+    let Some(sp) = prev.last_mut() else { return };
+    let Some(ch) = sp.content.chars().next_back().filter(|c| !c.is_whitespace()) else { return };
+    let (style, url) = (sp.style, sp.url.clone());
+    let mut cut = sp.content.to_string();
+    cut.pop();
+    sp.content = cut.into();
+    if sp.content.is_empty() { prev.pop(); }
+    let at = usize::from(last.first().is_some_and(|s| !s.content.is_empty() && s.content.chars().all(|c| c == ' ')));
+    last.insert(at, LinkSpan::styled(ch.to_string(), style).web(url));
 }
 
 /// ASCII 串（代码、路径、命令）按整块换行：退到当前非空白 ASCII 串的起点，不拦腰断词。
@@ -177,6 +195,12 @@ mod tests {
     fn wrap_rows(text: &str, width: usize) -> Vec<String> {
         wrap_spans_hanging(vec![Span::raw(text.to_string())], width, 0)
             .iter().map(|row| row.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn widow_char_pulls_one_char_down_the_previous_row() {
+        let rows = wrap_rows("一二三四五六七", 12);
+        assert_eq!(rows, vec!["一二三四五".to_string(), "六七".to_string()]);
     }
 
     #[test]

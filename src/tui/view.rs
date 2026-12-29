@@ -55,7 +55,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let mut cache = std::mem::take(&mut ui.transcript_cache); cache.prepare(width);
     let mut blocks: Vec<BlockRef> = Vec::new(); let mut total = 0usize;
     // 同一回合的多段回复合成一组（只首段带名字），流式续段沿用同一套。
-    let groups = reply_groups(&ui.entries, ui.running);
+    let mut groups = reply_groups(&ui.entries, ui.running);
 
     if ui.entries.is_empty() && !ui.running {
         let welcome = vec![Line::default(), Line::styled(format!("  rumi · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
@@ -65,6 +65,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
         let mut inline_active_shown = false;
         let order = tool_order(&ui.entries);
+        // 工具行要紧贴它承接的那段叙述：按渲染顺序找紧跟工具组的正文段，本段不补尾空行。
+        for pair in order.windows(2) {
+            if matches!(ui.entries[pair[1]], Entry::Tool { .. }) { groups[pair[0]].hug = matches!(ui.entries[pair[0]], Entry::Assistant { .. }); }
+        }
         let tail_group = groups.last().copied().unwrap_or_default();
 
         for i in order {
@@ -108,7 +112,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             ]).into());
                         }
                         b.extend(render_assistant_body(ui, text, width));
-                        b.push(RenderLine::default());
+                        // 紧跟工具行时不留空行（亲密性：工具行贴着它承接的那段叙述）。
+                        if !mark.hug { b.push(RenderLine::default()); }
                         b
                     }
                     Entry::System { text } => {
@@ -282,7 +287,7 @@ fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
         let mut head = true;
         for i in start..k {
             let text = matches!(entries[i], Entry::Assistant { .. });
-            out[i] = Group { grouped: true, named: text && head };
+            out[i] = Group { grouped: true, named: text && head, ..Default::default() };
             if text { head = false; }
         }
     }
@@ -654,6 +659,23 @@ mod tests {
         let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
         assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
         assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
+    }
+
+    #[test]
+    fn tool_row_hugs_the_sentence_it_carries() {
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.entries = vec![
+            Entry::User { text: "q".into(), ts: "09:59:00".into() },
+            Entry::Assistant { text: "先看一下。".into(), ts: "10:00:00".into() },
+            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false },
+            Entry::Assistant { text: "看完了。".into(), ts: "10:00:05".into() },
+        ];
+        let rows = screen_rows(&mut ui, 60, 16);
+        let i_tool = rows.iter().position(|r| r.contains("shell")).unwrap();
+        assert_eq!(rows[i_tool - 1].trim(), "看完了。", "工具行紧贴它承接的那段：{rows:?}");
+        assert!(rows[i_tool + 1].is_empty(), "工具行后面仍留空行：{rows:?}");
+        let i_text = rows.iter().position(|r| r.contains("先看一下")).unwrap();
+        assert!(rows[i_text + 1].is_empty(), "段与段之间仍留空行：{rows:?}");
     }
 
     #[test]
