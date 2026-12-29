@@ -305,7 +305,7 @@ impl<'a> MdBuilder<'a> {
                         self.item_kw = false;
                         if self.active_h.is_none() && !self.in_code && !self.in_link {
                             if let Some((kw, rest)) = split_item_keyword(&display) {
-                                self.append_text(kw, style.fg(self.ui.palette.self_corner).add_modifier(Modifier::BOLD));
+                                self.append_text(kw, style.add_modifier(Modifier::BOLD));
                                 if !rest.is_empty() { self.append_text(rest, style); }
                                 continue;
                             }
@@ -341,7 +341,8 @@ impl<'a> MdBuilder<'a> {
             Tag::Strong => {
                 self.item_kw = false;
                 let s = self.style().add_modifier(Modifier::BOLD);
-                self.styles.push(if s.fg == Some(p.body) { s.fg(p.self_corner) } else { s });
+                // 列表项里的加粗是标签，用正文色加粗；段落里的加粗才升为第一档纯白。
+                self.styles.push(if s.fg == Some(p.body) && self.item_depth == 0 { s.fg(p.self_corner) } else { s });
             }
             Tag::Emphasis => self.styles.push(self.style().add_modifier(Modifier::ITALIC)),
             Tag::Strikethrough => self.styles.push(self.style().add_modifier(Modifier::CROSSED_OUT)),
@@ -578,7 +579,8 @@ fn render_table_adaptive(ui: &UiState, table: TableBuild, width: usize) -> Vec<R
             let Some(cell) = row.cells.get(col).filter(|c| !line_plain(c).trim().is_empty()) else { continue };
             let mut field = MdLine::new(4);
             let name = headers.get(col).map(String::as_str).unwrap_or("");
-            field.spans.push(LinkSpan::styled(if name.is_empty() { "  ".into() } else { format!("  {name}：") }, Style::default().fg(p.dim)));
+            let label_st = Style::default().fg(p.body).add_modifier(Modifier::BOLD);
+            field.spans.push(LinkSpan::styled(if name.is_empty() { "  ".into() } else { format!("  {name}：") }, label_st));
             field.spans.extend(cell.iter().cloned());
             out.extend(wrap_link_lines(field.spans, width.max(1), 4));
         }
@@ -596,7 +598,7 @@ fn render_table_boxed(ui: &UiState, table: TableBuild, width: usize, row_div: bo
         let (mut cells, mut h) = (Vec::with_capacity(cols), 1usize);
         for col in 0..cols {
             let mut spans = row.cells.get(col).cloned().unwrap_or_default();
-            if row.is_header { for s in &mut spans { s.style = s.style.fg(ui.palette.self_corner).add_modifier(Modifier::BOLD); } }
+            if row.is_header { for s in &mut spans { s.style = s.style.fg(ui.palette.body).add_modifier(Modifier::BOLD); } }
             let w = wrap_link_spans(spans, widths[col].max(1), 0);
             h = h.max(w.len().max(1));
             cells.push(w);
@@ -791,18 +793,28 @@ mod tests {
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         assert_eq!(span("引用说明").style.fg, Some(p.dim), "引用块正文落最暗一档");
         assert_eq!(span("• ").style.fg, Some(p.dim), "列表标记落最暗一档");
-        assert_eq!(span("重点").style.fg, Some(p.self_corner), "加粗维持白");
+        assert_eq!(span("重点").style.fg, Some(p.body), "列表项里的加粗是标签，用正文色");
+        assert!(span("重点").style.add_modifier.contains(Modifier::BOLD), "但仍要加粗");
         assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
         assert_eq!(span("x.md").style.fg, Some(p.dim), "本地 md 路径是出处引用，落第三档");
         assert_eq!(span("markdown.rs").style.fg, Some(p.body), "行内代码属二档正文，只靠背景块区分");
-        let h = render(&ui, "## 标题\n正文", 40);
+        let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40);
         let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
         assert_eq!(h1.style.fg, Some(p.self_corner), "聊天里的标题与加粗同为白");
+        let para_bold = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("白粗")).unwrap();
+        assert_eq!(para_bold.style.fg, Some(p.self_corner), "段落里的加粗才是第一档纯白");
+        let li_bold = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项名")).unwrap();
+        assert_eq!(li_bold.style.fg, Some(p.body), "列表项的标签用正文色（不抢纯白）");
         let table = render(&ui, "| 项 | 值 |\n|---|---|\n| 行数 | 3,980 |", 40);
         let head = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项")).unwrap();
-        assert_eq!(head.style.fg, Some(p.self_corner), "表头是列标题，落第一档");
+        assert_eq!(head.style.fg, Some(p.body), "表头（列头）用正文色加粗");
+        assert!(head.style.add_modifier.contains(Modifier::BOLD));
         let cell = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("3,980")).unwrap();
         assert_eq!(cell.style.fg, Some(p.body), "表格数据落第二档");
+        let doc = render_doc(&ui, "笔记", "- 角色：负责调度\n- 职责：写代码", 60);
+        let kw = doc.lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("角色")).unwrap();
+        assert_eq!(kw.style.fg, Some(p.body), "笔记里列表项的关键词也是正文色");
+        assert!(kw.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
