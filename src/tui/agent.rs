@@ -72,7 +72,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
             if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output, ts: hhmmss_now() }); }
-            ui.history.extend(messages); turn::compact_stored(&mut ui.history); ui.save_history();
+            ui.history.extend(messages); ui.save_history();
         }
         AgentMsg::Failed(err) => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming();

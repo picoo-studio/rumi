@@ -16,8 +16,6 @@ rumi run --headless --trace /tmp/t.json -- "消息"
 | `ttfb_ms` | 首个正文字符到达的时刻（`null` = 没产出正文） |
 | `calls` | 模型调用次数（含 run 内多轮工具调用；一次工具往返 = 一次调用） |
 | `model_ms` | 这些模型调用的累计耗时；`wall_ms - model_ms` 才是本地工具与调度开销 |
-| `clipped_calls` | 触发上下文裁剪的模型调用次数 |
-| `prefix_tokens` | 最后一次提交的历史估算（不含 preamble 与工具定义） |
 | `input_tokens` / `output_tokens` | provider 实报 token 之和（空载基线：preamble + 7 个工具定义 ≈ 1900 input tokens） |
 | `prompt_chars` | 本轮用户消息的字数 |
 | `output_chars` | 答复字数 |

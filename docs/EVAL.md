@@ -36,7 +36,7 @@
 | Q02 | 纯回答 | 给一行 jq：把 JSON 数组按 `.id` 去重并保持首次出现顺序。 | ① 完整可用表达式 ② 按 `.id` 判重 ③ 保序（不能是 `unique_by` 的排序语义） | 无 | calls、ttfb |
 | Q03 | 纯回答 | HTTP 429 与 503 的区别，及客户端各自该怎么退避重试？ | ① 429=限流、503=服务不可用 ② 尊重 `Retry-After` ③ 无该头时指数退避 + jitter | 无 | calls、ttfb |
 | Q04 | 纯回答 | Rust 里 `s.split_whitespace()` 与 `s.split(' ')` 在多空格文本上的差别是什么？ | ① 前者跳过连续空白、不产空串 ② 后者对相邻空格产出空串 ③ 各给一句使用建议 | 无 | calls、ttfb |
-| Q05 | 读 | 读 docs/TRACE.md，`clipped_calls` 和 `prefix_tokens` 分别是什么？ | ① 裁剪触发的模型调用次数 ② 最后一次提交的历史估算，不含 preamble 与工具定义 | read | input_tokens、calls |
+| Q05 | 读 | 读 docs/TRACE.md，`ttfb_ms` 和 `model_ms` 分别是什么？ | ① 首个正文字符到达的时刻（`null` = 没产出正文） ② 这些模型调用的累计耗时 | read | input_tokens、calls |
 | Q06 | 读 | Cargo.toml 里的包名、版本、edition 是什么？ | 三项与夹具原文一致（`rumi` / `0.4.0` / `2024`） | read | calls |
 | Q07 | 读 | AGENTS.md 规定核心骨架（main+agent+app+mod+history）非测试行数软上限是多少？单文件到多少行要先评估拆分？ | ① ≤ 1,000 行 ② ~500 行 | read | calls |
 | Q08 | 读 | README.md 里启动 TUI 与跑 headless 的命令分别怎么写？ | ① `cargo run`（开发运行）② `rumi run --headless --cwd <path> -- '<消息>'` | read | calls |

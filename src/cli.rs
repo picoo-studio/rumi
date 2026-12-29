@@ -112,7 +112,7 @@ pub(crate) async fn headless(agent: &Agent, prompt: &str, model: &str, trace: Op
     }
 }
 
-/// `--trace` 的内容：`wall_ms` 是端到端，`model_ms`/`calls` 是模型自己的耗时与次数，`prefix_tokens` 是提交的历史估算。
+/// `--trace` 的内容：`wall_ms` 是端到端，`model_ms`/`calls` 是模型自己的耗时与次数。
 /// 失败也写，`ok`/`error` 随之变化——量性能不能只量成功的那一半。
 fn write_trace(path: &Path, seen: &Trace, model: &str, prompt: &str, started: Instant, result: &Result<String, String>, stats: &StatsHandle) -> anyhow::Result<()> {
     let s = stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,8 +126,6 @@ fn write_trace(path: &Path, seen: &Trace, model: &str, prompt: &str, started: In
         "ttfb_ms": seen.ttfb_ms,
         "calls": s.calls,
         "model_ms": s.model_ms,
-        "clipped_calls": s.clipped_calls,
-        "prefix_tokens": s.prefix_tokens,
         "input_tokens": s.input_tokens,
         "output_tokens": s.output_tokens,
         "output_chars": seen.output_chars,
