@@ -21,7 +21,7 @@
 | `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话、`Ctrl+Y` 复制上一条回复）、斜杠命令（`/clear`、`/copy`、`/lesson`、`/update`、`/restart`、`/help`） |
 | `agent.rs` | UI 侧的流式文本增量、按 `CallId` 匹配工具状态、图片附件、`tool_arg_hint`（剥离 `set -e` 前缀，shell 72 / path & search 48）；`SteerQueue` 由 `agent.rs` 转出、消费在 `turn::ContextHook` |
 | `history.rs` | 按工作目录 FNV-1a 哈希持久化到 `~/.rumi/history/<hash>.json`（`version: 1`），原子写；`/clear` 删除 |
-| `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部，运行中工具名单独扫光高亮、参数弱化分开显示；`scroll_from_bottom` 钳制至 `max_scroll`；每帧把可见行（原文 + 折行延续标记）交给 `select.rs` |
+| `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（仅 toast，无提示行）；工具行落在对应 rumi 答复内容尾部，运行中工具名单独扫光高亮、参数弱化分开显示；同一回合的多段回复（正文 → 工具行 → 正文 …）用 `│` 连接线串成一组，只首段带 `rumi 时间`（`reply_groups` + `Gutter`）；`scroll_from_bottom` 钳制至 `max_scroll`；每帧把可见行（原文 + 折行延续标记）交给 `select.rs` |
 | `paint.rs` | 软换行、悬挂缩进、中文避头点、滚动条、截断工具函数 |
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
 | `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |

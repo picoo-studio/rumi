@@ -30,11 +30,20 @@ pub(super) enum Entry {
     Error { text: String },
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+/// 同一回合里 rumi 的多段回复（正文 → 工具行 → 正文 …）合并成一组：
+/// `bar` 组内行用连接线串起来，`named` 该段保留 `rumi 时间` 标题。
+pub(super) struct Group {
+    pub(super) bar: bool,
+    pub(super) named: bool,
+}
+
 #[derive(Default)]
 pub(super) struct TranscriptCache {
     width: usize,
-    entries: Vec<Option<Vec<RenderLine>>>,
+    entries: Vec<Option<(Group, Vec<RenderLine>)>>,
     pub(super) stream_prefix_len: usize,
+    pub(super) stream_prefix_bar: bool,
     pub(super) stream_prefix_lines: Vec<RenderLine>,
 }
 
@@ -42,12 +51,16 @@ impl TranscriptCache {
     pub(super) fn prepare(&mut self, width: usize) {
         if self.width != width { self.width = width; self.clear(); }
     }
-    pub(super) fn get(&self, idx: usize) -> Option<&[RenderLine]> { self.entries.get(idx).and_then(|slot| slot.as_deref()) }
-    pub(super) fn set(&mut self, idx: usize, lines: Vec<RenderLine>) {
-        if self.entries.len() <= idx { self.entries.resize(idx + 1, None); }
-        self.entries[idx] = Some(lines);
+    /// 分组标记变了（例：回合收尾后多出一段正文）就作废重算。
+    pub(super) fn get(&self, idx: usize, group: Group) -> Option<&[RenderLine]> {
+        let (cached, lines) = self.entries.get(idx)?.as_ref()?;
+        (*cached == group).then_some(lines.as_slice())
     }
-    pub(super) fn clear_stream(&mut self) { self.stream_prefix_len = 0; self.stream_prefix_lines.clear(); }
+    pub(super) fn set(&mut self, idx: usize, group: Group, lines: Vec<RenderLine>) {
+        if self.entries.len() <= idx { self.entries.resize(idx + 1, None); }
+        self.entries[idx] = Some((group, lines));
+    }
+    pub(super) fn clear_stream(&mut self) { self.stream_prefix_len = 0; self.stream_prefix_bar = false; self.stream_prefix_lines.clear(); }
     pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_stream(); }
 }
 

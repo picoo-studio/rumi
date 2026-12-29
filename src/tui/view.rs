@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Palette;
 
-use super::app::{Entry, LinkHit, UiState};
+use super::app::{Entry, Group, LinkHit, UiState};
 use super::detail;
 use super::links::RenderLine;
 use super::markdown::{self, wrap_lines};
@@ -19,6 +19,30 @@ use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
 const INPUT_MAX_ROWS: usize = 6;
 const BODY_INDENT: &str = "  ";
+/// 连接线：同一回合 rumi 的多段回复只首段带名字，组内每一行都用这根竖线串起来。
+const CONN_BAR: &str = "│";
+const CONN_INDENT: &str = "│ ";
+
+/// 正文左侧那一列：`Plain` 是空白缩进，`Bar` 是连接线（两者等宽）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gutter { Plain, Bar }
+
+impl Gutter {
+    fn of(group: Group) -> Self { if group.bar { Gutter::Bar } else { Gutter::Plain } }
+    fn span(self, palette: &Palette) -> Span<'static> {
+        match self {
+            Gutter::Plain => Span::raw(BODY_INDENT),
+            Gutter::Bar => Span::styled(CONN_INDENT, Style::default().fg(palette.dim)),
+        }
+    }
+    /// 块尾的分隔行：组内也留一节竖线，连接线不断。
+    fn tail(self, palette: &Palette) -> RenderLine {
+        match self {
+            Gutter::Plain => RenderLine::default(),
+            Gutter::Bar => RenderLine::from(Line::from(Span::styled(CONN_BAR, Style::default().fg(palette.dim)))),
+        }
+    }
+}
 
 enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
@@ -54,6 +78,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
 
     let mut cache = std::mem::take(&mut ui.transcript_cache); cache.prepare(width);
     let mut blocks: Vec<BlockRef> = Vec::new(); let mut total = 0usize;
+    // 同一回合的多段回复合成一组（只首段带名字、组内用连接线），流式续段沿用同一套。
+    let groups = reply_groups(&ui.entries, ui.running);
 
     if ui.entries.is_empty() && !ui.running {
         let welcome = vec![Line::default(), Line::styled(format!("  rumi · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
@@ -63,6 +89,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
         let mut inline_active_shown = false;
         let order = tool_order(&ui.entries);
+        let tail_group = groups.last().copied().unwrap_or_default();
+        let tail_gutter = Gutter::of(tail_group);
 
         for i in order {
             if let Entry::Tool { .. } = &ui.entries[i] {
@@ -79,12 +107,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 let show_tail = ui.running && end == ui.entries.len() && ui.streaming.is_empty();
                 let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref(), false, ui.active_since.map(|t| t.elapsed())));
                 inline_active_shown |= show_tail;
-                let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref());
+                let gutter = Gutter::of(groups.get(i).copied().unwrap_or_default());
+                let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref(), gutter);
                 total += 2;
-                blocks.push(BlockRef::Owned(vec![line.into(), RenderLine::default()]));
+                blocks.push(BlockRef::Owned(vec![line.into(), gutter.tail(&p)]));
                 continue;
             }
-            if cache.get(i).is_none() {
+            let mark = groups.get(i).copied().unwrap_or_default();
+            if cache.get(i, mark).is_none() {
                 let block = match &ui.entries[i] {
                     Entry::User { text, ts } => {
                         let mut b = vec![RenderLine::from(Line::from(Span::styled(ts.clone(), Style::default().fg(p.dim))).right_aligned())];
@@ -94,12 +124,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b
                     }
                     Entry::Assistant { text, ts } => {
-                        let mut b = vec![Line::from(vec![
-                            Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD)),
-                            Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
-                        ]).into()];
-                        b.extend(render_assistant_body(ui, text, width));
-                        b.push(RenderLine::default());
+                        let gutter = Gutter::of(mark);
+                        let mut b: Vec<RenderLine> = Vec::new();
+                        // 组内只有首段带 `rumi 时间`，中间那些段直接接在连接线后面。
+                        if gutter == Gutter::Plain || mark.named {
+                            b.push(Line::from(vec![
+                                Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD)),
+                                Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
+                            ]).into());
+                        }
+                        b.extend(render_assistant_body(ui, text, width, gutter));
+                        b.push(gutter.tail(&p));
                         b
                     }
                     Entry::System { text } => {
@@ -118,27 +153,29 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     }
                     Entry::Tool { .. } => unreachable!(),
                 };
-                cache.set(i, block);
+                cache.set(i, mark, block);
             }
-            total += cache.get(i).map_or(0, <[RenderLine]>::len);
+            total += cache.get(i, mark).map_or(0, <[RenderLine]>::len);
             blocks.push(BlockRef::Cached(i));
         }
 
         if !ui.streaming.is_empty() {
             let split = stream_split_at(&ui.streaming);
-            if split < cache.stream_prefix_len { cache.clear_stream(); }
+            let (stream_gutter, stream_named) = if tail_group.bar { (Gutter::Bar, false) } else { (Gutter::Plain, true) };
+            if split < cache.stream_prefix_len || cache.stream_prefix_bar != (stream_gutter == Gutter::Bar) { cache.clear_stream(); }
             if split > cache.stream_prefix_len {
-                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width);
-                prefix.push(RenderLine::default());
+                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width, stream_gutter);
+                prefix.push(stream_gutter.tail(&p));
                 cache.stream_prefix_len = split;
+                cache.stream_prefix_bar = stream_gutter == Gutter::Bar;
                 cache.stream_prefix_lines = prefix;
             }
             let mut stream = Vec::with_capacity(1 + cache.stream_prefix_lines.len() + 8);
-            stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
+            if stream_named { stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into()); }
             stream.extend(cache.stream_prefix_lines.iter().cloned());
-            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width));
+            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width, stream_gutter));
             // 与已完成的助手消息一样，在正文和状态提示之间保留一个空行。
-            if ui.running { stream.push(RenderLine::default()); }
+            if ui.running { stream.push(stream_gutter.tail(&p)); }
             total += stream.len();
             blocks.push(BlockRef::Owned(stream));
         } else if cache.stream_prefix_len > 0 {
@@ -146,7 +183,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
         if ui.running && !inline_active_shown {
             total += 1;
-            let mut spans = vec![Span::raw(BODY_INDENT), Span::styled("· ", Style::default().fg(p.dim))];
+            let mut spans = vec![tail_gutter.span(&p), Span::styled("· ", Style::default().fg(p.dim))];
             spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
             blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
         }
@@ -160,7 +197,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
     for block in blocks {
         let slice: &[RenderLine] = match &block {
-            BlockRef::Cached(idx) => cache.get(*idx).unwrap_or(&[]),
+            BlockRef::Cached(idx) => {
+                let mark = groups.get(*idx).copied().unwrap_or_default();
+                cache.get(*idx, mark).unwrap_or(&[])
+            }
             BlockRef::Owned(lines) => lines,
         };
         let end = cursor + slice.len();
@@ -251,7 +291,31 @@ fn spotlight_spans(palette: &Palette, text: &str) -> Vec<Span<'static>> {
     out.into_iter().map(|(color, s)| Span::styled(s, Style::default().fg(color))).collect()
 }
 
-fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inline_active: bool, trailing: Option<&str>) -> Line<'static> {
+/// 同一回合里 rumi 的正文和工具行是连着的多段：出现 ≥2 段正文时并成一组，
+/// 只首段带 `rumi 时间`，其余段（含中间的工具行）用连接线串起来。
+/// `tail_running`：回合还在跑时，末尾那条已有正文的 run 立即按合并渲染（流式续段不闪标题）。
+fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
+    let mut out = vec![Group::default(); entries.len()];
+    let mut k = 0usize;
+    while k < entries.len() {
+        let is_part = |e: &Entry| matches!(e, Entry::Assistant { .. } | Entry::Tool { .. });
+        if !is_part(&entries[k]) { k += 1; continue; }
+        let start = k;
+        while k < entries.len() && is_part(&entries[k]) { k += 1; }
+        let texts = entries[start..k].iter().filter(|e| matches!(e, Entry::Assistant { .. })).count();
+        let merged = texts >= 2 || (texts >= 1 && k == entries.len() && tail_running);
+        if !merged { continue; }
+        let mut head = true;
+        for i in start..k {
+            let text = matches!(entries[i], Entry::Assistant { .. });
+            out[i] = Group { bar: true, named: text && head };
+            if text { head = false; }
+        }
+    }
+    out
+}
+
+fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inline_active: bool, trailing: Option<&str>, gutter: Gutter) -> Line<'static> {
     let mut done: Vec<(&str, usize, usize)> = Vec::new();
     let (mut last_hint, mut active_last, mut active_n) = ("", None, 0usize);
     for &(name, hint, is_done, is_err) in group {
@@ -263,7 +327,7 @@ fn format_tool_group(group: &[(&str, &str, bool, bool)], palette: &Palette, inli
         } else { active_n += 1; active_last = Some((name, hint)); }
     }
 
-    let mut spans = vec![Span::raw(BODY_INDENT)];
+    let mut spans = vec![gutter.span(palette)];
     let total_done: usize = done.iter().map(|(_, c, _)| *c).sum();
     if total_done > 0 {
         let any_err = done.iter().any(|(_, _, e)| *e > 0);
@@ -305,9 +369,18 @@ fn wrapped_lines(lines: Vec<Line<'static>>) -> Vec<RenderLine> {
     }).collect()
 }
 
-fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
+fn render_assistant_body(ui: &UiState, text: &str, width: usize, gutter: Gutter) -> Vec<RenderLine> {
     let body_w = width.min(96).saturating_sub(BODY_INDENT.len()).max(12);
-    markdown::render(ui, text, body_w).into_iter().map(|line| line.indent(BODY_INDENT)).collect()
+    let prefix = gutter.span(&ui.palette);
+    let bar = gutter == Gutter::Bar;
+    markdown::render(ui, text, body_w).into_iter().map(|line| {
+        // 组内空行也留一小节竖线，连接线不断。
+        if bar && line.line.spans.iter().all(|s| s.content.trim().is_empty()) {
+            RenderLine::from(Line::from(prefix.clone()))
+        } else {
+            line.indent_span(prefix.clone())
+        }
+    }).collect()
 }
 
 /// 按光标位置分段构造 Span（每行 O(1) 次堆分配，而非逐字符分配）。
@@ -503,7 +576,7 @@ mod tests {
         let palette = crate::theme::load();
         let ui = UiState::new(palette, "tester".into(), ".".into());
         let url = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
-        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14);
+        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14, Gutter::Plain);
         assert!(lines.len() > 1);
         for (i, line) in lines.iter().enumerate() {
             let mut hits = Vec::new();
@@ -533,12 +606,86 @@ mod tests {
         ui.input = "abcd".into(); ui.cursor = 4; assert_eq!(composer_lines(&ui, 4).1, (2, 2));
     }
 
+    fn screen_rows(ui: &mut UiState, w: u16, h: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), ui, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..h).map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < w - 2 {
+                let symbol = buffer[(x, y)].symbol();
+                row.push_str(symbol);
+                x += UnicodeWidthStr::width(symbol).max(1) as u16;
+            }
+            row.trim_end().to_string()
+        }).collect()
+    }
+
+    #[test]
+    fn multi_segment_reply_keeps_one_name_and_connects_with_a_bar() {
+        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
+        // 与真实历史一致的一回合：工具 → 正文 → 工具 → 正文（带工具行 hoist 后的实际顺序）。
+        let entries = vec![
+            Entry::User { text: "aide list".into(), ts: "20:42:52".into() },
+            t("mcp"),
+            Entry::Assistant { text: "已加载 aide 服务。".into(), ts: "20:42:54".into() },
+            t("aide__list_sessions"),
+            Entry::Assistant { text: "共有 82 个会话。".into(), ts: "20:42:56".into() },
+        ];
+        let groups = reply_groups(&entries, false);
+        assert!(groups[1].bar && groups[2].bar && groups[2].named && groups[3].bar && groups[4].bar && !groups[4].named, "{groups:?}");
+        assert!(!groups[0].bar);
+
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = entries;
+        ui.scroll_from_bottom = 0;
+        let rows = screen_rows(&mut ui, 60, 16);
+        let joined = rows.join("\n");
+        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "{joined}");
+        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字");
+        assert!(!joined.contains("20:42:56"), "中间段不再带时间标题：{joined}");
+        let first_body = rows.iter().position(|r| r.contains("已加载 aide 服务")).unwrap();
+        let tool_a = rows.iter().position(|r| r.contains("mcp")).unwrap();
+        let second_body = rows.iter().position(|r| r.contains("共有 82 个会话")).unwrap();
+        let tool_b = rows.iter().position(|r| r.contains("aide__list_sessions")).unwrap();
+        for row in [first_body, tool_a, second_body, tool_b] {
+            assert!(rows[row].starts_with(CONN_INDENT), "{row}: {joined}");
+        }
+        assert!(rows[rows.iter().position(|r| r.contains("rumi")).unwrap()].starts_with("rumi"), "{joined}");
+        // 单段回复保持原样：有名字、无连接线。
+        let single = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() }, Entry::Assistant { text: "只有一段。".into(), ts: "10:00:00".into() }];
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = single;
+        let joined = screen_rows(&mut ui, 60, 12).join("\n");
+        assert!(joined.contains("rumi  10:00:00") && !joined.contains(CONN_BAR), "{joined}");
+    }
+
+    #[test]
+    fn running_turn_streams_the_next_segment_as_a_continuation() {
+        let entries = vec![
+            Entry::User { text: "q".into(), ts: "09:59:00".into() },
+            Entry::Assistant { text: "第一段。".into(), ts: "10:00:00".into() },
+            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false },
+        ];
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = entries;
+        ui.running = true;
+        ui.streaming = "第二段正在输出".into();
+        let rows = screen_rows(&mut ui, 60, 16);
+        let joined = rows.join("\n");
+        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "{joined}");
+        let streamed = rows.iter().position(|r| r.contains("第二段正在输出")).unwrap();
+        assert!(rows[streamed].starts_with(CONN_INDENT), "{joined}");
+    }
+
     #[test]
     fn tool_groups_trail_the_assistant_reply() {
         let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
         let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
         let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
         assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
-        assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
+        assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false)], &crate::theme::load(), false, None, Gutter::Plain).spans[0].content, BODY_INDENT);
     }
 }

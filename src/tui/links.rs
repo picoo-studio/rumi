@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn web_url(url: &str) -> Option<&str> {
     let authority = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
@@ -78,12 +79,14 @@ impl RenderLine {
         Self { line: Line::from(spans), web, wrapped: false }
     }
 
-    pub fn indent(mut self, prefix: &'static str) -> Self {
+    /// 每行前面插一个带样式的前缀；列偏移按显示宽度算（`│ ` 是 3 字节 2 列）。
+    pub fn indent_span(mut self, prefix: Span<'static>) -> Self {
         if !self.line.spans.is_empty() {
-            self.line.spans.insert(0, Span::raw(prefix));
+            let w = UnicodeWidthStr::width(prefix.content.as_ref()) as u16;
+            self.line.spans.insert(0, prefix);
             for (start, end, _) in &mut self.web {
-                *start += prefix.len() as u16;
-                *end += prefix.len() as u16;
+                *start += w;
+                *end += w;
             }
         }
         self
