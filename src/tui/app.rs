@@ -25,20 +25,17 @@ use super::platform::hhmmss_now;
 pub(super) enum Entry {
     User { text: String, ts: String },
     Assistant { text: String, ts: String },
-    Tool { #[serde(skip)] call_id: Option<CallId>, name: String, hint: String, done: bool, is_err: bool,
-           #[serde(default, skip_serializing_if = "Option::is_none")] ms: Option<u64> },
+    Tool { #[serde(skip)] call_id: Option<CallId>, name: String, hint: String, done: bool, is_err: bool },
     System { text: String },
     Error { text: String },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-/// 同一回合里 rumi 的多段回复（正文 → 工具行 → 正文 …）合并成一组：
-/// `grouped` 该段属于合并组（组内只有首段带 `rumi 时间`），`named` 该段保留 `rumi 时间` 标题，
-/// `hug` 紧跟着工具行（本段不补尾空行，让工具行贴住它承接的那段叙述）。
+/// 同一回合里 rumi 的多段回复（正文 → 工具调用 → 正文 …）合并成一组：
+/// `grouped` 该段属于合并组（组内只有首段带 `rumi 时间`），`named` 该段保留 `rumi 时间` 标题。
 pub(super) struct Group {
     pub(super) grouped: bool,
     pub(super) named: bool,
-    pub(super) hug: bool,
 }
 
 #[derive(Default)]

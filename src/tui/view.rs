@@ -55,7 +55,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let mut cache = std::mem::take(&mut ui.transcript_cache); cache.prepare(width);
     let mut blocks: Vec<BlockRef> = Vec::new(); let mut total = 0usize;
     // 同一回合的多段回复合成一组（只首段带名字），流式续段沿用同一套。
-    let mut groups = reply_groups(&ui.entries, ui.running);
+    let groups = reply_groups(&ui.entries, ui.running);
 
     if ui.entries.is_empty() && !ui.running {
         let welcome = vec![Line::default(), Line::styled(format!("  rumi · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
@@ -63,34 +63,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     } else {
         let p = ui.palette;
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
-        let mut inline_active_shown = false;
-        let order = tool_order(&ui.entries);
-        // 工具行要紧贴它承接的那段叙述：按渲染顺序找紧跟工具组的正文段，本段不补尾空行。
-        for pair in order.windows(2) {
-            if matches!(ui.entries[pair[1]], Entry::Tool { .. }) { groups[pair[0]].hug = matches!(ui.entries[pair[0]], Entry::Assistant { .. }); }
-        }
         let tail_group = groups.last().copied().unwrap_or_default();
 
-        for i in order {
-            if let Entry::Tool { .. } = &ui.entries[i] {
-                let mut end = i;
-                let mut group = Vec::new();
-                let mut has_active = false;
-                while end < ui.entries.len() {
-                    if let Entry::Tool { name, hint, done, is_err, ms, .. } = &ui.entries[end] {
-                        has_active |= !*done;
-                        group.push((name.as_str(), hint.as_str(), *done, *is_err, *ms));
-                        end += 1;
-                    } else { break; }
-                }
-                let show_tail = ui.running && end == ui.entries.len() && ui.streaming.is_empty();
-                let trailing = (show_tail && !has_active).then(|| status_text(ui.active_tool.as_deref(), false, ui.active_since.map(|t| t.elapsed())));
-                inline_active_shown |= show_tail;
-                let line = format_tool_group(&group, &p, show_tail && has_active, trailing.as_deref());
-                total += 2;
-                blocks.push(BlockRef::Owned(vec![line.into(), RenderLine::default()]));
-                continue;
-            }
+        // 工具动作不落行：只在末尾的「正在 xxx」里现形（与正文首字对齐，无前缀）。
+        for i in 0..ui.entries.len() {
+            if matches!(ui.entries[i], Entry::Tool { .. }) { continue; }
             let mark = groups.get(i).copied().unwrap_or_default();
             if cache.get(i, mark).is_none() {
                 let block = match &ui.entries[i] {
@@ -112,8 +89,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             ]).into());
                         }
                         b.extend(render_assistant_body(ui, text, width));
-                        // 紧跟工具行时不留空行（亲密性：工具行贴着它承接的那段叙述）。
-                        if !mark.hug { b.push(RenderLine::default()); }
+                        b.push(RenderLine::default());
                         b
                     }
                     Entry::System { text } => {
@@ -160,10 +136,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         } else if cache.stream_prefix_len > 0 {
             cache.clear_stream();
         }
-        if ui.running && !inline_active_shown {
+        if ui.running {
             total += 1;
-            let mut spans = vec![Span::raw(BODY_INDENT), tool_marker(false, &p)];
-            spans.extend(spotlight_spans(&p, &status_text(ui.active_tool.as_deref(), !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
+            let active = ui.entries.iter().rev().find_map(|e| match e {
+                Entry::Tool { name, hint, done: false, .. } => Some((name.as_str(), hint.as_str())),
+                _ => None,
+            });
+            let mut spans = vec![Span::raw(BODY_INDENT)];
+            spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
             blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
         }
     }
@@ -222,29 +202,17 @@ fn stream_split_at(text: &str) -> usize {
     last
 }
 
-fn status_text(active_tool: Option<&str>, streaming: bool, elapsed: Option<Duration>) -> String {
-    match active_tool {
-        // 长命令（如构建）期间把已跑秒数写出来，等的人至少知道在等什么、等多久。
-        Some(t) => match elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2) {
-            Some(secs) => format!("正在 {t}（{secs}s）"),
-            None => format!("正在 {t}"),
-        },
+/// 末尾那一行状态：正在跑的工具有名字与参数（跑完就消失，不落行），否则是思考/回复中。
+/// 长命令（如构建）期间把已跑秒数写出来，等的人至少知道在等什么、等多久。
+fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>) -> String {
+    match active {
+        Some((name, hint)) => {
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| format!("（{s}s）")).unwrap_or_default();
+            if hint.is_empty() { format!("正在 {name}{secs}") } else { format!("正在 {name}：{hint}{secs}") }
+        }
         None if streaming => "正在回复…".into(),
         None => "正在思考中".into(),
     }
-}
-
-/// 渲染顺序：工具组后紧跟 rumi 答复时把答复块提前 —— 工具行落在答复内容尾部，不挂在下一块顶部。
-fn tool_order(e: &[Entry]) -> Vec<usize> {
-    let (mut order, mut k) = (Vec::with_capacity(e.len()), 0usize);
-    while k < e.len() {
-        let end = k + e[k..].iter().take_while(|x| matches!(x, Entry::Tool { .. })).count();
-        let hoist = end > k && matches!(e.get(end), Some(Entry::Assistant { .. }));
-        order.extend(hoist.then_some(end));
-        order.push(k);
-        k = if hoist { end + 1 } else { end.max(k + 1) };
-    }
-    order
 }
 
 /// Spotlight sweep: 80ms per cell, bright core sweeps left-to-right across the text.
@@ -285,70 +253,11 @@ fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
         let mut head = true;
         for i in start..k {
             let text = matches!(entries[i], Entry::Assistant { .. });
-            out[i] = Group { grouped: true, named: text && head, ..Default::default() };
+            out[i] = Group { grouped: true, named: text && head };
             if text { head = false; }
         }
     }
     out
-}
-
-/// 工具行的一项：(名字, 参数摘要, 是否结束, 是否出错, 耗时毫秒)。
-type ToolItem<'a> = (&'a str, &'a str, bool, bool, Option<u64>);
-
-/// 很淡的竖条前缀：工具行是旁白，记号不能抢眼。
-fn tool_marker(any_err: bool, palette: &Palette) -> Span<'static> {
-    if any_err { Span::styled("✗ ", Style::default().fg(palette.err)) }
-    else { Span::styled("▏ ", Style::default().fg(palette.dim).add_modifier(Modifier::DIM)) }
-}
-
-/// 耗时：不足 1s 写 ms，否则写 s（一位小数）。
-fn took_text(ms: u64) -> String {
-    if ms < 1000 { format!("{ms}ms") } else { format!("{:.1}s", ms as f64 / 1000.0) }
-}
-
-fn format_tool_group(group: &[ToolItem<'_>], palette: &Palette, inline_active: bool, trailing: Option<&str>) -> Line<'static> {
-    let mut done: Vec<(&str, usize, usize)> = Vec::new();
-    let (mut active_last, mut active_n, mut ms) = (None, 0usize, 0u64);
-    for &(name, hint, is_done, is_err, took) in group {
-        if is_done {
-            ms += took.unwrap_or(0);
-            if let Some(slot) = done.iter_mut().find(|(n, _, _)| *n == name) {
-                slot.1 += 1; slot.2 += usize::from(is_err);
-            } else { done.push((name, 1, usize::from(is_err))); }
-        } else { active_n += 1; active_last = Some((name, hint)); }
-    }
-
-    let mut spans = vec![Span::raw(BODY_INDENT)];
-    let total_done: usize = done.iter().map(|(_, c, _)| *c).sum();
-    let any_err = done.iter().any(|(_, _, e)| *e > 0);
-    // 出错的组整行提到正文色；健康的组留在三档灰。
-    let fg = if any_err { palette.body } else { palette.dim };
-    let mut started = false;
-    if total_done > 0 {
-        spans.push(tool_marker(any_err, palette)); started = true;
-        for (idx, (name, count, errs)) in done.iter().enumerate() {
-            if idx > 0 { spans.push(Span::styled(" · ", Style::default().fg(fg))); }
-            spans.push(Span::styled((*name).to_string(), Style::default().fg(if *errs > 0 { palette.err } else { fg })));
-            if *count > 1 { spans.push(Span::styled(format!("×{count}"), Style::default().fg(fg))); }
-            if *errs > 0 { spans.push(Span::styled(format!("({errs}✗)"), Style::default().fg(palette.err))); }
-        }
-        if ms > 0 { spans.push(Span::styled(format!(" {}", took_text(ms)), Style::default().fg(fg))); }
-    }
-
-    let status = if inline_active { active_last.map(|(n, h)| (n, Some(h))) } else { trailing.map(|l| (l, None)) };
-    if let Some((text, hint)) = status {
-        if started { spans.push(Span::styled(" · ", Style::default().fg(fg))); } else { spans.push(tool_marker(false, palette)); }
-        match hint {
-            // 参数只在干活时看：真在跑那一瞬带出来，干完只留名字与计数。
-            Some(hint) => {
-                spans.extend(spotlight_spans(palette, &format!("正在 {text}")));
-                if !hint.is_empty() { spans.push(Span::styled(format!("：{hint}"), Style::default().fg(palette.dim))); }
-                if active_n > 1 { spans.push(Span::styled(format!(" 等 {active_n} 项"), Style::default().fg(palette.dim))); }
-            }
-            None => spans.push(Span::styled(text.to_string(), Style::default().fg(palette.dim))),
-        }
-    }
-    Line::from(spans)
 }
 
 /// 折行结果 → RenderLine，除首行外都标成延续行（鼠标复制时接上不换行）。
@@ -549,9 +458,10 @@ mod tests {
         assert_eq!(status, body + 2, "{rows:?}");
         assert!(rows[body + 1].trim().is_empty());
         assert_eq!(status_text(None, false, None), "正在思考中");
-        assert_eq!(status_text(Some("read"), false, None), "正在 read");
-        assert_eq!(status_text(Some("read"), true, None), "正在 read");
-        assert_eq!(status_text(Some("shell"), false, Some(Duration::from_secs(9))), "正在 shell（9s）");
+        assert_eq!(status_text(Some(("read", "")), false, None), "正在 read");
+        assert_eq!(status_text(Some(("read", "src/main.rs")), false, None), "正在 read：src/main.rs");
+        assert_eq!(status_text(Some(("read", "")), true, None), "正在 read");
+        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9))), "正在 shell（9s）");
     }
 
     #[test]
@@ -608,8 +518,8 @@ mod tests {
 
     #[test]
     fn multi_segment_reply_keeps_one_name_and_drops_the_bar() {
-        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false, ms: None };
-        // 与真实历史一致的一回合：工具 → 正文 → 工具 → 正文（带工具行 hoist 后的实际顺序）。
+        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
+        // 与真实历史一致的一回合：工具 → 正文 → 工具 → 正文（工具不落行，但分组仍按整回合算）。
         let entries = vec![
             Entry::User { text: "aide list".into(), ts: "20:42:52".into() },
             t("mcp"),
@@ -630,12 +540,11 @@ mod tests {
         assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字");
         assert!(!joined.contains("20:42:56"), "中间段不再带时间标题：{joined}");
         let first_body = rows.iter().position(|r| r.contains("已加载 aide 服务")).unwrap();
-        let tool_a = rows.iter().position(|r| r.contains("mcp")).unwrap();
         let second_body = rows.iter().position(|r| r.contains("共有 82 个会话")).unwrap();
-        let tool_b = rows.iter().position(|r| r.contains("aide__list_sessions")).unwrap();
-        for row in [first_body, tool_a, second_body, tool_b] {
+        for row in [first_body, second_body] {
             assert!(rows[row].starts_with(BODY_INDENT), "{row}: {joined}");
         }
+        assert!(!joined.contains("mcp") && !joined.contains("aide__list_sessions"), "工具动作不落行：{joined}");
         assert!(!joined.contains('│'), "不再有连接线：{joined}");
         assert!(rows[rows.iter().position(|r| r.contains("rumi")).unwrap()].starts_with("rumi"), "{joined}");
         // 单段回复保持原样：有名字、无连接线。
@@ -651,7 +560,7 @@ mod tests {
         let entries = vec![
             Entry::User { text: "q".into(), ts: "09:59:00".into() },
             Entry::Assistant { text: "第一段。".into(), ts: "10:00:00".into() },
-            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false, ms: None },
+            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false },
         ];
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.entries = entries;
@@ -665,66 +574,32 @@ mod tests {
     }
 
     #[test]
-    fn tool_groups_trail_the_assistant_reply() {
-        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false, ms: None };
-        let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
-        let e = [Entry::User { text: "q".into(), ts: "09:59:00".into() }, t("shell"), t("shell"), a("一"), t("read"), a("二")];
-        assert_eq!(tool_order(&e), [0, 3, 1, 5, 4]);
-        assert_eq!(tool_order(&e[..3]), [0, 1]); assert_eq!(format_tool_group(&[("read", "", true, false, None)], &crate::theme::load(), false, None).spans[0].content, BODY_INDENT);
-    }
-
-    #[test]
-    fn tool_rows_are_faint_but_failures_stand_out() {
-        use ratatui::{backend::TestBackend, Terminal};
+    fn tool_actions_never_leave_a_row_and_running_line_aligns_with_body() {
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
-        // 健康组：很淡的竖条 + 三档灰 + 无斜体；干完只留名字计数与耗时。
-        let ok = format_tool_group(&[("shell", "ls", true, false, Some(800)), ("read", "", true, false, Some(200))], &p, false, None);
-        let text: String = ok.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "  ▏ shell · read 1.0s", "{text}");
-        assert!(ok.spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)), "不要斜体");
-        let bar = ok.spans.iter().find(|s| s.content.starts_with('▏')).unwrap();
-        assert_eq!(bar.style.fg, Some(p.dim));
-        assert!(bar.style.add_modifier.contains(Modifier::DIM), "竖条要很淡");
-        assert!(ok.spans.iter().all(|s| !s.content.contains("ls")), "完成后不再带参数");
-
-        // 失败组：✗ 提亮整行到正文色，失败的名字用错误红。
-        let bad = format_tool_group(&[("shell", "", true, false, Some(10)), ("edit", "", true, true, Some(20))], &p, false, None);
-        assert!(bad.spans.iter().any(|s| s.content == "✗ "), "失败行的记号换成 ✗");
-        assert_eq!(bad.spans.iter().find(|s| s.content == "edit").unwrap().style.fg, Some(p.err));
-        assert_eq!(bad.spans.iter().find(|s| s.content == "shell").unwrap().style.fg, Some(p.body), "出错组里正常名字也提到正文色");
-
-        // 正在跑的才带参数。
-        let running = format_tool_group(&[("shell", "git status", false, false, None)], &p, true, None);
-        let t: String = running.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(t.contains("正在 shell：git status"), "{t}");
-
-        // 独立的「正在…」状态行：淡竖条、不斜体。
         let mut ui = UiState::new(p, "t".into(), ".".into());
-        ui.running = true;
-        ui.active_tool = Some("shell".into());
-        let mut term = Terminal::new(TestBackend::new(40, 4)).unwrap();
-        term.draw(|f| draw_transcript(f, f.area(), &mut ui, false)).unwrap();
-        let buf = term.backend().buffer();
-        let at = |ch: &str| (0..4u16).flat_map(|y| (0..40u16).map(move |x| (x, y))).find(|&(x, y)| buf[(x, y)].symbol() == ch);
-        let (x, y) = at("正").expect("应有运行中的工具状态行");
-        assert!(!buf[(x, y)].modifier.contains(Modifier::ITALIC), "状态行不斜体");
-    }
-
-    #[test]
-    fn tool_row_hugs_the_sentence_it_carries() {
-        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         ui.entries = vec![
             Entry::User { text: "q".into(), ts: "09:59:00".into() },
             Entry::Assistant { text: "先看一下。".into(), ts: "10:00:00".into() },
-            Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false, ms: None },
+            Entry::Tool { call_id: None, name: "shell".into(), hint: "git status".into(), done: true, is_err: true },
+            Entry::Tool { call_id: None, name: "edit".into(), hint: "view.rs".into(), done: false, is_err: false },
             Entry::Assistant { text: "看完了。".into(), ts: "10:00:05".into() },
         ];
+        ui.running = true;
+        ui.active_tool = Some("edit".into());
+        ui.active_since = Some(std::time::Instant::now());
         let rows = screen_rows(&mut ui, 60, 16);
-        let i_tool = rows.iter().position(|r| r.contains("shell")).unwrap();
-        assert_eq!(rows[i_tool - 1].trim(), "看完了。", "工具行紧贴它承接的那段：{rows:?}");
-        assert!(rows[i_tool + 1].is_empty(), "工具行后面仍留空行：{rows:?}");
-        let i_text = rows.iter().position(|r| r.contains("先看一下")).unwrap();
-        assert!(rows[i_text + 1].is_empty(), "段与段之间仍留空行：{rows:?}");
+        let joined = rows.join("\n");
+        assert!(!joined.contains("shell") && !joined.contains("git status"), "已完成（哪怕失败）的工具也不落行：{joined}");
+        assert!(!joined.contains('▏') && !joined.contains('✗'), "不再有工具行前缀：{joined}");
+        let row = rows.iter().find(|r| r.contains("正在 edit")).unwrap_or_else(|| panic!("缺正在状态行：{joined}"));
+        assert!(row.starts_with(BODY_INDENT), "与正文首字对齐：{row:?}");
+        assert!(row.starts_with(&format!("{BODY_INDENT}正在")), "没有前缀记号：{row:?}");
+        assert!(row.contains("正在 edit：view.rs"), "运行中带参数：{row:?}");
+        // 两个正文段仍属同一组：只有第一段带 rumi 时间，段间留空行。
+        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字：{joined}");
+        let i_first = rows.iter().position(|r| r.contains("先看一下")).unwrap();
+        let i_second = rows.iter().position(|r| r.contains("看完了")).unwrap();
+        assert!(i_second > i_first + 1 && rows[i_first + 1].is_empty(), "段间仍留空行：{joined}");
     }
 
     #[test]
