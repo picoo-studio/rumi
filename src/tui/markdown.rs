@@ -434,7 +434,7 @@ impl<'a> MdBuilder<'a> {
             TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::CodeBlock => {
                 if matches!(tag, TagEnd::Link) {
                     if let Some(dest) = self.md_dest.take() {
-                        let st = Style::default().fg(self.ui.palette.dim).add_modifier(Modifier::UNDERLINED);
+                        let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
                         self.push_spans(vec![LinkSpan::styled(dest, st)]);
                     }
                     self.in_link = false; self.url = None;
@@ -809,7 +809,7 @@ mod tests {
         assert_eq!(span("重点").style.fg, Some(p.body), "列表项里的加粗是标签，用正文色");
         assert!(span("重点").style.add_modifier.contains(Modifier::BOLD), "但仍要加粗");
         assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
-        assert_eq!(span("x.md").style.fg, Some(p.dim), "本地 md 路径是出处引用，落第三档");
+        assert_eq!(span("x.md").style.fg, Some(p.mention), "本地 md 路径和网页链接一样是链接蓝");
         assert_eq!(span("markdown.rs").style.fg, Some(p.body), "行内代码属二档正文，只靠背景块区分");
         let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40);
         let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
