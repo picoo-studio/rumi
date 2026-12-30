@@ -437,7 +437,9 @@ impl<'a> MdBuilder<'a> {
                 if matches!(tag, TagEnd::Link) {
                     if let Some(dest) = self.md_dest.take() {
                         let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
-                        self.push_spans(vec![LinkSpan::styled(dest, st)]);
+                        // 目标跟文本一起走（同网页链接）：折行后每段都能点回完整路径。
+                        let url: Arc<str> = Arc::from(dest.as_str());
+                        self.push_spans(vec![LinkSpan::styled(dest, st).web(Some(url))]);
                     }
                     self.in_link = false; self.url = None;
                 }
@@ -506,7 +508,8 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
 }
 
 fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<LinkSpan> {
-    if !text.contains('【') && (!autolink || (!text.contains('-') && !text.contains("://"))) {
+    let may_md = autolink && (text.contains(".md") || text.contains(".MD"));
+    if !text.contains('【') && !may_md && (!autolink || (!text.contains('-') && !text.contains("://"))) {
         return vec![LinkSpan::styled(text.to_string(), base)];
     }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
@@ -530,6 +533,13 @@ fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<Li
                 if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
                 let raw = &text[i..end];
                 spans.push(LinkSpan::styled(short_url_label(raw).into_owned(), url_st).web(Some(Arc::from(raw))));
+                i = end; plain = end; continue;
+            }
+            // 裸写的 .md 路径也带上目标：折行后每段照样能点回完整路径。
+            if let Some(end) = bare_md_at(text, i) {
+                if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+                let raw = &text[i..end];
+                spans.push(LinkSpan::styled(raw.to_string(), base).web(Some(Arc::from(raw))));
                 i = end; plain = end; continue;
             }
         }
@@ -641,6 +651,29 @@ fn border_line(widths: &[usize], left: char, mid: char, right: char, style: Styl
         text.push(if i + 1 == widths.len() { right } else { mid });
     }
     Line::styled(text, style).into()
+}
+
+/// 裸路径 token 的分隔符；`view.rs` 的命中扫描用同一套，别各写一份。
+pub(super) const MD_TOKEN_SEP: &str = " \t()[]{}<>`\"'、，。；：！？,;:（）「」『』《》【】|";
+
+/// 文本里的一句话里能不能当可点文档：只认本地 `.md`（`len>3`、无 `//`）。
+pub(super) fn md_target(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let base = base_path(s);
+    (base.len() > 3 && !base.contains("//") && base.to_ascii_lowercase().ends_with(".md")).then(|| base.to_string())
+}
+
+/// 裸写的 `.md` 路径 token（起点必须在分隔符后）：返回结束字节。
+fn bare_md_at(text: &str, at: usize) -> Option<usize> {
+    if at > 0 && !text[..at].chars().next_back().is_some_and(|c| c.is_whitespace() || MD_TOKEN_SEP.contains(c)) { return None; }
+    let mut end = at;
+    for ch in text[at..].chars() {
+        if ch.is_whitespace() || MD_TOKEN_SEP.contains(ch) { break; }
+        end += ch.len_utf8();
+    }
+    if end <= at { return None; }
+    let tok = &text[at..end];
+    ((tok.ends_with(".md") || tok.ends_with(".MD")) && md_target(tok).is_some()).then_some(end)
 }
 
 fn bare_link_at(text: &str, at: usize) -> Option<usize> {

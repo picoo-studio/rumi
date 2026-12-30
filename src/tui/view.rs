@@ -431,7 +431,9 @@ pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: u
     let row = area.y + row as u16;
     for (start, end, url) in &line.web {
         if let Some((col, end)) = bounds(*start, *end) {
-            hits.push(LinkHit { row, col, end, path: url.clone(), base_dir: None });
+            // 网页链接的 base_dir 置空；本地 .md 目标（也走这条通道）沿用调用方给的来源目录。
+            let base = (super::links::web_url(url).is_none()).then(|| base_dir.map(std::path::Path::to_path_buf)).flatten();
+            hits.push(LinkHit { row, col, end, path: url.clone(), base_dir: base });
         }
     }
     for (start, end, path) in scan_md_links(&line.line, palette) {
@@ -443,7 +445,6 @@ pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: u
     }
 }
 
-const LINK_SEP: &str = " \t()[]{}<>`\"'、，。；：！？,;:（）「」『』《》【】|";
 
 pub(super) fn is_link_style(style: &Style, palette: &Palette) -> bool {
     style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.mention)
@@ -456,7 +457,7 @@ pub(super) fn scan_md_links(line: &Line<'_>, palette: &Palette) -> Vec<(u16, u16
     for span in &line.spans {
         let w = span.content.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0).max(1) as u16).sum::<u16>();
         let linked = is_link_style(&span.style, palette);
-        if let Some(t) = linked.then(|| md_target(&span.content)).flatten() {
+        if let Some(t) = linked.then(|| markdown::md_target(&span.content)).flatten() {
             out.push((col, col + w, t));
         } else {
             out.extend(scan_plain(&span.content).into_iter().map(|(a, b, t)| (col + a, col + b, t)));
@@ -477,22 +478,16 @@ fn scan_plain(text: &str) -> Vec<(u16, u16, String)> {
 
     let (mut out, mut start, mut buf) = (Vec::new(), 0usize, String::new());
     for (i, ch) in text.char_indices() {
-        if !(ch.is_whitespace() || LINK_SEP.contains(ch)) {
+        if !(ch.is_whitespace() || markdown::MD_TOKEN_SEP.contains(ch)) {
             if buf.is_empty() { start = i; }
             buf.push(ch);
             continue;
         }
-        if let Some(t) = md_target(&buf) { out.push((at(start), at(i), t)); }
+        if let Some(t) = markdown::md_target(&buf) { out.push((at(start), at(i), t)); }
         buf.clear();
     }
-    if let Some(t) = md_target(&buf) { out.push((at(start), at(text.len()), t)); }
+    if let Some(t) = markdown::md_target(&buf) { out.push((at(start), at(text.len()), t)); }
     out
-}
-
-fn md_target(raw: &str) -> Option<String> {
-    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
-    let base = markdown::base_path(s);
-    (base.len() > 3 && !base.contains("//") && base.to_ascii_lowercase().ends_with(".md")).then(|| base.to_string())
 }
 
 #[cfg(test)]
@@ -545,6 +540,57 @@ mod tests {
             assert_eq!(hit.row, 3 + i as u16);
             assert!(hit.col >= 7 && hit.end <= 15);
         }
+    }
+
+    #[test]
+    fn wrapped_bare_md_paths_stay_clickable() {
+        let palette = crate::theme::load();
+        let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        let target = "~/.rumi/notes/P-餐饮模版-自助餐缺陷跟进.md";
+        let lines = render_assistant_body(&ui, &format!("见 {target} 尾部"), 40);
+        assert!(lines.len() > 1, "用例需要折行");
+        let mut seen = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let mut hits = Vec::new();
+            line_hits(l, &palette, Rect::new(0, 0, 40, 10), i, None, &mut hits);
+            seen.extend(hits.iter().map(|h| h.path.to_string()));
+        }
+        assert!(!seen.is_empty(), "裸写的 .md 路径折行后没有命中");
+        assert!(seen.iter().all(|p| p == target), "每段都要指回完整路径：{seen:?}");
+    }
+
+    #[test]
+    fn wrapped_md_links_stay_clickable_on_every_fragment() {
+        let palette = crate::theme::load();
+        let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        let target = "~/.rumi/notes/P-餐饮模版-自助餐缺陷跟进.md";
+        let lines = render_assistant_body(&ui, &format!("细节在 [名字]({target}) 尾部"), 40);
+        assert!(lines.len() > 1, "用例需要折行");
+        let mut seen = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let mut hits = Vec::new();
+            line_hits(l, &palette, Rect::new(0, 0, 40, 10), i, Some(std::path::Path::new("/tmp")), &mut hits);
+            seen.extend(hits.iter().map(|h| (h.path.to_string(), h.base_dir.is_some())));
+        }
+        assert!(!seen.is_empty(), "折行后整条链接丢了命中");
+        assert!(seen.iter().all(|(p, base)| p == target && *base), "每段都要指回完整目标并带上来源目录：{seen:?}");
+    }
+
+    #[test]
+    fn wrapped_md_link_in_table_cell_is_clickable() {
+        let palette = crate::theme::load();
+        let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        let target = "~/.rumi/notes/A-Rumi-本机现场与卫生.md";
+        let md = format!("| 文件 | 改了什么 |\n|---|---|\n| [本机现场]({target}) | 目标跟文本一起走，折行后每段都能点 |");
+        let lines = render_assistant_body(&ui, &md, 60);
+        let mut seen = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let mut hits = Vec::new();
+            line_hits(l, &palette, Rect::new(0, 0, 60, 20), i, None, &mut hits);
+            seen.extend(hits.iter().map(|h| h.path.to_string()));
+        }
+        assert!(!seen.is_empty(), "表格单元格里的 md 链接没有命中");
+        assert!(seen.iter().all(|p| p == target), "表格里的折行链接要指回完整目标：{seen:?}");
     }
 
     #[test]
