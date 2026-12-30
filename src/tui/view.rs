@@ -189,17 +189,21 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：无文字，自带底色与左右留白，点击或 End 跳回最新。
-const JUMP_LABEL: &str = "  ↓  ";
+/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：无文字、左右留白、上下各包一行同底色（盖在正文上）、底下留一行。
+const JUMP_LABEL: &str = "    ↓    ";
+const JUMP_H: u16 = 3;
 fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     ui.jump_hit = None;
-    if ui.scroll_from_bottom == 0 || area.height == 0 { return; }
+    if ui.scroll_from_bottom == 0 { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
-    if area.width <= w + 2 { return; }
-    let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height - 1, width: w, height: 1 };
-    let style = Style::default().bg(ui.palette.code_bg).fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(JUMP_LABEL, style))), rect);
-    ui.jump_hit = Some((rect.y, rect.x, rect.x + rect.width));
+    if area.width <= w + 2 || area.height <= JUMP_H + 1 { return; }
+    let x = area.x + (area.width - w) / 2;
+    let y = area.y + area.height - JUMP_H - 1;
+    let bg = Style::default().bg(ui.palette.code_bg);
+    let pad = || Line::from(Span::styled(" ".repeat(w as usize), bg));
+    let label = Line::from(Span::styled(JUMP_LABEL, bg.fg(ui.palette.self_corner).add_modifier(Modifier::BOLD)));
+    frame.render_widget(Paragraph::new(vec![pad(), label, pad()]), Rect { x, y, width: w, height: JUMP_H });
+    ui.jump_hit = Some((y, y + JUMP_H, x, x + w));
 }
 
 /// 右侧面板展开时左侧降一档：正文与装饰压 `dim`，可点链接（链接蓝+下划线）只降到正文白+下划线，保留可点提示。
@@ -686,11 +690,18 @@ mod tests {
             row.push_str(symbol);
             x += UnicodeWidthStr::width(symbol).max(1) as u16;
         }
-        assert!(row.contains('↓'), "滚动后底部应有跳回按钮：{row:?}");
-        assert!(!row.contains("回到最新"), "按钮不带文字：{row:?}");
-        let (jr, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
-        assert_eq!(jr, 11);
-        assert!(lo < hi && hi <= 60, "{lo}..{hi}");
+        let row_of = |y: u16| { let mut r = String::new(); let mut x = 0u16;
+            while x < 60 { let symbol = buffer[(x, y)].symbol(); r.push_str(symbol); x += UnicodeWidthStr::width(symbol).max(1) as u16; } r };
+        let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
+        assert_eq!((r1 - r0, hi - lo), (3, 9), "按钮块 3 行 × 9 列：{r0}..{r1} {lo}..{hi}");
+        assert!(row_of(r0 + 1).contains('↓'), "中间行是箭头：{:?}", row_of(r0 + 1));
+        assert!(!row_of(r0 + 1).contains("回到最新"), "按钮不带文字");
+        // 上下各包一行同底色（覆盖正文），最底一行留白不盖。
+        let bg = ui.palette.code_bg;
+        let mid = (lo + hi) / 2;
+        assert_eq!(buffer[(mid, r0)].bg, bg, "上行留白同底色");
+        assert_eq!(buffer[(mid, r1 - 1)].bg, bg, "下行留白同底色");
+        assert_ne!(buffer[(mid, r1)].bg, bg, "底下要留一行不被盖");
         let left = lo as i32; let right = 60 - hi as i32;
         assert!((left - right).abs() <= 1, "按钮应水平居中：left={left} right={right}");
         ui.scroll_from_bottom = 0;

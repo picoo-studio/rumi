@@ -96,8 +96,8 @@ pub(super) struct UiState {
     pub(super) toast: Option<(String, Instant)>,
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
-    /// 回到最新按钮的命中区（row, col_lo, col_hi）；每帧重画时重建。
-    pub(super) jump_hit: Option<(u16, u16, u16)>,
+    /// 回到最新按钮的命中区（row_lo, row_hi, col_lo, col_hi）；每帧重画时重建。
+    pub(super) jump_hit: Option<(u16, u16, u16, u16)>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool,

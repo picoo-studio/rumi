@@ -175,7 +175,7 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
 fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) -> bool {
     match kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if ui.jump_hit.is_some_and(|(jrow, lo, hi)| row == jrow && col >= lo && col < hi) {
+            if ui.jump_hit.is_some_and(|(r0, r1, lo, hi)| row >= r0 && row < r1 && col >= lo && col < hi) {
                 ui.select.clear(); ui.scroll_from_bottom = 0; return true;
             }
             select::down(col, row, ui); true
