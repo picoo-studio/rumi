@@ -3,7 +3,8 @@
 常驻会话已经由 `rumi` 二进制自己托管，不再靠这里的 wrapper 脚本：
 - 裸 `rumi` 的交互启动会 `exec` 进 tmux 会话（`tmux new-session -A -s $RUMI_SESSION`，socket 目录固定 `~/.rumi/tmux`，
   启动前清掉连不上的空壳 socket），外层终端标题写成 `rumi (<机器名>)`；
-- 另一台机器用 `rumi attach <user@host>` 经 ssh 把那台机器上的会话接过来（对端跑它自己的 `rumi`，同理会 attach 进同一会话）；
+- 另一台机器用 `rumi attach <user@host>` 经 ssh 把那台机器上的会话接过来，或者在它的 `~/.zshrc` 里写一行
+  `export RUMI_ATTACH=<user@host>`（更新不会覆盖配置，比 wrapper 稳）：以后裸 `rumi` 就直走 ssh 去接会话；
 - 两端 `RUMI_SESSION` 同名（Mac `~/.zshrc` 里 `export RUMI_SESSION=rumi`），历史与收件箱 session key 才对得上。
 
 > 之所以搬进二进制：wrapper 放在 `~/.local/bin/rumi`，`rumi update` 一装 launcher 就把它覆盖掉，多端立刻连不上。

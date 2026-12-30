@@ -203,8 +203,9 @@ fn knobs_of(llm: &serde_json::Value) -> Knobs {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // 裸 `rumi` 的交互启动先自托管进 tmux 常驻会话（exec 成功不返回；不满足条件就照常直跑 TUI）。
-    if args.is_empty() { session::host_if_needed()?; }
+    // 裸 `rumi` 的交互启动先决定去向：`RUMI_ATTACH` 设了就去接那台机器的会话，否则本机自托管进 tmux
+    //（exec 成功不返回；不满足条件就照常直跑 TUI）。
+    if args.is_empty() { session::enter()?; }
     let headless = match args.first().map(String::as_str) {
         None => None,
         Some("run") => {

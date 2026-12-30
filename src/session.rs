@@ -64,6 +64,23 @@ fn clear_one(sock: &Path) -> bool {
     }
 }
 
+/// 裸 `rumi` 的编排：`RUMI_ATTACH` 有值、在终端、不在 tmux 里 → ssh 去那台机器上的常驻会话
+///（SMC 这类“只当客户端”的机器就靠这一行配置，不靠会被 update 覆盖的 wrapper）；
+/// 否则本机自托管进 tmux 常驻会话。
+pub(crate) fn enter() -> anyhow::Result<()> {
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let target = std::env::var("RUMI_ATTACH").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    match target {
+        Some(target) if should_attach(true, tty, std::env::var_os("TMUX").is_some(), std::env::var_os("RUMI_NO_ATTACH").is_some()) => attach(&[target]),
+        _ => host_if_needed(),
+    }
+}
+
+/// 什么时候去接别人的会话：无参数、在终端、不在 tmux 里、没被 `RUMI_NO_ATTACH` 关掉。
+fn should_attach(no_args: bool, stdio_tty: bool, in_tmux: bool, disabled: bool) -> bool {
+    no_args && stdio_tty && !in_tmux && !disabled
+}
+
 /// 交互启动时自托管进 tmux 常驻会话：成功就 `exec`（本进程被替换，不返回）；条件不满足直接返回，照常直跑 TUI。
 pub(crate) fn host_if_needed() -> anyhow::Result<()> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -125,6 +142,15 @@ pub(crate) fn attach(args: &[String]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attaches_only_when_target_is_configured() {
+        assert!(should_attach(true, true, false, false), "设了 RUMI_ATTACH + 终端 + 不在 tmux → 去接对端会话");
+        assert!(!should_attach(false, true, false, false), "带参数不接（update / send / headless）");
+        assert!(!should_attach(true, false, false, false), "非交互不接");
+        assert!(!should_attach(true, true, true, false), "已在 tmux 里不接");
+        assert!(!should_attach(true, true, false, true), "RUMI_NO_ATTACH 关掉");
+    }
 
     #[test]
     fn hosts_only_on_bare_interactive_start() {
