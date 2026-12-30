@@ -28,12 +28,12 @@
 | `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
 | `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；行内代码有色底时左右各留一格同底色空白（背景不贴字）、折行时整块不拆；**三档明度**——一档 `self_corner` 白+加粗（标题、段落里的 `**加粗**`、结论、卡片标题）> 二档 `body` 白（论点解释、列表后续描述、行内代码与代码块、表格数据，代码靠 `code_bg` 区分；正文保持白，不压灰；**列表项标签与表头（列头）用正文色加粗**（对话与笔记都生效：列表项开头的 `标签：` 自动加粗、手写的 `**标签**` 也保持正文色，不抢纯白）> 三档 `dim`（引用块、补充说明、列表与任务标记、表格边框、分隔线、卡片字段名）；只有真能跳的链接（网页 url、本地 `.md`）才染链接蓝+下划线（本地 `.md` 与网页链接同色，点开走右侧栏），其余本地路径按正文排（形式跟随功能）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
 | `links.rs` | 网页目标与显示文本独立保存；折行、表格和视口命中保留完整 URL；点击后先问「正在看这个会话的设备」：活跃 tmux client 来自 SSH 就一次性 ssh 过去 `open <URL>`（目标取 `RUMI_REMOTE_TARGET` 或 `~/.rumi/config.json` 的 `remote_target`；URL 走 stdin）退出 0 算远端接走，否则回退本机系统浏览器 |
-| `clipboard.rs` | 剪贴板文字与 PNG 截图双向：`/copy` 与鼠标选中写文字，粘贴读文字或 PNG；最活跃 tmux client 来自 SSH 就一次性 ssh 过去用内置 JXA 读 `NSPasteboard`（目标取 `RUMI_REMOTE_TARGET` 或 `~/.rumi/config.json` 的 `remote_target`），存 `~/.rumi/cache/clipboard/clipboard-N.png` |
+| `clipboard.rs` | 剪贴板文字与 PNG 截图双向：写文字（`/copy`/鼠标选中）在远端时 ssh `pbcopy`、本机用 arboard；粘贴读文字或 PNG，最活跃 tmux client 来自 SSH 就一次性 ssh 过去用内置 JXA 读 `NSPasteboard`（目标取 `RUMI_REMOTE_TARGET` 或 `~/.rumi/config.json` 的 `remote_target`），存 `~/.rumi/cache/clipboard/clipboard-N.png`（同内容复用已有文件；输入框已有该图占位不重复插入；提交时附件按路径去重） |
 | `select.rs` | 鼠标选中对话记录并复制：拖选、双击选词（字母数字/下划线连排，标点单选）、三击整行（含折行延续）；松开即写剪贴板并发 toast；生成中/滚动/`Esc`/单击清选区；只映射视口可见行 |
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,281` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,113 / 1,000 行**，已超软上限，待抽瘦）、20 个 Rust 源文件、62 个单测（`#[test]` 61 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,310` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,113 / 1,000 行**，已超软上限，待抽瘦）、20 个 Rust 源文件、63 个单测（`#[test]` 62 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）；不再有 `~/.rumi/bin` 下的钩子脚本。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。

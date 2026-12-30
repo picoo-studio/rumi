@@ -300,6 +300,7 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
             Ok(path) => {
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("clipboard.png").to_string();
                 let tag = format!("[图片 {fname}]");
+                if ui.input.contains(&tag) { ui.set_toast(format!("图片已在输入框：{fname}")); return; }
                 insert_text(ui, &format!("{tag} "));
                 ui.pending_images.push((tag, path));
                 ui.set_toast(format!("已粘贴图片：{fname}"));

@@ -16,9 +16,22 @@ pub(super) enum Content {
 /// 粘贴截图的临时文件目录：数据目录下的 `cache/clipboard`（默认 `~/.rumi/cache/clipboard`）。
 pub(super) fn dir(data: &Path) -> PathBuf { data.join("cache/clipboard") }
 
-/// 把一张 PNG 写成递增编号的临时文件，永不覆盖已有文件。
+/// 把一张 PNG 写成递增编号的临时文件，永不复盖已有文件；同一内容（重复贴图）直接复用已有文件名。
 pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("截图目录建不了: {e}"))?;
+    // 同内容已在目录里 → 复用旧文件，不每次贴同张图都新增一个文件。
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(name.starts_with("clipboard-") && name.ends_with(".png")) { continue; }
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) as usize == png.len()
+                && std::fs::read(&path).is_ok_and(|b| b == png)
+            {
+                return Ok(path);
+            }
+        }
+    }
     for n in 1..=9999u32 {
         let path = dir.join(format!("clipboard-{n}.png"));
         // create_new：已被占用的编号直接跳过，不覆盖别人手里的截图。
@@ -36,8 +49,24 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
 /// 剪贴板此刻有没有文字类型（有则让 Terminal 自己走 Event::Paste，避免粘两遍）。
 pub(crate) fn has_text() -> bool { Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some() }
 
-/// 写文字到系统剪贴板（`/copy` 用）。
+/// 写文字到剪贴板：正在看会话的是远端（SMC）就一次性 ssh 过去 `pbcopy`（文字走 stdin），否则写本机 arboard。
 pub(super) fn write(text: &str) -> Result<(), String> {
+    if client_is_remote()
+        && let Some(target) = crate::config::remote_target()
+    {
+        let mut child = std::process::Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
+            .arg(target)
+            .arg("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("ssh 启动失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(text.as_bytes()); }
+        let status = child.wait().map_err(|e| format!("等 ssh 退出失败：{e}"))?;
+        return if status.success() { Ok(()) } else { Err(format!("远端写剪贴板失败：{status}")) };
+    }
     let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
     clipboard.set_text(text.to_string()).map_err(|e| format!("写剪贴板失败: {e}"))
 }
@@ -145,6 +174,19 @@ mod tests {
         assert!(matches!(parse_remote_payload("PiVBORw0KGgo="), Some(Content::Png(_))), "PNG 魔数对才收");
         assert!(parse_remote_payload("P aGVsbG8=").is_none(), "P 后面不是 PNG 不接");
         assert!(parse_remote_payload("").is_none());
+    }
+
+    #[test]
+    fn save_reuses_existing_file_for_same_png() {
+        let dir = std::env::temp_dir().join(format!("rumi-clip-dedupe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save(&dir, b"same-png-bytes").unwrap();
+        let again = save(&dir, b"same-png-bytes").unwrap();
+        assert_eq!(first, again, "同一张图重复粘贴应复用同一个文件");
+        let other = save(&dir, b"another").unwrap();
+        assert_ne!(first, other, "不同内容仍然新建文件");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "目录里只有两个文件");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

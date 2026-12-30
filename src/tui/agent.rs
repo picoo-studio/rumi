@@ -15,11 +15,10 @@ use super::platform::hhmmss_now;
 pub(crate) use crate::turn::SteerQueue;
 
 pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    let attached: Vec<PathBuf> = std::mem::take(&mut ui.pending_images)
-        .into_iter()
-        .filter(|(tag, _)| prompt.contains(tag.as_str()))
-        .map(|(_, path)| path)
-        .collect();
+    let mut attached: Vec<PathBuf> = Vec::new();
+    for (tag, path) in std::mem::take(&mut ui.pending_images) {
+        if prompt.contains(tag.as_str()) && !attached.contains(&path) { attached.push(path); }
+    }
     start_turn(prompt, attached, ui, agent, tx);
 }
 
