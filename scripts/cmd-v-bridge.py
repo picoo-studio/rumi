@@ -35,6 +35,12 @@ def clipboard_is_image_only():
     has_txt = ("utf8" in info) or ("ut16" in info) or ("«class string»" in info) or ("string," in info)
     return has_img and not has_txt
 
+# Mac 上的 tmux socket 目录被 rumi 定在 ~/.rumi/tmux（不是 /tmp），ssh 过去的裸命令没带 TMUX_TMPDIR 会找不到 server。
+REMOTE_SEND_KEYS = (
+    "TMUX_TMPDIR=$HOME/.rumi/tmux /opt/homebrew/bin/tmux send-keys -t rumi C-v"
+)
+
+
 def main():
     was_down = False
     while True:
@@ -44,7 +50,7 @@ def main():
                 if frontmost_is_terminal() and clipboard_is_image_only():
                     subprocess.Popen(
                         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-                         "-p", "9802", "briefguo@wt.picoo.studio", "/opt/homebrew/bin/tmux send-keys -t rumi C-v"],
+                         "-p", "9802", "briefguo@wt.picoo.studio", REMOTE_SEND_KEYS],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
             except Exception:
