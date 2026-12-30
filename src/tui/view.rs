@@ -186,6 +186,20 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     ui.select.paint(&mut visible, &ui.palette);
     frame.render_widget(Paragraph::new(visible), body_area);
     scrollbar_always(frame, area, total, top, &ui.palette);
+    draw_jump_latest(frame, area, ui);
+}
+
+/// 滚离底部时右下角浮一个「↓ 回到最新」按钮（Copilot 式），点击或 End 跳回最新。
+const JUMP_LABEL: &str = " ↓ 回到最新 ";
+fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
+    ui.jump_hit = None;
+    if ui.scroll_from_bottom == 0 || area.height == 0 { return; }
+    let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
+    if area.width <= w + 1 { return; }
+    let rect = Rect { x: area.x + area.width - w - 1, y: area.y + area.height - 1, width: w, height: 1 };
+    let style = Style::default().fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(JUMP_LABEL, style))), rect);
+    ui.jump_hit = Some((rect.y, rect.x, rect.x + rect.width));
 }
 
 /// 右侧面板展开时左侧降一档：正文与装饰压 `dim`，可点链接（链接蓝+下划线）只降到正文白+下划线，保留可点提示。
@@ -356,6 +370,8 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let mut spans = vec![Span::raw(" ")];
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
+    } else if ui.scroll_from_bottom > 0 {
+        spans.push(Span::styled("已向上滚动 · End 或点右下「↓ 回到最新」跳回最新", Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -648,5 +664,34 @@ mod tests {
             .find(|&(x, y)| buffer[(x, y)].symbol() == ch).map(|(x, y)| buffer[(x, y)].fg);
         assert_eq!(fg_of("问"), Some(body), "用户那一句落二档正文色");
         assert_eq!(fg_of("答"), Some(body), "答复同样是二档正文色");
+    }
+
+    #[test]
+    fn scrolled_transcript_shows_jump_to_latest_pill() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
+        let body: String = (0..40).map(|i| format!("行{i}")).collect::<Vec<_>>().join("\n");
+        ui.entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
+                          Entry::Assistant { text: body, ts: "10:00:00".into() }];
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        assert!(ui.jump_hit.is_none(), "贴底时不该出现回到最新按钮");
+        ui.scroll_from_bottom = 6;
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut row = String::new();
+        let mut x = 0u16;
+        while x < 60 {
+            let symbol = buffer[(x, 11)].symbol();
+            row.push_str(symbol);
+            x += UnicodeWidthStr::width(symbol).max(1) as u16;
+        }
+        assert!(row.contains("回到最新"), "滚动后右下角应有跳回按钮：{row:?}");
+        let (jr, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
+        assert_eq!(jr, 11);
+        assert!(lo < hi && hi <= 60, "{lo}..{hi}");
+        ui.scroll_from_bottom = 0;
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        assert!(ui.jump_hit.is_none(), "跳回底部后按钮应消失");
     }
 }

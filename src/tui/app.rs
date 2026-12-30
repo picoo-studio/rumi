@@ -96,6 +96,8 @@ pub(super) struct UiState {
     pub(super) toast: Option<(String, Instant)>,
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
+    /// 回到最新按钮的命中区（row, col_lo, col_hi）；每帧重画时重建。
+    pub(super) jump_hit: Option<(u16, u16, u16)>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool,
@@ -109,7 +111,7 @@ impl UiState {
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(), toast: None,
-            transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), screen_width: 0, input_cursor: None,
+            transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false,
         }
     }
@@ -274,6 +276,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
         KeyCode::Left => ui.move_left(),
         KeyCode::Right => ui.move_right(),
         KeyCode::Home => ui.cursor = 0,
+        KeyCode::End if ctrl || ui.input.is_empty() => ui.scroll_from_bottom = 0,
         KeyCode::End => ui.cursor = ui.input.len(),
         KeyCode::Up if !ui.input.contains('\n') => ui.hist_prev(),
         KeyCode::Down if !ui.input.contains('\n') => ui.hist_next(),
