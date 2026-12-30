@@ -95,7 +95,8 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
     let start = input_hist.len().saturating_sub(MAX_INPUT_HIST);
     let bytes = serde_json::to_vec(&PersistedHistory {
         version: FORMAT_VERSION,
-        entries: entries.to_vec(),
+        // 临时提示（`Entry::Hint`，原 toast）不落盘：重启后就该没了。
+        entries: entries.iter().filter(|e| !matches!(e, Entry::Hint { .. })).cloned().collect(),
         messages: messages.to_vec(),
         input_hist: input_hist[start..].to_vec(),
     }).map_err(|e| format!("序列化历史失败：{e}"))?;
@@ -137,7 +138,7 @@ pub(super) fn copy_text(arg: &str, entries: &[Entry]) -> String {
             Entry::User { text, .. } => Some(format!("我：{text}")),
             Entry::Assistant { text, .. } => Some(format!("rumi：{text}")),
             Entry::System { text } | Entry::Error { text } => Some(format!("· {text}")),
-            Entry::Tool { .. } => None,
+            Entry::Hint { .. } | Entry::Tool { .. } => None,
         }).collect::<Vec<_>>().join("\n\n");
     }
     let n = arg.parse::<usize>().unwrap_or(1).max(1);
@@ -175,6 +176,23 @@ mod tests {
         assert_eq!(copy_text("2", &e), "一");
         assert_eq!(copy_text("9", &e), "");
         assert_eq!(copy_text("all", &e), "我：问\n\nrumi：一\n\nrumi：二");
+    }
+
+    #[test]
+    fn hints_are_not_persisted() {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("rumi-history-hint-{n}/hist.json"));
+        let entries = vec![
+            Entry::User { text: "问".into(), ts: "10:00:00".into() },
+            Entry::Hint { text: "已复制 3 字".into() },
+            Entry::System { text: "提示".into() },
+        ];
+        save_to(&path, &entries, &[], &[]).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.entries.len(), 2, "临时提示不落盘：{:?}", loaded.entries);
+        assert!(matches!(&loaded.entries[1], Entry::System { .. }), "System 通知照旧保留");
+        assert_eq!(copy_text("all", &entries), "我：问\n\n· 提示", "/copy all 不把临时提示带进去");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

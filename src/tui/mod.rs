@@ -136,7 +136,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     tokio::time::sleep_until(at.into()).await;
                 }
             }, if flush_deadline.is_some() => {}
-            _ = tick.tick(), if ui.running || ui.toast.is_some() => dirty = true,
+            _ = tick.tick(), if ui.running => dirty = true,
             _ = notice_poll.tick() => {
                 for n in notices.poll() { ui.push_system_notice(&n); dirty = true; }
             }
@@ -165,7 +165,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
 fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, model: &str, arg: &str) {
     if ui.running { ui.push_notice("正在生成中，等这轮结束再 /compact"); return; }
     if ui.compact_running { ui.push_notice("已经在压缩上下文了"); return; }
-    ui.compact_running = true; ui.set_toast("正在压缩上下文…");
+    ui.compact_running = true; ui.push_hint("正在压缩上下文…");
     let (client, model, cwd, tx, keep) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone(), crate::compact::Keep::parse(arg));
     let messages = ui.history.clone();
     tokio::spawn(async move {

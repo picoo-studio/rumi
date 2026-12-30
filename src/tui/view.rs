@@ -26,27 +26,24 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width;
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
 
-    // 顶部单独占一行放右上角版本号：不压住对话流首行，窄终端下也只是不画。
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
-    draw_version(frame, chunks[0], ui.palette);
+    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
-    let body = chunks[1];
-    let (left_w, detail_area) = if ui.panel.is_open() && body.width >= detail::MIN_TOTAL_WIDTH {
-        let pw = detail::panel_width(body.width); let lw = body.width.saturating_sub(pw);
-        (lw, Some(Rect { x: body.x.saturating_add(lw), y: body.y, width: pw, height: body.height }))
-    } else { (body.width, None) };
+    let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
+        let pw = detail::panel_width(chunks[0].width); let lw = chunks[0].width.saturating_sub(pw);
+        (lw, Some(Rect { x: chunks[0].x.saturating_add(lw), y: chunks[0].y, width: pw, height: chunks[0].height }))
+    } else { (chunks[0].width, None) };
 
-    draw_transcript(frame, Rect { width: left_w, ..body }, ui, detail_area.is_some());
+    draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
-    draw_rule(frame, chunks[2], ui.palette); draw_composer(frame, chunks[3], &composer);
-    ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
-    draw_rule(frame, chunks[4], ui.palette);
-    draw_footer_hint(frame, chunks[5], ui);
+    draw_rule(frame, chunks[1], ui.palette); draw_composer(frame, chunks[2], &composer);
+    ui.input_cursor = Some((chunks[2].x.saturating_add(caret.0), chunks[2].y.saturating_add(caret.1)));
+    draw_rule(frame, chunks[3], ui.palette);
+    draw_footer_hint(frame, chunks[4], ui.palette);
 }
 
-/// 右上角的版本号：`v0.4.0 (短sha) `（sha 由 build.rs 编进二进制）；终端窄到放不下就不画。
-fn draw_version(frame: &mut Frame, area: Rect, palette: Palette) {
+/// 底部单行右下角的版本号：`v0.4.0 (短sha) `（sha 由 build.rs 编进二进制）；终端窄到放不下就不画。
+fn draw_footer_hint(frame: &mut Frame, area: Rect, palette: Palette) {
     let version = footer_version();
     let vw = UnicodeWidthStr::width(version.as_str()) as u16;
     if area.width <= vw { return; }
@@ -104,7 +101,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b.push(RenderLine::default());
                         b
                     }
-                    Entry::System { text } => {
+                    Entry::System { text } | Entry::Hint { text } => {
                         let mut spans = vec![Span::raw(BODY_INDENT)];
                         spans.extend(crate::notify::spans(text, &p));
                         let mut b = wrapped_lines(wrap_lines(spans, width, BODY_INDENT.len()));
@@ -393,16 +390,6 @@ fn composer_lines(ui: &UiState, cols: usize) -> (Vec<Line<'static>>, (u16, u16))
 fn draw_composer(frame: &mut Frame, area: Rect, rows: &[Line<'static>]) {
     let skip = rows.len().saturating_sub(area.height as usize);
     frame.render_widget(Paragraph::new(rows.iter().skip(skip).cloned().collect::<Vec<_>>()), area);
-}
-
-/// 底部单行只放左对齐的 toast（版本号已挪到右上角）。
-fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
-    let p = ui.palette;
-    let mut spans = vec![Span::raw(" ")];
-    if let Some(toast) = ui.active_toast() {
-        spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn footer_version() -> String { format!("v{} ", crate::version_tag()) }
@@ -702,26 +689,42 @@ mod tests {
     }
 
     #[test]
-    fn version_and_sha_sit_at_top_right() {
+    fn version_and_sha_sit_at_bottom_right() {
         use ratatui::{backend::TestBackend, Terminal};
         let ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
-        terminal.draw(|frame| draw_version(frame, frame.area(), ui.palette)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), ui.palette)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
-        assert!(row.ends_with(footer_version().as_str()), "右上角应是版本号带 sha：{row:?}");
-        assert!(row.starts_with(' '), "版本号贴右，左侧留空：{row:?}");
+        assert!(row.ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
         assert!(row.contains("0.4.0") && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
     }
 
     #[test]
-    fn full_draw_puts_version_on_the_first_row_not_the_last() {
+    fn full_draw_puts_version_on_the_last_row() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!(row_of(buffer, 0, 60).ends_with(footer_version().as_str()), "首行右端是版本号");
-        assert!(!row_of(buffer, 11, 60).contains("0.4.0"), "末行不再有版本号");
+        assert!(row_of(buffer, 11, 60).ends_with(footer_version().as_str()), "末行右端是版本号");
+        assert!(!row_of(buffer, 0, 60).contains("0.4.0"), "顶部不放版本号");
+    }
+
+    #[test]
+    fn hints_show_up_as_transcript_lines() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
+        ui.push_hint("已复制 12 字");
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..10u16 {
+            let mut x = 0u16;
+            while x < 60 { let s = buffer[(x, y)].symbol(); text.push_str(s); x += UnicodeWidthStr::width(s).max(1) as u16; }
+            text.push('\n');
+        }
+        assert!(text.contains("已复制 12 字"), "提示作为对话流里的一行出现：{text:?}");
     }
 
     /// n 轮很短的一问一答（供「视口下方藏着几轮」这类测试用）。

@@ -96,7 +96,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                     ];
                     ui.transcript_cache.clear(); ui.scroll_from_bottom = 0;
                     ui.save_history();
-                    ui.set_toast("上下文已压缩");
+                    ui.push_hint("上下文已压缩");
                 }
                 Err(err) => ui.push_error(err),
             }

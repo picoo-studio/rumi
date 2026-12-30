@@ -30,7 +30,7 @@ fn write(ui: &mut UiState, text: &str) {
     let text = text.trim_end();
     if text.is_empty() { return; }
     match clipboard::write(text) {
-        Ok(()) => ui.set_toast(format!("已复制 {} 字", text.chars().count())),
+        Ok(()) => ui.push_hint(format!("已复制 {} 字", text.chars().count())),
         Err(err) => ui.push_error(err),
     }
 }

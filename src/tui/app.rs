@@ -27,6 +27,8 @@ pub(super) enum Entry {
     Assistant { text: String, ts: String },
     Tool { #[serde(skip)] call_id: Option<CallId>, name: String, hint: String, done: bool, is_err: bool },
     System { text: String },
+    /// 会话内的临时提示（原 toast）：进对话流、不落盘，重启即消失。
+    Hint { text: String },
     Error { text: String },
 }
 
@@ -95,7 +97,6 @@ pub(super) struct UiState {
     pub(super) active_task: Option<JoinHandle<()>>,
     pub(super) panel: PanelState,
     pub(super) select: super::select::State,
-    pub(super) toast: Option<(String, Instant)>,
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
     /// 回到最新按钮的命中区（row_lo, row_hi, col_lo, col_hi）；每帧重画时重建。
@@ -120,15 +121,17 @@ impl UiState {
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
-            panel: PanelState::default(), select: Default::default(), toast: None,
+            panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false,
             notice_merge: None,
         }
     }
 
-    pub(super) fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    /// 临时提示：对话流里的一行（`Entry::Hint`），不落盘 → 重启后不存在。
+    pub(super) fn push_hint(&mut self, msg: impl Into<String>) {
+        self.entries.push(Entry::Hint { text: msg.into() });
+        self.scroll_from_bottom = 0;
     }
 
     pub(super) fn push_notice(&mut self, msg: impl Into<String>) {
@@ -157,13 +160,6 @@ impl UiState {
     pub(super) fn push_error(&mut self, msg: impl Into<String>) {
         self.entries.push(Entry::Error { text: msg.into() });
         self.scroll_from_bottom = 0;
-    }
-
-    pub(super) fn active_toast(&mut self) -> Option<&str> {
-        if self.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
-            self.toast = None;
-        }
-        self.toast.as_ref().map(|(s, _)| s.as_str())
     }
 
     pub(super) fn load_history(&mut self) {
@@ -280,7 +276,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     }
 
     match key.code {
-        KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.set_toast("再按一次 Ctrl+C 退出"); },
+        KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.push_hint("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
         KeyCode::Esc => { ui.select.clear(); if ui.panel.is_open() { ui.panel.close(); } else if ui.running { ui.cancel_active(); } }
         KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
@@ -295,7 +291,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
             if ui.running {
                 ui.entries.push(Entry::User { text: text.clone(), ts: hhmmss_now() });
                 ui.steer.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-                ui.set_toast("已插话（下一轮生效）");
+                ui.push_hint("已插话（下一轮生效）");
                 return;
             }
             spawn_turn(text, ui, agent, tx);
@@ -329,10 +325,10 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
             Ok(path) => {
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("clipboard.png").to_string();
                 let tag = format!("[图片 {fname}]");
-                if ui.input.contains(&tag) { ui.set_toast(format!("图片已在输入框：{fname}")); return; }
+                if ui.input.contains(&tag) { ui.push_hint(format!("图片已在输入框：{fname}")); return; }
                 insert_text(ui, &format!("{tag} "));
                 ui.pending_images.push((tag, path));
-                ui.set_toast(format!("已粘贴图片：{fname}"));
+                ui.push_hint(format!("已粘贴图片：{fname}"));
             }
             Err(err) => ui.push_error(err),
         },
@@ -343,7 +339,7 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
 fn copy_to_clipboard(arg: &str, ui: &mut UiState) {
     let text = history::copy_text(arg, &ui.entries);
     if text.trim().is_empty() { ui.push_notice("没有可复制的内容"); return; }
-    match clipboard::write(&text) { Ok(()) => ui.set_toast(format!("已复制 {} 字", text.chars().count())), Err(err) => ui.push_error(err) }
+    match clipboard::write(&text) { Ok(()) => ui.push_hint(format!("已复制 {} 字", text.chars().count())), Err(err) => ui.push_error(err) }
 }
 
 fn handle_command(text: &str, ui: &mut UiState) -> bool {
@@ -353,8 +349,8 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.entries.clear(); ui.transcript_cache.clear(); ui.streaming.clear();
             ui.history.clear(); ui.scroll_from_bottom = 0;
             match history::archive(&ui.cwd) {
-                Some(path) => ui.set_toast(format!("已清空对话（旧历史已归档：{}）", path.file_name().and_then(|n| n.to_str()).unwrap_or("archive"))),
-                None => ui.set_toast("已清空对话"),
+                Some(path) => ui.push_hint(format!("已清空对话（旧历史已归档：{}）", path.file_name().and_then(|n| n.to_str()).unwrap_or("archive"))),
+                None => ui.push_hint("已清空对话"),
             }
         }
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
@@ -406,6 +402,15 @@ fn strip_sgr_mouse_tail(input: &mut String, cursor: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_hint_adds_a_transient_transcript_line() {
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.scroll_from_bottom = 7;
+        ui.push_hint("已复制 3 字");
+        assert!(matches!(ui.entries.last(), Some(Entry::Hint { text }) if text == "已复制 3 字"), "提示进对话流");
+        assert_eq!(ui.scroll_from_bottom, 0, "提示要滚回最新");
+    }
 
     #[test]
     fn help_extracts_readme_usage_section() {
