@@ -33,24 +33,32 @@ pub(crate) fn dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".rumi/notify"))
 }
 
-/// 已读游标是最后一个处理过的文件名（`<epoch_ms>-<任意>.json` 按名排序即按时间）。
-pub(crate) struct Inbox { dir: PathBuf, cursor: String }
+/// 投递游标是最后一个处理过的文件名（`<epoch_ms>-<任意>.json` 按名排序即按时间）；
+/// 已读游标 `.read` 是用户看过到哪一条——**未读数＝它之后的文件数（与磁盘一致：清理、重启都不会回到旧数字）**。
+pub(crate) struct Inbox { dir: PathBuf, cursor: String, read: String }
 
 impl Inbox {
     pub(crate) fn open() -> Self { Self::at(dir()) }
 
     pub(crate) fn at(dir: PathBuf) -> Self {
-        let cursor = std::fs::read_to_string(dir.join(".cursor")).map(|s| s.trim().to_string()).unwrap_or_default();
-        Self { dir, cursor }
+        let read_stamp = |name: &str| std::fs::read_to_string(dir.join(name)).map(|s| s.trim().to_string()).unwrap_or_default();
+        let (cursor, read) = (read_stamp(".cursor"), read_stamp(".read"));
+        Self { dir, cursor, read }
     }
 
-    /// 游标之后的新通知（按文件名序）；读不动的坏文件跳过，游标仍推进到最新。
-    pub(crate) fn poll(&mut self) -> Vec<Notice> {
+    /// 队列里的通知文件名（按名排序＝按时间）。
+    fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".json") && !n.starts_with('.')).collect(),
             Err(_) => return Vec::new(),
         };
         names.sort();
+        names
+    }
+
+    /// 游标之后的新通知（按文件名序）；读不动的坏文件跳过，游标仍推进到最新。
+    pub(crate) fn poll(&mut self) -> Vec<Notice> {
+        let names = self.names();
         let from = names.partition_point(|n| n.as_str() <= self.cursor.as_str());
         if from == names.len() { return Vec::new(); }
         let start = from.max(names.len().saturating_sub(BACKLOG_CAP));
@@ -58,6 +66,25 @@ impl Inbox {
         self.cursor = names[names.len() - 1].clone();
         let _ = std::fs::write(self.dir.join(".cursor"), &self.cursor);
         out
+    }
+
+    /// 未读＝`.read` 之后的文件数（底栏徽标数字的唯一来源）。
+    pub(crate) fn unread(&self) -> usize { self.names().iter().filter(|n| n.as_str() > self.read.as_str()).count() }
+
+    /// `.read` 之后的最近 `limit` 条正文（面板内容也以磁盘为准：重启后未读仍看得到）。
+    pub(crate) fn unread_notices(&self, limit: usize) -> Vec<Notice> {
+        let names = self.names();
+        let from = names.partition_point(|n| n.as_str() <= self.read.as_str());
+        let start = from.max(names.len().saturating_sub(limit));
+        names[start..].iter().filter_map(|n| read_notice(&self.dir.join(n))).collect()
+    }
+
+    /// 面板展开＝已看到最新：写 `.read`（不改 `.cursor`，不会重放进对话流）。
+    pub(crate) fn mark_read(&mut self) {
+        if let Some(last) = self.names().last() {
+            self.read = last.clone();
+            let _ = std::fs::write(self.dir.join(".read"), &self.read);
+        }
     }
 }
 
@@ -112,6 +139,26 @@ mod tests {
         std::fs::write(d.join("1798600003000-c.json"), r#"{"from":"watch","text":"第三条"}"#).unwrap();
         let got = Inbox::at(d.clone()).poll();
         assert_eq!(got.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), vec!["第三条"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unread_is_derived_from_disk_not_from_memory() {
+        let d = tmpdir("unread");
+        std::fs::write(d.join("1798600001000-a.json"), r#"{"text":"第一条"}"#).unwrap();
+        std::fs::write(d.join("1798600002000-b.json"), r#"{"text":"第二条"}"#).unwrap();
+        let mut inbox = Inbox::at(d.clone());
+        assert_eq!(inbox.unread(), 2, "没有 .read 时全部算未读");
+        inbox.poll();
+        assert_eq!(inbox.unread(), 2, "投递不改变未读（未读＝用户看过没有）");
+        inbox.mark_read();
+        assert_eq!(inbox.unread(), 0, "展开面板＝已读，落到 .read");
+        assert_eq!(Inbox::at(d.clone()).unread(), 0, "重启也不回到旧数字");
+        std::fs::write(d.join("1798600003000-c.json"), r#"{"text":"第三条"}"#).unwrap();
+        assert_eq!(Inbox::at(d.clone()).unread(), 1, "新到一条只多 1");
+        assert_eq!(Inbox::at(d.clone()).unread_notices(10).len(), 1, "面板内容也只列未读的");
+        std::fs::remove_file(d.join("1798600003000-c.json")).unwrap();
+        assert_eq!(Inbox::at(d.clone()).unread(), 0, "磁盘上删了，未读随之归零");
         let _ = std::fs::remove_dir_all(&d);
     }
 

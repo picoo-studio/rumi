@@ -111,7 +111,7 @@ pub(super) struct UiState {
 }
 
 /// 内存里最多留多少条通知给右侧面板看（更早的只留在 `~/.rumi/notify/`）。
-const NOTICE_KEEP: usize = 50;
+pub(super) const NOTICE_KEEP: usize = 50;
 
 impl UiState {
     pub(super) fn new(palette: Palette, model_name: String, cwd: PathBuf) -> Self {

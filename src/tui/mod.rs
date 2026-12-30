@@ -63,6 +63,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut paste_poll = tokio::time::interval(Duration::from_millis(40));
     let mut notices = crate::notify::Inbox::open();
+    for n in notices.unread_notices(app::NOTICE_KEEP) { ui.push_system_notice(&n); }   // 未读与磁盘一致：重启也还在
+    ui.notice_unread = notices.unread();
     let mut notice_poll = tokio::time::interval(Duration::from_millis(1000));
     let poll_macos_paste = cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none();
     let mut cmd_v_was_down = false;
@@ -139,6 +141,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             _ = tick.tick(), if ui.running => dirty = true,
             _ = notice_poll.tick() => {
                 for n in notices.poll() { ui.push_system_notice(&n); dirty = true; }
+                let unread = notices.unread();                       // 徽标数只看磁盘，不自增计数
+                if unread != ui.notice_unread { ui.notice_unread = unread; dirty = true; }
             }
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();
@@ -227,6 +231,7 @@ fn open_notices(ui: &mut UiState) {
         return;
     }
     ui.notice_unread = 0;
+    crate::notify::Inbox::open().mark_read();                     // 已读落到 .read：重启不回到旧数字
     ui.panel.switch(detail::Target::Notices);
 }
 
