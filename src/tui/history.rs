@@ -110,7 +110,24 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
     res.map_err(|e| format!("保存历史失败：{e}"))
 }
 
-pub(super) fn clear(cwd: &Path) { let _ = fs::remove_file(path_for(cwd)); }
+/// 把一份历史文件挪进同目录下的 `archive/`（不删除）；重名时加序号。返回归档路径。
+fn archive_file(path: &Path) -> Option<PathBuf> {
+    if !path.exists() { return None; }
+    let dir = path.parent()?.join("archive");
+    fs::create_dir_all(&dir).ok()?;
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for n in 0..1000u32 {
+        let name = if n == 0 { format!("{stem}-{secs}.json") } else { format!("{stem}-{secs}-{n}.json") };
+        let target = dir.join(name);
+        if target.exists() { continue; }
+        return fs::rename(path, &target).ok().map(|()| target);
+    }
+    None
+}
+
+/// `/clear` 的落盘：把当前会话历史归档到 `history/archive/`，不删除（旧对话还能找回）。
+pub(super) fn archive(cwd: &Path) -> Option<PathBuf> { archive_file(&path_for(cwd)) }
 
 /// `/copy` 要复制的文字：`all` 取整段对话，数字取倒数第 n 条 rumi 回复（缺省 1）。
 /// 取内存里的原始 Markdown，而不是屏上重排过的样子；工具行不进剪贴板。
@@ -130,6 +147,25 @@ pub(super) fn copy_text(arg: &str, entries: &[Entry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_archives_instead_of_deleting() {
+        let dir = std::env::temp_dir().join(format!("rumi-history-archive-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc.json");
+        assert!(archive_file(&path).is_none(), "不存在的文件归档返回 None 不报错");
+        fs::write(&path, "{\"entries\":[1]}").unwrap();
+        let archived = archive_file(&path).expect("应归档");
+        assert!(!path.exists(), "原文件被挪走");
+        assert!(archived.starts_with(dir.join("archive")), "归到 archive/ 下：{}", archived.display());
+        assert_eq!(fs::read_to_string(&archived).unwrap(), "{\"entries\":[1]}", "内容原样保留");
+        // 同秒再归档一次：自动加序号不覆盖。
+        fs::write(&path, "{\"entries\":[2]}").unwrap();
+        let second = archive_file(&path).expect("第二次也要归档");
+        assert_ne!(archived, second, "重名要加序号");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "{\"entries\":[2]}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn copy_text_takes_last_reply_or_whole_transcript() {

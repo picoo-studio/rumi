@@ -321,8 +321,11 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
     match cmd {
         "/clear" => {
             ui.entries.clear(); ui.transcript_cache.clear(); ui.streaming.clear();
-            ui.history.clear(); ui.scroll_from_bottom = 0; history::clear(&ui.cwd);
-            ui.set_toast("已清空对话");
+            ui.history.clear(); ui.scroll_from_bottom = 0;
+            match history::archive(&ui.cwd) {
+                Some(path) => ui.set_toast(format!("已清空对话（旧历史已归档：{}）", path.file_name().and_then(|n| n.to_str()).unwrap_or("archive"))),
+                None => ui.set_toast("已清空对话"),
+            }
         }
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
         "/lesson" => {
