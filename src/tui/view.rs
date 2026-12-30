@@ -153,6 +153,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
     let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
+    let mut turns_below = 0usize; // 视口下方还藏着多少轮（Entry::User 开头的块）
     for block in blocks {
         let slice: &[RenderLine] = match &block {
             BlockRef::Cached(idx) => {
@@ -162,6 +163,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             BlockRef::Owned(lines) => lines,
         };
         let end = cursor + slice.len();
+        if cursor >= bottom && matches!(&block, BlockRef::Cached(idx) if matches!(ui.entries[*idx], Entry::User { .. })) { turns_below += 1; }
         if end > top && cursor < bottom {
             let lo = top.saturating_sub(cursor);
             let hi = (bottom - cursor).min(slice.len());
@@ -176,7 +178,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             }
         }
         cursor = end;
-        if cursor >= bottom { break; }
     }
     ui.transcript_cache = cache;
 
@@ -186,7 +187,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     ui.select.paint(&mut visible, &ui.palette);
     frame.render_widget(Paragraph::new(visible), body_area);
     scrollbar_always(frame, area, total, top, &ui.palette);
-    draw_jump_latest(frame, area, ui);
+    draw_jump_latest(frame, area, ui, turns_below);
 }
 
 /// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体一行（accent 底色+黑箭头，不与 `code_bg` 撞色），
@@ -195,11 +196,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
 const JUMP_LABEL: &str = "    ↓    ";
 const JUMP_TOP: u16 = 2;
 const JUMP_H: u16 = JUMP_TOP + 2; // 上空白 ×2 + 按钮行 + 下空白 ×1
-/// 往上拉至少一屏的 1/3 才浮「↓」：刚滚一下不挡内容。
-fn jump_threshold(height: u16) -> usize { (height as usize / 3).max(1) }
-fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
+/// 视口下方至少藏着这么多轮（`Entry::User`）才浮「↓」：刚滚一下不挡内容。
+const JUMP_MIN_TURNS: usize = 10;
+fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below: usize) {
     ui.jump_hit = None;
-    if ui.scroll_from_bottom < jump_threshold(area.height) { return; }
+    if turns_below < JUMP_MIN_TURNS { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
     let pad_x = 3u16;
     let bw = w + pad_x * 2;
@@ -682,23 +683,27 @@ mod tests {
         assert_eq!(fg_of("答"), Some(body), "答复同样是二档正文色");
     }
 
+    /// n 轮很短的一问一答（供「视口下方藏着几轮」这类测试用）。
+    fn short_rounds(n: usize) -> Vec<Entry> {
+        (0..n).flat_map(|i| [
+            Entry::User { text: format!("问{i}"), ts: "09:59:00".into() },
+            Entry::Assistant { text: format!("答{i}"), ts: "10:00:00".into() },
+        ]).collect()
+    }
+
     #[test]
-    fn jump_pill_waits_for_a_third_of_the_screen() {
+    fn jump_pill_waits_for_ten_turns_below() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
-        let body: String = (0..40).map(|i| format!("行{i}")).collect::<Vec<_>>().join("\n");
-        ui.entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
-                          Entry::Assistant { text: body, ts: "10:00:00".into() }];
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
-        assert_eq!(jump_threshold(12), 4, "12 行高门槛是 4 行");
-        for scroll in 1..4usize {
-            ui.scroll_from_bottom = scroll;
-            terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
-            assert!(ui.jump_hit.is_none(), "往上拉不到 1/3（{scroll} 行）不应出现按钮");
-        }
-        ui.scroll_from_bottom = 4;
+        ui.entries = short_rounds(9);
+        ui.scroll_from_bottom = usize::MAX / 2;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
-        assert!(ui.jump_hit.is_some(), "刚好到 1/3 才浮按钮");
+        assert!(ui.jump_hit.is_none(), "9 轮滚到顶，视口下方不够 10 轮 → 不出按钮");
+        ui.entries = short_rounds(12);
+        ui.scroll_from_bottom = usize::MAX / 2;
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        assert!(ui.jump_hit.is_some(), "12 轮滚到顶，下面还藏着 10 轮 → 出按钮");
     }
 
     #[test]
@@ -706,12 +711,14 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
         let body: String = (0..40).map(|i| format!("行{i}")).collect::<Vec<_>>().join("\n");
-        ui.entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
+        let mut entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
                           Entry::Assistant { text: body, ts: "10:00:00".into() }];
+        entries.extend(short_rounds(10));
+        ui.entries = entries;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         assert!(ui.jump_hit.is_none(), "贴底时不该出现回到最新按钮");
-        ui.scroll_from_bottom = 6;
+        ui.scroll_from_bottom = usize::MAX / 2; // 滚到顶：下面还有 10 轮 → 出按钮
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         let buffer = terminal.backend().buffer();
         let mut row = String::new();
@@ -756,11 +763,13 @@ mod tests {
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
         // 每行都是一段长行内代码（带 code_bg）：按钮块整块压在带底色的内容上。
         let code = format!("`{}`", "x".repeat(52));
-        ui.entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
+        let mut entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
                           Entry::Assistant { text: (0..30).map(|_| code.clone()).collect::<Vec<_>>().join("\n"), ts: "10:00:00".into() }];
+        entries.extend(short_rounds(10));
+        ui.entries = entries;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
-        ui.scroll_from_bottom = 4;
+        ui.scroll_from_bottom = usize::MAX / 2; // 滚到顶：下方还有 10 轮 → 浮按钮，视口里是行内代码那段
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         let buffer = terminal.backend().buffer();
         let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
