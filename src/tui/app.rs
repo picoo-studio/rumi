@@ -81,6 +81,8 @@ pub(super) struct UiState {
     pub(super) palette: Palette,
     pub(super) model_name: String,
     pub(super) cwd: PathBuf,
+    /// 底栏左侧要显示的目录：家目录前缀已经缩成 `~`（启动时算一次，不每帧拼）。
+    pub(super) cwd_label: String,
     pub(super) entries: Vec<Entry>,
     pub(super) streaming: String,
     pub(super) active_tool: Option<String>,
@@ -117,7 +119,7 @@ const NOTICE_MERGE_WINDOW: Duration = Duration::from_secs(180);
 impl UiState {
     pub(super) fn new(palette: Palette, model_name: String, cwd: PathBuf) -> Self {
         Self {
-            palette, model_name, cwd, entries: Vec::new(), streaming: String::new(),
+            palette, model_name, cwd_label: crate::turn::redact_home(&cwd.to_string_lossy(), crate::turn::home_dir().as_deref()), cwd, entries: Vec::new(), streaming: String::new(),
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,

@@ -39,16 +39,39 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_rule(frame, chunks[1], ui.palette); draw_composer(frame, chunks[2], &composer);
     ui.input_cursor = Some((chunks[2].x.saturating_add(caret.0), chunks[2].y.saturating_add(caret.1)));
     draw_rule(frame, chunks[3], ui.palette);
-    draw_footer_hint(frame, chunks[4], ui.palette);
+    draw_footer_hint(frame, chunks[4], ui.palette, &ui.cwd_label);
 }
 
-/// 底部单行右下角的版本号：`v0.4.0 (短sha) `（sha 由 build.rs 编进二进制）；终端窄到放不下就不画。
-fn draw_footer_hint(frame: &mut Frame, area: Rect, palette: Palette) {
+/// 底栏：左上工作目录（家目录缩成 `~`，放不下保留尾部）、右上版本号（sha 由 `build.rs` 编进二进制）；
+/// 终端窄到放不下版本号时整个右半不画。
+fn draw_footer_hint(frame: &mut Frame, area: Rect, palette: Palette, cwd: &str) {
     let version = footer_version();
     let vw = UnicodeWidthStr::width(version.as_str()) as u16;
     if area.width <= vw { return; }
-    let rect = Rect { x: area.x + area.width - vw, y: area.y, width: vw, height: area.height };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(version, Style::default().fg(palette.dim)))), rect);
+    let right = Rect { x: area.x + area.width - vw, y: area.y, width: vw, height: area.height };
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(version, Style::default().fg(palette.dim)))), right);
+    // 左端留 1 格边距，目录与版本号之间至少隔 1 格。
+    let room = area.width.saturating_sub(vw).saturating_sub(2) as usize;
+    let label = cwd_fit(cwd, room);
+    if label.is_empty() { return; }
+    let lw = UnicodeWidthStr::width(label.as_str()) as u16;
+    let left = Rect { x: area.x + 1, y: area.y, width: lw, height: area.height };
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(palette.dim)))), left);
+}
+
+/// 目录名放不下时保留尾部（叶子目录才认得出），前面补 `…`；截断点落在段名中间就整段丢掉。
+fn cwd_fit(label: &str, max: usize) -> String {
+    if max == 0 { return String::new(); }
+    if UnicodeWidthStr::width(label) <= max { return label.to_string(); }
+    let chars: Vec<char> = label.chars().collect();
+    let (mut i, mut w) = (chars.len(), 0usize);
+    while i > 0 {
+        let cw = UnicodeWidthChar::width(chars[i - 1]).unwrap_or(0).max(1);
+        if w + cw > max.saturating_sub(1) { break; }
+        w += cw; i -= 1;
+    }
+    if i > 0 && chars[i] != '/' && let Some(off) = chars[i..].iter().position(|c| *c == '/') { i += off; }
+    format!("…{}", chars[i..].iter().collect::<String>())
 }
 
 fn draw_rule(frame: &mut Frame, area: Rect, palette: Palette) {
@@ -693,10 +716,34 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         let ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
-        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), ui.palette)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), ui.palette, &ui.cwd_label)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
         assert!(row.ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
         assert!(row.contains("0.4.0") && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
+    }
+
+    #[test]
+    fn bottom_row_puts_cwd_left_and_version_right() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
+        ui.cwd_label = "~/Documents/GitHub/rumi".into();
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), ui.palette, &ui.cwd_label)).unwrap();
+        let row = row_of(terminal.backend().buffer(), 0, 60);
+        assert!(row.trim_start().starts_with("~/Documents/GitHub/rumi"), "左下角是工作目录：{row:?}");
+        assert!(row.ends_with(footer_version().as_str()), "右下角还是版本号：{row:?}");
+        let after = row.split("~/Documents/GitHub/rumi").nth(1).unwrap_or_default();
+        assert!(after.starts_with(' ') && after.trim_start().starts_with("v0.4.0"), "目录与版本号之间至少隔 1 格：{row:?}");
+    }
+
+    #[test]
+    fn cwd_fit_keeps_the_tail_and_cuts_on_a_segment_boundary() {
+        let label = "~/Documents/GitHub/rumi";
+        assert_eq!(cwd_fit(label, 40), label, "放得下就原样");
+        let cut = cwd_fit(label, 12);
+        assert!(cut.starts_with('…') && cut.ends_with("/rumi"), "截断保留尾部并落在段边界：{cut}");
+        assert!(UnicodeWidthStr::width(cut.as_str()) <= 12, "不超过可用宽：{cut}");
+        assert_eq!(cwd_fit(label, 0), "", "没空间就不画");
     }
 
     #[test]
