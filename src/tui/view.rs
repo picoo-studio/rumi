@@ -26,7 +26,11 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width;
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
 
-    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
+    // 会话累计 token 单独占横线上方一行（右端与底栏版本号对齐）；还没调过模型（0）时不占行。
+    let token_label = { let s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); let total = s.input_tokens + s.output_tokens; if total > 0 { format_tokens(total) } else { String::new() } };
+    let token_h = if token_label.is_empty() { 0 } else { 1 };
+
+    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(token_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
         let pw = detail::panel_width(chunks[0].width); let lw = chunks[0].width.saturating_sub(pw);
@@ -36,10 +40,11 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
-    draw_rule_tokens(frame, chunks[1], ui); draw_composer(frame, chunks[2], &composer);
-    ui.input_cursor = Some((chunks[2].x.saturating_add(caret.0), chunks[2].y.saturating_add(caret.1)));
-    draw_rule(frame, chunks[3], ui.palette);
-    draw_footer_hint(frame, chunks[4], ui);
+    if token_h == 1 { draw_tokens(frame, chunks[1], &token_label, ui.palette); }
+    draw_rule(frame, chunks[2], ui.palette); draw_composer(frame, chunks[3], &composer);
+    ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
+    draw_rule(frame, chunks[4], ui.palette);
+    draw_footer_hint(frame, chunks[5], ui);
 }
 
 /// 底栏：左端工作目录（家目录缩成 `~`，放不下保留尾部）、右端版本号（sha 由 `build.rs` 编进二进制）；
@@ -96,15 +101,14 @@ fn draw_rule(frame: &mut Frame, area: Rect, palette: Palette) {
     frame.render_widget(Paragraph::new(Line::styled("─".repeat(area.width as usize), Style::default().fg(palette.rule))), area);
 }
 
-/// 输入框上方那条横线：右端留出整个会话累计 token（`120.0K`），其余仍是横线；总数 0（还没调过模型）不画。
-fn draw_rule_tokens(frame: &mut Frame, area: Rect, ui: &UiState) {
-    let total = { let s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.input_tokens + s.output_tokens };
-    let label = if total > 0 { format_tokens(total) } else { String::new() };
-    let lw = UnicodeWidthStr::width(label.as_str()) as u16;
-    if lw == 0 || area.width <= lw + 2 { draw_rule(frame, area, ui.palette); return; }
-    draw_rule(frame, Rect { width: area.width - lw - 1, ..area }, ui.palette);
-    let rect = Rect { x: area.x + area.width - lw, y: area.y, width: lw, height: area.height };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(ui.palette.dim)))), rect);
+/// 输入框上方那条横线之上的一行：右端显示整个会话累计 token（`120.0K`），
+/// 右边距与底栏版本号相同（版本号串末尾自带一格），所以两者的字右边缘对齐；
+/// 不占横线本身；窄屏放不下就不画。
+fn draw_tokens(frame: &mut Frame, area: Rect, label: &str, palette: Palette) {
+    let lw = UnicodeWidthStr::width(label) as u16;
+    if lw == 0 || area.width < lw + 1 || area.height == 0 { return; }
+    let rect = Rect { x: area.x + area.width - lw - 1, y: area.y, width: lw, height: area.height };
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(label.to_string(), Style::default().fg(palette.dim)))), rect);
 }
 
 /// token 总数缩写：`999` / `120.0K` / `1.5M`。
@@ -890,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn session_tokens_sit_at_right_end_of_the_rule_above_input() {
+    fn session_tokens_sit_on_their_own_row_above_the_rule_aligned_with_the_version() {
         use ratatui::{backend::TestBackend, Terminal};
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(120_000), "120.0K");
@@ -898,12 +902,18 @@ mod tests {
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        assert!(!row_of(terminal.backend().buffer(), 8, 60).contains('K'), "还没调过模型时右端不画");
+        assert!(!row_of(terminal.backend().buffer(), 7, 60).contains('K'), "还没调过模型时不占这一行");
+        assert!(row_of(terminal.backend().buffer(), 8, 60).chars().all(|c| c == '─'), "输入框上方横线整宽");
         { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.input_tokens = 100_000; s.output_tokens = 20_000; }
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        let row = row_of(terminal.backend().buffer(), 8, 60);
-        assert!(row.ends_with("120.0K"), "输入框上方右端是会话累计 token：{row:?}");
-        assert!(row.starts_with('─'), "左侧仍是一条横线：{row:?}");
+        let buffer = terminal.backend().buffer();
+        let tokens = row_of(buffer, 7, 60);
+        assert!(tokens.trim_end().ends_with("120.0K"), "token 单独一行、在横线上方右端：{tokens:?}");
+        assert!(!tokens.contains('─'), "token 不占用横线：{tokens:?}");
+        assert!(row_of(buffer, 8, 60).chars().all(|c| c == '─'), "横线仍是整宽、不被 token 截断");
+        let version = row_of(buffer, 11, 60);
+        assert!(version.ends_with(footer_version().as_str()), "末行右端是版本号：{version:?}");
+        assert_eq!(tokens.trim_end().len(), version.trim_end().len(), "token 右端与版本号对齐：{tokens:?} / {version:?}");
     }
 
     #[test]
