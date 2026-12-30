@@ -103,6 +103,7 @@ impl RenderLine {
 
 pub(super) async fn open_web(url: Arc<str>) -> Result<(), String> {
     let url = web_url(&url).ok_or("仅支持 HTTP/HTTPS 链接")?;
+    if remote_open(url).await { return Ok(()); }
     let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
     let status = tokio::process::Command::new(opener)
         .arg(url)
@@ -113,4 +114,75 @@ pub(super) async fn open_web(url: Arc<str>) -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?;
     if status.success() { Ok(()) } else { Err(status.to_string()) }
+}
+
+/// 在“正在看这个会话的设备”上打开链接：`RUMI_REMOTE_OPEN_CMD`（默认 `~/.rumi/bin/remote-open.sh`）
+/// 自己判断当前活跃 tmux client 是不是来自 SSH（SMC 这类客户端），是就在那台机器上 `open` 并返回 0。
+/// 返回 true 表示远端已接走，不必再由本机浏览器打开。
+async fn remote_open(url: &str) -> bool {
+    match remote_open_cmd() {
+        Some(cmd) => run_hook(&cmd, url).await,
+        None => false,
+    }
+}
+
+/// 远端打开钩子：`RUMI_REMOTE_OPEN_CMD` 优先，其次数据目录下的 `bin/remote-open.sh`（装了才用）。
+fn remote_open_cmd() -> Option<String> {
+    if let Some(cmd) = std::env::var("RUMI_REMOTE_OPEN_CMD").ok().filter(|s| !s.trim().is_empty()) { return Some(cmd); }
+    let hook = crate::data_dir()?.join("bin/remote-open.sh");
+    hook.is_file().then(|| hook.display().to_string())
+}
+
+/// 跑钩子：链接作为最后一个参数传给钩子程序（不经 shell，链接里的 `? & %` 不会被二次解释）；退出码 0 = 远端已打开。
+async fn run_hook(cmd: &str, url: &str) -> bool {
+    let mut parts = cmd.split_whitespace();
+    let Some(prog) = parts.next() else { return false };
+    tokio::process::Command::new(prog)
+        .args(parts)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 临时钩子脚本：把收到的 `$1` 写到文件里，按给定退出码结束。
+    fn hook(name: &str, exit_code: i32) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rumi-remote-open-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, seen) = (dir.join("hook.sh"), dir.join("arg"));
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexit {exit_code}\n", seen.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, seen)
+    }
+
+    #[tokio::test]
+    async fn remote_open_hands_the_url_to_the_hook_as_argv1() {
+        let (script, seen) = hook("ok", 0);
+        assert!(run_hook(&script.display().to_string(), "https://a.test/x?y=1&z=2").await, "钩子退出 0 = 远端已打开");
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "https://a.test/x?y=1&z=2", "链接整串作为末尾参数进钩子，不被 shell 二次拆词");
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn remote_open_falls_back_to_local_browser_when_hook_declines() {
+        let (script, _seen) = hook("no", 1);
+        assert!(!run_hook(&script.display().to_string(), "https://a.test/").await, "钩子退出非 0（客户端在本机 / ssh 失败）= 本地浏览器打开");
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[test]
+    fn web_url_keeps_only_http_targets() {
+        assert_eq!(web_url("https://a.test/x"), Some("https://a.test/x"));
+        assert_eq!(web_url("file:///etc/passwd"), None);
+        assert_eq!(web_url("https://a.test/with space"), None);
+    }
 }

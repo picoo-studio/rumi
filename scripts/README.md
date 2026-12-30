@@ -15,6 +15,7 @@
 | --- | --- | --- |
 | `tmux.conf` | Mac `~/.tmux.conf` | 启用鼠标、真彩、`allow-passthrough`、`set-titles off` |
 | `remote-clipboard-png.sh` | Mac `~/.rumi/bin/remote-clipboard-png.sh` | `RUMI_CLIPBOARD_PNG_CMD` 的默认钩子（rumi 启动时若没设就自动指过去）：当前活跃 tmux client 来自 SMC 时，经 SSH 读 SMC 剪贴板 PNG |
+| `remote-open.sh` | Mac `~/.rumi/bin/remote-open.sh` | `RUMI_REMOTE_OPEN_CMD` 的默认钩子（点链接时按需发现，装了就用）：当前活跃 tmux client 来自 SSH 时，经免密 SSH 在那台机器上 `open` 链接；本机看会话就退出非 0，回退本机浏览器 |
 | `cmd-v-bridge.py` | SMC `~/.rumi/bin/cmd-v-bridge.py` | 前台是终端且剪贴板只有图片时，按 `Cmd+V` 向 Mac 的 tmux 注入 `C-v`（SMC 侧自行启动） |
 
 > 改完脚本后按 `chmod +x` 赋权即可；`rumi update` 只换二进制，不会再碰这些钩子脚本。
