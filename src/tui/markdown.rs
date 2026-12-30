@@ -253,9 +253,11 @@ impl<'a> MdBuilder<'a> {
         let p = self.ui.palette;
         // 只有三档：一档 `self_corner` 加粗（结论/标题/加粗）> 二档 `body`（论点/列表描述/行内代码）> 三档 `dim`（引用/补充说明/标记与边框）。
         let fg = if self.quote_depth > 0 { p.dim } else { p.body };
-        let style = if matches!(p.code_bg, Color::Reset) { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
-        // 不额外加空格（间距由原文决定），并标记整块不拆：折行时放得下就整块移行。
-        self.push_spans(vec![LinkSpan::styled(raw.to_string(), style).keep()]);
+        let plain = matches!(p.code_bg, Color::Reset);
+        let style = if plain { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
+        // 有色底时左右各留一格同样底色的空（背景不贴着字）；无色（Reset）时不加。整块不拆：折行时放得下就整块移行。
+        let content = if plain { raw.to_string() } else { format!(" {raw} ") };
+        self.push_spans(vec![LinkSpan::styled(content, style).keep()]);
     }
 
     fn run(&mut self, text: &str) {
@@ -762,14 +764,15 @@ mod tests {
     }
 
     #[test]
-    fn inline_code_stays_whole_and_keeps_source_spacing() {
-        let ui = ui();
+    fn inline_code_stays_whole_and_pads_its_background() {
+        let ui = truecolor_ui();
         let md = "前缀文字前缀文字前缀文字前缀文字 `#[tokio::test]` 后缀说明";
         let lines = render(&ui, md, 40);
         let rows: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
-        assert!(rows.iter().all(|r| !r.contains("  ")), "代码块两侧不再叠空格：{rows:?}");
-        assert!(lines.iter().flat_map(|l| &l.line.spans).all(|s| !(s.content.trim().is_empty() && s.style.bg.is_some())), "不应有只包着背景色的空格 span");
+        let code = lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("#[tokio::test]")).unwrap();
+        assert_eq!(code.content, " #[tokio::test] ", "有色底时左右各留一格空白，背景不贴字");
+        assert_eq!(code.style.bg, Some(ui.palette.code_bg), "留白也带代码底色");
     }
 
     #[test]
@@ -811,6 +814,9 @@ mod tests {
         assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
         assert_eq!(span("x.md").style.fg, Some(p.mention), "本地 md 路径和网页链接一样是链接蓝");
         assert_eq!(span("markdown.rs").style.fg, Some(p.body), "行内代码属二档正文，只靠背景块区分");
+        let inline = span("markdown.rs");
+        assert_eq!(inline.content, " markdown.rs ", "行内代码左右各留一格背景色作间距");
+        assert_eq!(inline.style.bg, Some(p.code_bg), "留白也带代码底色，背景不贴着字");
         let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40);
         let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
         assert_eq!(h1.style.fg, Some(p.self_corner), "聊天里的标题与加粗同为白");
