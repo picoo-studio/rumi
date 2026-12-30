@@ -59,7 +59,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
     let mut right_used = vw;
     if bw > 0 && area.width > vw + bw {
-        let style = if ui.notice_unread > 0 { Style::default().fg(palette.mention).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
+        let style = if ui.notice_unread > 0 { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
         let rect = Rect { x: area.x + area.width - vw - bw, y: area.y, width: bw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
         ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
@@ -583,10 +583,14 @@ mod tests {
         // 宽字符后面那格是占位空格，比对时去掉空格。
         let row: String = (lo..hi).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect();
         assert_eq!(row.replace(' ', ""), "提醒1");
-        // 读了（未读 0）徽标去掉数字但仍可点；队列空了就不再画。
+        let accent = ui.palette.accent;
+        assert_eq!(terminal.backend().buffer()[(lo, y)].fg, accent, "有未读时「提醒」用主题色，不是链接蓝");
+        // 读了（未读 0）徽标去掉数字但仍可点，且退成淡色入口；队列空了就不再画。
         ui.notice_unread = 0;
         terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
-        assert_eq!(ui.notice_hit.map(|(_, lo, hi)| hi - lo), Some(5));
+        let (lo, hi) = ui.notice_hit.map(|(_, lo, hi)| (lo, hi)).unwrap();
+        assert_eq!(hi - lo, 5);
+        assert_eq!(terminal.backend().buffer()[(lo, y)].fg, ui.palette.dim, "无未读保持 dim 淡色入口");
         ui.notices.clear();
         terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
         assert!(ui.notice_hit.is_none(), "一条通知都没有就不画徽标");
