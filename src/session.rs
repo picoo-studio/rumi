@@ -31,7 +31,7 @@ fn new_session_args(name: &str, cwd: &Path, exe: &Path) -> Vec<OsString> {
 }
 
 /// tmux 可执行：`RUMI_TMUX` 指定优先，其次 PATH，再试 Homebrew 的固定位置（非登录 ssh 的 PATH 里常常没有）。
-fn tmux_bin() -> Option<PathBuf> {
+pub(crate) fn tmux_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("RUMI_TMUX").map(PathBuf::from).filter(|p| p.is_file()) { return Some(p); }
     let dirs = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&dirs).chain([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
@@ -39,7 +39,7 @@ fn tmux_bin() -> Option<PathBuf> {
 }
 
 /// socket 目录：`~/.rumi/tmux`——放 `/tmp` 会被系统清理摘掉 socket，留下连不上的空壳。
-fn socket_dir() -> Option<PathBuf> { crate::data_dir().map(|d| d.join("tmux")) }
+pub(crate) fn socket_dir() -> Option<PathBuf> { crate::data_dir().map(|d| d.join("tmux")) }
 
 /// 陈旧 socket 自愈：socket 文件还在但 connect 被拒（server 已不在），删掉它，让 tmux 干净地新建 server。
 /// 只有明确 `ECONNREFUSED` 才删，连得上或连不上但原因不明（忙、权限）都保留；不是 socket 的残留文件直接清。
@@ -96,12 +96,6 @@ pub(crate) fn host_if_needed() -> anyhow::Result<()> {
         cmd.env("TMUX_TMPDIR", &dir);
     }
     cmd.env("RUMI_SESSION", &name);
-    // 剪贴板 PNG 钩子默认指向本机脚本；没装就不设，不装假钩子。
-    if std::env::var_os("RUMI_CLIPBOARD_PNG_CMD").is_none()
-        && let Some(hook) = crate::data_dir().map(|d| d.join("bin/remote-clipboard-png.sh")).filter(|p| p.is_file())
-    {
-        cmd.env("RUMI_CLIPBOARD_PNG_CMD", hook);
-    }
     print!("\x1b]0;rumi ({})\x07", host_label());
     let _ = std::io::Write::flush(&mut std::io::stdout());
     cmd.args(new_session_args(&name, &cwd, &exe));

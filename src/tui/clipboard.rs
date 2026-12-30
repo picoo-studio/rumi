@@ -42,10 +42,53 @@ pub(super) fn write(text: &str) -> Result<(), String> {
     clipboard.set_text(text.to_string()).map_err(|e| format!("写剪贴板失败: {e}"))
 }
 
+/// 当前最活跃的 tmux client 来自 SSH（SMC 这类另一台机器）→ 剪贴板得去那台机器上读。
+/// 只看“正在看这个会话”的 client（activity 最新那个），不看 rumi 自己是怎么启动的。
+fn client_is_remote() -> bool {
+    let session = std::env::var("RUMI_SESSION").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| crate::session::DEFAULT_SESSION.to_string());
+    let Some(tmux) = crate::session::tmux_bin() else { return false };
+    let mut cmd = std::process::Command::new(tmux);
+    if let Some(dir) = crate::session::socket_dir() { cmd.env("TMUX_TMPDIR", dir); }
+    let Ok(out) = cmd.args(["list-clients", "-t", &session, "-F", "#{client_activity} #{client_pid}"]).output() else { return false };
+    let mut best: Option<(u64, u32)> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        let (Some(act), Some(pid)) = (it.next().and_then(|s| s.parse::<u64>().ok()), it.next().and_then(|s| s.parse::<u32>().ok())) else { continue };
+        if best.is_none_or(|(a, _)| act >= a) { best = Some((act, pid)); }
+    }
+    let Some((_, pid)) = best else { return false };
+    let Ok(ps) = std::process::Command::new("ps").args(["eww", "-p", &pid.to_string(), "-o", "command="]).output() else { return false };
+    String::from_utf8_lossy(&ps.stdout).split_whitespace().any(|tok| tok.starts_with("SSH_CLIENT=") && tok.len() > "SSH_CLIENT=".len())
+}
+
+/// 远端剪贴板里的 PNG：一次性 ssh 过去用 JXA 读 NSPasteboard、base64 走 stdout 回来（脚本内置，不外挂）。
+/// 同样读法 AppleScript `the clipboard as «class PNGf»` 要 ~1s（JXA 直调 AppKit 约 0.1s），而且不用常驻进程。
+const REMOTE_PNG_JS: &str = r#"ObjC.import("AppKit");var d=$.NSPasteboard.generalPasteboard.dataForType("public.png");if(d.isNil()){throw new Error("no png")}ObjC.unwrap(d.base64EncodedStringWithOptions(0));"#;
+
 fn read_remote_png() -> Option<Vec<u8>> {
-    let cmd = std::env::var("RUMI_CLIPBOARD_PNG_CMD").ok().filter(|s| !s.is_empty())?;
-    let out = std::process::Command::new("sh").args(["-c", &cmd]).output().ok()?;
-    (out.status.success() && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(out.stdout)
+    if !client_is_remote() { return None; }
+    let target = std::env::var("RUMI_REMOTE_TARGET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm0397@100.112.144.127".to_string());
+    let out = std::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
+        .arg(&target)
+        .arg(format!("osascript -l JavaScript -e '{REMOTE_PNG_JS}'"))
+        .output().ok()?;
+    if !out.status.success() { return None; }
+    let png = b64_decode(&String::from_utf8_lossy(&out.stdout))?;
+    png.starts_with(b"\x89PNG\r\n\x1a\n").then_some(png)
+}
+
+/// 标准 base64 解码（远端回传用，不引依赖）。
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let (mut out, mut buf, mut bits) = (Vec::with_capacity(text.len() * 3 / 4), 0u32, 0u32);
+    for b in text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if b == b'=' { break; }
+        let v = match b { b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 { bits -= 8; out.push((buf >> bits) as u8); }
+    }
+    Some(out)
 }
 
 pub(super) fn read() -> Result<Content, String> {
@@ -83,6 +126,14 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 mod tests {
     use std::borrow::Cow;
     use super::*;
+
+    #[test]
+    fn decodes_base64_with_padding() {
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(b64_decode("aGVs\nbG8=").unwrap(), b"hello", "远端回传带换行也要吃");
+        assert_eq!(b64_decode("").unwrap(), b"");
+        assert!(b64_decode("aGVsbG8*").is_none(), "非法字符不接");
+    }
 
     #[test]
     fn encodes_png_rejects_empty_and_numbers_saves() {
