@@ -81,7 +81,7 @@ fn instruction_chars(server: &str) -> Option<usize> {
 pub(crate) fn mcp_instructions_block() -> String {
     let map = instructions_registry().lock().unwrap_or_else(|e| e.into_inner());
     if map.is_empty() { return String::new(); }
-    let mut out = String::from("\n\nMCP server 简介（每个 server 一句话，按其执行；细则按其中的路径读文件）：");
+    let mut out = String::from("\n\nMCP server 简介：");
     for (server, text) in map.iter() {
         out.push_str(&format!("\n\n### {server}\n{text}"));
     }
@@ -116,7 +116,7 @@ fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
                 Ok(names) if names.is_empty() => Ok(ToolOutput::text(format!("{pick}：tools 白名单未匹配到任何工具"))),
                 Ok(names) => {
                     let mut msg = format!("{pick} 已加载 {} 个工具，此后可直接调用：{}", names.len(), names.join(" "));
-                    if let Some(n) = instruction_chars(&pick) { msg.push_str(&format!("（该 server 的 instructions 共 {n} 字，已注入系统提示，按其执行）")); }
+                    if let Some(n) = instruction_chars(&pick) { msg.push_str(&format!("（该 server 的 instructions 共 {n} 字，已注入系统提示）")); }
                     Ok(ToolOutput::text(msg))
                 }
                 Err(err) => Ok(ToolOutput::text(format!("{pick} 加载失败：{err}"))),
