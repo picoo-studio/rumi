@@ -123,6 +123,8 @@ pub(super) struct UiState {
 
 /// 底栏 token 数字的变化动画时长（≈ 400ms，按 80ms 的 tick 推进，约 5 帧）。
 pub(super) const TOKEN_ANIM_MS: u64 = 400;
+/// 数字停下后，底栏 token 再保持多久主题色才落回 `dim`（≈ 1.5s）：跟着一轮的收尾停一拍。
+pub(super) const TOKEN_HOLD_MS: u64 = 1500;
 
 /// 底栏 token 显示值的缓动：从 `from` 走到 `to`，`started` 起算（ease-out：先快后慢）。
 #[derive(Clone, Copy)]
@@ -145,9 +147,9 @@ impl UiState {
         }
     }
 
-    /// 底栏 token 数字还在动（没到点就继续重绘，否则数字会卡在半路）。
+    /// 底栏 token 还要继续重绘：缓动中，或刚停下仍在保持期内（保持期到点要落回 `dim`）。
     pub(super) fn token_anim_running(&self) -> bool {
-        self.token_anim.is_some_and(|a| a.started.elapsed() < Duration::from_millis(TOKEN_ANIM_MS))
+        self.token_anim.is_some_and(|a| a.started.elapsed() < Duration::from_millis(TOKEN_ANIM_MS + TOKEN_HOLD_MS))
     }
 
     /// 临时提示：对话流里的一行（`Entry::Hint`），不落盘 → 重启后不存在。

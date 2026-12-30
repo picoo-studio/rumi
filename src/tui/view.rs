@@ -77,11 +77,11 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         right_used += FOOTER_GAP + bw;
     }
     // 会话累计 token 也在状态带上（徽标左侧）；还没调过模型（0）不画。
-    // 数字在缓动（新旧值不同）时用主题色，停下就落回 `dim`；粗体是常驻的。
+    // 这一轮在跑／数字在缓动／停下后的保持期内用主题色，其余时间落回 `dim`；粗体是常驻的。
     let token = footer_tokens(ui);
     let tw = UnicodeWidthStr::width(token.as_str()) as u16;
     if tw > 0 && area.width > right_used + FOOTER_GAP + tw {
-        let fg = if token_value_changing(ui) { palette.accent } else { palette.dim };
+        let fg = if token_hot(ui) { palette.accent } else { palette.dim };
         let style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
         let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - tw, y: area.y, width: tw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(token, style))), rect);
@@ -115,10 +115,10 @@ fn footer_tokens(ui: &mut UiState) -> String {
     format_tokens(shown)
 }
 
-/// 底栏 token 数字此刻是否还在走（缓动中且新旧值不同）：变了用主题色，停下落回 `dim`；
-/// 重启带回来的值（`from == to`）不算变化。
-fn token_value_changing(ui: &UiState) -> bool {
-    ui.token_anim_running() && ui.token_anim.is_some_and(|a| a.from != a.to)
+/// 底栏 token 此刻是否该亮主题色：这一轮还在跑（回车那一帧就亮）／数字还在缓动／数字停下后的
+/// 保持期内；其余时间落回 `dim`。重启带回来的值（`from == to`）不算变化，不亮。
+fn token_hot(ui: &UiState) -> bool {
+    ui.running || (ui.token_anim_running() && ui.token_anim.is_some_and(|a| a.from != a.to))
 }
 
 /// 动画在 `now` 这一刻的显示值：ease-out（快起慢停），到点就对齐 `to`。
@@ -660,8 +660,9 @@ mod tests {
     }
 
     #[test]
-    fn tokens_are_always_bold_and_brighten_only_while_moving() {
+    fn tokens_are_always_bold_and_brighten_while_working_then_settle_back_to_dim() {
         use ratatui::{backend::TestBackend, Terminal};
+        use crate::tui::app::TOKEN_HOLD_MS;
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
         let (accent, dim) = (ui.palette.accent, ui.palette.dim);
         // 静止（含重启带回来的同一个值）：dim + 粗体。
@@ -675,15 +676,25 @@ mod tests {
         };
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "静止时 dim，但一直粗体");
-        // 新值到达：缓动期间（数字在走）换主题色，粗体不变。
+        // 回车开新一轮：新 token 还没回来，这一帧就亮（整轮保持主题色）。
+        ui.running = true;
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (accent, Modifier::BOLD), "回车当帧就变色，不等新 token");
+        ui.running = false;
+        // 新值到达：缓动期间（数字在走）仍是主题色，粗体不变。
         { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 120_000; }
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         assert_eq!(token_cell(&terminal), (accent, Modifier::BOLD), "数字在走时用主题色");
-        // 动画到点：数字停下，落回 dim。
+        // 缓动到点：数字停了，但还保持一拍主题色，不立即落回。
         std::thread::sleep(Duration::from_millis(TOKEN_ANIM_MS + 100));
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
-        assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "停下来就落回 dim");
-        assert!(!ui.token_anim_running(), "动画已到点");
+        assert_eq!(token_cell(&terminal), (accent, Modifier::BOLD), "停下后再保持 {TOKEN_HOLD_MS}ms 主题色");
+        assert!(row_of(terminal.backend().buffer(), 0, 60).contains("120.0K"), "数字已停下，只剩保持期");
+        // 保持期到点：落回 dim。
+        std::thread::sleep(Duration::from_millis(TOKEN_HOLD_MS));
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "保持期过了才落回 dim");
+        assert!(!ui.token_anim_running(), "到点后不再要求重绘");
     }
 
     #[test]
@@ -1036,7 +1047,7 @@ mod tests {
         assert!(ti < vi, "token 在版本号左侧、同属右对齐的状态带：{footer:?}");
         assert!(footer.starts_with(" ~/repos/rumi"), "左侧仍是工作目录：{footer:?}");
         assert!(row_of(terminal.backend().buffer(), 8, 60).chars().all(|c| c == '─'), "输入框上方横线整宽、不挂仪表");
-        assert!(!ui.token_anim_running(), "动画到点后不再要求重绘");
+        assert!(ui.token_anim_running(), "数字停下后仍在保持期内，继续保持重绘");
     }
 
     #[test]
