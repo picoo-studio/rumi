@@ -62,6 +62,8 @@ impl TranscriptCache {
     }
     pub(super) fn clear_stream(&mut self) { self.stream_prefix_len = 0; self.stream_prefix_grouped = false; self.stream_prefix_lines.clear(); }
     pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_stream(); }
+    /// 只作废某一条已渲染的行（条目内容原位改写时用，例：系统通知合并仅改 text 不改 Group）。
+    pub(super) fn invalidate(&mut self, idx: usize) { if let Some(slot) = self.entries.get_mut(idx) { *slot = None; } }
 }
 
 /// 屏幕上可点击的链接；每次绘制按可见行重建，点击时才做一次磁盘校验。
@@ -144,6 +146,7 @@ impl UiState {
             if n.md.is_some() { m.md = n.md.clone(); }
             let line = crate::notify::merged_line(&n.from, &n.text, m.md.as_deref(), m.count);
             if let Some(Entry::System { text }) = self.entries.get_mut(m.idx) { *text = line; }
+            self.transcript_cache.invalidate(m.idx);
             self.scroll_from_bottom = 0;
             return;
         }
@@ -420,7 +423,9 @@ mod tests {
             ui.entries.iter().filter_map(|e| match e { Entry::System { text } => Some(text.clone()), _ => None }).collect()
         };
         ui.push_system_notice(&n("dws", "钉钉新消息 1 条｜第一条"));
+        ui.transcript_cache.set(0, Group::default(), Vec::new());
         ui.push_system_notice(&n("dws", "钉钉新消息 1 条｜第二条"));
+        assert!(ui.transcript_cache.get(0, Group::default()).is_none(), "原位改写要作废该行渲染缓存，否则屏幕还是旧文案");
         let s = sys(&ui);
         assert_eq!(s.len(), 1, "同一来源应原位合并成一行：{s:?}");
         assert!(s[0].starts_with("通知｜dws｜合并 2 条｜钉钉新消息 1 条｜第二条"), "{s:?}");
