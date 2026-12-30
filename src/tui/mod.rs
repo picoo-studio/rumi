@@ -92,7 +92,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
                         if ui.want_update { ui.want_update = false; spawn_update(&mut ui, &tx); }
-                        if ui.want_compact { ui.want_compact = false; spawn_compact(&mut ui, &tx, &client, &model_name); }
+                        if let Some(arg) = ui.want_compact.take() { spawn_compact(&mut ui, &tx, &client, &model_name, &arg); }
                         frame_gap = FRAME_MIN;
                         dirty = true;
                     }
@@ -157,14 +157,14 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     Ok(())
 }
 
-fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, model: &str) {
+fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, model: &str, arg: &str) {
     if ui.running { ui.push_notice("正在生成中，等这轮结束再 /compact"); return; }
     if ui.compact_running { ui.push_notice("已经在压缩上下文了"); return; }
     ui.compact_running = true; ui.set_toast("正在压缩上下文…");
-    let (client, model, cwd, tx) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone());
+    let (client, model, cwd, tx, keep) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone(), crate::compact::Keep::parse(arg));
     let messages = ui.history.clone();
     tokio::spawn(async move {
-        let result = crate::compact::run(&client, &model, &cwd, messages).await;
+        let result = crate::compact::run(&client, &model, &cwd, messages, keep).await;
         let _ = tx.send(AgentMsg::CompactDone(result));
     });
 }
