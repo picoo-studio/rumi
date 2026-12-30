@@ -100,7 +100,7 @@ pub(super) struct UiState {
     pub(super) jump_hit: Option<(u16, u16, u16, u16)>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
-    pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool,
+    pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: bool, pub(super) compact_running: bool,
 }
 
 impl UiState {
@@ -112,7 +112,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(), toast: None,
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false,
+            steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: false, compact_running: false,
         }
     }
 
@@ -343,6 +343,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             }
         }
         "/session" => ui.push_notice(format!("Rumi 会话：{}（在线时可用 rumi send --session 投递）", history::session_key(&ui.cwd))),
+        "/compact" => ui.want_compact = true,
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/help" | "/?" => {

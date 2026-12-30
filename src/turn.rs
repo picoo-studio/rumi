@@ -19,6 +19,7 @@ pub(crate) enum AgentMsg {
     Finished { output: String, messages: Vec<Message> },
     Failed(String),
     UpdateDone(Result<String, String>),
+    CompactDone(Result<crate::compact::Compaction, String>),
     BrowserOpenFailed(String),
 }
 

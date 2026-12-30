@@ -1,4 +1,5 @@
 mod cli;
+mod compact;
 mod config;
 mod inbox;
 mod session;
@@ -274,7 +275,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = builder.build();
     match headless {
         Some((_, trace, prompt)) => cli::headless(&agent, prompt, &model_name, trace.as_deref(), &stats).await,
-        None => tui::run(agent, steer, model_name, cwd).await,
+        None => tui::run(agent, steer, model_name, cwd, client).await,
     }
 }
 

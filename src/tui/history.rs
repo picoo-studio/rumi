@@ -127,7 +127,7 @@ fn archive_file(path: &Path) -> Option<PathBuf> {
 }
 
 /// `/clear` 的落盘：把当前会话历史归档到 `history/archive/`，不删除（旧对话还能找回）。
-pub(super) fn archive(cwd: &Path) -> Option<PathBuf> { archive_file(&path_for(cwd)) }
+pub(crate) fn archive(cwd: &Path) -> Option<PathBuf> { archive_file(&path_for(cwd)) }
 
 /// `/copy` 要复制的文字：`all` 取整段对话，数字取倒数第 n 条 rumi 回复（缺省 1）。
 /// 取内存里的原始 Markdown，而不是屏上重排过的样子；工具行不进剪贴板。

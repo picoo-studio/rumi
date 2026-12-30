@@ -45,7 +45,7 @@ impl Drop for TermGuard {
     }
 }
 
-pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf) -> anyhow::Result<()> {
+pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf, client: rig::providers::openai::OpenAI) -> anyhow::Result<()> {
     let mut inbox = crate::inbox::Inbox::open(&history::session_key(&cwd))?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -55,7 +55,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear()?;
 
-    let mut ui = UiState::new(crate::theme::load(), model_name, cwd);
+    let mut ui = UiState::new(crate::theme::load(), model_name.clone(), cwd);
     ui.steer = steer;
     ui.load_history();
     let mut events = EventStream::new();
@@ -92,6 +92,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
                         if ui.want_update { ui.want_update = false; spawn_update(&mut ui, &tx); }
+                        if ui.want_compact { ui.want_compact = false; spawn_compact(&mut ui, &tx, &client, &model_name); }
                         frame_gap = FRAME_MIN;
                         dirty = true;
                     }
@@ -154,6 +155,18 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
         return Err(std::process::Command::new(std::env::current_exe()?).args(std::env::args_os().skip(1)).exec().into());
     }
     Ok(())
+}
+
+fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, model: &str) {
+    if ui.running { ui.push_notice("正在生成中，等这轮结束再 /compact"); return; }
+    if ui.compact_running { ui.push_notice("已经在压缩上下文了"); return; }
+    ui.compact_running = true; ui.set_toast("正在压缩上下文…");
+    let (client, model, cwd, tx) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone());
+    let messages = ui.history.clone();
+    tokio::spawn(async move {
+        let result = crate::compact::run(&client, &model, &cwd, messages).await;
+        let _ = tx.send(AgentMsg::CompactDone(result));
+    });
 }
 
 fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
