@@ -386,9 +386,6 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let mut spans = vec![Span::raw(" ")];
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
-    } else if ui.scroll_from_bottom > 0 {
-        let tail = if ui.jump_hit.is_some() { " · End 或点底部「↓」跳回最新" } else { " · End 跳回最新" };
-        spans.push(Span::styled(format!("已向上滚动{tail}"), Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
