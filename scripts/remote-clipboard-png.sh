@@ -1,5 +1,8 @@
 #!/bin/sh
 # 当 tmux 当前最活跃客户端来自 SMC（SSH）时，经免密 SSH 读取 SMC 剪贴板里的 PNG 字节输出到 stdout。
+# tmux 的 socket 目录由 rumi 定在 ~/.rumi/tmux（不在 /tmp），这里跟着指过去。
+TMUX_TMPDIR="${TMUX_TMPDIR:-$HOME/.rumi/tmux}"
+export TMUX_TMPDIR
 # SMC 可能从两条路进来：Tailscale（100.112.144.127）或直连公网入口 wt.picoo.studio:9802
 # （sshd 看到的来源是 SMC 宽带出口 IP，动态变化，所以只判「客户端来自 ssh」而不钉 IP）。
 client_host=$(/opt/homebrew/bin/tmux display-message -p -t rumi '#{client_activity}' 2>/dev/null >/dev/null && \

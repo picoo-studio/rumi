@@ -1,5 +1,6 @@
 mod cli;
 mod inbox;
+mod session;
 mod theme;
 mod tui;
 mod turn;
@@ -202,6 +203,8 @@ fn knobs_of(llm: &serde_json::Value) -> Knobs {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 裸 `rumi` 的交互启动先自托管进 tmux 常驻会话（exec 成功不返回；不满足条件就照常直跑 TUI）。
+    if args.is_empty() { session::host_if_needed()?; }
     let headless = match args.first().map(String::as_str) {
         None => None,
         Some("run") => {
@@ -213,8 +216,9 @@ async fn main() -> anyhow::Result<()> {
             return cli::send(&args[1..]);
         }
         Some("update") => return run_update_cli(&args[1..]),
+        Some("attach") => return session::attach(&args[1..]),
         Some("-V" | "--version") => { println!("rumi {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
-        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n  {}\n  {}\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本", cli::RUN_HELP.trim_start_matches("用法: "), cli::SEND_HELP.trim_start_matches("用法: ")); return Ok(()); }
+        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n  {}\n  {}\n  {}\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本", cli::RUN_HELP.trim_start_matches("用法: "), cli::SEND_HELP.trim_start_matches("用法: "), session::ATTACH_HELP.trim_start_matches("用法: ")); return Ok(()); }
         Some(other) => anyhow::bail!("未知命令：{other}（运行 rumi --help）"),
     };
 

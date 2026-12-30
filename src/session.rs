@@ -1,0 +1,180 @@
+//! 常驻会话自托管：交互启动时把自己放进 tmux 会话（Mac / SMC 共用同一个会话），
+//! 免得靠外部 wrapper 脚本——那玩意一被 `rumi update` 装成 launcher 就失效，多端立刻连不上。
+//! socket 目录定在 `~/.rumi/tmux`（不碰 `/tmp`），启动前清掉连不上的空壳 socket 自愈。
+
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, bail};
+
+pub(crate) const DEFAULT_SESSION: &str = "rumi";
+pub(crate) const ATTACH_HELP: &str = "用法: rumi attach <user@host> [--port <端口>]（经 ssh 接到那台机器上的常驻会话）";
+
+/// 会话名：`RUMI_SESSION` 优先（跨机/跨 tmux 固定同一个会话，历史才连得上），否则 `rumi`。
+fn session_name_of(env: Option<&str>) -> String {
+    env.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_SESSION).to_string()
+}
+
+/// 什么情况下自托管：无参数、stdin/stdout 都是终端、不在 tmux 里、没被 `RUMI_NO_TMUX` 关掉。
+fn should_host(no_args: bool, stdio_tty: bool, in_tmux: bool, disabled: bool) -> bool {
+    no_args && stdio_tty && !in_tmux && !disabled
+}
+
+/// `tmux new-session` 的参数：`-A` 已有会话就 attach、没有就新建；`-s` 会话名；`-c` 保持工作目录。
+fn new_session_args(name: &str, cwd: &Path, exe: &Path) -> Vec<OsString> {
+    ["new-session", "-A", "-s", name, "-c"].iter().map(OsString::from).chain([cwd.into(), exe.into()]).collect()
+}
+
+/// tmux 可执行：`RUMI_TMUX` 指定优先，其次 PATH，再试 Homebrew 的固定位置（非登录 ssh 的 PATH 里常常没有）。
+fn tmux_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RUMI_TMUX").map(PathBuf::from).filter(|p| p.is_file()) { return Some(p); }
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&dirs).chain([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
+        .map(|d| d.join("tmux")).find(|p| p.is_file())
+}
+
+/// socket 目录：`~/.rumi/tmux`——放 `/tmp` 会被系统清理摘掉 socket，留下连不上的空壳。
+fn socket_dir() -> Option<PathBuf> { crate::data_dir().map(|d| d.join("tmux")) }
+
+/// 陈旧 socket 自愈：socket 文件还在但 connect 被拒（server 已不在），删掉它，让 tmux 干净地新建 server。
+/// 只有明确 `ECONNREFUSED` 才删，连得上或连不上但原因不明（忙、权限）都保留；不是 socket 的残留文件直接清。
+/// tmux 会把 `$TMUX_TMPDIR` 再包一层 `tmux-<uid>/default`，所以两边都看。
+fn clear_stale_socket(dir: &Path) -> bool {
+    let mut targets = vec![dir.join("default")]; // 旧版把 socket 直接放在目录下
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("tmux-") && entry.path().is_dir() { targets.push(entry.path().join("default")); }
+        }
+    }
+    targets.iter().any(|sock| clear_one(sock))
+}
+
+/// 单个 socket：能连上就不动，connect 被拒（或根本不是 socket 的残留文件）就删。
+fn clear_one(sock: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(sock) else { return false };
+    if !meta.file_type().is_socket() { return std::fs::remove_file(sock).is_ok(); }
+    match UnixStream::connect(sock) {
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(sock).is_ok(),
+        _ => false,
+    }
+}
+
+/// 交互启动时自托管进 tmux 常驻会话：成功就 `exec`（本进程被替换，不返回）；条件不满足直接返回，照常直跑 TUI。
+pub(crate) fn host_if_needed() -> anyhow::Result<()> {
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !should_host(true, tty, std::env::var_os("TMUX").is_some(), std::env::var_os("RUMI_NO_TMUX").is_some()) { return Ok(()); }
+    let Some(tmux) = tmux_bin() else { return Ok(()); };
+    let exe = std::env::current_exe().context("找不到自己的可执行文件")?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let name = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
+    let mut cmd = Command::new(&tmux);
+    if let Some(dir) = socket_dir() {
+        std::fs::create_dir_all(&dir).ok();
+        clear_stale_socket(&dir);
+        cmd.env("TMUX_TMPDIR", &dir);
+    }
+    cmd.env("RUMI_SESSION", &name);
+    // 剪贴板 PNG 钩子默认指向本机脚本；没装就不设，不装假钩子。
+    if std::env::var_os("RUMI_CLIPBOARD_PNG_CMD").is_none()
+        && let Some(hook) = crate::data_dir().map(|d| d.join("bin/remote-clipboard-png.sh")).filter(|p| p.is_file())
+    {
+        cmd.env("RUMI_CLIPBOARD_PNG_CMD", hook);
+    }
+    print!("\x1b]0;rumi ({})\x07", host_label());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    cmd.args(new_session_args(&name, &cwd, &exe));
+    let err = cmd.exec(); // 成功不返回
+    Err(anyhow::anyhow!("启动 tmux 常驻会话失败：{err}"))
+}
+
+/// 外层终端标题里的机器名（`rumi (mac)` / `rumi (smc)`）。
+fn host_label() -> String {
+    let raw = Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let short = raw.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    if short.is_empty() { DEFAULT_SESSION.to_string() } else { short }
+}
+
+/// `rumi attach <user@host> [--port <端口>]`：ssh 到另一台机器并把它上面的常驻会话接过来。
+/// 对端跑的是它自己的 `rumi`（无参数），那台机器上的 rumi 会自己 attach 到同一会话。
+pub(crate) fn attach(args: &[String]) -> anyhow::Result<()> {
+    let (mut dest, mut port) = (None, None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => { println!("{ATTACH_HELP}"); return Ok(()); }
+            "-p" | "--port" => port = Some(it.next().context(ATTACH_HELP)?.clone()),
+            other if other.starts_with('-') => bail!("{ATTACH_HELP}"),
+            other if dest.is_none() => dest = Some(other.to_string()),
+            _ => bail!("{ATTACH_HELP}"),
+        }
+    }
+    let dest = dest.with_context(|| ATTACH_HELP.to_string())?;
+    let remote = std::env::var("RUMI_REMOTE_BIN").unwrap_or_else(|_| "\"$HOME/.local/bin/rumi\"".to_string());
+    let mut cmd = Command::new("ssh");
+    if let Some(port) = port { cmd.args(["-p", &port]); }
+    cmd.arg("-t").arg(&dest).arg(&remote);
+    let err = cmd.exec(); // 成功不返回
+    Err(anyhow::anyhow!("ssh 启动失败：{err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_only_on_bare_interactive_start() {
+        assert!(should_host(true, true, false, false), "裸 `rumi` + 终端 + 不在 tmux → 自托管");
+        assert!(!should_host(false, true, false, false), "带子命令/参数不进 tmux（update、send、headless 都直跑）");
+        assert!(!should_host(true, false, false, false), "非交互（管道/脚本）不进 tmux");
+        assert!(!should_host(true, true, true, false), "已在 tmux 里不再套一层");
+        assert!(!should_host(true, true, false, true), "RUMI_NO_TMUX 关掉自托管");
+    }
+
+    #[test]
+    fn session_name_follows_env_and_falls_back() {
+        assert_eq!(session_name_of(Some("rumi")), "rumi");
+        assert_eq!(session_name_of(Some("  work  ")), "work", "两端去空白");
+        assert_eq!(session_name_of(Some("   ")), DEFAULT_SESSION, "空白退回默认");
+        assert_eq!(session_name_of(None), DEFAULT_SESSION);
+    }
+
+    #[test]
+    fn new_session_args_attach_or_create_in_place() {
+        let args = new_session_args("rumi", Path::new("/Users/x"), Path::new("/usr/local/bin/rumi"));
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, vec!["new-session", "-A", "-s", "rumi", "-c", "/Users/x", "/usr/local/bin/rumi"], "已有会话 attach、没有就新建，并保持工作目录");
+    }
+
+    #[test]
+    fn stale_socket_is_removed_but_live_one_kept() {
+        let dir = std::env::temp_dir().join(format!("rumi-tmux-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("default");
+        // 空壳 socket：listener 已经没了，文件还在 → connect 被拒 → 清掉。
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists(), "listener 关掉后 socket 文件还在");
+        assert!(clear_stale_socket(&dir), "空壳 socket 应被清掉");
+        assert!(!sock.exists());
+        // 不是 socket 的残留文件：也清。
+        std::fs::write(&sock, b"junk").unwrap();
+        assert!(clear_stale_socket(&dir), "非 socket 的残留文件应被清掉");
+        // tmux 实际的 socket 在 tmux-<uid>/default（$TMUX_TMPDIR 再包一层）：同样要自愈。
+        let nested = dir.join(format!("tmux-{}", std::process::id() % 1000));
+        std::fs::create_dir_all(&nested).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(nested.join("default")).unwrap());
+        assert!(clear_stale_socket(&dir), "tmux-<uid>/default 空壳也要清");
+        assert!(!nested.join("default").exists());
+        // 活着的 listener：不能动。
+        let live = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(!clear_stale_socket(&dir), "活着的 socket 不能删");
+        assert!(sock.exists());
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

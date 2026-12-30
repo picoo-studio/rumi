@@ -12,6 +12,7 @@
 - `src/turn.rs`：TUI 与 headless 共用 Rig 流式执行、终态与失败事件；有工具调用或可见输出后不重试整轮。**历史不压缩不裁剪**：整段历史原样发给模型，上下文长度交给模型自己的窗口；`seed()` 每用户轮把落盘历史拷成 `Arc` 列表、只把图片折成占位符；`ContextHook::on_completion_call` 只在有插话（`SteerQueue`）或已加载 server 的 instructions 时发 `RequestPatch`（插话追到历史尾部、instructions 拼在 preamble 后），两者都没有则返回 `Continue`（请求原样发出，前缀不变）；`on_outcome` 累加 `Stats`（模型调用数/耗时、provider 实报 `usage.input_tokens`/`output_tokens`）供 `--trace` 落盘。
 - `src/inbox.rs`：同用户私有 Unix socket，按**会话 key**寻址（工作区哈希＋tmux 会话或 `RUMI_SESSION`）：同一工作区可并排多个会话，同一会话仍只允许一个在线 TUI（会话锁）；不同设备 `tmux attach` 同一 tmux 会话时用的是同一个进程、同一个会话。接收发件方消息后放入最多 16 条的内存队列；空闲才取下一条。有消息才执行，不做定时轮询，不承诺离线投递或持久化。
 - `src/theme.rs`：彩色配色（`TrueColor` / `Ansi256` / `None`），尊重 `RUMI_COLOR`、`NO_COLOR`、`FORCE_COLOR`、`TERM=dumb`；正文必须保持白（对比度优先），灰度只留三档：`SELF_CORNER` 255（白+加粗）→ `BODY` 232（白正文）→ `DIM` 104（次要/补充），调色板只留这三档灰，不再靠中间灰拉层级。
+- `src/session.rs`：**常驻会话自托管**（多端无缝会话不再靠外部 wrapper 脚本——它被 `rumi update` 装成 launcher 一覆盖就失效）。裸 `rumi` 交互启动（无参数、stdin/stdout 都是终端、不在 `TMUX` 里、未设 `RUMI_NO_TMUX`）就 `exec tmux new-session -A -s $RUMI_SESSION`（默认 `rumi`）并保持 cwd；socket 目录定在 `~/.rumi/tmux`（不碰 `/tmp`），启动前 `clear_stale_socket` 删掉 `ECONNREFUSED` 的空壳 socket 自愈；同时给 tmux 子进程定住 `RUMI_SESSION`（两端同名历史/收件箱 key 才对得上）、默认把 `RUMI_CLIPBOARD_PNG_CMD` 指到 `~/.rumi/bin/remote-clipboard-png.sh`（没装就不设），并把终端标题写成 `rumi (<主机名>)`。`rumi attach <user@host> [--port N]` 是另一端入口：`ssh -t` 跑对端的 `rumi`（默认 `$HOME/.local/bin/rumi`，可 `RUMI_REMOTE_BIN` 改），对端自己会 attach 进同一会话。
 - `src/update.rs`：主仓定位依次试 `current_exe()` 反推（装在 `target/release/` 里）、二进制旁的 `rumi.source-repo` 标记（安装时写入，装在仓库外时靠它，TUI 的 `/update` 用的是随手的工作目录）、`cwd` 回落；检查干净 `main`，`git fetch` + `cargo build --release`，校验 SHA 后原子替换二进制并写标记。
 
 ## TUI 模块（`src/tui/`）
@@ -31,9 +32,9 @@
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 3,974` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,108 / 1,000 行**，已超软上限，待抽瘦）、18 个 Rust 源文件、50 个单测（`#[test]` 49 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,101` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,112 / 1,000 行**，已超软上限，待抽瘦）、19 个 Rust 源文件、54 个单测（`#[test]` 53 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
-- **外部胶水脚本**：双机 `tmux` 无缝会话与 SMC `Cmd+V` 贴图桥接脚本归档在 `scripts/`（不进 Rust 二进制内核）。
+- **外部胶水脚本**：双机会话本身已进二进制（`src/session.rs`）；`scripts/` 只留没法进内核的胶水：`tmux.conf`、`remote-clipboard-png.sh`（SMC 剪贴板 PNG 钩子）、`cmd-v-bridge.py`（SMC 上的 Cmd+V 贴图）。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
 - **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染；鼠标选中只映射视口可见行（O(可见行字符数)，不扫整段历史），无选区时不高亮拆 span。

@@ -1,18 +1,19 @@
 # 双机无缝会话与跨设备剪贴板脚本
 
-这些脚本不在 `rumi` 二进制内运行，用于在不侵入内核的前提下实现：
-- Mac / SMC 任意一台机器敲 `rumi` 都进同一个常驻 `tmux` 会话；
-- 保留外层终端标题 `rumi (mac)` / `rumi (smc)`；
-- 在 SMC 上按 `Cmd+V` 贴截图时自动拉取 SMC 剪贴板 PNG 到 Mac。
+常驻会话已经由 `rumi` 二进制自己托管，不再靠这里的 wrapper 脚本：
+- 裸 `rumi` 的交互启动会 `exec` 进 tmux 会话（`tmux new-session -A -s $RUMI_SESSION`，socket 目录固定 `~/.rumi/tmux`，
+  启动前清掉连不上的空壳 socket），外层终端标题写成 `rumi (<机器名>)`；
+- 另一台机器用 `rumi attach <user@host>` 经 ssh 把那台机器上的会话接过来（对端跑它自己的 `rumi`，同理会 attach 进同一会话）；
+- 两端 `RUMI_SESSION` 同名（Mac `~/.zshrc` 里 `export RUMI_SESSION=rumi`），历史与收件箱 session key 才对得上。
 
-## 部署位置
+> 之所以搬进二进制：wrapper 放在 `~/.local/bin/rumi`，`rumi update` 一装 launcher 就把它覆盖掉，多端立刻连不上。
+
+剩下的是没法进二进制（或该留给系统）的胶水：
 
 | 文件 | 部署到 | 作用 |
 | --- | --- | --- |
 | `tmux.conf` | Mac `~/.tmux.conf` | 启用鼠标、真彩、`allow-passthrough`、`set-titles off` |
-| `rumi-wrapper-mac.sh` | Mac `~/.local/bin/rumi` | 无参数交互启动时 `tmux new-session -A -s rumi` 并设 `RUMI_CLIPBOARD_PNG_CMD` |
-| `remote-clipboard-png.sh` | Mac `~/.rumi/bin/remote-clipboard-png.sh` | 若当前活跃 `tmux` client 来自 SMC，经 SSH 读取 SMC 剪贴板 PNG |
-| `rumi-wrapper-smc.sh` | SMC `~/.local/bin/rumi` | 启动 `cmd-v-bridge.py` 并经 SSH attach Mac 的 `rumi` 会话 |
-| `cmd-v-bridge.py` | SMC `~/.rumi/bin/cmd-v-bridge.py` | 前台是终端且剪贴板只有图片时，按 `Cmd+V` 向 Mac `tmux` 注入 `C-v` |
+| `remote-clipboard-png.sh` | Mac `~/.rumi/bin/remote-clipboard-png.sh` | `RUMI_CLIPBOARD_PNG_CMD` 的默认钩子（rumi 启动时若没设就自动指过去）：当前活跃 tmux client 来自 SMC 时，经 SSH 读 SMC 剪贴板 PNG |
+| `cmd-v-bridge.py` | SMC `~/.rumi/bin/cmd-v-bridge.py` | 前台是终端且剪贴板只有图片时，按 `Cmd+V` 向 Mac 的 tmux 注入 `C-v`（SMC 侧自行启动） |
 
-> 改完脚本后按 `chmod +x` 赋权即可；`rumi update` 只替换 `target/release/rumi`，不会覆盖这些入口脚本。
+> 改完脚本后按 `chmod +x` 赋权即可；`rumi update` 只换二进制，不会再碰这些钩子脚本。
