@@ -42,9 +42,13 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_footer_hint(frame, chunks[4], ui);
 }
 
+/// 底栏状态带相邻两项之间的空列数（右端另留 1 格边距）。
+const FOOTER_GAP: u16 = 2;
+
 /// 底栏：左端工作目录（家目录缩成 `~`，放不下保留尾部）；右端是一条会话状态带，从左到右为
 /// 会话累计 token（`120.0K`）、「提醒 N」未读徽标（有点击命中区，点开右侧通知面板）、版本号
-/// （sha 由 `build.rs` 编进二进制）——三项同为 `dim` 右对齐成组，放不下的项整项不画。
+/// （sha 由 `build.rs` 编进二进制）——三项同为 `dim` 右对齐成组，相邻两项隔 `FOOTER_GAP` 列
+/// （文案本身不带尾空格，间距只在这里给），放不下的项整项不画。
 /// 输入区与对话流不放仪表，那里只留内容与两线框。
 fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let palette = ui.palette;
@@ -52,26 +56,27 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let vw = UnicodeWidthStr::width(version.as_str()) as u16;
     ui.notice_hit = None;
     if area.width <= vw { return; }
-    let right = Rect { x: area.x + area.width - vw, y: area.y, width: vw, height: area.height };
+    // 右端留 1 格边距：版本号不贴屏边。
+    let right = Rect { x: area.x + area.width - vw - 1, y: area.y, width: vw, height: area.height };
     frame.render_widget(Paragraph::new(Line::from(Span::styled(version, Style::default().fg(palette.dim)))), right);
     // 未读徽标画在版本号左侧（有未读才带数字，否则留一个淡的「提醒」当入口）。
     let badge = notice_badge(ui.notice_unread, ui.notices.len());
     let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
-    let mut right_used = vw;
-    if bw > 0 && area.width > vw + bw {
+    let mut right_used = vw + 1;
+    if bw > 0 && area.width > right_used + FOOTER_GAP + bw {
         let style = if ui.notice_unread > 0 { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
-        let rect = Rect { x: area.x + area.width - vw - bw, y: area.y, width: bw, height: area.height };
+        let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - bw, y: area.y, width: bw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
         ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
-        right_used += bw;
+        right_used += FOOTER_GAP + bw;
     }
     // 会话累计 token 也在状态带上（徽标左侧、与版本号同 `dim`）；还没调过模型（0）不画。
     let token = footer_tokens(ui);
     let tw = UnicodeWidthStr::width(token.as_str()) as u16;
-    if tw > 0 && area.width > right_used + tw {
-        let rect = Rect { x: area.x + area.width - right_used - tw, y: area.y, width: tw, height: area.height };
+    if tw > 0 && area.width > right_used + FOOTER_GAP + tw {
+        let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - tw, y: area.y, width: tw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(token, Style::default().fg(palette.dim)))), rect);
-        right_used += tw;
+        right_used += FOOTER_GAP + tw;
     }
     // 左端留 1 格边距，目录与右侧内容之间至少隔 1 格。
     let room = area.width.saturating_sub(right_used).saturating_sub(2) as usize;
@@ -82,7 +87,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(palette.dim)))), left);
 }
 
-/// 底栏状态带上的会话上下文 token 文案：`93.2K `（末尾一格与其它项同样的间隔）；还没调过模型时为空串。
+/// 底栏状态带上的会话上下文 token 文案：`93.2K`（不带尾空格，间隔由 `FOOTER_GAP` 统一给）；还没调过模型时为空串。
 /// 数字取 `Stats.context_tokens`（最近一次模型调用的输入 token＝当次上下文长度，与 magpie 同口径）；
 /// 新值到达时从当前显示值缓动过去（ease-out，≈400ms），每帧按此刻的中间值画。
 fn footer_tokens(ui: &mut UiState) -> String {
@@ -98,7 +103,7 @@ fn footer_tokens(ui: &mut UiState) -> String {
         }
         Some(a) => token_anim_value(&a, now),
     };
-    format!("{} ", format_tokens(shown))
+    format_tokens(shown)
 }
 
 /// 动画在 `now` 这一刻的显示值：ease-out（快起慢停），到点就对齐 `to`。
@@ -108,9 +113,9 @@ fn token_anim_value(a: &TokenAnim, now: Instant) -> u64 {
     (a.from as f64 + (a.to as f64 - a.from as f64) * e).round() as u64
 }
 
-/// 底栏未读徽标文案：有未读 `提醒 N `；没未读但有历史 `提醒 `；一条通知都没有则不画。
+/// 底栏未读徽标文案：有未读 `提醒 N`；没未读但有历史 `提醒`；一条通知都没有则不画。
 fn notice_badge(unread: usize, total: usize) -> String {
-    if unread > 0 { format!("提醒 {unread} ") } else if total > 0 { "提醒 ".into() } else { String::new() }
+    if unread > 0 { format!("提醒 {unread}") } else if total > 0 { "提醒".into() } else { String::new() }
 }
 
 /// 目录名放不下时保留尾部（叶子目录才认得出），前面补 `…`；截断点落在段名中间就整段丢掉。
@@ -476,7 +481,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, rows: &[Line<'static>]) {
     frame.render_widget(Paragraph::new(rows.iter().skip(skip).cloned().collect::<Vec<_>>()), area);
 }
 
-fn footer_version() -> String { format!("v{} ", crate::version_tag()) }
+fn footer_version() -> String { format!("v{}", crate::version_tag()) }
 
 /// 本地 `.md` 目标必须能解析到真实文件才算链接（死路径既不可点、点了也不提示）；
 /// 解析顺序与 `open_link` 一致：先来源文档目录，再 cwd。
@@ -569,8 +574,8 @@ mod tests {
     fn notice_badge_counts_unread_and_stays_clickable() {
         use ratatui::{backend::TestBackend, Terminal};
         assert_eq!(notice_badge(0, 0), "");
-        assert_eq!(notice_badge(0, 7), "提醒 ", "读过了但队列还在 → 留个入口");
-        assert_eq!(notice_badge(3, 7), "提醒 3 ");
+        assert_eq!(notice_badge(0, 7), "提醒", "读过了但队列还在 → 留个入口");
+        assert_eq!(notice_badge(3, 7), "提醒 3", "文案不带尾空格，间隔由 FOOTER_GAP 给");
         // 底栏真画一帧：徽标在版本号左边、命中区记下来。
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
         ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "待顶".into(), md: None });
@@ -579,7 +584,7 @@ mod tests {
         terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
         let (y, lo, hi) = ui.notice_hit.expect("未读时徽标要可点");
         assert_eq!(y, 2);
-        assert_eq!(hi - lo, 7, "「提醒 1 」占 7 列");
+        assert_eq!(hi - lo, 6, "「提醒 1」占 6 列（尾空格不算命中区）");
         // 宽字符后面那格是占位空格，比对时去掉空格。
         let row: String = (lo..hi).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect();
         assert_eq!(row.replace(' ', ""), "提醒1");
@@ -589,11 +594,35 @@ mod tests {
         ui.notice_unread = 0;
         terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
         let (lo, hi) = ui.notice_hit.map(|(_, lo, hi)| (lo, hi)).unwrap();
-        assert_eq!(hi - lo, 5);
+        assert_eq!(hi - lo, 4);
         assert_eq!(terminal.backend().buffer()[(lo, y)].fg, ui.palette.dim, "无未读保持 dim 淡色入口");
         ui.notices.clear();
         terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
         assert!(ui.notice_hit.is_none(), "一条通知都没有就不画徽标");
+    }
+
+    #[test]
+    fn footer_band_items_are_separated_by_two_columns() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
+        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "待顶".into(), md: None });
+        ui.notice_unread = 1;
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
+        ui.token_anim = Some(TokenAnim { from: 93_200, to: 93_200, started: Instant::now() });
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        let row = row_of(terminal.backend().buffer(), 0, 60);
+        // 宽字符占位格是空格，按步宽逐格拼才能还原文案（同 hints 测试的做法）。
+        let buffer = terminal.backend().buffer();
+        let mut band = String::new();
+        let mut x = row.find("93.2K").expect("底栏要写上下文 token") as u16;
+        while x < 60 {
+            let s = buffer[(x, 0)].symbol();
+            band.push_str(s);
+            x += UnicodeWidthStr::width(s).max(1) as u16;
+        }
+        assert!(band.starts_with("93.2K  提醒 1  v0.4.0"), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
+        assert!(row.ends_with(") "), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
     }
 
     #[test]
@@ -879,7 +908,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
-        assert!(row.ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
+        assert!(row.trim_end().ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
         assert!(row.contains("0.4.0") && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
     }
 
@@ -892,7 +921,7 @@ mod tests {
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
         assert!(row.trim_start().starts_with("~/Documents/GitHub/rumi"), "左下角是工作目录：{row:?}");
-        assert!(row.ends_with(footer_version().as_str()), "右下角还是版本号：{row:?}");
+        assert!(row.trim_end().ends_with(footer_version().as_str()), "右下角还是版本号：{row:?}");
         let after = row.split("~/Documents/GitHub/rumi").nth(1).unwrap_or_default();
         assert!(after.starts_with(' ') && after.trim_start().starts_with("v0.4.0"), "目录与版本号之间至少隔 1 格：{row:?}");
     }
@@ -914,7 +943,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!(row_of(buffer, 11, 60).ends_with(footer_version().as_str()), "末行右端是版本号");
+        assert!(row_of(buffer, 11, 60).trim_end().ends_with(footer_version().as_str()), "末行右端是版本号");
         assert!(!row_of(buffer, 0, 60).contains("0.4.0"), "顶部不放版本号");
     }
 
@@ -941,7 +970,7 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let footer = footer(&terminal);
         assert!(footer.contains("120.0K"), "到点对齐到当次上下文长度，不是会话累加：{footer:?}");
-        assert!(footer.ends_with(footer_version().as_str()), "版本号仍在最右：{footer:?}");
+        assert!(footer.trim_end().ends_with(footer_version().as_str()), "版本号仍在最右：{footer:?}");
         let (ti, vi) = (footer.find("120.0K").unwrap(), footer.find(footer_version().as_str()).unwrap());
         assert!(ti < vi, "token 在版本号左侧、同属右对齐的状态带：{footer:?}");
         assert!(footer.starts_with(" ~/repos/rumi"), "左侧仍是工作目录：{footer:?}");
