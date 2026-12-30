@@ -127,11 +127,38 @@ pub(crate) fn attach(args: &[String]) -> anyhow::Result<()> {
     let dest = dest.with_context(|| ATTACH_HELP.to_string())?;
     let remote = std::env::var("RUMI_REMOTE_BIN").unwrap_or_else(|_| "\"$HOME/.local/bin/rumi\"".to_string());
     let mut cmd = Command::new("ssh");
-    if let Some(port) = port { cmd.args(["-p", &port]); }
+    if let Some(p) = &port { cmd.args(["-p", p]); }
     cmd.arg("-t").arg(&dest).arg(&remote);
-    let err = cmd.exec(); // 成功不返回
-    Err(anyhow::anyhow!("ssh 启动失败：{err}"))
+    let mut child = cmd.spawn().map_err(|err| anyhow::anyhow!("ssh 启动失败：{err}"))?;
+    watch_cmd_v(dest.clone(), port);
+    let status = child.wait().context("等 ssh 退出失败")?;
+    std::process::exit(status.code().unwrap_or(1));
 }
+
+/// attach 时键盘在这台机器（SMC 这类客户端）：照 TUI 本机那套 CGEvent 读法盯 Cmd+V，
+/// 剪贴板只有图时给对端 tmux 发一个 C-v（一次性 ssh，按一次发一次；没有常驻进程、不装外部脚本）。
+#[cfg(target_os = "macos")]
+fn watch_cmd_v(dest: String, port: Option<String>) {
+    let session = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
+    std::thread::spawn(move || {
+        let mut was_down = false;
+        loop {
+            let down = crate::tui::platform::macos_cmd_down() && crate::tui::platform::macos_v_key_down();
+            if down && !was_down && !crate::tui::clipboard::has_text() {
+                let mut ssh = Command::new("ssh");
+                ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"]);
+                if let Some(p) = &port { ssh.args(["-p", p]); }
+                ssh.arg(&dest).arg(format!("TMUX_TMPDIR=$HOME/.rumi/tmux /opt/homebrew/bin/tmux send-keys -t {session} C-v"));
+                let _ = ssh.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+            }
+            was_down = down;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn watch_cmd_v(_dest: String, _port: Option<String>) {}
 
 #[cfg(test)]
 mod tests {

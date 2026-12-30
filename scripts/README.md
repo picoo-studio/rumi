@@ -8,7 +8,7 @@
 - 两端 `RUMI_SESSION` 同名（Mac `~/.zshrc` 里 `export RUMI_SESSION=rumi`），历史与收件箱 session key 才对得上；
 - **贴图（`src/tui/clipboard.rs`）**：粘贴时若最活跃 tmux client 来自 SSH，就一次性 ssh 到那台机器、用内置 JXA 读
   `NSPasteboard` 拿 PNG（约 0.2~0.4s；无常驻监听、无外部脚本），存本机 `~/.rumi/cache/clipboard/` 后回填输入框。
-  对端机器按 **Ctrl+V** 贴图（`Cmd+V` 被终端自己吃掉；想用 Cmd+V 就在终端里把它映射成 `0x16`）。
+  对端机器按 **Cmd+V**（`rumi attach` 进程自己盯 `Cmd+V` 并给对端 tmux 发 `C-v`，一次性 ssh）或 **Ctrl+V** 都行。
   回连目标默认 `sm0397@100.112.144.127`，换机器用 `RUMI_REMOTE_TARGET=user@host`。
 
 > 之所以搬进二进制：wrapper 放在 `~/.local/bin/rumi`，`rumi update` 一装 launcher 就把它覆盖掉，多端立刻连不上。

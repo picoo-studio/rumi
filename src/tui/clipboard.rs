@@ -34,7 +34,7 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// 剪贴板此刻有没有文字类型（有则让 Terminal 自己走 Event::Paste，避免粘两遍）。
-pub(super) fn has_text() -> bool { Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some() }
+pub(crate) fn has_text() -> bool { Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).is_some() }
 
 /// 写文字到系统剪贴板（`/copy` 用）。
 pub(super) fn write(text: &str) -> Result<(), String> {

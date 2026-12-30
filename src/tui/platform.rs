@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn macos_cmd_down() -> bool {
+pub(crate) fn macos_cmd_down() -> bool {
     #[cfg(target_os = "macos")]
     {
         #[link(name = "CoreGraphics", kind = "framework")]
@@ -16,7 +16,7 @@ pub(super) fn macos_cmd_down() -> bool {
     false
 }
 
-pub(super) fn macos_v_key_down() -> bool {
+pub(crate) fn macos_v_key_down() -> bool {
     #[cfg(target_os = "macos")]
     {
         #[link(name = "CoreGraphics", kind = "framework")]

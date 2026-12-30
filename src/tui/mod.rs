@@ -2,13 +2,13 @@
 
 mod agent;
 mod app;
-mod clipboard;
+pub(crate) mod clipboard;
 mod detail;
 pub(crate) mod history;
 mod links;
 mod markdown;
 mod paint;
-mod platform;
+pub(crate) mod platform;
 mod select;
 mod view;
 
