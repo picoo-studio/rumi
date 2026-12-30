@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RUMI_BIN_NAME: &str = "rumi";
 
@@ -51,6 +51,41 @@ pub(crate) fn run_at(cwd: &Path, options: UpdateOptions) -> Result<String, Strin
     } else {
         format!("已是当前版本（{version}），无需安装")
     })
+}
+
+/// 后台看主线有没有新提交：启动后 2 秒先查一次，之后每 5 分钟一次，只读 `ls-remote`（不 fetch、不动工作区）。
+/// 状态变了才给 UI 发一条消息；没网、找不到仓库当没更新，不打扰。
+/// 一个轻量线程、随进程退出，不占渲染帧（一次检查 = 一个 git 子进程）。
+const UPDATE_FIRST_DELAY: Duration = Duration::from_secs(2);
+const UPDATE_EVERY: Duration = Duration::from_secs(300);
+
+pub(crate) fn watch(cwd: &Path, tx: tokio::sync::mpsc::UnboundedSender<crate::turn::AgentMsg>) {
+    let cwd = cwd.to_path_buf();
+    std::thread::spawn(move || {
+        let mut last = false;
+        std::thread::sleep(UPDATE_FIRST_DELAY);
+        loop {
+            let now = update_available(&cwd);
+            if now != last && tx.send(crate::turn::AgentMsg::UpdateAvailable(now)).is_err() { return; }
+            last = now;
+            std::thread::sleep(UPDATE_EVERY);
+        }
+    });
+}
+
+/// 主线远端提交是否与当前二进制的构建提交不同（短 sha 比）：解析不到仓库/没网一律 `false`。
+pub(crate) fn update_available(cwd: &Path) -> bool {
+    let Ok(repo) = primary_repo_root(cwd) else { return false; };
+    let Ok(out) = git_output(&repo, &["ls-remote", "origin", "refs/heads/main"]) else { return false; };
+    if !out.status.success() { return false; }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some(sha) = stdout.split_whitespace().next() else { return false; };
+    newer_main(sha, env!("RUMI_GIT_SHA"))
+}
+
+/// 远端主线 sha 与本地构建 sha 不同就算有新提交；本地构建 sha 不是真 sha（`local`）时不猜。
+fn newer_main(remote_sha: &str, local_sha: &str) -> bool {
+    !local_sha.is_empty() && local_sha != "local" && !local_sha.starts_with(short_sha(remote_sha))
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<Output, String> {
@@ -205,6 +240,15 @@ fn install_binary(source: &Path, target: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_main_compares_short_shas_and_ignores_non_sha_builds() {
+        let remote = "313c092f00000000000000000000000000000000";
+        assert!(newer_main(remote, "d1f381c1"), "远端比二进制新 → 有更新");
+        assert!(!newer_main(remote, "313c092"), "短 sha 前缀一致 → 没更新");
+        assert!(!newer_main(remote, "local"), "构建时没拿到真 sha 就不猜");
+        assert!(!newer_main(remote, ""));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

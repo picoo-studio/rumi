@@ -49,16 +49,22 @@ const FOOTER_GAP: u16 = 2;
 /// 会话累计 token（`120.0K`）、「提醒 N」未读徽标（有点击命中区，点开右侧通知面板）、版本号
 /// （sha 由 `build.rs` 编进二进制）——三项同为 `dim` 右对齐成组，相邻两项隔 `FOOTER_GAP` 列
 /// （文案本身不带尾空格，间距只在这里给），放不下的项整项不画。
+/// 后台查到主线有新提交时，版本号整段（含 `↑` 记号）染主题色 + 粗体、整段可点（命中区记在
+/// `UiState.update_hit`），点下去直接 update + restart。
 /// 输入区与对话流不放仪表，那里只留内容与两线框。
 fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let palette = ui.palette;
-    let version = footer_version();
+    // 有更新时带 `↑` 记号，一眼看得出能点。
+    let version = if ui.update_available { format!("↑ {}", footer_version()) } else { footer_version() };
     let vw = UnicodeWidthStr::width(version.as_str()) as u16;
     ui.notice_hit = None;
+    ui.update_hit = None;
     if area.width <= vw { return; }
     // 右端留 1 格边距：版本号不贴屏边。
     let right = Rect { x: area.x + area.width - vw - 1, y: area.y, width: vw, height: area.height };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(version, Style::default().fg(palette.dim)))), right);
+    let vstyle = if ui.update_available { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(version, vstyle))), right);
+    if ui.update_available { ui.update_hit = Some((right.y, right.x, right.x + vw)); }
     // 未读徽标画在版本号左侧（有未读才带数字，否则留一个淡的「提醒」当入口）。
     let badge = notice_badge(ui.notice_unread, ui.notices.len());
     let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
@@ -632,6 +638,25 @@ mod tests {
         }
         assert!(band.starts_with("93.2K  提醒 1  v0.4.0"), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
         assert!(row.ends_with(") "), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
+    }
+
+    #[test]
+    fn version_number_is_clickable_as_a_whole_when_an_update_is_available() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert!(ui.update_hit.is_none(), "没更新时版本号不抢点击");
+        // 后台查到主线有新提交：整段版本号带 ↑、染主题色 + 粗体，整段可点。
+        ui.update_available = true;
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        let (y, lo, hi) = ui.update_hit.expect("有更新时版本号要可点");
+        let buffer = terminal.backend().buffer();
+        let text: String = (lo..hi).map(|x| buffer[(x, y)].symbol().to_string()).collect();
+        assert_eq!(text, format!("↑ {}", footer_version()), "命中区＝整个版本号（含 ↑ 记号）");
+        assert_eq!(hi, 59, "右端仍留 1 格边距");
+        assert_eq!(buffer[(lo, y)].fg, ui.palette.accent, "有更新时用主题色");
+        assert_eq!(buffer[(lo, y)].modifier, Modifier::BOLD);
     }
 
     #[test]

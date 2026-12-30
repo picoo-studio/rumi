@@ -19,6 +19,8 @@ pub(crate) enum AgentMsg {
     Finished { output: String, messages: Vec<Message> },
     Failed(String),
     UpdateDone(Result<String, String>),
+    /// 后台检查：主线远端有没有当前二进制之外的提交（`update::watch` 发）。
+    UpdateAvailable(bool),
     CompactDone(Result<crate::compact::Compaction, String>),
     BrowserOpenFailed(String),
 }

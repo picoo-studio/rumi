@@ -61,6 +61,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     ui.load_history();
     let mut events = EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();
+    crate::update::watch(&ui.cwd, tx.clone());      // 后台看主线有无新提交：底条版本号带 ↑ 直接一点
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut paste_poll = tokio::time::interval(Duration::from_millis(40));
     let mut notices = crate::notify::Inbox::open();
@@ -200,6 +201,9 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
         MouseEventKind::Down(MouseButton::Left) => {
             if ui.notice_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
                 ui.select.clear(); open_notices(ui); return true;
+            }
+            if ui.update_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
+                ui.select.clear(); ui.restart_after_update = true; spawn_update(ui, tx); return true;
             }
             if ui.jump_hit.is_some_and(|(r0, r1, lo, hi)| row >= r0 && row < r1 && col >= lo && col < hi) {
                 ui.select.clear(); ui.scroll_from_bottom = 0; return true;
