@@ -1,6 +1,7 @@
 mod cli;
 mod compact;
 mod config;
+mod guard;
 mod inbox;
 mod notify;
 mod session;
@@ -267,8 +268,8 @@ async fn main() -> anyhow::Result<()> {
         .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
-        .tool(Edit { root: root.clone(), seen }).tool(Search { root: root.clone() })
-        .tool(List { root: root.clone() }).tool(Delete { root }).tool(shell)
+        .tool(Edit { root: root.clone(), seen }).tool(guard::GuardedSearch(Search { root: root.clone() }))
+        .tool(guard::GuardedList(List { root: root.clone() })).tool(Delete { root }).tool(shell)
         .dynamic_tool(mcp_gateway(handle))
         .default_max_turns(knobs.max_turns);
     if let Some(n) = knobs.max_tokens { builder = builder.max_tokens(n); }

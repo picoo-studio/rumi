@@ -5,7 +5,7 @@
 > 本文件是**事实的唯一来源**：模块职责、机制、当前规模与必留功能清单。做事规则（性能门槛、取舍优先级、验证流程）见 `AGENTS.md`，两处不重复。
 
 ## 入口与配置
-- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），提供 `data_dir()` 收口 `~/.rumi` 路径，启动时经 `load_lessons()` 注入 `~/.rumi/lessons.md` 末尾 40 条非空行进 `preamble`；preamble 里带 `rumi 版本：0.4.0 (短sha)`（`version_tag()`，与 `--version`、右下角共用）；直连 OpenAI 兼容网关（`~/.rumi/llm.json` 的 `url` / `model` / `max_turns` / `max_tokens` / `params`，或环境变量 `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL` / `RUMI_MAX_TURNS` 默认 128 / `RUMI_MAX_TOKENS`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`）+ 1 个 `mcp` 网关，根目录为启动 `cwd`。**提示词脱敏**：进 preamble 的文本（工作目录、`lessons`、MCP 握手 instructions）先经 `turn::redact_home()` 把 `$HOME` 前缀换成 `~`，不把用户名与本机绝对路径送出去；启动与握手时各一次，不在每轮热路径。
+- `src/main.rs`：CLI 分发（`rumi` 启动 TUI，`rumi update` 自更新），提供 `data_dir()` 收口 `~/.rumi` 路径，启动时经 `load_lessons()` 注入 `~/.rumi/lessons.md` 末尾 40 条非空行进 `preamble`；preamble 里带 `rumi 版本：0.4.0 (短sha)`（`version_tag()`，与 `--version`、右下角共用）；直连 OpenAI 兼容网关（`~/.rumi/llm.json` 的 `url` / `model` / `max_turns` / `max_tokens` / `params`，或环境变量 `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL` / `RUMI_MAX_TURNS` 默认 128 / `RUMI_MAX_TOKENS`），装配 7 个本地 `rig-tools`（`read` / `write` / `edit` / `search` / `list` / `delete` / `shell`；`search` / `list` 用 `guard.rs` 包一层护栏）+ 1 个 `mcp` 网关，根目录为启动 `cwd`。**提示词脱敏**：进 preamble 的文本（工作目录、`lessons`、MCP 握手 instructions）先经 `turn::redact_home()` 把 `$HOME` 前缀换成 `~`，不把用户名与本机绝对路径送出去；启动与握手时各一次，不在每轮热路径。
 - **MCP 接入**：客户端能力来自 `rig = { features = ["rmcp"] }`（`rig::tool::rmcp::{McpConnection, client_config}` + `rmcp::transport::TokioChildProcess`）。配置统一读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`），不硬编码具体 server 名或路径；实现内联在 `src/main.rs`（`mcp_servers()` / `mcp_gateway()` / `expand_server()`）：`url` 配置走 Streamable HTTP（`StreamableHttpClientTransport`）、`command` 走子进程（`TokioChildProcess`）；尚未做热更新（`McpClientHandler`），当前仍内联不拆独立模块。握手回执里的 `initialize.instructions` 由 `remember_instructions()` 脱敏、超 600 字截断后寄存（`SERVER_INSTRUCTIONS`），`ContextHook::patched_preamble()` 每轮把它拼在 preamble 之后（没有 server 说明时不发 preamble patch）。
 - **MCP 懒加载**：启动不主动握手任何 server、也不预注册 MCP 工具（TUI 例外：`spawn_mcp_restore()` 启动后在后台按落盘历史里调过的 `<server>__<tool>` 名前缀，把用过且配置仍在的 server 先恢复注册；headless 不恢复）；模型调 `mcp{"server":"<名>"}` 时才握手（单次 5s 超时）、按每 server 的 `tools` 白名单（`*` 为全量，缺省为全量）把工具经 `ToolServerHandle::add_dynamic_tool` 注册进运行期可变注册表（命名 `<server>__<tool>`，下一轮请求生效；`AgentBuilder::dynamic_tools` 只在 build 前一次性生效）。已展开的 server 只查注册表内存，不重连；**`mcp.json` 每次网关调用重读一次（单次小文件读，无缓存），因此改配置无需重启 TUI**；`mcp{}`（省略 `server`）回当前可用名单。
 - `src/config.rs`：本机平台细节从 `~/.rumi/config.json` 读（`remote_target` 跨设备回连 user@host、`remote_tmux` 对端 tmux 绝对路径）；`RUMI_REMOTE_TARGET` 环境变量覆盖 `remote_target`；`OnceLock` 读一次（改配置重启生效）；没配置 `remote_target` 就不做跨设备（剪贴板/链接远端打开退回本机）。
@@ -17,6 +17,8 @@
 - `src/notify.rs`：**执行器 → 用户的系统通知队列**（`~/.rumi/notify/`，`RUMI_NOTIFY_DIR` 可覆盖）。外部执行器写一个 `<epoch_ms>-<任意>.json`（`{"from":"dws","text":"…","md":"~/.rumi/…md"}`，先 `.tmp` 再 rename）；TUI 每秒轮询一次（`notice_poll` 1s，不碰模型请求热路径），新通知经 `UiState::push_notice` 落成 `Entry::System` 一行 `通知｜<from>｜<text>　详情 <md>`，`.md` 目标按链接样式（蓝+下划线）可点开右侧详情面板；已读游标为最后一个处理过的文件名（`~/.rumi/notify/.cursor`，重启不重放），一次最多补显 20 条积压（更早的静默跳过、游标照推），坏文件跳过。；**同来源合并**：同一 `from` 3 分钟窗口内连续到来的通知原位并成一行 `通知｜<from>｜合并 N 条｜<最新 text>　详情 <md>`（`UiState::push_system_notice` + `NoticeMerge` 状态，避免 dws 每 30s 一条刷屏；窗口外或不同来源新开一行）。
 - `src/compact.rs`：手动 `/compact [N|N%]`：把较早的 `Message` 历史压成一条 system 摘要＋保留最近 N 轮原文（默认 10 轮，或总字符 N%；切点退到用户提问处不拆回合），保留段里 >2000 字的工具结果折成头 300 字；同一个 OpenAI client 调一次无工具摘要请求（每条消息截 2000 字、总额 20 万字封顶；摘要模板含「用户偏好与禁忌」等 6 节）；压缩前 `history::archive` 归档，压缩后写回 history/entries 并续同一会话；只在用户敲命令时触发，不做自动压缩。
 - `src/update.rs`：主仓定位依次试 `current_exe()` 反推（装在 `target/release/` 里）、二进制旁的 `rumi.source-repo` 标记（安装时写入，装在仓库外时靠它，TUI 的 `/update` 用的是随手的工作目录）、`cwd` 回落；检查干净 `main`，`git fetch` + `cargo build --release`，校验 SHA 后原子替换二进制并写标记。
+
+- `src/guard.rs`：**家目录扫描护栏**（内置机制，不靠提示词）——`search` / `list` 的有效路径是 `$HOME` 本身或它的祖先（`/`、`/Users`）时拒绝执行，返回「请显式给 path（如 ~/.rumi、~/tmp 或具体目标）」；避免 cwd=家目录时扫进 `~/Library` 其它 App 数据触发 macOS TCC 授权弹窗（`SystemPolicyAppDataDetailed`）。子目录/家目录外照常放行。
 
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
@@ -35,7 +37,7 @@
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,732` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,204 / 1,000 行**，已超软上限，待抽瘦）、22 个 Rust 源文件、75 个单测（`#[test]` 74 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,804` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,204 / 1,000 行**，已超软上限，待抽瘦）、23 个 Rust 源文件、76 个单测（`#[test]` 75 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）；不再有 `~/.rumi/bin` 下的钩子脚本。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。
