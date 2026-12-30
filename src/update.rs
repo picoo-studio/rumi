@@ -53,11 +53,11 @@ pub(crate) fn run_at(cwd: &Path, options: UpdateOptions) -> Result<String, Strin
     })
 }
 
-/// 后台看主线有没有新提交：启动后 2 秒先查一次，之后每 5 分钟一次，只读 `ls-remote`（不 fetch、不动工作区）。
+/// 后台看主线有没有新提交：启动后 2 秒先查一次，之后每 1 分钟一次，只读 `ls-remote`（不 fetch、不动工作区）。
 /// 状态变了才给 UI 发一条消息；没网、找不到仓库当没更新，不打扰。
-/// 一个轻量线程、随进程退出，不占渲染帧（一次检查 = 一个 git 子进程）。
+/// 一个轻量线程、随进程退出，不占渲染帧（一次检查 = 一个 git 子进程，本机实测 ≈ 3.4 秒，所以间隔不再短）。
 const UPDATE_FIRST_DELAY: Duration = Duration::from_secs(2);
-const UPDATE_EVERY: Duration = Duration::from_secs(300);
+const UPDATE_EVERY: Duration = Duration::from_secs(60);
 
 pub(crate) fn watch(cwd: &Path, tx: tokio::sync::mpsc::UnboundedSender<crate::turn::AgentMsg>) {
     let cwd = cwd.to_path_buf();
