@@ -101,7 +101,15 @@ pub(super) struct UiState {
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: Option<String>, pub(super) compact_running: bool,
+    /// 同来源系统通知的合并窗口：合并哪条 Entry、累计几条、上次时间（怕刷屏）。
+    pub(super) notice_merge: Option<NoticeMerge>,
 }
+
+/// 同一 `from` 的系统通知在时间内就并成一条（原位改写那一行），不算新开一行。
+pub(super) struct NoticeMerge { from: String, md: Option<String>, count: usize, idx: usize, at: Instant }
+
+/// 合并窗口：同一来源 3 分钟内连续通知并成一条（dws 每 30s 一条时只原位刷这一行，不多出很多行）。
+const NOTICE_MERGE_WINDOW: Duration = Duration::from_secs(180);
 
 impl UiState {
     pub(super) fn new(palette: Palette, model_name: String, cwd: PathBuf) -> Self {
@@ -113,6 +121,7 @@ impl UiState {
             panel: PanelState::default(), select: Default::default(), toast: None,
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false,
+            notice_merge: None,
         }
     }
 
@@ -123,6 +132,23 @@ impl UiState {
     pub(super) fn push_notice(&mut self, msg: impl Into<String>) {
         self.entries.push(Entry::System { text: msg.into() });
         self.scroll_from_bottom = 0;
+    }
+
+    /// 执行器系统通知入列：同一 `from` 在窗口内连续到来→原位合并成一行（`合并 N 条｜…`）。
+    pub(super) fn push_system_notice(&mut self, n: &crate::notify::Notice) {
+        if let Some(m) = &mut self.notice_merge
+            && m.from == n.from && m.at.elapsed() < NOTICE_MERGE_WINDOW && m.idx < self.entries.len()
+        {
+            m.count += 1;
+            m.at = Instant::now();
+            if n.md.is_some() { m.md = n.md.clone(); }
+            let line = crate::notify::merged_line(&n.from, &n.text, m.md.as_deref(), m.count);
+            if let Some(Entry::System { text }) = self.entries.get_mut(m.idx) { *text = line; }
+            self.scroll_from_bottom = 0;
+            return;
+        }
+        self.push_notice(n.line());
+        self.notice_merge = Some(NoticeMerge { from: n.from.clone(), md: n.md.clone(), count: 1, idx: self.entries.len() - 1, at: Instant::now() });
     }
 
     pub(super) fn push_error(&mut self, msg: impl Into<String>) {
@@ -384,6 +410,26 @@ mod tests {
         assert!(help.contains("/restart"));
         assert!(help.contains("/lesson"));
         assert!(!help.contains("cargo run"));
+    }
+
+    #[test]
+    fn system_notices_merge_same_from_and_split_others() {
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        let n = |from: &str, text: &str| crate::notify::Notice { from: from.into(), text: text.into(), md: Some("~/.rumi/notes/a.md".into()) };
+        let sys = |ui: &UiState| -> Vec<String> {
+            ui.entries.iter().filter_map(|e| match e { Entry::System { text } => Some(text.clone()), _ => None }).collect()
+        };
+        ui.push_system_notice(&n("dws", "钉钉新消息 1 条｜第一条"));
+        ui.push_system_notice(&n("dws", "钉钉新消息 1 条｜第二条"));
+        let s = sys(&ui);
+        assert_eq!(s.len(), 1, "同一来源应原位合并成一行：{s:?}");
+        assert!(s[0].starts_with("通知｜dws｜合并 2 条｜钉钉新消息 1 条｜第二条"), "{s:?}");
+        assert!(s[0].ends_with("详情 ~/.rumi/notes/a.md"), "{s:?}");
+        ui.push_system_notice(&n("watch", "另一来源"));
+        assert_eq!(sys(&ui).len(), 2, "不同来源不能串到同一行");
+        // 普通 push_notice（非通知队列）不参与合并。
+        ui.push_notice("普通提示");
+        assert_eq!(sys(&ui).len(), 3);
     }
 
     #[test]

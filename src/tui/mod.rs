@@ -138,7 +138,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             }, if flush_deadline.is_some() => {}
             _ = tick.tick(), if ui.running || ui.toast.is_some() => dirty = true,
             _ = notice_poll.tick() => {
-                for n in notices.poll() { ui.push_notice(n.line()); dirty = true; }
+                for n in notices.poll() { ui.push_system_notice(&n); dirty = true; }
             }
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();

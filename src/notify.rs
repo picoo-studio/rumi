@@ -13,15 +13,24 @@ pub(crate) const BACKLOG_CAP: usize = 20;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notice { pub from: String, pub text: String, pub md: Option<String> }
 
+fn compose(from: &str, text: &str, md: Option<&str>) -> String {
+    let head = format!("通知｜{from}｜{text}");
+    match md.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{head}　详情 {p}"),
+        None => head,
+    }
+}
+
 impl Notice {
     /// 系统消息正文：`通知｜<from>｜<text>　详情 <md>`（`.md` 路径可点开右侧栏）。
     pub(crate) fn line(&self) -> String {
-        let head = format!("通知｜{}｜{}", self.from, self.text);
-        match self.md.as_deref() {
-            Some(p) if !p.is_empty() => format!("{head}　详情 {p}"),
-            _ => head,
-        }
+        compose(&self.from, &self.text, self.md.as_deref())
     }
+}
+
+/// 同一来源在时间窗内合并后的行：`通知｜from｜合并 N 条｜<最新 text>　详情 md`。
+pub(crate) fn merged_line(from: &str, text: &str, md: Option<&str>, count: usize) -> String {
+    compose(from, &format!("合并 {count} 条｜{text}"), md)
 }
 
 /// 队列目录：`RUMI_NOTIFY_DIR` → `~/.rumi/notify`。
@@ -126,6 +135,14 @@ mod tests {
         assert_eq!(got.last().map(|n| n.text.as_str()), Some(format!("n{}", BACKLOG_CAP + 4).as_str()));
         assert!(inbox.poll().is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merged_line_marks_count_and_keeps_link() {
+        assert_eq!(
+            merged_line("dws", "钉钉新消息 1 条｜许倩", Some("~/.rumi/inbox/dingtalk/latest.md"), 3),
+            "通知｜dws｜合并 3 条｜钉钉新消息 1 条｜许倩　详情 ~/.rumi/inbox/dingtalk/latest.md");
+        assert_eq!(merged_line("dws", "t", None, 2), "通知｜dws｜合并 2 条｜t");
     }
 
     #[test]
