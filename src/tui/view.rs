@@ -189,9 +189,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时底部居中浮一个「⇣」按钮（Copilot 式）：按钮本体一行（底色+左右留白），四周用背景色空白包一圈——
+/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体一行（底色+左右留白），四周用背景色空白包一圈——
 /// 上 2 行、下 1 行（贴底就空这一行）、左右各 3 列。
-const JUMP_LABEL: &str = "    ⇣    ";
+const JUMP_LABEL: &str = "    ↓    ";
 const JUMP_TOP: u16 = 2;
 const JUMP_H: u16 = JUMP_TOP + 2; // 上空白 ×2 + 按钮行 + 下空白 ×1
 fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
@@ -383,7 +383,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
     } else if ui.scroll_from_bottom > 0 {
-        spans.push(Span::styled("已向上滚动 · End 或点底部「⇣」跳回最新", Style::default().fg(p.dim)));
+        spans.push(Span::styled("已向上滚动 · End 或点底部「↓」跳回最新", Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -703,7 +703,7 @@ mod tests {
         let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
         assert_eq!((r1 - r0, hi - lo), (4, 15), "4 行（上 2 空白 + 按钮 + 下 1 空白）× 15 列（左右各 3 格空白）：{r0}..{r1} {lo}..{hi}");
         let btn_row = r0 + 2;
-        assert!(row_of(btn_row).contains('⇣'), "第 3 行是箭头：{:?}", row_of(btn_row));
+        assert!(row_of(btn_row).contains('↓'), "第 3 行是箭头：{:?}", row_of(btn_row));
         assert!(!row_of(btn_row).contains("回到最新"), "按钮不带文字");
         // 按钮本体只占一行：按钮行带 code_bg，上下空白与左右各 3 格都是背景色。
         let bg = ui.palette.code_bg;
