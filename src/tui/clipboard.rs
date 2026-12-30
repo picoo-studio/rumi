@@ -42,9 +42,9 @@ pub(super) fn write(text: &str) -> Result<(), String> {
     clipboard.set_text(text.to_string()).map_err(|e| format!("写剪贴板失败: {e}"))
 }
 
-/// 当前最活跃的 tmux client 来自 SSH（SMC 这类另一台机器）→ 剪贴板得去那台机器上读。
+/// 当前最活跃的 tmux client 来自 SSH（SMC 这类另一台机器）→ 剪贴板/链接得去那台机器上读。
 /// 只看“正在看这个会话”的 client（activity 最新那个），不看 rumi 自己是怎么启动的。
-fn client_is_remote() -> bool {
+pub(crate) fn client_is_remote() -> bool {
     let session = std::env::var("RUMI_SESSION").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| crate::session::DEFAULT_SESSION.to_string());
     let Some(tmux) = crate::session::tmux_bin() else { return false };
     let mut cmd = std::process::Command::new(tmux);
@@ -61,6 +61,11 @@ fn client_is_remote() -> bool {
     String::from_utf8_lossy(&ps.stdout).split_whitespace().any(|tok| tok.starts_with("SSH_CLIENT=") && tok.len() > "SSH_CLIENT=".len())
 }
 
+/// 回连对端（user@host）：`RUMI_REMOTE_TARGET` 优先，默认 SMC 的 Tailscale 地址。
+pub(crate) fn remote_target() -> String {
+    std::env::var("RUMI_REMOTE_TARGET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm0397@100.112.144.127".to_string())
+}
+
 /// 远端剪贴板：一次性 ssh 过去用 JXA 读 NSPasteboard，`P<base64>`（PNG）或 `T<base64>`（文本）走 stdout 回来。
 /// 同样读法 AppleScript `the clipboard as «class PNGf»` 要 ~1s（JXA 直调 AppKit 约 0.1s），而且不用常驻进程。
 /// 文本也读远端：Cmd+V 映射成 Ctrl+V 后文本粘贴也走这里，不能回退到读本机剪贴板。
@@ -68,10 +73,9 @@ const REMOTE_CLIP_JS: &str = r#"ObjC.import("AppKit");var pb=$.NSPasteboard.gene
 
 fn read_remote() -> Option<Content> {
     if !client_is_remote() { return None; }
-    let target = std::env::var("RUMI_REMOTE_TARGET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm0397@100.112.144.127".to_string());
     let out = std::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
-        .arg(&target)
+        .arg(remote_target())
         .arg(format!("osascript -l JavaScript -e '{REMOTE_CLIP_JS}'"))
         .output().ok()?;
     if !out.status.success() { return None; }
