@@ -383,12 +383,25 @@ fn draw_composer(frame: &mut Frame, area: Rect, rows: &[Line<'static>]) {
 
 fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let p = ui.palette;
+    let version = footer_version();
+    let vw = UnicodeWidthStr::width(version.as_str()) as u16;
+    let (left, right) = if area.width > vw {
+        (Rect { width: area.width - vw, ..area }, Some(Rect { x: area.x + area.width - vw, y: area.y, width: vw, height: area.height }))
+    } else {
+        (area, None)
+    };
     let mut spans = vec![Span::raw(" ")];
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), left);
+    if let Some(right) = right {
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(version, Style::default().fg(p.dim)))), right);
+    }
 }
+
+/// 右下角的版本号：`v0.4.0 (短sha) `（sha 由 build.rs 编进二进制）。
+fn footer_version() -> String { format!("v{} ({}) ", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")) }
 
 pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: usize, base_dir: Option<&std::path::Path>, hits: &mut Vec<LinkHit>) {
     let shift = match line.line.alignment {
@@ -678,6 +691,18 @@ mod tests {
             .find(|&(x, y)| buffer[(x, y)].symbol() == ch).map(|(x, y)| buffer[(x, y)].fg);
         assert_eq!(fg_of("问"), Some(body), "用户那一句落二档正文色");
         assert_eq!(fg_of("答"), Some(body), "答复同样是二档正文色");
+    }
+
+    #[test]
+    fn footer_shows_version_and_sha_at_right() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..60u16).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        assert!(row.ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
+        assert!(row.contains("0.4.0") && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
     }
 
     /// n 轮很短的一问一答（供「视口下方藏着几轮」这类测试用）。
