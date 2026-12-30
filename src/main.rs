@@ -33,6 +33,9 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
 
 pub(crate) fn data_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rumi")) }
 
+/// `0.4.0 (短sha)`：`--version`、preamble、TUI 右下角共用（sha 由 `build.rs` 编进二进制）。
+pub(crate) fn version_tag() -> String { format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")) }
+
 fn load_lessons(dir: Option<PathBuf>) -> String {
     let Some(raw) = dir.and_then(|d| std::fs::read_to_string(d.join("lessons.md")).ok()) else { return String::new() };
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -219,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Some("update") => return run_update_cli(&args[1..]),
         Some("attach") => return session::attach(&args[1..]),
-        Some("-V" | "--version") => { println!("rumi {} ({})", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")); return Ok(()); }
+        Some("-V" | "--version") => { println!("rumi {}", version_tag()); return Ok(()); }
         Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n  {}\n  {}\n  {}\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本", cli::RUN_HELP.trim_start_matches("用法: "), cli::SEND_HELP.trim_start_matches("用法: "), session::ATTACH_HELP.trim_start_matches("用法: ")); return Ok(()); }
         Some(other) => anyhow::bail!("未知命令：{other}（运行 rumi --help）"),
     };
@@ -250,8 +253,9 @@ async fn main() -> anyhow::Result<()> {
         if names.is_empty() { "（无）".to_string() } else { names.join("、") }
     };
     let preamble = format!(
-        "{}\n工作目录：{}\n可用 MCP server：{}\n{}",
+        "{}\nrumi 版本：{}\n工作目录：{}\n可用 MCP server：{}\n{}",
         include_str!("preamble.md").trim_end(),
+        version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
         mcp_list,
         load_lessons(data_dir()),
@@ -277,6 +281,12 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_tag_carries_package_version_and_git_sha() {
+        assert!(version_tag().starts_with(env!("CARGO_PKG_VERSION")), "版本号在前");
+        assert!(version_tag().contains(env!("RUMI_GIT_SHA")), "必须带 build.rs 编进来的短 sha");
+    }
 
     #[test]
     fn load_lessons_caps_to_last_40_lines() {

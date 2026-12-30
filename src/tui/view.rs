@@ -401,7 +401,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 }
 
 /// 右下角的版本号：`v0.4.0 (短sha) `（sha 由 build.rs 编进二进制）。
-fn footer_version() -> String { format!("v{} ({}) ", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")) }
+fn footer_version() -> String { format!("v{} ", crate::version_tag()) }
 
 pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: usize, base_dir: Option<&std::path::Path>, hits: &mut Vec<LinkHit>) {
     let shift = match line.line.alignment {
