@@ -189,21 +189,28 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体只占一行（底色+左右留白），四周用背景色空白包一圈，底部只空一行（即下留白行）。
+/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体一行（底色+左右留白），四周用背景色空白包一圈——
+/// 上 2 行、下 1 行（贴底就空这一行）、左右各 3 列。
 const JUMP_LABEL: &str = "    ↓    ";
-const JUMP_H: u16 = 3;
+const JUMP_TOP: u16 = 2;
+const JUMP_H: u16 = JUMP_TOP + 2; // 上空白 ×2 + 按钮行 + 下空白 ×1
 fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     ui.jump_hit = None;
     if ui.scroll_from_bottom == 0 { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
-    let bw = w + 2; // 左右各留 1 格背景色空白
+    let pad_x = 3u16;
+    let bw = w + pad_x * 2;
     if area.width <= bw + 2 || area.height <= JUMP_H { return; }
     let x = area.x + (area.width - bw) / 2;
     let y = area.y + area.height - JUMP_H; // 贴底：块的下留白行就是底部空的那一行
-    let blank = |n: u16| Line::from(Span::raw(" ".repeat(n as usize)));
+    let blank = || Line::from(Span::raw(" ".repeat(bw as usize)));
     let label = Style::default().bg(ui.palette.code_bg).fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
-    let mid = Line::from(vec![Span::raw(" "), Span::styled(JUMP_LABEL, label), Span::raw(" ")]);
-    frame.render_widget(Paragraph::new(vec![blank(bw), mid, blank(bw)]), Rect { x, y, width: bw, height: JUMP_H });
+    let side = " ".repeat(pad_x as usize);
+    let mid = Line::from(vec![Span::raw(side.clone()), Span::styled(JUMP_LABEL, label), Span::raw(side)]);
+    let mut lines = vec![blank(), blank()];
+    lines.push(mid);
+    lines.push(blank());
+    frame.render_widget(Paragraph::new(lines), Rect { x, y, width: bw, height: JUMP_H });
     ui.jump_hit = Some((y, y + JUMP_H, x, x + bw));
 }
 
@@ -694,19 +701,21 @@ mod tests {
         let row_of = |y: u16| { let mut r = String::new(); let mut x = 0u16;
             while x < 60 { let symbol = buffer[(x, y)].symbol(); r.push_str(symbol); x += UnicodeWidthStr::width(symbol).max(1) as u16; } r };
         let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
-        assert_eq!((r1 - r0, hi - lo), (3, 11), "3 行（空白/按钮/空白）× 11 列（含左右各 1 格空白）：{r0}..{r1} {lo}..{hi}");
-        assert!(row_of(r0 + 1).contains('↓'), "中间行是箭头：{:?}", row_of(r0 + 1));
-        assert!(!row_of(r0 + 1).contains("回到最新"), "按钮不带文字");
-        // 按钮本体只占一行：中间行带 code_bg，上下两行与左右各 1 格都是背景色空白（不算按钮底色）。
+        assert_eq!((r1 - r0, hi - lo), (4, 15), "4 行（上 2 空白 + 按钮 + 下 1 空白）× 15 列（左右各 3 格空白）：{r0}..{r1} {lo}..{hi}");
+        let btn_row = r0 + 2;
+        assert!(row_of(btn_row).contains('↓'), "第 3 行是箭头：{:?}", row_of(btn_row));
+        assert!(!row_of(btn_row).contains("回到最新"), "按钮不带文字");
+        // 按钮本体只占一行：按钮行带 code_bg，上下空白与左右各 3 格都是背景色。
         let bg = ui.palette.code_bg;
-        let mid = (lo + hi) / 2;
-        assert_eq!(buffer[(mid, r0 + 1)].bg, bg, "按钮行是按钮底色");
-        assert_eq!(buffer[(mid, r0)].symbol(), " ", "上行是空白");
-        assert_ne!(buffer[(mid, r0)].bg, bg, "上行空白是背景色（不是按钮底色）");
-        assert_ne!(buffer[(mid, r1 - 1)].bg, bg, "下行空白是背景色");
-        assert_eq!(buffer[(mid, r1 - 1)].symbol(), " ", "底部就空这一行");
+        let midx = (lo + hi) / 2;
+        assert_eq!(buffer[(midx, btn_row)].bg, bg, "按钮行是按钮底色");
+        for r in [r0, r0 + 1, r1 - 1] {
+            assert_eq!(buffer[(midx, r)].symbol(), " ", "第 {r} 行是空白");
+            assert_ne!(buffer[(midx, r)].bg, bg, "第 {r} 行空白是背景色");
+        }
+        for c in [lo, lo + 1, lo + 2] { assert_ne!(buffer[(c, btn_row)].bg, bg, "左侧第 {c} 列应是背景色空白"); }
+        assert_eq!(buffer[(lo + 3, btn_row)].bg, bg, "第 4 列才是按钮底色起点");
         assert_eq!(r1 as usize, 12, "贴到底：块的最后一行就是屏幕最后一行");
-        assert_ne!(buffer[(lo, r0 + 1)].bg, bg, "左边缘那格是背景色空白");
         let left = lo as i32; let right = 60 - hi as i32;
         assert!((left - right).abs() <= 1, "按钮应水平居中：left={left} right={right}");
         ui.scroll_from_bottom = 0;

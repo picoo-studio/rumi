@@ -17,7 +17,7 @@
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
 |---|---|
-| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标事件分发（左键选中交给 `select.rs`，松开且未拖动才算点击链接）、滚轮滚动、滚离底部时底部居中浮「↓」按钮（本体一行、底色+左右留白，四周背景色空白、底部空一行，点击跳回最新）、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
+| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标事件分发（左键选中交给 `select.rs`，松开且未拖动才算点击链接）、滚轮滚动、滚离底部时底部居中浮「↓」按钮（本体一行、底色+左右留白，四周背景色空白（上 2 行、下 1 行、左右各 3 列），点击跳回最新）、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
 | `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话、`Ctrl+Y` 复制上一条回复、`End`/`Ctrl+End` 跳回最新）、斜杠命令（`/clear`、`/copy`、`/lesson`、`/update`、`/restart`、`/help`） |
 | `agent.rs` | UI 侧的流式文本增量、按 `CallId` 匹配工具状态、图片附件、`tool_arg_hint`（剥离 `set -e` 前缀，shell 72 / path & search 48）；`SteerQueue` 由 `agent.rs` 转出、消费在 `turn::ContextHook` |
 | `history.rs` | 按工作目录 FNV-1a 哈希持久化到 `~/.rumi/history/<hash>.json`（`version: 1`），原子写；`/clear` 删除 |
