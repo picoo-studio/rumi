@@ -30,7 +30,7 @@ use crate::turn::AgentMsg;
 pub(crate) use agent::SteerQueue;
 use agent::apply_agent_msg;
 use app::{UiState, handle_key, insert_text, paste_from_clipboard};
-use platform::{macos_cmd_down, macos_v_key_down};
+use platform::{macos_cmd_down, macos_v_key_down, macos_window_is_frontmost};
 
 const WHEEL_STEP: usize = 3;
 const FRAME_MIN: Duration = Duration::from_millis(16);
@@ -142,7 +142,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             }
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();
-                if down && !cmd_v_was_down && !clipboard::has_text() {
+                if down && !cmd_v_was_down && macos_window_is_frontmost() && !clipboard::has_text() {
                     paste_from_clipboard(&mut ui);
                     dirty = true;
                 }

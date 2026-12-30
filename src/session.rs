@@ -144,7 +144,7 @@ fn watch_cmd_v(dest: String, port: Option<String>) {
         let mut was_down = false;
         loop {
             let down = crate::tui::platform::macos_cmd_down() && crate::tui::platform::macos_v_key_down();
-            if down && !was_down && !crate::tui::clipboard::has_text() {
+            if down && !was_down && crate::tui::platform::macos_window_is_frontmost() && !crate::tui::clipboard::has_text() {
                 let mut ssh = Command::new("ssh");
                 ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"]);
                 if let Some(p) = &port { ssh.args(["-p", p]); }

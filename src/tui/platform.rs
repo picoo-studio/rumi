@@ -29,6 +29,61 @@ pub(crate) fn macos_v_key_down() -> bool {
     false
 }
 
+/// 从 `lsappinfo info -only pid` 的输出里取 pid（形如 `pid = 19969 !cgsConnection …`）。
+fn parse_lsappinfo_pid(text: &str) -> Option<i32> {
+    text.split("pid = ").nth(1)?.split_whitespace().next()?.parse().ok()
+}
+
+/// 沿 ppid 链向上收集 pid（含自身）：用来认「承载本会话的终端 App」是哪个进程。
+#[cfg(target_os = "macos")]
+fn ancestor_pids(start: i32) -> Vec<i32> {
+    let mut v = vec![start];
+    let mut p = start;
+    for _ in 0..32 {
+        let Ok(out) = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &p.to_string()])
+            .stderr(std::process::Stdio::null()).output() else { break };
+        let Ok(ppid) = String::from_utf8_lossy(&out.stdout).trim().parse::<i32>() else { break };
+        if ppid <= 1 || v.contains(&ppid) { break; }
+        v.push(ppid);
+        p = ppid;
+    }
+    v
+}
+
+/// macOS：当前最前台 App 的 pid（`lsappinfo front` → `lsappinfo info -only pid`）。
+#[cfg(target_os = "macos")]
+fn macos_frontmost_pid() -> Option<i32> {
+    let front = std::process::Command::new("lsappinfo").arg("front")
+        .stderr(std::process::Stdio::null()).output().ok()?;
+    let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+    if asn.is_empty() { return None; }
+    let info = std::process::Command::new("lsappinfo").args(["info", "-only", "pid", &asn])
+        .stderr(std::process::Stdio::null()).output().ok()?;
+    parse_lsappinfo_pid(&String::from_utf8_lossy(&info.stdout))
+}
+
+/// Cmd+V 轮询的「当前窗口我才接受」门槛：最前台 App 必须是承载本会话的终端。
+/// 判定：最前台 App pid ∈（本进程祖先进程 ∪ 各 tmux client 的祖先进程）；取不到前景 App 时一律不接。
+/// 只有真按了 Cmd+V 时才调（内部起 2-3 个子进程），不进热路径。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_window_is_frontmost() -> bool {
+    let Some(front) = macos_frontmost_pid() else { return false };
+    let mut hosts = ancestor_pids(std::process::id() as i32);
+    if std::env::var_os("TMUX").is_some()
+        && let Some(bin) = crate::session::tmux_bin()
+        && let Ok(out) = std::process::Command::new(bin).args(["list-clients", "-F", "#{client_pid}"])
+            .stderr(std::process::Stdio::null()).output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<i32>() { hosts.extend(ancestor_pids(pid)); }
+        }
+    }
+    hosts.contains(&front)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn macos_window_is_frontmost() -> bool { true }
+
 pub(super) fn hhmmss_now() -> String {
     // Local clock formatting via libc localtime_r for crisp HH:MM:SS without extra crates.
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
@@ -49,4 +104,16 @@ pub(super) fn hhmmss_now() -> String {
         }
     }
     format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lsappinfo_pid_from_info_output() {
+        assert_eq!(parse_lsappinfo_pid("    pid = 19969 !cgsConnection !signalled"), Some(19969));
+        assert_eq!(parse_lsappinfo_pid("  [ NULL ]  [ NULL ]"), None);
+        assert_eq!(parse_lsappinfo_pid(""), None);
+    }
 }
