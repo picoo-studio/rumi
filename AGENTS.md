@@ -2,7 +2,7 @@
 
 本文件只写**做事规则**。模块职责、机制、当前代码量、必留功能清单等**事实**记录在 `docs/ARCHITECTURE.md`，两边不重复；需要事实时去查它，不要在此复述。
 
-每轮流程：先读架构 → 判断落点 → 在 `.worktrees` 里开分支 → 改代码 → 验证 → 合入 `main` → 清理 worktree → 推送到 `origin/main`（没推到远端不算结束）。
+每轮流程：先读架构 → 判断落点 → 在 `.worktrees` 里开分支 → 改代码 → 验证 → 按 §6 演进版本号（与改动同批）→ 合入 `main` → 清理 worktree → 推送 `main` 与 `v<版本>` tag 到 `origin/main`（没推到远端不算结束）。
 
 ## 1. 先读架构
 - 必读 `docs/ARCHITECTURE.md`（`docs/archive/` 是旧版多设备 Hub 归档，不要按旧架构设计）。
@@ -31,5 +31,15 @@
 
 ## 5. 验证
 - 构建缓存共享：靠各机环境变量 `export CARGO_TARGET_DIR=$HOME/Documents/GitHub/rumi/target`（写进 shell rc），**仓库内 `.cargo/config.toml` 不写机器绝对路径**（换机即编译失败，cargo 也不展开 `~`）；设了变量则 worktree 直接复用主仓依赖产物（不再各自冷编译）；多 worktree 同时构建会在 cargo 文件锁上排队。
-- 每次改动后在 worktree 内跑 `cargo test`（全部通过）+ `cargo clippy --all-targets`（不引入新 warning）+ 核对非测试代码行数（排除 `#[cfg(test)]` 段，确认未超上限且未靠压行凑预算）。
-- 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支；`git push origin main`，确认 `origin/main` 已含该提交（`git rev-list --count origin/main..main` 为 0）才算做完。
+- 每次改动后在 worktree 内跑 `cargo test`（全部通过）+ `cargo clippy --all-targets`（不引入新 warning）+ 核对非测试代码行数（排除 `#[cfg(test)]` 段，确认未超上限且未靠压行凑预算）；版本号已按 §6 bump 且 `Cargo.lock` 跟着改。
+- 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支；`git push origin main`，确认 `origin/main` 已含该提交（`git rev-list --count origin/main..main` 为 0）才算做完；同一轮按 §6 打 tag 并推上去。
+
+## 6. 版本号（semver，每轮自动演进）
+- **唯一事实源**：`Cargo.toml` 的 `version`（`rumi --version`、preamble、TUI 底栏 `vX.Y.Z (短sha)` 都读 `env!("CARGO_PKG_VERSION")`）；文档与源码里不写死当前版本号（例示可以），**测试里的版本断言一律用 `env!CARGO_PKG_VERSION` 拼**，不许写 `v0.4.0` 这种硬字。
+- **不用等用户提，每轮自动 bump 一位**（本轮多条改动取**最高**级别）：
+  - `patch`（Z+1）：修缺陷（`fix(...)`）、纯文档/文案/间距/颜色微调、内部重构与性能优化、纪律/流程/注释本身——对外行为不变。
+  - `minor`（Y+1、Z 归零）：新增或改变用户可见能力（`feat(...)`：新命令、新交互、底栏/面板新项、执行器新能力），以及 **0.y.z 阶段的口径/格式不兼容变更**（历史文件字段、`--trace` 契约、CLI 参数语义）。
+  - `major`（X+1、Y/Z 归零）：**1.0.0 之后**的对外不兼容破坏；0.y.z 阶段一律落成 minor。
+- **同批提交**：bump 写进本轮改动的同一条提交（改 `Cargo.toml`，`Cargo.lock` 随之更新），不单提 release 提交、不为此另开 worktree；同一轮里反复试验不重复 bump，回滚则版本号也回退。
+- **打 tag**：合入推送后 `git tag vX.Y.Z <合入提交> && git push origin vX.Y.Z`，tag 就是发布点（`rumi update` 跟的是 `origin/main`，不看 tag）；`git tag --points-at origin/main` 应能看到本轮版本。
+- 版本号变动会改变底栏与 `rumi --version` 的输出，也会让 `↑` 更新提示因为 sha 不同而亮起——这是预期，不是 bug。

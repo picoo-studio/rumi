@@ -641,7 +641,7 @@ mod tests {
             band.push_str(s);
             x += UnicodeWidthStr::width(s).max(1) as u16;
         }
-        assert!(band.starts_with("93.2K  提醒 1  v0.4.0"), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
+        assert!(band.starts_with(&format!("93.2K  提醒 1  v{}", env!("CARGO_PKG_VERSION"))), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
         assert!(row.ends_with(") "), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
     }
 
@@ -1022,7 +1022,7 @@ mod tests {
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
         assert!(row.trim_end().ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
-        assert!(row.contains("0.4.0") && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
+        assert!(row.contains(env!("CARGO_PKG_VERSION")) && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
     }
 
     #[test]
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(row.trim_start().starts_with("~/Documents/GitHub/rumi"), "左下角是工作目录：{row:?}");
         assert!(row.trim_end().ends_with(footer_version().as_str()), "右下角还是版本号：{row:?}");
         let after = row.split("~/Documents/GitHub/rumi").nth(1).unwrap_or_default();
-        assert!(after.starts_with(' ') && after.trim_start().starts_with("v0.4.0"), "目录与版本号之间至少隔 1 格：{row:?}");
+        assert!(after.starts_with(' ') && after.trim_start().starts_with(&format!("v{}", env!("CARGO_PKG_VERSION"))), "目录与版本号之间至少隔 1 格：{row:?}");
     }
 
     #[test]
@@ -1057,7 +1057,7 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(row_of(buffer, 11, 60).trim_end().ends_with(footer_version().as_str()), "末行右端是版本号");
-        assert!(!row_of(buffer, 0, 60).contains("0.4.0"), "顶部不放版本号");
+        assert!(!row_of(buffer, 0, 60).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))), "顶部不放版本号");
     }
 
     #[test]
