@@ -1,4 +1,4 @@
-//! TUI Markdown 统一渲染器（含 frontmatter、双链、表格与阅读视图）。
+//! TUI Markdown 统一渲染器（含 frontmatter、表格与阅读视图）。
 
 use std::borrow::Cow;
 use std::sync::Arc;

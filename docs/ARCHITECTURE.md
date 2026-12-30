@@ -23,23 +23,23 @@
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
 |---|---|
-| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标事件分发（左键选中交给 `select.rs`，松开且未拖动才算点击链接）、滚轮滚动、视口下方至少藏着 10 轮对话（`Entry::User` 开头的块）时底部居中浮「↓」按钮（本体一行、accent 底色+黑粗箭头（不与 code_bg 撞色），四周背景色空白（上 2 行、下 1 行、左右各 3 列）；最后绘制、盖住底下带底色内容并显式抹回终端默认背景），点击跳回最新）、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（`~/`、cwd 相对、`~/.rumi/notes`、`[[笔记名]]` 均可解析）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
-| `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话、`Ctrl+Y` 复制上一条回复、`End`/`Ctrl+End` 跳回最新）、斜杠命令（`/clear`、`/compact`、`/copy`、`/lesson`、`/update`、`/restart`、`/help`） |
+| `mod.rs` | 终端初始化、事件循环、画完把隐藏的终端光标移回输入光标（否则进行中状态行每 80ms 重画会把输入法候选框带跑）、鼠标事件分发（左键选中交给 `select.rs`，松开且未拖动才算点击链接）、滚轮滚动、视口下方至少藏着 10 轮对话（`Entry::User` 开头的块）时底部居中浮「↓」按钮（本体一行、accent 底色+黑粗箭头（不与 code_bg 撞色），四周背景色空白（上 2 行、下 1 行、左右各 3 列）；最后绘制、盖住底下带底色内容并显式抹回终端默认背景），点击跳回最新）、点击 HTTP/HTTPS 目标开默认浏览器、点击 md 目标开侧栏（相对来源文档目录解析，找不到再按 cwd；`~/` 与绝对路径照常）、后台 `/update`、`/restart` 原地 `exec` 重启（不断 `tmux`/SSH） |
+| `app.rs` | `UiState`、键盘分发（空闲 2s 内双击 `Ctrl+C` 退出、运行中 `Enter` 平滑插话、`Ctrl+Y` 复制上一条回复、`End`/`Ctrl+End` 跳回最新）、斜杠命令（`/clear`、`/compact`、`/copy`、`/lesson`、`/session`、`/update`、`/restart`、`/help`（`/?`）） |
 | `agent.rs` | UI 侧的流式文本增量、按 `CallId` 匹配工具状态、图片附件、`tool_arg_hint`（剥离 `set -e` 前缀，shell 72 / path & search 48）；`SteerQueue` 由 `agent.rs` 转出、消费在 `turn::ContextHook` |
-| `history.rs` | 按工作目录 FNV-1a 哈希持久化到 `~/.rumi/history/<hash>.json`（`version: 1`），原子写；`/clear` 归档（`history/archive/<key>-<时间>.json`，不删除） |
+| `history.rs` | 按**会话 key**（工作区目录 FNV-1a 哈希；设了 `RUMI_SESSION` 或 tmux 会话名再混一路，同工作区可并排多会话）持久化到 `~/.rumi/history/<key>.json`（`version: 1`），原子写（临时文件 + rename）；新会话还没有自己的文件时以工作区历史为底（换会话不丢旧对话）；`input_hist` 只留末尾 200 条（上箭头翻的就是它）；`/clear` 只清对话（`entries` / `messages` 清空，`input_hist` 保留）、旧文件归档到 `history/archive/<key>-<时间>.json`（不删除） |
 | `view.rs` | 对话流、输入框（每帧把输入光标屏幕坐标存到 `UiState::input_cursor`）、底部单行（左 toast；右下角版本号 `v0.4.0 (短sha)`，sha 由 `build.rs` 编进二进制；无提示行）；用户提问那一句用二档正文色（不抢一档白粗）；工具动作不落行（成功与失败都不留工具行，只存 `Entry::Tool` 供匹配/状态用），只在末尾一行「正在 xxx」现形：与正文首字对齐、无前缀记号、无斜体，运行中工具名单独扫光、带 `：<参数>` 与 ≥2s 的秒数；同一回合的多段回复（正文 → 工具调用 → 正文 …）并成一组，只首段带 `rumi 时间`（`reply_groups` + `Group.grouped`）；`scroll_from_bottom` 钳制至 `max_scroll`；视口下方至少藏着 10 轮对话时底部居中浮「↓」按钮并记命中区（`jump_hit`；最后绘制、块内抹回终端默认背景，优先级高于行内代码底色与选中高亮）；右侧面板展开时左侧整屏降一档（正文压 `dim`，可点链接只降到正文白+下划线，仍看得出可点）；每帧把可见行（原文 + 折行延续标记）交给 `select.rs` |
 | `paint.rs` | 软换行（ASCII 代码/路径按整块换行、行内代码整块移行、末行孤字把上一行末字挪下来）、悬挂缩进、中文避头点、滚动条、截断工具函数 |
-| `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，仅浏览任意目录 `.md` 与渲染单个 `.md`（默认 `./notes` → `~/.rumi/notes` → `cwd`），轻量预扫标题避免双倍渲染，支持目录侧边栏（TOC） |
-| `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、`[[wiki]]` 双链、短 URL、表格及窄栏卡片降级）；行内代码有色底时左右各留一格同底色空白（背景不贴字）、折行时整块不拆；**三档明度**——一档 `self_corner` 白+加粗（标题、段落里的 `**加粗**`、结论、卡片标题）> 二档 `body` 白（论点解释、列表后续描述、行内代码与代码块、表格数据，代码靠 `code_bg` 区分；正文保持白，不压灰；**列表项标签与表头（列头）用正文色加粗**（对话与笔记都生效：列表项开头的 `标签：` 自动加粗、手写的 `**标签**` 也保持正文色，不抢纯白）> 三档 `dim`（引用块、补充说明、列表与任务标记、表格边框、分隔线、卡片字段名）；只有真能跳的链接（网页 url、本地 `.md`）才染链接蓝+下划线（本地 `.md` 与网页链接同色，点开走右侧栏），其余本地路径按正文排（形式跟随功能）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
+| `detail.rs` | 通用 Markdown 展示面板：无业务/笔记/任务概念，只渲染单个 `.md`（`Target::Closed | Doc(路径)`）；2s 轮询文件戳（mtime＋长度），没变就不重排；轻量预扫标题（`count_toc_headings` ≥ `TOC_MIN`）决定是否开 TOC 侧栏，正文宽度上限 96 列 |
+| `markdown.rs` | 通用 Markdown 渲染（YAML frontmatter 提取、H1 去重、TOC 提取与预扫、短 URL、表格及窄栏卡片降级 — 没有双链 / note 概念，本地文档一律写成标准 `.md` 路径）；行内代码有色底时左右各留一格同底色空白（背景不贴字）、折行时整块不拆；**三档明度**——一档 `self_corner` 白+加粗（标题、段落里的 `**加粗**`、结论、卡片标题）> 二档 `body` 白（论点解释、列表后续描述、行内代码与代码块、表格数据，代码靠 `code_bg` 区分；正文保持白，不压灰；**列表项标签与表头（列头）用正文色加粗**（对话与笔记都生效：列表项开头的 `标签：` 自动加粗、手写的 `**标签**` 也保持正文色，不抢纯白）> 三档 `dim`（引用块、补充说明、列表与任务标记、表格边框、分隔线、卡片字段名）；只有真能跳的链接（网页 url、本地 `.md`）才染链接蓝+下划线（本地 `.md` 与网页链接同色，点开走右侧栏），其余本地路径按正文排（形式跟随功能）；本地 `.md` 链接渲染为标准路径（cwd 相对 / `~/` / 绝对） |
 | `links.rs` | 网页目标与显示文本独立保存；折行、表格和视口命中保留完整 URL；点击后先问「正在看这个会话的设备」：活跃 tmux client 来自 SSH 就一次性 ssh 过去 `open <URL>`（目标取 `RUMI_REMOTE_TARGET` 或 `~/.rumi/config.json` 的 `remote_target`；URL 走 stdin）退出 0 算远端接走，否则回退本机系统浏览器 |
 | `clipboard.rs` | 剪贴板文字与 PNG 截图双向：写文字（`/copy`/鼠标选中）在远端时 ssh `pbcopy`、本机用 arboard；粘贴读文字或 PNG，最活跃 tmux client 来自 SSH 就一次性 ssh 过去用内置 JXA 读 `NSPasteboard`（目标取 `RUMI_REMOTE_TARGET` 或 `~/.rumi/config.json` 的 `remote_target`），存 `~/.rumi/cache/clipboard/clipboard-N.png`（同内容复用已有文件；输入框已有该图占位不重复插入；提交时附件按路径去重）；本机与 `rumi attach` 客户端的 Cmd+V 轮询都只在前台是承载本会话的终端（`lsappinfo front` 的 pid ∈ 本进程祖先 / tmux client 祖先）时才接受，否则贴给别的应用（钉钉等）的图也会被截进输入框 |
 | `select.rs` | 鼠标选中对话记录并复制：拖选、双击选词（字母数字/下划线连排，标点单选）、三击整行（含折行延续）；松开即写剪贴板并发 toast；生成中/滚动/`Esc`/单击清选区；只映射视口可见行 |
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,804` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,204 / 1,000 行**，已超软上限，待抽瘦）、23 个 Rust 源文件、76 个单测（`#[test]` 75 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,803` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,205 / 1,000 行**，已超软上限，待抽瘦）、23 个 Rust 源文件、76 个单测（`#[test]` 75 + `#[tokio::test]` 1，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 484）继续加功能前先评估抽重复或拆分。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
-- **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）；不再有 `~/.rumi/bin` 下的钩子脚本。
-- **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。
+- **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）与 `README.md`（双机部署说明）；不再有 `~/.rumi/bin` 下的钩子脚本。
+- **必留功能**：右侧详情面板（TOC 侧栏、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具只按需注册，不得启动时全量注册）。
 - **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染；鼠标选中只映射视口可见行（O(可见行字符数)，不扫整段历史），无选区时不高亮拆 span。
