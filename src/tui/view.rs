@@ -1,6 +1,6 @@
 //! Main TUI rendering: transcript (viewport-sliced cache), composer, and footer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Palette;
 
-use super::app::{Entry, Group, LinkHit, UiState};
+use super::app::{Entry, Group, LinkHit, TOKEN_ANIM_MS, TokenAnim, UiState};
 use super::detail;
 use super::links::RenderLine;
 use super::markdown::{self, wrap_lines};
@@ -82,10 +82,30 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(palette.dim)))), left);
 }
 
-/// 底栏状态带上的会话累计 token 文案：`120.0K `（末尾一格与其它项同样的间隔）；总数为 0 时为空串。
-fn footer_tokens(ui: &UiState) -> String {
-    let total = { let s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.input_tokens + s.output_tokens };
-    if total > 0 { format!("{} ", format_tokens(total)) } else { String::new() }
+/// 底栏状态带上的会话上下文 token 文案：`93.2K `（末尾一格与其它项同样的间隔）；还没调过模型时为空串。
+/// 数字取 `Stats.context_tokens`（最近一次模型调用的输入 token＝当次上下文长度，与 magpie 同口径）；
+/// 新值到达时从当前显示值缓动过去（ease-out，≈400ms），每帧按此刻的中间值画。
+fn footer_tokens(ui: &mut UiState) -> String {
+    let target = { let s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens };
+    if target == 0 { ui.token_anim = None; return String::new(); }
+    let now = Instant::now();
+    let shown = match ui.token_anim {
+        None => { ui.token_anim = Some(TokenAnim { from: 0, to: target, started: now }); 0 }
+        Some(a) if a.to != target => {
+            let from = token_anim_value(&a, now);
+            ui.token_anim = Some(TokenAnim { from, to: target, started: now });
+            from
+        }
+        Some(a) => token_anim_value(&a, now),
+    };
+    format!("{} ", format_tokens(shown))
+}
+
+/// 动画在 `now` 这一刻的显示值：ease-out（快起慢停），到点就对齐 `to`。
+fn token_anim_value(a: &TokenAnim, now: Instant) -> u64 {
+    let t = (now.saturating_duration_since(a.started).as_millis() as f64 / TOKEN_ANIM_MS as f64).min(1.0);
+    let e = 1.0 - (1.0 - t) * (1.0 - t);
+    (a.from as f64 + (a.to as f64 - a.from as f64) * e).round() as u64
 }
 
 /// 底栏未读徽标文案：有未读 `提醒 N `；没未读但有历史 `提醒 `；一条通知都没有则不画。
@@ -895,25 +915,47 @@ mod tests {
     }
 
     #[test]
-    fn session_tokens_sit_in_the_footer_status_band_left_of_the_version() {
+    fn session_tokens_show_the_context_size_in_the_footer_and_animate_to_a_new_value() {
         use ratatui::{backend::TestBackend, Terminal};
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(120_000), "120.0K");
         assert_eq!(format_tokens(1_500_000), "1.5M");
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "~/repos/rumi".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let footer = |t: &Terminal<TestBackend>| row_of(t.backend().buffer(), 11, 60);
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        assert!(!row_of(terminal.backend().buffer(), 11, 60).contains('K'), "还没调过模型时底栏不写 token");
-        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.input_tokens = 100_000; s.output_tokens = 20_000; }
+        assert!(!footer(&terminal).contains('K'), "还没调过模型时底栏不写 token");
+        // 最近一次调用的输入 token（不是累加）；`output` 不参与这个数。
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.input_tokens = 500_000; s.output_tokens = 9_000; s.context_tokens = 120_000; }
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let footer = row_of(buffer, 11, 60);
-        assert!(footer.contains("120.0K"), "底栏状态带有会话累计 token：{footer:?}");
+        assert!(footer(&terminal).contains(" 0 "), "新值到达那一帧从 0 开始缓动：{:?}", footer(&terminal));
+        std::thread::sleep(Duration::from_millis(160));
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let mid = footer(&terminal);
+        assert!(mid.contains('K') && !mid.contains("120.0K"), "中间帧正在往新值走（ease-out）：{mid:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let footer = footer(&terminal);
+        assert!(footer.contains("120.0K"), "到点对齐到当次上下文长度，不是会话累加：{footer:?}");
         assert!(footer.ends_with(footer_version().as_str()), "版本号仍在最右：{footer:?}");
         let (ti, vi) = (footer.find("120.0K").unwrap(), footer.find(footer_version().as_str()).unwrap());
         assert!(ti < vi, "token 在版本号左侧、同属右对齐的状态带：{footer:?}");
         assert!(footer.starts_with(" ~/repos/rumi"), "左侧仍是工作目录：{footer:?}");
-        assert!(row_of(buffer, 8, 60).chars().all(|c| c == '─'), "输入框上方横线整宽、不挂仪表");
+        assert!(row_of(terminal.backend().buffer(), 8, 60).chars().all(|c| c == '─'), "输入框上方横线整宽、不挂仪表");
+        assert!(!ui.token_anim_running(), "动画到点后不再要求重绘");
+    }
+
+    #[test]
+    fn context_tokens_come_back_right_after_a_restart() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "~/repos/rumi".into());
+        // 模拟重启：历史里带回来的上下文长度，动画起点就等于它（不播增长动画）。
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
+        ui.token_anim = Some(TokenAnim { from: 93_200, to: 93_200, started: Instant::now() });
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let footer = row_of(terminal.backend().buffer(), 11, 60);
+        assert!(footer.contains("93.2K"), "重启后第一帧就有上次的数，不等下一轮：{footer:?}");
     }
 
     #[test]

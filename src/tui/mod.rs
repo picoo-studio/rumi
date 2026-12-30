@@ -139,7 +139,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     tokio::time::sleep_until(at.into()).await;
                 }
             }, if flush_deadline.is_some() => {}
-            _ = tick.tick(), if ui.running => dirty = true,
+            _ = tick.tick(), if ui.running || ui.token_anim_running() => dirty = true,
             _ = notice_poll.tick() => {
                 for n in notices.poll() { ui.push_system_notice(&n); dirty = true; }
                 let unread = notices.unread();                       // 徽标数只看磁盘，不自增计数

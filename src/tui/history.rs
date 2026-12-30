@@ -22,6 +22,9 @@ struct PersistedHistory {
     messages: Vec<Message>,
     #[serde(default)]
     input_hist: Vec<String>,
+    /// 上次会话的上下文长度（最近一次模型调用的输入 token）；重启就先把原来的数摆回去，不等下一轮。
+    #[serde(default)]
+    context_tokens: u64,
 }
 
 #[derive(Default)]
@@ -29,6 +32,7 @@ pub(crate) struct LoadedHistory {
     pub(super) entries: Vec<Entry>,
     pub(crate) messages: Vec<Message>,
     pub(super) input_hist: Vec<String>,
+    pub(super) context_tokens: u64,
 }
 
 /// Stable FNV-1a 64-bit hash so each workspace gets its own history file across runs.
@@ -82,14 +86,14 @@ fn load_from(path: &Path) -> LoadedHistory {
         return LoadedHistory::default();
     };
     if parsed.version != FORMAT_VERSION { return LoadedHistory::default(); }
-    LoadedHistory { entries: parsed.entries, messages: parsed.messages, input_hist: parsed.input_hist }
+    LoadedHistory { entries: parsed.entries, messages: parsed.messages, input_hist: parsed.input_hist, context_tokens: parsed.context_tokens }
 }
 
-pub(super) fn save(cwd: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String]) -> Result<(), String> {
-    save_to(&path_for(cwd), entries, messages, input_hist)
+pub(super) fn save(cwd: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String], context_tokens: u64) -> Result<(), String> {
+    save_to(&path_for(cwd), entries, messages, input_hist, context_tokens)
 }
 
-fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String]) -> Result<(), String> {
+fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String], context_tokens: u64) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "历史文件路径没有父目录".to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("创建历史目录失败：{e}"))?;
     let start = input_hist.len().saturating_sub(MAX_INPUT_HIST);
@@ -99,6 +103,7 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
         entries: entries.iter().filter(|e| !matches!(e, Entry::Hint { .. })).cloned().collect(),
         messages: messages.to_vec(),
         input_hist: input_hist[start..].to_vec(),
+        context_tokens,
     }).map_err(|e| format!("序列化历史失败：{e}"))?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let temp = parent.join(format!(".history-{}-{nanos}.tmp", std::process::id()));
@@ -187,7 +192,7 @@ mod tests {
             Entry::Hint { text: "已复制 3 字".into() },
             Entry::System { text: "提示".into() },
         ];
-        save_to(&path, &entries, &[], &[]).unwrap();
+        save_to(&path, &entries, &[], &[], 0).unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.entries.len(), 2, "临时提示不落盘：{:?}", loaded.entries);
         assert!(matches!(&loaded.entries[1], Entry::System { .. }), "System 通知照旧保留");
@@ -208,9 +213,10 @@ mod tests {
         ];
         let messages = vec![Message::from("你好"), Message::assistant("你好，有什么需要？")];
         let input_hist = vec!["你好".into(), "/tasks".into()];
-        save_to(&path, &entries, &messages, &input_hist).unwrap();
+        save_to(&path, &entries, &messages, &input_hist, 93_200).unwrap();
         let loaded = load_from(&path);
         assert_eq!((loaded.entries.len(), loaded.messages, loaded.input_hist), (entries.len(), messages, input_hist));
+        assert_eq!(loaded.context_tokens, 93_200, "上下文长度随历史落盘，重启不用等下一轮");
 
         fs::write(&path, "{not json").unwrap();
         assert!(load_from(&path).entries.is_empty());

@@ -103,14 +103,24 @@ pub(super) struct UiState {
     pub(super) jump_hit: Option<(u16, u16, u16, u16)>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
-    /// 整个会话的模型调用统计（`turn::ContextHook` 每轮 outcome 里累加）；输入框上方右端的 token 总数从这里读。
+    /// 模型调用统计（`turn::ContextHook` 每轮 outcome 里写）；底栏右端的上下文 token 从 `context_tokens` 读。
     pub(super) stats: crate::turn::StatsHandle,
+    /// 底栏 token 数字的变化动画（新值到达时从当前显示值缓动过去）；
+    /// `None`／到点后不占额外重绘。
+    pub(super) token_anim: Option<TokenAnim>,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: Option<String>, pub(super) compact_running: bool,
     /// 执行器通知（不进对话流）：最近若干条、未读条数、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
     pub(super) notice_unread: usize,
     pub(super) notice_hit: Option<(u16, u16, u16)>,
 }
+
+/// 底栏 token 数字的变化动画时长（≈ 400ms，按 80ms 的 tick 推进，约 5 帧）。
+pub(super) const TOKEN_ANIM_MS: u64 = 400;
+
+/// 底栏 token 显示值的缓动：从 `from` 走到 `to`，`started` 起算（ease-out：先快后慢）。
+#[derive(Clone, Copy)]
+pub(super) struct TokenAnim { pub(super) from: u64, pub(super) to: u64, pub(super) started: Instant }
 
 /// 内存里最多留多少条通知给右侧面板看（更早的只留在 `~/.rumi/notify/`）。
 pub(super) const NOTICE_KEEP: usize = 50;
@@ -124,9 +134,14 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false,
             notices: Vec::new(), notice_unread: 0, notice_hit: None,
         }
+    }
+
+    /// 底栏 token 数字还在动（没到点就继续重绘，否则数字会卡在半路）。
+    pub(super) fn token_anim_running(&self) -> bool {
+        self.token_anim.is_some_and(|a| a.started.elapsed() < Duration::from_millis(TOKEN_ANIM_MS))
     }
 
     /// 临时提示：对话流里的一行（`Entry::Hint`），不落盘 → 重启后不存在。
@@ -159,10 +174,14 @@ impl UiState {
         self.history = loaded.messages;
         self.input_hist = loaded.input_hist;
         self.transcript_cache.clear();
+        // 上下文长度也跟着历史长回来：重启/重开就直接摆回上次的数，不等下一轮（不播动画）。
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens = loaded.context_tokens;
+        self.token_anim = (loaded.context_tokens > 0).then(|| TokenAnim { from: loaded.context_tokens, to: loaded.context_tokens, started: Instant::now() });
     }
 
     pub(super) fn save_history(&mut self) {
-        if let Err(err) = history::save(&self.cwd, &self.entries, &self.history, &self.input_hist) {
+        let context_tokens = self.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens;
+        if let Err(err) = history::save(&self.cwd, &self.entries, &self.history, &self.input_hist, context_tokens) {
             self.push_error(err);
         }
     }
@@ -339,6 +358,9 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         "/clear" => {
             ui.entries.clear(); ui.transcript_cache.clear(); ui.streaming.clear();
             ui.history.clear(); ui.scroll_from_bottom = 0;
+            // 对话清空，上下文长度也归零（下次模型调用后重新长上来）。
+            ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens = 0;
+            ui.token_anim = None;
             match history::archive(&ui.cwd) {
                 Some(path) => ui.push_hint(format!("已清空对话（旧历史已归档：{}）", path.file_name().and_then(|n| n.to_str()).unwrap_or("archive"))),
                 None => ui.push_hint("已清空对话"),

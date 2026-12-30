@@ -36,6 +36,9 @@ pub(crate) struct Stats {
     pub(crate) model_ms: u64,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
+    /// 最近一次模型调用的输入 token（＝当次请求的上下文长度，含缓存命中的那部分；
+    /// 与 magpie 的 `in + cache_read` 同源）；底栏右端显示它，不是累加。
+    pub(crate) context_tokens: u64,
     /// 上一次模型调用的开始时刻，用来算 `model_ms`。
     pub(crate) pending_at: Option<Instant>,
 }
@@ -108,6 +111,8 @@ impl AgentHook for ContextHook {
         }
         s.input_tokens += resp.usage.input_tokens.unwrap_or(0);
         s.output_tokens += resp.usage.output_tokens.unwrap_or(0);
+        // 上下文长度只看最近一次调用；没报就沿用上一个值（不归零）。
+        if let Some(n) = resp.usage.input_tokens { s.context_tokens = n; }
         OutcomeAction::proceed()
     }
 }
