@@ -189,8 +189,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体一行（底色+左右留白），四周用背景色空白包一圈——
-/// 上 2 行、下 1 行（贴底就空这一行）、左右各 3 列。
+/// 滚离底部时右下角贴边浮一个「↓」按钮（Copilot 式）：按钮本体一行（底色），四周用背景色空白包一圈——
+/// 上 2 行、下 1 行（贴底就空这一行）、左 3 列；右侧贴到内容列边缘，最右一列留给滚动条。
 const JUMP_LABEL: &str = "    ↓    ";
 const JUMP_TOP: u16 = 2;
 const JUMP_H: u16 = JUMP_TOP + 2; // 上空白 ×2 + 按钮行 + 下空白 ×1
@@ -199,14 +199,13 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if ui.scroll_from_bottom == 0 { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
     let pad_x = 3u16;
-    let bw = w + pad_x * 2;
-    if area.width <= bw + 2 || area.height <= JUMP_H { return; }
-    let x = area.x + (area.width - bw) / 2;
+    let bw = w + pad_x;
+    if area.width < bw + 1 || area.height <= JUMP_H { return; }
+    let x = area.x + area.width - 1 - bw; // 右贴边：最右一列是滚动条，不盖住它
     let y = area.y + area.height - JUMP_H; // 贴底：块的下留白行就是底部空的那一行
     let blank = || Line::from(Span::raw(" ".repeat(bw as usize)));
     let label = Style::default().bg(ui.palette.code_bg).fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
-    let side = " ".repeat(pad_x as usize);
-    let mid = Line::from(vec![Span::raw(side.clone()), Span::styled(JUMP_LABEL, label), Span::raw(side)]);
+    let mid = Line::from(vec![Span::raw(" ".repeat(pad_x as usize)), Span::styled(JUMP_LABEL, label)]);
     let mut lines = vec![blank(), blank()];
     lines.push(mid);
     lines.push(blank());
@@ -383,7 +382,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
     } else if ui.scroll_from_bottom > 0 {
-        spans.push(Span::styled("已向上滚动 · End 或点底部「↓」跳回最新", Style::default().fg(p.dim)));
+        spans.push(Span::styled("已向上滚动 · End 或点右下「↓」跳回最新", Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -701,7 +700,7 @@ mod tests {
         let row_of = |y: u16| { let mut r = String::new(); let mut x = 0u16;
             while x < 60 { let symbol = buffer[(x, y)].symbol(); r.push_str(symbol); x += UnicodeWidthStr::width(symbol).max(1) as u16; } r };
         let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
-        assert_eq!((r1 - r0, hi - lo), (4, 15), "4 行（上 2 空白 + 按钮 + 下 1 空白）× 15 列（左右各 3 格空白）：{r0}..{r1} {lo}..{hi}");
+        assert_eq!((r1 - r0, hi - lo), (4, 12), "4 行（上 2 空白 + 按钮 + 下 1 空白）× 12 列（左 3 格空白 + 9 格按钮）：{r0}..{r1} {lo}..{hi}");
         let btn_row = r0 + 2;
         assert!(row_of(btn_row).contains('↓'), "第 3 行是箭头：{:?}", row_of(btn_row));
         assert!(!row_of(btn_row).contains("回到最新"), "按钮不带文字");
@@ -715,9 +714,10 @@ mod tests {
         }
         for c in [lo, lo + 1, lo + 2] { assert_ne!(buffer[(c, btn_row)].bg, bg, "左侧第 {c} 列应是背景色空白"); }
         assert_eq!(buffer[(lo + 3, btn_row)].bg, bg, "第 4 列才是按钮底色起点");
+        assert_eq!((lo, hi, hi - lo), (47, 59, 12), "右下贴边：块右缘到内容列边缘 59（最右列 59 留给滚动条）");
+        assert_ne!(buffer[(59, btn_row)].bg, bg, "滚动条那一列不被按钮盖住");
         assert_eq!(r1 as usize, 12, "贴到底：块的最后一行就是屏幕最后一行");
-        let left = lo as i32; let right = 60 - hi as i32;
-        assert!((left - right).abs() <= 1, "按钮应水平居中：left={left} right={right}");
+        assert_eq!(buffer[(hi - 1, btn_row)].bg, bg, "按钮底色一直贴到右缘");
         ui.scroll_from_bottom = 0;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         assert!(ui.jump_hit.is_none(), "跳回底部后按钮应消失");
