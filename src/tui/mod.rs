@@ -62,6 +62,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut paste_poll = tokio::time::interval(Duration::from_millis(40));
+    let mut notices = crate::notify::Inbox::open();
+    let mut notice_poll = tokio::time::interval(Duration::from_millis(1000));
     let poll_macos_paste = cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none();
     let mut cmd_v_was_down = false;
     let mut last_draw = Instant::now() - FRAME_MIN;
@@ -135,6 +137,9 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                 }
             }, if flush_deadline.is_some() => {}
             _ = tick.tick(), if ui.running || ui.toast.is_some() => dirty = true,
+            _ = notice_poll.tick() => {
+                for n in notices.poll() { ui.push_notice(n.line()); dirty = true; }
+            }
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();
                 if down && !cmd_v_was_down && !clipboard::has_text() {

@@ -93,7 +93,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b
                     }
                     Entry::System { text } => {
-                        let mut b = wrapped_lines(wrap_lines(vec![Span::raw(BODY_INDENT), Span::styled(text.clone(), Style::default().fg(p.dim))], width, BODY_INDENT.len()));
+                        let mut spans = vec![Span::raw(BODY_INDENT)];
+                        spans.extend(crate::notify::spans(text, &p));
+                        let mut b = wrapped_lines(wrap_lines(spans, width, BODY_INDENT.len()));
                         b.push(RenderLine::default());
                         b
                     }

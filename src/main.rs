@@ -2,6 +2,7 @@ mod cli;
 mod compact;
 mod config;
 mod inbox;
+mod notify;
 mod session;
 mod theme;
 mod tui;
