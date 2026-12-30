@@ -189,15 +189,15 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时右下角浮一个「↓ 回到最新」按钮（Copilot 式），点击或 End 跳回最新。
-const JUMP_LABEL: &str = " ↓ 回到最新 ";
+/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：无文字，自带底色与左右留白，点击或 End 跳回最新。
+const JUMP_LABEL: &str = "  ↓  ";
 fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     ui.jump_hit = None;
     if ui.scroll_from_bottom == 0 || area.height == 0 { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
-    if area.width <= w + 1 { return; }
-    let rect = Rect { x: area.x + area.width - w - 1, y: area.y + area.height - 1, width: w, height: 1 };
-    let style = Style::default().fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
+    if area.width <= w + 2 { return; }
+    let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height - 1, width: w, height: 1 };
+    let style = Style::default().bg(ui.palette.code_bg).fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
     frame.render_widget(Paragraph::new(Line::from(Span::styled(JUMP_LABEL, style))), rect);
     ui.jump_hit = Some((rect.y, rect.x, rect.x + rect.width));
 }
@@ -371,7 +371,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
     } else if ui.scroll_from_bottom > 0 {
-        spans.push(Span::styled("已向上滚动 · End 或点右下「↓ 回到最新」跳回最新", Style::default().fg(p.dim)));
+        spans.push(Span::styled("已向上滚动 · End 或点底部「↓」跳回最新", Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -686,10 +686,13 @@ mod tests {
             row.push_str(symbol);
             x += UnicodeWidthStr::width(symbol).max(1) as u16;
         }
-        assert!(row.contains("回到最新"), "滚动后右下角应有跳回按钮：{row:?}");
+        assert!(row.contains('↓'), "滚动后底部应有跳回按钮：{row:?}");
+        assert!(!row.contains("回到最新"), "按钮不带文字：{row:?}");
         let (jr, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
         assert_eq!(jr, 11);
         assert!(lo < hi && hi <= 60, "{lo}..{hi}");
+        let left = lo as i32; let right = 60 - hi as i32;
+        assert!((left - right).abs() <= 1, "按钮应水平居中：left={left} right={right}");
         ui.scroll_from_bottom = 0;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         assert!(ui.jump_hit.is_none(), "跳回底部后按钮应消失");
