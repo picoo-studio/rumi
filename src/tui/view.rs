@@ -70,12 +70,15 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
         right_used += FOOTER_GAP + bw;
     }
-    // 会话累计 token 也在状态带上（徽标左侧、与版本号同 `dim`）；还没调过模型（0）不画。
+    // 会话累计 token 也在状态带上（徽标左侧）；还没调过模型（0）不画。
+    // 数字在缓动（新旧值不同）时用主题色，停下就落回 `dim`；粗体是常驻的。
     let token = footer_tokens(ui);
     let tw = UnicodeWidthStr::width(token.as_str()) as u16;
     if tw > 0 && area.width > right_used + FOOTER_GAP + tw {
+        let fg = if token_value_changing(ui) { palette.accent } else { palette.dim };
+        let style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
         let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - tw, y: area.y, width: tw, height: area.height };
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(token, Style::default().fg(palette.dim)))), rect);
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(token, style))), rect);
         right_used += FOOTER_GAP + tw;
     }
     // 左端留 1 格边距，目录与右侧内容之间至少隔 1 格。
@@ -104,6 +107,12 @@ fn footer_tokens(ui: &mut UiState) -> String {
         Some(a) => token_anim_value(&a, now),
     };
     format_tokens(shown)
+}
+
+/// 底栏 token 数字此刻是否还在走（缓动中且新旧值不同）：变了用主题色，停下落回 `dim`；
+/// 重启带回来的值（`from == to`）不算变化。
+fn token_value_changing(ui: &UiState) -> bool {
+    ui.token_anim_running() && ui.token_anim.is_some_and(|a| a.from != a.to)
 }
 
 /// 动画在 `now` 这一刻的显示值：ease-out（快起慢停），到点就对齐 `to`。
@@ -623,6 +632,33 @@ mod tests {
         }
         assert!(band.starts_with("93.2K  提醒 1  v0.4.0"), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
         assert!(row.ends_with(") "), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
+    }
+
+    #[test]
+    fn tokens_are_always_bold_and_brighten_only_while_moving() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
+        let (accent, dim) = (ui.palette.accent, ui.palette.dim);
+        // 静止（含重启带回来的同一个值）：dim + 粗体。
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
+        ui.token_anim = Some(TokenAnim { from: 93_200, to: 93_200, started: Instant::now() });
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        let token_cell = |t: &Terminal<TestBackend>| {
+            let b = t.backend().buffer();
+            let x = (0..60u16).find(|&x| b[(x, 0)].symbol().starts_with(|c: char| c.is_ascii_digit())).expect("底栏要写上下文 token");
+            (b[(x, 0)].fg, b[(x, 0)].modifier)
+        };
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "静止时 dim，但一直粗体");
+        // 新值到达：缓动期间（数字在走）换主题色，粗体不变。
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 120_000; }
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (accent, Modifier::BOLD), "数字在走时用主题色");
+        // 动画到点：数字停下，落回 dim。
+        std::thread::sleep(Duration::from_millis(TOKEN_ANIM_MS + 100));
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "停下来就落回 dim");
+        assert!(!ui.token_anim_running(), "动画已到点");
     }
 
     #[test]
