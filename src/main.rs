@@ -280,7 +280,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = builder.build();
     match headless {
         Some((_, trace, prompt)) => cli::headless(&agent, prompt, &model_name, trace.as_deref(), &stats).await,
-        None => tui::run(agent, steer, model_name, cwd, client).await,
+        None => tui::run(agent, steer, model_name, cwd, stats, client).await,
     }
 }
 

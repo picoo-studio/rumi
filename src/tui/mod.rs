@@ -45,7 +45,7 @@ impl Drop for TermGuard {
     }
 }
 
-pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf, client: rig::providers::openai::OpenAI) -> anyhow::Result<()> {
+pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf, stats: crate::turn::StatsHandle, client: rig::providers::openai::OpenAI) -> anyhow::Result<()> {
     let mut inbox = crate::inbox::Inbox::open(&history::session_key(&cwd))?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -57,6 +57,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
 
     let mut ui = UiState::new(crate::theme::load(), model_name.clone(), cwd);
     ui.steer = steer;
+    ui.stats = stats;
     ui.load_history();
     let mut events = EventStream::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentMsg>();

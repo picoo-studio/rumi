@@ -103,6 +103,8 @@ pub(super) struct UiState {
     pub(super) jump_hit: Option<(u16, u16, u16, u16)>,
     pub(super) screen_width: u16, pub(super) input_cursor: Option<(u16, u16)>,
     pub(super) steer: super::agent::SteerQueue, pub(super) last_ctrl_c: Option<Instant>,
+    /// 整个会话的模型调用统计（`turn::ContextHook` 每轮 outcome 里累加）；输入框上方右端的 token 总数从这里读。
+    pub(super) stats: crate::turn::StatsHandle,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: Option<String>, pub(super) compact_running: bool,
     /// 执行器通知（不进对话流）：最近若干条、未读条数、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
@@ -122,7 +124,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false,
             notices: Vec::new(), notice_unread: 0, notice_hit: None,
         }
     }
