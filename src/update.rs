@@ -53,34 +53,53 @@ pub(crate) fn run_at(cwd: &Path, options: UpdateOptions) -> Result<String, Strin
     })
 }
 
-/// 后台看主线有没有新提交：启动后 2 秒先查一次，之后每 1 分钟一次，只读 `ls-remote`（不 fetch、不动工作区）。
-/// 状态变了才给 UI 发一条消息；没网、找不到仓库当没更新，不打扰。
-/// 一个轻量线程、随进程退出，不占渲染帧（一次检查 = 一个 git 子进程，本机实测 ≈ 3.4 秒，所以间隔不再短）。
+/// 后台巡探主线有没有新提交，两条路取 OR：
+/// - **快路（1s）**：读本地 `refs/remotes/origin/main`（本机 `git push` 那一瞬就改写；只读一个 41 字节的文件，无子进程、无网络）；
+/// - **慢路（60s）**：`git ls-remote origin refs/heads/main`（别的机器推的提交靠它；本机 ref 陈旧时也靠它）。
+///
+/// 两条都与编进二进制的 `RUMI_GIT_SHA` 比短 sha；结论变了才给 UI 发消息，没网/找不到仓库当没更新。
+/// 一个轻量线程、随进程退出，不占渲染帧。仓库根只解一次（`primary_repo_root` 会跑 git，不能每秒跑）。
 const UPDATE_FIRST_DELAY: Duration = Duration::from_secs(2);
-const UPDATE_EVERY: Duration = Duration::from_secs(60);
+const UPDATE_LOCAL_EVERY: Duration = Duration::from_secs(1);
+const UPDATE_REMOTE_EVERY: Duration = Duration::from_secs(60);
 
 pub(crate) fn watch(cwd: &Path, tx: tokio::sync::mpsc::UnboundedSender<crate::turn::AgentMsg>) {
     let cwd = cwd.to_path_buf();
     std::thread::spawn(move || {
+        let repo = primary_repo_root(&cwd).ok();
         let mut last = false;
+        let mut remote_available = false;
+        let mut since_remote = UPDATE_REMOTE_EVERY;   // 第一轮先跑一次 ls-remote
         std::thread::sleep(UPDATE_FIRST_DELAY);
         loop {
-            let now = update_available(&cwd);
+            if since_remote >= UPDATE_REMOTE_EVERY {
+                remote_available = repo.as_deref().is_some_and(remote_available_at);
+                since_remote = Duration::ZERO;
+            }
+            // 任一条路说主线比二进制新，底条就亮；两条都说一致才灭。
+            let now = remote_available || repo.as_deref().is_some_and(local_origin_available);
             if now != last && tx.send(crate::turn::AgentMsg::UpdateAvailable(now)).is_err() { return; }
             last = now;
-            std::thread::sleep(UPDATE_EVERY);
+            std::thread::sleep(UPDATE_LOCAL_EVERY);
+            since_remote += UPDATE_LOCAL_EVERY;
         }
     });
 }
 
-/// 主线远端提交是否与当前二进制的构建提交不同（短 sha 比）：解析不到仓库/没网一律 `false`。
-pub(crate) fn update_available(cwd: &Path) -> bool {
-    let Ok(repo) = primary_repo_root(cwd) else { return false; };
-    let Ok(out) = git_output(&repo, &["ls-remote", "origin", "refs/heads/main"]) else { return false; };
+/// 慢路：问远端主线的 sha（解析不到仓库/没网 → 没更新）。
+fn remote_available_at(repo: &Path) -> bool {
+    let Ok(out) = git_output(repo, &["ls-remote", "origin", "refs/heads/main"]) else { return false; };
     if !out.status.success() { return false; }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let Some(sha) = stdout.split_whitespace().next() else { return false; };
     newer_main(sha, env!("RUMI_GIT_SHA"))
+}
+
+/// 快路：本地 `refs/remotes/origin/main` 的 sha（本机 `git push` 后 ≤1s 就能看到；被打包进 `packed-refs` 时读不到 →
+/// 当没更新，交给 60s 的慢路）。
+fn local_origin_available(repo: &Path) -> bool {
+    let Ok(sha) = std::fs::read_to_string(repo.join(".git").join("refs/remotes/origin/main")) else { return false; };
+    newer_main(sha.trim(), env!("RUMI_GIT_SHA"))
 }
 
 /// 远端主线 sha 与本地构建 sha 不同就算有新提交；本地构建 sha 不是真 sha（`local`）时不猜。
@@ -240,6 +259,18 @@ fn install_binary(source: &Path, target: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_origin_ref_fast_path_reads_the_sha_and_falls_back_to_no_update() {
+        let repo = temp_dir("fast-path");
+        assert!(!local_origin_available(&repo), "读不到 ref（没 push 过/被打包）→ 交给慢路");
+        let ref_file = repo.join(".git/refs/remotes/origin/main");
+        std::fs::create_dir_all(ref_file.parent().unwrap()).unwrap();
+        std::fs::write(&ref_file, "0000000000000000000000000000000000000000\n").unwrap();
+        assert!(local_origin_available(&repo), "ref 与构建 sha 不同 → 立即亮");
+        std::fs::write(&ref_file, format!("{}deadbeef\n", env!("RUMI_GIT_SHA"))).unwrap();
+        assert!(!local_origin_available(&repo), "ref 前缀就是二进制构建 sha → 不亮");
+    }
 
     #[test]
     fn newer_main_compares_short_shas_and_ignores_non_sha_builds() {
