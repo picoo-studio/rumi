@@ -120,9 +120,10 @@ pub(super) async fn open_web(url: Arc<str>) -> Result<(), String> {
 /// （URL 走 stdin 不拼串）；返回 true = 远端已接走，不必再由本机浏览器打开。
 async fn remote_open(url: &str) -> bool {
     if !super::clipboard::client_is_remote() { return false; }
+    let Some(target) = crate::config::remote_target() else { return false };
     let mut child = match tokio::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
-        .arg(super::clipboard::remote_target())
+        .arg(target)
         .arg("u=$(cat); open \"$u\"")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

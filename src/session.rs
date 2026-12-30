@@ -148,7 +148,7 @@ fn watch_cmd_v(dest: String, port: Option<String>) {
                 let mut ssh = Command::new("ssh");
                 ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"]);
                 if let Some(p) = &port { ssh.args(["-p", p]); }
-                ssh.arg(&dest).arg(format!("TMUX_TMPDIR=$HOME/.rumi/tmux /opt/homebrew/bin/tmux send-keys -t {session} C-v"));
+                ssh.arg(&dest).arg(format!("TMUX_TMPDIR=$HOME/.rumi/tmux {} send-keys -t {session} C-v", crate::config::remote_tmux()));
                 let _ = ssh.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
             }
             was_down = down;
