@@ -189,7 +189,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体只占一行（底色+左右留白），四周用背景色空白包一圈，底下再留一行。
+/// 滚离底部时底部居中浮一个「↓」按钮（Copilot 式）：按钮本体只占一行（底色+左右留白），四周用背景色空白包一圈，底部只空一行（即下留白行）。
 const JUMP_LABEL: &str = "    ↓    ";
 const JUMP_H: u16 = 3;
 fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
@@ -197,9 +197,9 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if ui.scroll_from_bottom == 0 { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
     let bw = w + 2; // 左右各留 1 格背景色空白
-    if area.width <= bw + 2 || area.height <= JUMP_H + 1 { return; }
+    if area.width <= bw + 2 || area.height <= JUMP_H { return; }
     let x = area.x + (area.width - bw) / 2;
-    let y = area.y + area.height - JUMP_H - 1;
+    let y = area.y + area.height - JUMP_H; // 贴底：块的下留白行就是底部空的那一行
     let blank = |n: u16| Line::from(Span::raw(" ".repeat(n as usize)));
     let label = Style::default().bg(ui.palette.code_bg).fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
     let mid = Line::from(vec![Span::raw(" "), Span::styled(JUMP_LABEL, label), Span::raw(" ")]);
@@ -704,8 +704,9 @@ mod tests {
         assert_eq!(buffer[(mid, r0)].symbol(), " ", "上行是空白");
         assert_ne!(buffer[(mid, r0)].bg, bg, "上行空白是背景色（不是按钮底色）");
         assert_ne!(buffer[(mid, r1 - 1)].bg, bg, "下行空白是背景色");
+        assert_eq!(buffer[(mid, r1 - 1)].symbol(), " ", "底部就空这一行");
+        assert_eq!(r1 as usize, 12, "贴到底：块的最后一行就是屏幕最后一行");
         assert_ne!(buffer[(lo, r0 + 1)].bg, bg, "左边缘那格是背景色空白");
-        assert_eq!(buffer[(mid, r1)].symbol(), " ", "底下留一行");
         let left = lo as i32; let right = 60 - hi as i32;
         assert!((left - right).abs() <= 1, "按钮应水平居中：left={left} right={right}");
         ui.scroll_from_bottom = 0;
