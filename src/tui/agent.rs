@@ -1,7 +1,7 @@
 //! Agent turn spawning, streaming events, and `CallId`-matched tool state updates.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rig_agent::agent::Agent;
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message, Text, UserContent};
@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::turn::{self, AgentMsg};
 
-use super::app::{Entry, UiState};
+use super::app::{Entry, TOKEN_HOLD_MS, TokenAnim, UiState};
 use super::platform::hhmmss_now;
 
 pub(crate) use crate::turn::SteerQueue;
@@ -95,6 +95,11 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.compact_running = false;
             match result {
                 Ok(c) => {
+                    // 底栏：压完一瞬间落到压缩后的大小（本地粗估 + 固定开销，不再缓动），落位后亮一拍再回 dim。
+                    let now = Instant::now();
+                    { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = c.context_tokens; }
+                    ui.token_anim = Some(TokenAnim { from: c.context_tokens, to: c.context_tokens, started: now });
+                    ui.token_glow_until = Some(now + Duration::from_millis(TOKEN_HOLD_MS));
                     ui.history = c.history;
                     ui.entries = vec![
                         Entry::System { text: format!("上下文已压缩：较早的 {} 条消息 → 摘要，保留最近 {} 条原文；旧历史归档：{}", c.old_count, c.kept_count, c.archived.clone().unwrap_or_else(|| "无".into())) },

@@ -24,6 +24,7 @@ const SUMMARY_PREAMBLE: &str =
     "你是对话压缩助手。只输出 Markdown 摘要；不要调用工具，不要复述原文，不要编造没发生的事。";
 
 /// 保留什么：最近 N 轮原文，或总字符的 N%（切点都落在用户提问上）。
+#[derive(Clone, Copy)]
 pub(crate) enum Keep {
     Rounds(usize),
     Percent(u32),
@@ -50,9 +51,35 @@ pub(crate) struct Compaction {
     pub(crate) old_count: usize,
     pub(crate) kept_count: usize,
     pub(crate) archived: Option<String>,
+    /// 压缩后的上下文大小粗估（给底栏用）：新历史粗估 + 固定开销（见 `fixed_overhead`）。
+    pub(crate) context_tokens: u64,
 }
 
-pub(crate) async fn run(client: &OpenAI, model: &str, cwd: &Path, messages: Vec<Message>, keep: Keep) -> Result<Compaction, String> {
+/// 本地粗估 token：对 `message_text` 的全文，ASCII 字符 4 个 ≈ 1 个 token，非 ASCII（中文等）1 个字 ≈ 1 个 token。
+/// 仅给底栏的压缩瞬时值用（下一次模型调用回来就用实报值覆盖），不做精确计数。
+pub(crate) fn estimate_tokens(messages: &[Message]) -> u64 {
+    let (mut ascii, mut wide) = (0u64, 0u64);
+    for m in messages {
+        for c in message_text(m).chars() {
+            if c.is_ascii() { ascii += 1 } else { wide += 1 }
+        }
+    }
+    ascii.div_ceil(4) + wide
+}
+
+/// 上次实报值里 system prompt + 工具声明那部分固定开销（实报 − 老历史粗估）：压缩后的估算也带上它，免得越压越低估。
+fn fixed_overhead(messages: &[Message], reported: u64) -> u64 { reported.saturating_sub(estimate_tokens(messages)) }
+
+/// 压缩**发起**时的预期上下文大小：保留段粗估 + 固定开销（摘要还没回来先不计）——底栏立刻就有个要降到的目标。
+/// 切不出切点（对话太短）返回 `None`。
+pub(crate) fn projected_tokens(messages: &[Message], keep: Keep, reported: u64) -> Option<u64> {
+    let at = split_point(messages, keep)?;
+    Some(estimate_tokens(&messages[at..]) + fixed_overhead(messages, reported))
+}
+
+/// `reported` 是上次概型实报的输入 token（= 压缩前的上下文大小，未知传 0）：
+/// 底栏的压缩后估算靠它把 system prompt 那块固定开销带上。
+pub(crate) async fn run(client: &OpenAI, model: &str, cwd: &Path, messages: Vec<Message>, keep: Keep, reported: u64) -> Result<Compaction, String> {
     let cut = split_point(&messages, keep).ok_or_else(|| "对话太短，无需压缩（或保留轮数已覆盖全部）".to_string())?;
     let (old, keep) = messages.split_at(cut);
     let prompt = format!(
@@ -76,7 +103,8 @@ pub(crate) async fn run(client: &OpenAI, model: &str, cwd: &Path, messages: Vec<
     let mut history = Vec::with_capacity(keep.len() + 1);
     history.push(Message::system(format!("以下是本次对话较早部分的压缩摘要（原始对话已归档到 {name}，需要细节时可查）。\n\n{summary}")));
     history.extend(keep.iter().map(fold_big_tool_results));
-    Ok(Compaction { summary, history, old_count: old.len(), kept_count: keep.len(), archived })
+    let context_tokens = estimate_tokens(&history) + fixed_overhead(&messages, reported);
+    Ok(Compaction { summary, history, old_count: old.len(), kept_count: keep.len(), archived, context_tokens })
 }
 
 /// 保留段里超大的工具结果（> `FOLD_TOOL_CHARS` 字）折成头部 + 省略说明：这类占亿最大、半衰期最短。
@@ -213,6 +241,26 @@ fn transcript_text(messages: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_tokens_counts_ascii_by_four_and_cjk_by_char() {
+        let msgs = vec![Message::user("abcdefgh"), Message::user("你好世界")];
+        assert_eq!(estimate_tokens(&msgs), 6, "8 个 ASCII ≈ 2 token，4 个汉字 ≈ 4 token");
+        assert_eq!(estimate_tokens(&[]), 0);
+    }
+
+    #[test]
+    fn projected_tokens_carries_the_reported_overhead_and_skips_the_pending_summary() {
+        let msgs = rounds(4);
+        let reported = estimate_tokens(&msgs) + 1_000;   // 实报比本地粗估多 1000：system prompt + 工具声明
+        let keep = Keep::Rounds(1);
+        let at = split_point(&msgs, keep).unwrap();
+        let projected = projected_tokens(&msgs, keep, reported).unwrap();
+        assert_eq!(projected, estimate_tokens(&msgs[at..]) + 1_000, "保留段 + 固定开销");
+        assert!(projected < reported, "发起压缩就该看到数字变小");
+        assert!(projected_tokens(&msgs, Keep::Rounds(50), reported).is_none(), "保留全部时切不出切点");
+        assert_eq!(projected_tokens(&msgs, keep, 0).unwrap(), estimate_tokens(&msgs[at..]), "还不知道实报值时就不加开销");
+    }
 
     fn rounds(n: usize) -> Vec<Message> {
         (0..n).flat_map(|i| [Message::user(format!("问{i}")), Message::assistant(format!("答{i}"))]).collect()

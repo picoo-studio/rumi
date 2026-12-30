@@ -115,6 +115,8 @@ pub(super) struct UiState {
     pub(super) restart_after_update: bool,
     /// 底栏版本号的命中区（行, 列左, 列右）；有更新时每帧重画时重建。
     pub(super) update_hit: Option<(u16, u16, u16)>,
+    /// 底栏 token 的保持截止时间：压缩完成后一瞬间落位，不再缓动，但要亮着停一拍（到点落回 `dim`）。
+    pub(super) token_glow_until: Option<Instant>,
     /// 执行器通知（不进对话流）：最近若干条、未读条数、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
     pub(super) notice_unread: usize,
@@ -142,7 +144,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, update_available: false, restart_after_update: false, update_hit: None,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
             notices: Vec::new(), notice_unread: 0, notice_hit: None,
         }
     }

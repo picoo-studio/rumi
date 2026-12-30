@@ -97,7 +97,8 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 }
 
 /// 底栏状态带上的会话上下文 token 文案：`93.2K`（不带尾空格，间隔由 `FOOTER_GAP` 统一给）；还没调过模型时为空串。
-/// 数字取 `Stats.context_tokens`（最近一次模型调用的输入 token＝当次上下文长度，与 magpie 同口径）；
+/// 数字取 `Stats.context_tokens`（最近一次模型调用的输入 token＝当次上下文长度，与 magpie 同口径；
+/// 压缩发起与压完时由 `compact` 的本地粗估改写，下一次调用回来再用实报值覆盖）；
 /// 新值到达时从当前显示值缓动过去（ease-out，≈400ms），每帧按此刻的中间值画。
 fn footer_tokens(ui: &mut UiState) -> String {
     let target = { let s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens };
@@ -115,10 +116,14 @@ fn footer_tokens(ui: &mut UiState) -> String {
     format_tokens(shown)
 }
 
-/// 底栏 token 此刻是否该亮主题色：这一轮还在跑（回车那一帧就亮）／数字还在缓动／数字停下后的
-/// 保持期内；其余时间落回 `dim`。重启带回来的值（`from == to`）不算变化，不亮。
+/// 底栏 token 此刻是否该亮主题色：这一轮还在跑（回车那一帧就亮）／正在压缩上下文（`/compact` 发起就亮）／
+/// 数字还在缓动／数字停下（或压缩落位）后的保持期内；其余时间落回 `dim`。
+/// 重启带回来的值（`from == to`）不算变化，不亮。
 fn token_hot(ui: &UiState) -> bool {
-    ui.running || (ui.token_anim_running() && ui.token_anim.is_some_and(|a| a.from != a.to))
+    ui.running
+        || ui.compact_running
+        || ui.token_glow_until.is_some_and(|t| Instant::now() < t)
+        || (ui.token_anim_running() && ui.token_anim.is_some_and(|a| a.from != a.to))
 }
 
 /// 动画在 `now` 这一刻的显示值：ease-out（快起慢停），到点就对齐 `to`。
@@ -657,6 +662,42 @@ mod tests {
         assert_eq!(hi, 59, "右端仍留 1 格边距");
         assert_eq!(buffer[(lo, y)].fg, ui.palette.accent, "有更新时用主题色");
         assert_eq!(buffer[(lo, y)].modifier, Modifier::BOLD);
+    }
+
+    #[test]
+    fn compacting_brightens_at_once_and_lands_on_the_new_size_in_one_frame() {
+        use ratatui::{backend::TestBackend, Terminal};
+        use crate::tui::app::TOKEN_HOLD_MS;
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
+        let (accent, dim) = (ui.palette.accent, ui.palette.dim);
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
+        ui.token_anim = Some(TokenAnim { from: 93_200, to: 93_200, started: Instant::now() });
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        let token_cell = |t: &Terminal<TestBackend>| {
+            let b = t.backend().buffer();
+            let x = (0..60u16).find(|&x| b[(x, 0)].symbol().starts_with(|c: char| c.is_ascii_digit())).expect("底栏要写上下文 token");
+            (b[(x, 0)].fg, b[(x, 0)].modifier)
+        };
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "压缩前是 dim");
+        // 发起压缩：当帧就亮，数字开始往下降（保留段 + 固定开销的预期值）。
+        ui.compact_running = true;
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 12_000; }
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (accent, Modifier::BOLD), "/compact 发起就亮");
+        // 压完：一瞬间到位（不缓动），保持期内仍是主题色。
+        ui.compact_running = false;
+        let now = Instant::now();
+        { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 15_400; }
+        ui.token_anim = Some(TokenAnim { from: 15_400, to: 15_400, started: now });
+        ui.token_glow_until = Some(now + Duration::from_millis(TOKEN_HOLD_MS));
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (accent, Modifier::BOLD), "落位后还亮着停一拍");
+        assert!(row_of(terminal.backend().buffer(), 0, 60).contains("15.4K"), "一帧就到压缩后的大小，不再缓动");
+        // 保持期到点：落回 dim。
+        std::thread::sleep(Duration::from_millis(TOKEN_HOLD_MS + 50));
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
+        assert_eq!(token_cell(&terminal), (dim, Modifier::BOLD), "保持期过后落回 dim");
     }
 
     #[test]

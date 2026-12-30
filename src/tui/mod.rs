@@ -172,10 +172,16 @@ fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client:
     if ui.running { ui.push_notice("正在生成中，等这轮结束再 /compact"); return; }
     if ui.compact_running { ui.push_notice("已经在压缩上下文了"); return; }
     ui.compact_running = true; ui.push_hint("正在压缩上下文…");
-    let (client, model, cwd, tx, keep) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone(), crate::compact::Keep::parse(arg));
+    let keep_now = crate::compact::Keep::parse(arg);
+    // 发起就把底栏数字开始往下降（保留段 + 固定开销，摘要还没回来）：亮起 + 动画同时起。
+    let reported = ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens;
+    if let Some(projected) = crate::compact::projected_tokens(&ui.history, keep_now, reported) {
+        ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens = projected;
+    }
+    let (client, model, cwd, tx, keep) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone(), keep_now);
     let messages = ui.history.clone();
     tokio::spawn(async move {
-        let result = crate::compact::run(&client, &model, &cwd, messages, keep).await;
+        let result = crate::compact::run(&client, &model, &cwd, messages, keep, reported).await;
         let _ = tx.send(AgentMsg::CompactDone(result));
     });
 }
