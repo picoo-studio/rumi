@@ -195,7 +195,17 @@ fn is_retryable_provider_error(msg: &str) -> bool {
     lower.contains("provider finish_reason: error") || lower.contains("stream ended without final response")
 }
 
+/// 失败定稿：错误链展开＋落盘一条（落盘路径写进文本，供用户查日志）。
 fn format_agent_err<E: std::error::Error + std::fmt::Debug>(err: &E) -> String {
+    let mut out = format_err_chain(err);
+    if let Some(path) = log_agent_err(err) {
+        out.push_str(&format!(" | log: {}", path.display()));
+    }
+    out
+}
+
+/// 纯格式化：源链展开成 `outer | caused by: …`，无副作用（单测只验这一层）。
+fn format_err_chain<E: std::error::Error + std::fmt::Debug>(err: &E) -> String {
     let mut parts = vec![err.to_string()];
     let mut cur = err.source();
     while let Some(src) = cur {
@@ -205,18 +215,16 @@ fn format_agent_err<E: std::error::Error + std::fmt::Debug>(err: &E) -> String {
         }
         cur = src.source();
     }
-    let log_path = log_agent_err(err);
-    let mut out = parts.join(" | ");
-    if let Some(path) = log_path {
-        out.push_str(&format!(" | log: {}", path.display()));
-    }
-    out
+    parts.join(" | ")
 }
 
 fn log_agent_err<E: std::error::Error + std::fmt::Debug>(err: &E) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join(".rumi").join("logs");
-    std::fs::create_dir_all(&dir).ok()?;
+    log_err_in(&crate::data_dir()?.join("logs"), err)
+}
+
+/// 落盘到给定目录（运行期由 `data_dir()` 给 `~/.rumi/logs`；单测给临时目录，不碰真 HOME）。
+fn log_err_in<E: std::error::Error + std::fmt::Debug>(dir: &std::path::Path, err: &E) -> Option<PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
     let path = dir.join("error.log");
     let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
     writeln!(fh, "[{}] {}\n{:#?}\n---", chrono_free_timestamp(), err, err).ok()?;
@@ -329,8 +337,23 @@ mod tests {
     #[test]
     fn format_agent_err_expands_source_chain() {
         let err = DummyErr { msg: "outer", src: Some(Box::new(DummyErr { msg: "inner root cause", src: None })) };
-        let text = format_agent_err(&err);
+        let text = format_err_chain(&err);
         assert!(text.contains("outer"));
         assert!(text.contains("caused by: inner root cause"));
+    }
+
+    #[test]
+    fn log_err_in_writes_only_to_given_dir() {
+        let dir = std::env::temp_dir().join(format!("rumi-errlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        let err = DummyErr { msg: "outer", src: None };
+        let path = log_err_in(&logs, &err).expect("临时目录里能落盘");
+        assert_eq!(path, logs.join("error.log"));
+        log_err_in(&logs, &err).expect("再落一条追加");
+        let body = std::fs::read_to_string(&path).expect("读到日志");
+        assert_eq!(body.matches("\n---").count(), 2, "两次调用追加两条：{body}");
+        assert!(body.contains("outer"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
