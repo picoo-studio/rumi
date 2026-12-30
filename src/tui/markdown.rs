@@ -71,17 +71,18 @@ fn wrap_link_lines(spans: Vec<LinkSpan>, width: usize, hang: usize) -> Vec<Rende
 }
 
 pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
-    render_with(ui, text, width.max(12), false, None).0
+    render_with(ui, text, width.max(12), false, None, None).0
 }
 
-pub(super) fn render_doc(ui: &UiState, doc_name: &str, text: &str, width: usize) -> RenderedDoc {
+/// `doc_dir`：正在读的那篇笔记所在目录——笔记里的相对 `.md` 链接按它解析（不给就按 cwd）。
+pub(super) fn render_doc(ui: &UiState, doc_name: &str, text: &str, width: usize, doc_dir: Option<&Path>) -> RenderedDoc {
     let (frontmatter, body) = strip_frontmatter(text);
-    let (lines, toc) = render_with(ui, body, width.max(1), true, Some(doc_name));
+    let (lines, toc) = render_with(ui, body, width.max(1), true, Some(doc_name), doc_dir);
     RenderedDoc { frontmatter, lines, toc }
 }
 
-fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>) -> (Vec<RenderLine>, Vec<TocEntry>) {
-    let mut b = MdBuilder::new(ui, reader, skip_h1, width);
+fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>, md_base: Option<&Path>) -> (Vec<RenderLine>, Vec<TocEntry>) {
+    let mut b = MdBuilder::new(ui, reader, skip_h1, width, md_base);
     b.run(text);
     b.flush();
     while b.out.last().is_some_and(|l| l.line.spans.is_empty()) { b.out.pop(); }
@@ -140,13 +141,13 @@ struct MdBuilder<'a> {
     quote_depth: usize, item_depth: usize, in_code: bool, in_link: bool, url: Option<Arc<str>>, md_dest: Option<String>,
     at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<Vec<LinkSpan>>,
     seen_body: bool, after_h: bool, item_loose: Vec<bool>, list_loose: Vec<bool>,
-    pending_gap: bool, h2_count: usize, item_kw: bool,
+    pending_gap: bool, h2_count: usize, item_kw: bool, md_base: Option<PathBuf>,
 }
 
 impl<'a> MdBuilder<'a> {
-    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize) -> Self {
+    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>) -> Self {
         Self {
-            ui, reader, skip_h1, width, lines: vec![MdLine::new(0)], out: Vec::new(),
+            ui, reader, skip_h1, width, md_base: md_base.map(Path::to_path_buf), lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
@@ -223,23 +224,26 @@ impl<'a> MdBuilder<'a> {
         if let Some(l) = self.lines.last_mut() { l.spans.extend(spans); }
     }
 
+    /// 笔记内相对 `.md` 的解析基准：读者面板按文档所在目录，对话流按 cwd。
+    fn md_base(&self) -> &Path { self.md_base.as_deref().unwrap_or(&self.ui.cwd) }
+
     fn append_text(&mut self, text: &str, style: Style) {
         if let Some(url) = self.url.clone() {
             self.push_spans(vec![LinkSpan::styled(text.to_string(), style).web(Some(url))]);
             return;
         }
         if self.table.is_some() {
-            self.push_spans(paint_inline(self.ui, text, style, !self.in_link && !self.in_code));
+            self.push_spans(paint_inline(self.ui, text, self.md_base(), style, !self.in_link && !self.in_code));
             return;
         }
         let (ends_nl, hang) = (text.ends_with('\n'), self.hang());
         if !text.contains('\n') {
-            self.push_spans(paint_inline(self.ui, text, style, !self.in_link && !self.in_code));
+            self.push_spans(paint_inline(self.ui, text, self.md_base(), style, !self.in_link && !self.in_code));
             return;
         }
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
-            if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, style, !self.in_link && !self.in_code)); }
+            if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, self.md_base(), style, !self.in_link && !self.in_code)); }
             if parts.peek().is_some() { self.lines.push(MdLine::new(hang)); self.at_start = true; }
         }
         if ends_nl { self.start_line(hang, false); }
@@ -353,7 +357,7 @@ impl<'a> MdBuilder<'a> {
                 let d = dest_url.trim().trim_matches(|c| c == '<' || c == '>');
                 self.url = web_url(d).map(Arc::from);
                 if self.url.is_none() {
-                    if let Some(display) = md_display(d, &self.ui.cwd) {
+                    if let Some(display) = md_display(d, self.md_base()) {
                         self.md_dest = Some(display); self.seen_body = true;
                     }
                 }
@@ -507,7 +511,7 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<LinkSpan> {
+fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink: bool) -> Vec<LinkSpan> {
     let may_md = autolink && (text.contains(".md") || text.contains(".MD"));
     if !text.contains('【') && !may_md && (!autolink || (!text.contains('-') && !text.contains("://"))) {
         return vec![LinkSpan::styled(text.to_string(), base)];
@@ -535,11 +539,13 @@ fn paint_inline(ui: &UiState, text: &str, base: Style, autolink: bool) -> Vec<Li
                 spans.push(LinkSpan::styled(short_url_label(raw).into_owned(), url_st).web(Some(Arc::from(raw))));
                 i = end; plain = end; continue;
             }
-            // 裸写的 .md 路径也带上目标：折行后每段照样能点回完整路径。
+            // 裸写的 .md 路径也带上目标：折行后每段照样能点回完整路径；
+            // 但文件不存在（死路径）就不算链接——不记目标，点击无反应。
             if let Some(end) = bare_md_at(text, i) {
                 if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
                 let raw = &text[i..end];
-                spans.push(LinkSpan::styled(raw.to_string(), base).web(Some(Arc::from(raw))));
+                let target = resolve_md_target(raw, md_base).map(|_| Arc::from(raw));
+                spans.push(LinkSpan::styled(raw.to_string(), base).web(target));
                 i = end; plain = end; continue;
             }
         }
@@ -735,10 +741,11 @@ pub(super) fn resolve_md_target(text: &str, base_dir: &Path) -> Option<PathBuf> 
 }
 
 /// 渲染时把本地 `.md` 链接写成标准路径：仓库内相对 cwd、家目录用 `~/`、其余绝对路径。
+/// 解析不到真实文件（死路径）返回 None——不染链接色，也不可点。
 fn md_display(dest: &str, cwd: &Path) -> Option<String> {
     let base = base_path(dest);
     if base.len() <= 3 || base.contains("//") || !base.to_ascii_lowercase().ends_with(".md") { return None; }
-    let abs = resolve_md_target(base, cwd).unwrap_or_else(|| lexical_clean(&cwd.join(base)));
+    let abs = resolve_md_target(base, cwd)?;
     if let Ok(rel) = abs.strip_prefix(cwd) { return Some(rel.display().to_string()); }
     let home_hit = home_dir().and_then(|h| abs.strip_prefix(&h).ok().map(|rel| format!("~/{}", rel.display())));
     Some(home_hit.unwrap_or_else(|| abs.display().to_string()))
@@ -763,8 +770,25 @@ mod tests {
         assert_eq!(resolve_md_target("docs/a.md", &root), Some(root.join("docs/a.md")));
         assert_eq!(resolve_md_target("./docs/a.md#sec", &root), Some(root.join("docs/a.md")));
         assert_eq!(md_display("docs/a.md", &root).as_deref(), Some("docs/a.md"));
-        assert_eq!(md_display("no-such.md", &root).as_deref(), Some("no-such.md"));
+        assert_eq!(md_display("no-such.md", &root), None, "死路径不当链接");
         assert_eq!(md_display("https://x/y.md", &root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc_relative_md_links_use_the_doc_dir_and_dead_ones_stay_plain() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rumi-md-doc-{n}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sibling.md"), "x").unwrap();
+        let ui = truecolor_ui();
+        let doc = render_doc(&ui, "doc", "[兄弟](sibling.md) [死链](ghost.md)", 80, Some(&root));
+        let flat: Vec<_> = doc.lines.iter().flat_map(|l| &l.line.spans).cloned().collect();
+        let sib = flat.iter().find(|s| s.content.contains("sibling.md")).unwrap();
+        assert!(sib.style.add_modifier.contains(Modifier::UNDERLINED), "文档目录下存在的兄弟笔记按链接渲染");
+        let dead = flat.iter().find(|s| s.content.contains("死链")).unwrap();
+        assert_eq!(dead.style.fg, Some(ui.palette.body), "死链按正文排，不染链接色");
+        assert!(!dead.style.add_modifier.contains(Modifier::UNDERLINED));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -773,7 +797,7 @@ mod tests {
         let (fm, body) = strip_frontmatter("---\ndate: 2026-12-18\nsummary: \"五件事总览\"\n---\n\n# 口味\n\n## 职责\n见 [规则](docs/rule.md)");
         assert_eq!(fm.summary_text().as_deref(), Some("2026-12-18 · 五件事总览"));
         assert!(body.starts_with("# 口味"));
-        let doc = render_doc(&ui(), "guide-口味", "---\ndate: 2026-12-18\n---\n# 口味\n\n## 职责\n内容一\n\n### 细节\n内容二\n\n## 回话\n内容三", 80);
+        let doc = render_doc(&ui(), "guide-口味", "---\ndate: 2026-12-18\n---\n# 口味\n\n## 职责\n内容一\n\n### 细节\n内容二\n\n## 回话\n内容三", 80, None);
         assert!(!join(&doc.lines).lines().any(|l| l.trim() == "口味"));
         assert_eq!(doc.toc.iter().map(|t| (t.level, t.title.as_str())).collect::<Vec<_>>(), vec![(2, "01 职责"), (3, "细节"), (2, "02 回话")]);
         assert_eq!(count_toc_headings(body, Some("guide-口味")), 1);
@@ -790,7 +814,7 @@ mod tests {
         assert_eq!(&urls[..3], &[a, b, a]);
         assert!(urls[3..].contains(&b));
         assert!(!join(&lines).contains("sessionId="));
-        let doc = render_doc(&ui, "笔记", &text, 20);
+        let doc = render_doc(&ui, "笔记", &text, 20, None);
         assert!(doc.lines.iter().any(|line| line.web.iter().any(|(_, _, url)| url.as_ref() == b)));
         assert_eq!(render(&ui, &format!("- {a}"), 60).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
         assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60).iter().all(|l| l.web.is_empty()));
@@ -825,12 +849,12 @@ mod tests {
     fn only_resolvable_links_take_the_link_color() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](x.md) [网页](https://a.test)", 80);
+        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](docs/ARCHITECTURE.md) [网页](https://a.test)", 80);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         let dead = span("view.rs:95");
         assert_eq!(dead.style.fg, Some(p.body), "本地 .rs 路径点不开，不该染链接蓝");
         assert!(!dead.style.add_modifier.contains(Modifier::UNDERLINED), "也不该带下划线");
-        assert!(span("x.md").style.add_modifier.contains(Modifier::UNDERLINED), "本地 .md 仍可点");
+        assert!(span("docs/ARCHITECTURE.md").style.add_modifier.contains(Modifier::UNDERLINED), "存在的本地 .md 仍可点");
         assert_eq!(span("网页").style.fg, Some(p.mention), "网页链接保持蓝");
     }
 
@@ -838,14 +862,14 @@ mod tests {
     fn luminance_tiers_rank_bold_white_over_body_over_aside() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](x.md)", 80);
+        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](docs/ARCHITECTURE.md)", 80);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         assert_eq!(span("引用说明").style.fg, Some(p.dim), "引用块正文落最暗一档");
         assert_eq!(span("• ").style.fg, Some(p.dim), "列表标记落最暗一档");
         assert_eq!(span("重点").style.fg, Some(p.body), "列表项里的加粗是标签，用正文色");
         assert!(span("重点").style.add_modifier.contains(Modifier::BOLD), "但仍要加粗");
         assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
-        assert_eq!(span("x.md").style.fg, Some(p.mention), "本地 md 路径和网页链接一样是链接蓝");
+        assert_eq!(span("docs/ARCHITECTURE.md").style.fg, Some(p.mention), "本地 md 路径和网页链接一样是链接蓝");
         assert_eq!(span("markdown.rs").style.fg, Some(p.body), "行内代码属二档正文，只靠背景块区分");
         let inline = span("markdown.rs");
         assert_eq!(inline.content, " markdown.rs ", "行内代码左右各留一格背景色作间距");
@@ -863,7 +887,7 @@ mod tests {
         assert!(head.style.add_modifier.contains(Modifier::BOLD));
         let cell = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("3,980")).unwrap();
         assert_eq!(cell.style.fg, Some(p.body), "表格数据落第二档");
-        let doc = render_doc(&ui, "笔记", "- 角色：负责调度\n- 职责：写代码", 60);
+        let doc = render_doc(&ui, "笔记", "- 角色：负责调度\n- 职责：写代码", 60, None);
         let kw = doc.lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("角色")).unwrap();
         assert_eq!(kw.style.fg, Some(p.body), "笔记里列表项的关键词也是正文色");
         assert!(kw.style.add_modifier.contains(Modifier::BOLD));
@@ -873,10 +897,10 @@ mod tests {
     fn tables_cards_and_urls() {
         let ui = ui();
         let md = "| 会话 | 状态 | 最后修改 | 累计场景 | 下一步 | 卡片 |\n|---|---|---|---|---|---|\n| 下单 | 进行中 | 未知 | 311 | 等待修复提交后重编验证并推进后续收口 | 2 |";
-        let narrow = join(&render_doc(&ui, "表", md, 55).lines);
+        let narrow = join(&render_doc(&ui, "表", md, 55, None).lines);
         assert!(narrow.contains("▪ 下单") && narrow.contains("状态：进行中") && !narrow.contains('┌'));
-        assert!(join(&render_doc(&ui, "表", md, 112).lines).contains('┌'));
+        assert!(join(&render_doc(&ui, "表", md, 112, None).lines).contains('┌'));
         let url = "https://tracker.example.test/?tenantCode=TNT221031&portfolioCode=POC250807";
-        assert!(join(&render_doc(&ui, "链", &format!("会话：{url}"), 80).lines).contains("tracker.example.test ↗"));
+        assert!(join(&render_doc(&ui, "链", &format!("会话：{url}"), 80, None).lines).contains("tracker.example.test ↗"));
     }
 }

@@ -99,7 +99,7 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
             let (_, body_raw) = markdown::strip_frontmatter(&content);
             let est_toc = markdown::count_toc_headings(body_raw, Some(&name)) >= TOC_MIN;
             let (_, _, _, body_w) = toc_layout(est_toc, text_width);
-            let doc = markdown::render_doc(ui, &name, &content, body_w);
+            let doc = markdown::render_doc(ui, &name, &content, body_w, path.parent());
             let has_toc = doc.toc.len() >= TOC_MIN;
             let summary = doc.frontmatter.summary_text().map(|t| Line::styled(t, dim));
             (DetailView { kind_tag: " MD ", title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
@@ -183,7 +183,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
             Target::Closed => None,
         };
         let visible: Vec<_> = cached.view.body.iter().skip(start).take(height).enumerate().map(|(i, line)| {
-            super::view::line_hits(line, &palette, body_area, i, doc_dir, &mut ui.link_hits);
+            super::view::line_hits(line, &palette, body_area, i, doc_dir, &ui.cwd, &mut ui.link_hits);
             line.line.clone()
         }).collect();
         frame.render_widget(Paragraph::new(visible), body_area);

@@ -68,7 +68,7 @@ impl TranscriptCache {
     pub(super) fn invalidate(&mut self, idx: usize) { if let Some(slot) = self.entries.get_mut(idx) { *slot = None; } }
 }
 
-/// 屏幕上可点击的链接；每次绘制按可见行重建，点击时才做一次磁盘校验。
+/// 屏幕上可点击的链接；每次绘制按可见行重建。本地 .md 只对能解析到真实文件的目标记命中（死路径不可点）。
 pub(super) struct LinkHit {
     pub(super) row: u16,
     pub(super) col: u16,

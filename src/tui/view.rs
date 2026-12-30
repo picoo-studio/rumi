@@ -203,7 +203,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let hi = (bottom - cursor).min(slice.len());
             for line in &slice[lo..hi] {
                 let mut row = line.line.clone();
-                line_hits(line, &ui.palette, body_area, visible.len(), None, &mut ui.link_hits);
+                line_hits(line, &ui.palette, body_area, visible.len(), None, &ui.cwd, &mut ui.link_hits);
                 if backdrop {
                     for span in &mut row.spans { span.style = backdrop_style(span.style, &ui.palette); }
                 }
@@ -417,7 +417,14 @@ fn draw_composer(frame: &mut Frame, area: Rect, rows: &[Line<'static>]) {
 
 fn footer_version() -> String { format!("v{} ", crate::version_tag()) }
 
-pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: usize, base_dir: Option<&std::path::Path>, hits: &mut Vec<LinkHit>) {
+/// 本地 `.md` 目标必须能解析到真实文件才算链接（死路径既不可点、点了也不提示）；
+/// 解析顺序与 `open_link` 一致：先来源文档目录，再 cwd。
+fn md_exists(raw: &str, base_dir: Option<&std::path::Path>, cwd: &std::path::Path) -> bool {
+    base_dir.is_some_and(|d| markdown::resolve_md_target(raw, d).is_some())
+        || markdown::resolve_md_target(raw, cwd).is_some()
+}
+
+pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: usize, base_dir: Option<&std::path::Path>, cwd: &std::path::Path, hits: &mut Vec<LinkHit>) {
     let shift = match line.line.alignment {
         Some(ratatui::layout::Alignment::Right) => area.width.saturating_sub(line.line.width() as u16),
         Some(ratatui::layout::Alignment::Center) => area.width.saturating_sub(line.line.width() as u16) / 2,
@@ -430,13 +437,16 @@ pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: u
     };
     let row = area.y + row as u16;
     for (start, end, url) in &line.web {
+        // 本地 .md 目标在渲染时就核过存在性（死路径不带目标），这里不再查盘。
+        let web = super::links::web_url(url).is_some();
         if let Some((col, end)) = bounds(*start, *end) {
-            // 网页链接的 base_dir 置空；本地 .md 目标（也走这条通道）沿用调用方给的来源目录。
-            let base = (super::links::web_url(url).is_none()).then(|| base_dir.map(std::path::Path::to_path_buf)).flatten();
+            // 网页链接的 base_dir 置空；本地 .md 目标沿用调用方给的来源目录。
+            let base = (!web).then(|| base_dir.map(std::path::Path::to_path_buf)).flatten();
             hits.push(LinkHit { row, col, end, path: url.clone(), base_dir: base });
         }
     }
     for (start, end, path) in scan_md_links(&line.line, palette) {
+        if !md_exists(&path, base_dir, cwd) { continue; }
         if !line.web.iter().any(|(a, b, _)| start < *b && end > *a) {
             if let Some((col, end)) = bounds(start, end) {
                 hits.push(LinkHit { row, col, end, path: path.into(), base_dir: base_dir.map(std::path::Path::to_path_buf) });
@@ -534,7 +544,7 @@ mod tests {
         assert!(lines.len() > 1);
         for (i, line) in lines.iter().enumerate() {
             let mut hits = Vec::new();
-            line_hits(line, &palette, Rect::new(5, 3, 10, 4), i, None, &mut hits);
+            line_hits(line, &palette, Rect::new(5, 3, 10, 4), i, None, std::path::Path::new("."), &mut hits);
             let hit = hits.first().expect("each visible wrapped fragment links to the same URL");
             assert_eq!(hit.path.as_ref(), url);
             assert_eq!(hit.row, 3 + i as u16);
@@ -552,7 +562,7 @@ mod tests {
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let mut hits = Vec::new();
-            line_hits(l, &palette, Rect::new(0, 0, 40, 10), i, None, &mut hits);
+            line_hits(l, &palette, Rect::new(0, 0, 40, 10), i, None, std::path::Path::new("."), &mut hits);
             seen.extend(hits.iter().map(|h| h.path.to_string()));
         }
         assert!(!seen.is_empty(), "裸写的 .md 路径折行后没有命中");
@@ -569,7 +579,7 @@ mod tests {
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let mut hits = Vec::new();
-            line_hits(l, &palette, Rect::new(0, 0, 40, 10), i, Some(std::path::Path::new("/tmp")), &mut hits);
+            line_hits(l, &palette, Rect::new(0, 0, 40, 10), i, Some(std::path::Path::new("/tmp")), std::path::Path::new("."), &mut hits);
             seen.extend(hits.iter().map(|h| (h.path.to_string(), h.base_dir.is_some())));
         }
         assert!(!seen.is_empty(), "折行后整条链接丢了命中");
@@ -586,11 +596,24 @@ mod tests {
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let mut hits = Vec::new();
-            line_hits(l, &palette, Rect::new(0, 0, 60, 20), i, None, &mut hits);
+            line_hits(l, &palette, Rect::new(0, 0, 60, 20), i, None, std::path::Path::new("."), &mut hits);
             seen.extend(hits.iter().map(|h| h.path.to_string()));
         }
         assert!(!seen.is_empty(), "表格单元格里的 md 链接没有命中");
         assert!(seen.iter().all(|p| p == target), "表格里的折行链接要指回完整目标：{seen:?}");
+    }
+
+    #[test]
+    fn dead_md_paths_are_not_clickable() {
+        let palette = crate::theme::load();
+        let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        let md = "见 archive/nope-does-not-exist.md 与 [名字](archive/nope.md) 以及 ./还缺.md";
+        let lines = render_assistant_body(&ui, md, 60);
+        let mut hits = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            line_hits(l, &palette, Rect::new(0, 0, 60, 20), i, None, std::path::Path::new("."), &mut hits);
+        }
+        assert!(hits.is_empty(), "死路径不该留下可点命中（命中数 {}）", hits.len());
     }
 
     #[test]
@@ -611,7 +634,7 @@ mod tests {
         let mut ui = UiState::new(p, "t".into(), ".".into());
         ui.entries = vec![
             Entry::User { text: "q".into(), ts: "09:59:00".into() },
-            Entry::Assistant { text: "见 [MD](docs/a.md) 与 正文".into(), ts: "10:00:00".into() },
+            Entry::Assistant { text: "见 [MD](docs/ARCHITECTURE.md) 与 正文".into(), ts: "10:00:00".into() },
         ];
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
