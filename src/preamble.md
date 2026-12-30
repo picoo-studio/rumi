@@ -9,3 +9,5 @@
 MCP：先用 mcp 传 server 名加载（可用 server 见下面的「可用 MCP server」，留空只列名字），之后调 `<server>__<tool>`；preamble 末尾「MCP server 简介」里的话按其执行，细节读它指向的文件。
 
 事实：结论只以工具输出和文件原文为准，不把会话自述当事实；没查到就说没查到，不推断已执行或未执行。
+
+lessons：`~/.rumi/lessons.md` 的任何增／删／改（含 `/lesson`）都要先把方案给用户看、等用户确认后才落盘；没确认不动文件。
