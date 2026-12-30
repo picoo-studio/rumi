@@ -4,6 +4,7 @@ mod config;
 mod guard;
 mod inbox;
 mod notify;
+mod sandbox;
 mod session;
 mod theme;
 mod tui;
@@ -241,6 +242,8 @@ async fn main() -> anyhow::Result<()> {
         Some((cwd, _, _)) => cwd.clone(),
         None => std::env::current_dir()?,
     };
+    // headless 轮进 macOS 沙箱：不靠授权身份也不靠提示词，受保护目录（~/Documents 等）在内核层就拒
+    if headless.is_some() { sandbox::enter(&cwd)?; }
     let root = workspace::Root { base: Some(cwd.clone()), ..Default::default() };
     let seen = Seen::default();
     let mut shell = Shell::default();
