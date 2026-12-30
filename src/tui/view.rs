@@ -189,8 +189,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     draw_jump_latest(frame, area, ui);
 }
 
-/// 滚离底部时右下角贴边浮一个「↓」按钮（Copilot 式）：按钮本体一行（底色），四周用背景色空白包一圈——
-/// 上 2 行、下 1 行（贴底就空这一行）、左 3 列；右侧贴到内容列边缘，最右一列留给滚动条。
+/// 滚离底部时右下角贴边浮一个「↓」按钮（Copilot 式）：按钮本体一行（accent 底色+黑箭头，不与 `code_bg` 撞色），
+/// 四周用背景色空白包一圈——上 2 行、下 1 行（贴底就空这一行）、左 3 列；右侧贴到内容列边缘，最右一列留给滚动条。
+/// 永远最后画（优先级最高）：底下是带底色内容（行内代码、选中高亮）时整块盖掉，四周空白显式抹回终端默认背景。
 const JUMP_LABEL: &str = "    ↓    ";
 const JUMP_TOP: u16 = 2;
 const JUMP_H: u16 = JUMP_TOP + 2; // 上空白 ×2 + 按钮行 + 下空白 ×1
@@ -203,9 +204,10 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if area.width < bw + 1 || area.height <= JUMP_H { return; }
     let x = area.x + area.width - 1 - bw; // 右贴边：最右一列是滚动条，不盖住它
     let y = area.y + area.height - JUMP_H; // 贴底：块的下留白行就是底部空的那一行
-    let blank = || Line::from(Span::raw(" ".repeat(bw as usize)));
-    let label = Style::default().bg(ui.palette.code_bg).fg(ui.palette.self_corner).add_modifier(Modifier::BOLD);
-    let mid = Line::from(vec![Span::raw(" ".repeat(pad_x as usize)), Span::styled(JUMP_LABEL, label)]);
+    let clear = Style::default().bg(Color::Reset); // 四周空白统一抹回终端默认背景，不看底下有没有底色
+    let blank = || Line::from(Span::styled(" ".repeat(bw as usize), clear));
+    let label = Style::default().bg(ui.palette.accent).fg(ui.palette.ink).add_modifier(Modifier::BOLD);
+    let mid = Line::from(vec![Span::styled(" ".repeat(pad_x as usize), clear), Span::styled(JUMP_LABEL, label)]);
     let mut lines = vec![blank(), blank()];
     lines.push(mid);
     lines.push(blank());
@@ -704,15 +706,18 @@ mod tests {
         let btn_row = r0 + 2;
         assert!(row_of(btn_row).contains('↓'), "第 3 行是箭头：{:?}", row_of(btn_row));
         assert!(!row_of(btn_row).contains("回到最新"), "按钮不带文字");
-        // 按钮本体只占一行：按钮行带 code_bg，上下空白与左右各 3 格都是背景色。
-        let bg = ui.palette.code_bg;
+        // 按钮本体只占一行：按钮行带 accent 底色（不与 code_bg 撞色），箭头黑字，上下空白与左侧 3 格都是终端默认背景。
+        let bg = ui.palette.accent;
+        let clear = Color::Reset;
         let midx = (lo + hi) / 2;
         assert_eq!(buffer[(midx, btn_row)].bg, bg, "按钮行是按钮底色");
+        assert_eq!(buffer[(midx, btn_row)].fg, ui.palette.ink, "箭头用黑字，压在带底色内容上也看得穿");
+        assert_ne!(bg, ui.palette.code_bg, "按钮底色不得与行内代码底色撞色");
         for r in [r0, r0 + 1, r1 - 1] {
             assert_eq!(buffer[(midx, r)].symbol(), " ", "第 {r} 行是空白");
-            assert_ne!(buffer[(midx, r)].bg, bg, "第 {r} 行空白是背景色");
+            assert_eq!(buffer[(midx, r)].bg, clear, "第 {r} 行空白是终端默认背景");
         }
-        for c in [lo, lo + 1, lo + 2] { assert_ne!(buffer[(c, btn_row)].bg, bg, "左侧第 {c} 列应是背景色空白"); }
+        for c in [lo, lo + 1, lo + 2] { assert_eq!(buffer[(c, btn_row)].bg, clear, "左侧第 {c} 列应是背景色空白"); }
         assert_eq!(buffer[(lo + 3, btn_row)].bg, bg, "第 4 列才是按钮底色起点");
         assert_eq!((lo, hi, hi - lo), (47, 59, 12), "右下贴边：块右缘到内容列边缘 59（最右列 59 留给滚动条）");
         assert_ne!(buffer[(59, btn_row)].bg, bg, "滚动条那一列不被按钮盖住");
@@ -721,5 +726,34 @@ mod tests {
         ui.scroll_from_bottom = 0;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         assert!(ui.jump_hit.is_none(), "跳回底部后按钮应消失");
+    }
+
+    #[test]
+    fn jump_pill_covers_colored_content_and_clears_its_margin() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
+        // 每行都是一段长行内代码（带 code_bg）：按钮块整块压在带底色的内容上。
+        let code = format!("`{}`", "x".repeat(52));
+        ui.entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
+                          Entry::Assistant { text: (0..30).map(|_| code.clone()).collect::<Vec<_>>().join("\n"), ts: "10:00:00".into() }];
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        ui.scroll_from_bottom = 4;
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
+        let (pill, code_bg, clear) = (ui.palette.accent, ui.palette.code_bg, Color::Reset);
+        let probe = 50u16; // 既在按钮块内（47..59），也在行内代码底色内
+        assert!(lo <= probe && probe < hi, "探针列应在块内：{lo}..{hi}");
+        // 证据：块正上方那一行同一列确实压着 code_bg 的行内代码。
+        assert_eq!(buffer[(probe, r0 - 1)].bg, code_bg, "块正上方是带底色的行内代码");
+        // 块内：四行全盖掉底下的底色——按钮行只有按钮是 accent，其余（含左侧 3 格）抹回终端默认背景。
+        for r in r0..r1 {
+            for c in lo..hi {
+                let want = if r == r0 + 2 && c >= lo + 3 { pill } else { clear };
+                assert_eq!(buffer[(c, r)].bg, want, "({c},{r}) 应被按钮块覆盖：want={want:?}");
+            }
+        }
+        assert_eq!(buffer[(lo - 1, r0 + 2)].bg, code_bg, "块左侧那一列底色仍在，说明只抹了块内");
     }
 }
