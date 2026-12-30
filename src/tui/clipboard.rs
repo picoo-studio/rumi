@@ -61,21 +61,34 @@ fn client_is_remote() -> bool {
     String::from_utf8_lossy(&ps.stdout).split_whitespace().any(|tok| tok.starts_with("SSH_CLIENT=") && tok.len() > "SSH_CLIENT=".len())
 }
 
-/// 远端剪贴板里的 PNG：一次性 ssh 过去用 JXA 读 NSPasteboard、base64 走 stdout 回来（脚本内置，不外挂）。
+/// 远端剪贴板：一次性 ssh 过去用 JXA 读 NSPasteboard，`P<base64>`（PNG）或 `T<base64>`（文本）走 stdout 回来。
 /// 同样读法 AppleScript `the clipboard as «class PNGf»` 要 ~1s（JXA 直调 AppKit 约 0.1s），而且不用常驻进程。
-const REMOTE_PNG_JS: &str = r#"ObjC.import("AppKit");var d=$.NSPasteboard.generalPasteboard.dataForType("public.png");if(d.isNil()){throw new Error("no png")}ObjC.unwrap(d.base64EncodedStringWithOptions(0));"#;
+/// 文本也读远端：Cmd+V 映射成 Ctrl+V 后文本粘贴也走这里，不能回退到读本机剪贴板。
+const REMOTE_CLIP_JS: &str = r#"ObjC.import("AppKit");var pb=$.NSPasteboard.generalPasteboard;var d=pb.dataForType("public.png");var out;if(!d.isNil()){out="P"+ObjC.unwrap(d.base64EncodedStringWithOptions(0))}else{var s=pb.stringForType("public.utf8-plain-text");if(s.isNil()){throw new Error("empty")}out="T"+ObjC.unwrap(s.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0))}out"#;
 
-fn read_remote_png() -> Option<Vec<u8>> {
+fn read_remote() -> Option<Content> {
     if !client_is_remote() { return None; }
     let target = std::env::var("RUMI_REMOTE_TARGET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm0397@100.112.144.127".to_string());
     let out = std::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
         .arg(&target)
-        .arg(format!("osascript -l JavaScript -e '{REMOTE_PNG_JS}'"))
+        .arg(format!("osascript -l JavaScript -e '{REMOTE_CLIP_JS}'"))
         .output().ok()?;
     if !out.status.success() { return None; }
-    let png = b64_decode(&String::from_utf8_lossy(&out.stdout))?;
-    png.starts_with(b"\x89PNG\r\n\x1a\n").then_some(png)
+    parse_remote_payload(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 拆远端回传：`P<base64>`（PNG）或 `T<base64>`（文本）。
+fn parse_remote_payload(text: &str) -> Option<Content> {
+    let payload = text.trim();
+    let mut chars = payload.chars();
+    let kind = chars.next()?;
+    let body = chars.as_str();
+    match kind {
+        'P' => b64_decode(body).filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")).map(Content::Png),
+        'T' => b64_decode(body).and_then(|bytes| String::from_utf8(bytes).ok()).map(Content::Text),
+        _ => None,
+    }
 }
 
 /// 标准 base64 解码（远端回传用，不引依赖）。
@@ -92,7 +105,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn read() -> Result<Content, String> {
-    if let Some(png) = read_remote_png() { return Ok(Content::Png(png)); }
+    if let Some(content) = read_remote() { return Ok(content); }
     let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
     if let Ok(text) = clipboard.get_text() { return Ok(Content::Text(text)); }
     let image = clipboard.get_image().map_err(|_| "剪贴板没有可粘贴的文字或图片".to_string())?;
@@ -126,6 +139,14 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 mod tests {
     use std::borrow::Cow;
     use super::*;
+
+    #[test]
+    fn parses_remote_payload_kind_prefix() {
+        assert!(matches!(parse_remote_payload("T aGVsbG8=\n"), Some(Content::Text(t)) if t == "hello"), "文本带换行也能到");
+        assert!(matches!(parse_remote_payload("PiVBORw0KGgo="), Some(Content::Png(_))), "PNG 魔数对才收");
+        assert!(parse_remote_payload("P aGVsbG8=").is_none(), "P 后面不是 PNG 不接");
+        assert!(parse_remote_payload("").is_none());
+    }
 
     #[test]
     fn decodes_base64_with_padding() {

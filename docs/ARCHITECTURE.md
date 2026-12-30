@@ -32,7 +32,7 @@
 | `platform.rs` | 时间戳与平台小工具 |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,189` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,113 / 1,000 行**，已超软上限，待抽瘦）、19 个 Rust 源文件、59 个单测（`#[test]` 56 + `#[tokio::test]` 3，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 4,202` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,113 / 1,000 行**，已超软上限，待抽瘦）、19 个 Rust 源文件、60 个单测（`#[test]` 57 + `#[tokio::test]` 3，与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 712、`view.rs` 468）继续加功能前先评估抽重复或拆分。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：双机会话（`src/session.rs`）与跨设备剪贴板（`src/tui/clipboard.rs`）都已进二进制；`scripts/` 只留没法进内核的胶水：`tmux.conf`、`remote-open.sh`（链接在远端客户端设备上打开的钩子）。
 - **必留功能**：右侧详情面板（任务清单、笔记目录、TOC、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新。
