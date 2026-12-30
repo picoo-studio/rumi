@@ -47,34 +47,6 @@ fn load_lessons(dir: Option<PathBuf>) -> String {
     format!("\n\nLessons learned:\n{}", turn::redact_home(&lines[start..].join("\n"), turn::home_dir().as_deref()))
 }
 
-/// 仓库指令（`AGENTS.md`）进 preamble 的字符上限：只把约定装进去，细节让它自己读文件。
-const MAX_REPO_INSTRUCTION_CHARS: usize = 8_000;
-
-/// 从 `cwd` 往上找最近的 `AGENTS.md`（子目录优先，其次仓库根）；启动时一次 IO。
-fn find_agents_md(cwd: &std::path::Path) -> Option<PathBuf> {
-    let mut dir = Some(cwd);
-    while let Some(d) = dir {
-        let p = d.join("AGENTS.md");
-        if p.is_file() { return Some(p); }
-        dir = d.parent();
-    }
-    None
-}
-
-/// 找到的 `AGENTS.md` 拼成 preamble 的一段（空文件／找不到就空串）；家目录脱敏、超长截断。
-fn load_repo_instructions(cwd: &std::path::Path) -> String {
-    let Some(path) = find_agents_md(cwd) else { return String::new() };
-    let Ok(raw) = std::fs::read_to_string(&path) else { return String::new() };
-    let text = raw.trim();
-    if text.is_empty() { return String::new() }
-    let home = turn::home_dir();
-    let cut = text.chars().count() > MAX_REPO_INSTRUCTION_CHARS;
-    let body: String = if cut { text.chars().take(MAX_REPO_INSTRUCTION_CHARS).collect() } else { text.to_string() };
-    let mut out = format!("\n\n仓库指令（{}）：\n{}", turn::redact_home(&path.to_string_lossy(), home.as_deref()), turn::redact_home(&body, home.as_deref()));
-    if cut { out.push_str("\n…（已截断，细节读该文件）"); }
-    out
-}
-
 /// MCP server 握手 `instructions` 的寄存处：server 名 → 说明正文（去空白、超长截断）。
 /// 懒加载网关在 [`expand_server`] 连上时写入；[`mcp_instructions_block`] 每轮拼到 preamble 后面，
 /// 让 server 自带的说明（如 aide 的 duty.md）真正进到模型眼前，而不是握手完就丢。
@@ -278,18 +250,17 @@ async fn main() -> anyhow::Result<()> {
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
-    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、可用 MCP server、仓库 AGENTS.md 与 lessons；MCP server 简介由 ContextHook 每轮追在最后。
+    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、可用 MCP server 与 lessons；MCP server 简介由 ContextHook 每轮追在最后。
     let mcp_list = {
         let names: Vec<String> = mcp_servers().keys().cloned().collect();
         if names.is_empty() { "（无）".to_string() } else { names.join("、") }
     };
     let preamble = format!(
-        "{}\nrumi 版本：{}\n工作目录：{}\n可用 MCP server：{}{}\n{}",
+        "{}\nrumi 版本：{}\n工作目录：{}\n可用 MCP server：{}{}",
         include_str!("preamble.md").trim_end(),
         version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
         mcp_list,
-        load_repo_instructions(&cwd),
         load_lessons(data_dir()),
     );
     let mut builder = AgentBuilder::new(client.completion(&model_name))
@@ -318,36 +289,6 @@ mod tests {
     fn version_tag_carries_package_version_and_git_sha() {
         assert!(version_tag().starts_with(env!("CARGO_PKG_VERSION")), "版本号在前");
         assert!(version_tag().contains(env!("RUMI_GIT_SHA")), "必须带 build.rs 编进来的短 sha");
-    }
-
-    #[test]
-    fn repo_agents_md_is_found_upwards_nearest_first() {
-        let root = std::env::temp_dir().join(format!("rumi-agents-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let nested = root.join("sub/dir");
-        std::fs::create_dir_all(&nested).unwrap();
-        assert_eq!(load_repo_instructions(&nested), "", "没 AGENTS.md 就不该出段");
-        std::fs::write(root.join("AGENTS.md"), "先读架构\n改代码在 worktree\n").unwrap();
-        let out = load_repo_instructions(&nested);
-        assert!(out.contains("AGENTS.md") && out.contains("先读架构"), "cwd 往上要能找到仓库根那份：{out}");
-        std::fs::write(nested.join("AGENTS.md"), "子目录这份优先\n").unwrap();
-        let near = load_repo_instructions(&nested);
-        assert!(near.contains("子目录这份优先") && !near.contains("先读架构"), "就近的优先：{near}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn repo_agents_md_is_capped_and_empty_is_skipped() {
-        let root = std::env::temp_dir().join(format!("rumi-agents-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("AGENTS.md"), "   \n").unwrap();
-        assert_eq!(load_repo_instructions(&root), "", "空白文件不出段");
-        std::fs::write(root.join("AGENTS.md"), "字".repeat(MAX_REPO_INSTRUCTION_CHARS + 50)).unwrap();
-        let out = load_repo_instructions(&root);
-        assert!(out.contains("已截断"), "超长要标截断");
-        assert!(out.chars().count() < MAX_REPO_INSTRUCTION_CHARS + 500, "超长只留上限内（多出来的是标题与截断说明）：{}", out.chars().count());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
