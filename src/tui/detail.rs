@@ -32,7 +32,7 @@ const TOC_COL_MAX: usize = 22;
 const READ_WIDTH_MAX: usize = 96;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) enum Target { #[default] Closed, Doc(PathBuf) }
+pub(super) enum Target { #[default] Closed, Doc(PathBuf), Notices }
 
 struct CachedDetail {
     target: Target, text_width: usize, fetched_at: Instant,
@@ -49,7 +49,7 @@ fn file_stamp(target: &Target) -> Option<FileStamp> {
             let md = fs::metadata(path).ok()?;
             Some((md.modified().ok()?, md.len()))
         }
-        Target::Closed => None,
+        Target::Closed | Target::Notices => None,
     }
 }
 
@@ -70,6 +70,8 @@ impl PanelState {
         if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
         self.target = Target::Closed; self.scroll = 0; self.cache = None;
     }
+    /// 内容来源变了（新通知到）→ 丢掉缓存，下一帧重排。
+    pub(super) fn invalidate(&mut self) { self.cache = None; }
 }
 
 pub(super) fn panel_width(total: u16) -> u16 {
@@ -103,6 +105,13 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
             let has_toc = doc.toc.len() >= TOC_MIN;
             let summary = doc.frontmatter.summary_text().map(|t| Line::styled(t, dim));
             (DetailView { kind_tag: " MD ", title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
+        }
+        Target::Notices => {
+            let content = crate::notify::panel_markdown(&ui.notices);
+            let (_, _, _, body_w) = toc_layout(false, text_width);
+            let doc = markdown::render_doc(ui, "提醒", &content, body_w, None);
+            let summary = Some(Line::styled(format!("执行器通知 {} 条；打开即置为已读，行尾 .md 可点看详情", ui.notices.len()), dim));
+            (DetailView { kind_tag: " 提醒 ", title: "提醒".into(), summary, body: doc.lines, toc: doc.toc }, false)
         }
     };
     let (sidebar, toc_w, toc_take, body_w) = toc_layout(has_toc, text_width);
@@ -180,7 +189,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if !body_area.is_empty() {
         let doc_dir = match &cached.target {
             Target::Doc(path) => path.parent(),
-            Target::Closed => None,
+            Target::Closed | Target::Notices => None,
         };
         let visible: Vec<_> = cached.view.body.iter().skip(start).take(height).enumerate().map(|(i, line)| {
             super::view::line_hits(line, &palette, body_area, i, doc_dir, &ui.cwd, &mut ui.link_hits);

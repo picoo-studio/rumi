@@ -193,6 +193,9 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
 fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) -> bool {
     match kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            if ui.notice_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
+                ui.select.clear(); open_notices(ui); return true;
+            }
             if ui.jump_hit.is_some_and(|(r0, r1, lo, hi)| row >= r0 && row < r1 && col >= lo && col < hi) {
                 ui.select.clear(); ui.scroll_from_bottom = 0; return true;
             }
@@ -214,6 +217,17 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
         }
         _ => false,
     }
+}
+
+/// 底栏「提醒 N」徽标点击：展开/收起右侧通知面板；展开即把未读清零（内容取自内存队列）。
+fn open_notices(ui: &mut UiState) {
+    if ui.panel.is_open() && ui.panel.target == detail::Target::Notices { ui.panel.close(); return; }
+    if ui.screen_width < detail::MIN_TOTAL_WIDTH {
+        ui.push_notice("窗口太窄，拉宽后才能打开侧边栏");
+        return;
+    }
+    ui.notice_unread = 0;
+    ui.panel.switch(detail::Target::Notices);
 }
 
 /// 网页交给系统浏览器；本地文档优先相对于来源目录解析。

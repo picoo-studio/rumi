@@ -39,24 +39,42 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_rule(frame, chunks[1], ui.palette); draw_composer(frame, chunks[2], &composer);
     ui.input_cursor = Some((chunks[2].x.saturating_add(caret.0), chunks[2].y.saturating_add(caret.1)));
     draw_rule(frame, chunks[3], ui.palette);
-    draw_footer_hint(frame, chunks[4], ui.palette, &ui.cwd_label);
+    draw_footer_hint(frame, chunks[4], ui);
 }
 
-/// 底栏：左上工作目录（家目录缩成 `~`，放不下保留尾部）、右上版本号（sha 由 `build.rs` 编进二进制）；
-/// 终端窄到放不下版本号时整个右半不画。
-fn draw_footer_hint(frame: &mut Frame, area: Rect, palette: Palette, cwd: &str) {
+/// 底栏：左端工作目录（家目录缩成 `~`，放不下保留尾部）、右端版本号（sha 由 `build.rs` 编进二进制）；
+/// 版本号左侧是「提醒 N」未读徽标（有点击命中区，点开右侧通知面板）；终端窄到放不下版本号时整个右半不画。
+fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
+    let palette = ui.palette;
     let version = footer_version();
     let vw = UnicodeWidthStr::width(version.as_str()) as u16;
+    ui.notice_hit = None;
     if area.width <= vw { return; }
     let right = Rect { x: area.x + area.width - vw, y: area.y, width: vw, height: area.height };
     frame.render_widget(Paragraph::new(Line::from(Span::styled(version, Style::default().fg(palette.dim)))), right);
-    // 左端留 1 格边距，目录与版本号之间至少隔 1 格。
-    let room = area.width.saturating_sub(vw).saturating_sub(2) as usize;
-    let label = cwd_fit(cwd, room);
+    // 未读徽标画在版本号左侧（有未读才带数字，否则留一个淡的「提醒」当入口）。
+    let badge = notice_badge(ui.notice_unread, ui.notices.len());
+    let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
+    let mut right_used = vw;
+    if bw > 0 && area.width > vw + bw {
+        let style = if ui.notice_unread > 0 { Style::default().fg(palette.mention).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
+        let rect = Rect { x: area.x + area.width - vw - bw, y: area.y, width: bw, height: area.height };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
+        ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
+        right_used += bw;
+    }
+    // 左端留 1 格边距，目录与右侧内容之间至少隔 1 格。
+    let room = area.width.saturating_sub(right_used).saturating_sub(2) as usize;
+    let label = cwd_fit(&ui.cwd_label, room);
     if label.is_empty() { return; }
     let lw = UnicodeWidthStr::width(label.as_str()) as u16;
     let left = Rect { x: area.x + 1, y: area.y, width: lw, height: area.height };
     frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(palette.dim)))), left);
+}
+
+/// 底栏未读徽标文案：有未读 `提醒 N `；没未读但有历史 `提醒 `；一条通知都没有则不画。
+fn notice_badge(unread: usize, total: usize) -> String {
+    if unread > 0 { format!("提醒 {unread} ") } else if total > 0 { "提醒 ".into() } else { String::new() }
 }
 
 /// 目录名放不下时保留尾部（叶子目录才认得出），前面补 `…`；截断点落在段名中间就整段丢掉。
@@ -505,6 +523,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notice_badge_counts_unread_and_stays_clickable() {
+        use ratatui::{backend::TestBackend, Terminal};
+        assert_eq!(notice_badge(0, 0), "");
+        assert_eq!(notice_badge(0, 7), "提醒 ", "读过了但队列还在 → 留个入口");
+        assert_eq!(notice_badge(3, 7), "提醒 3 ");
+        // 底栏真画一帧：徽标在版本号左边、命中区记下来。
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
+        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "待顶".into(), md: None });
+        ui.notice_unread = 1;
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
+        let (y, lo, hi) = ui.notice_hit.expect("未读时徽标要可点");
+        assert_eq!(y, 2);
+        assert_eq!(hi - lo, 7, "「提醒 1 」占 7 列");
+        // 宽字符后面那格是占位空格，比对时去掉空格。
+        let row: String = (lo..hi).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect();
+        assert_eq!(row.replace(' ', ""), "提醒1");
+        // 读了（未读 0）徽标去掉数字但仍可点；队列空了就不再画。
+        ui.notice_unread = 0;
+        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
+        assert_eq!(ui.notice_hit.map(|(_, lo, hi)| hi - lo), Some(5));
+        ui.notices.clear();
+        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
+        assert!(ui.notice_hit.is_none(), "一条通知都没有就不画徽标");
+    }
+
+    #[test]
     fn streaming_status_is_separated_and_distinguishes_thinking_and_tools() {
         use ratatui::{backend::TestBackend, Terminal};
 
@@ -783,9 +828,9 @@ mod tests {
     #[test]
     fn version_and_sha_sit_at_bottom_right() {
         use ratatui::{backend::TestBackend, Terminal};
-        let ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
-        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), ui.palette, &ui.cwd_label)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
         assert!(row.ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
         assert!(row.contains("0.4.0") && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
@@ -797,7 +842,7 @@ mod tests {
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         ui.cwd_label = "~/Documents/GitHub/rumi".into();
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
-        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), ui.palette, &ui.cwd_label)).unwrap();
+        terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
         assert!(row.trim_start().starts_with("~/Documents/GitHub/rumi"), "左下角是工作目录：{row:?}");
         assert!(row.ends_with(footer_version().as_str()), "右下角还是版本号：{row:?}");

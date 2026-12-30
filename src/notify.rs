@@ -1,4 +1,4 @@
-//! 执行器 → 用户的系统通知队列（`~/.rumi/notify/`），TUI 轮询后落成 `Entry::System` 一行。
+//! 执行器 → 用户的系统通知队列（`~/.rumi/notify/`）：TUI 轮询后存进内存队列、底栏徽标显示未读数，点开看右侧面板。
 
 use std::path::{Path, PathBuf};
 
@@ -13,24 +13,17 @@ pub(crate) const BACKLOG_CAP: usize = 20;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notice { pub from: String, pub text: String, pub md: Option<String> }
 
-fn compose(from: &str, text: &str, md: Option<&str>) -> String {
-    let head = format!("通知｜{from}｜{text}");
-    match md.filter(|p| !p.is_empty()) {
-        Some(p) => format!("{head}　详情 {p}"),
-        None => head,
+/// 右侧面板正文：队列里的通知逐条列成 markdown（行尾 `.md` 可点开各自详情）。
+pub(crate) fn panel_markdown(notices: &[Notice]) -> String {
+    if notices.is_empty() { return "# 提醒\n\n暂无提醒。\n".into(); }
+    let mut out = format!("# 提醒\n\n最近 {} 条（新的在下面）；行尾 `.md` 可点开详情。\n\n", notices.len());
+    for n in notices {
+        let text = n.text.replace('\n', " ");
+        out.push_str(&format!("- **{}**：{}", n.from, text.trim()));
+        if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) { out.push_str(&format!("　详情 {md}")); }
+        out.push('\n');
     }
-}
-
-impl Notice {
-    /// 系统消息正文：`通知｜<from>｜<text>　详情 <md>`（`.md` 路径可点开右侧栏）。
-    pub(crate) fn line(&self) -> String {
-        compose(&self.from, &self.text, self.md.as_deref())
-    }
-}
-
-/// 同一来源在时间窗内合并后的行：`通知｜from｜合并 N 条｜<最新 text>　详情 md`。
-pub(crate) fn merged_line(from: &str, text: &str, md: Option<&str>, count: usize) -> String {
-    compose(from, &format!("合并 {count} 条｜{text}"), md)
+    out
 }
 
 /// 队列目录：`RUMI_NOTIFY_DIR` → `~/.rumi/notify`。
@@ -138,25 +131,24 @@ mod tests {
     }
 
     #[test]
-    fn merged_line_marks_count_and_keeps_link() {
-        assert_eq!(
-            merged_line("dws", "钉钉新消息 1 条｜许倩", Some("~/.rumi/inbox/dingtalk/latest.md"), 3),
-            "通知｜dws｜合并 3 条｜钉钉新消息 1 条｜许倩　详情 ~/.rumi/inbox/dingtalk/latest.md");
-        assert_eq!(merged_line("dws", "t", None, 2), "通知｜dws｜合并 2 条｜t");
+    fn panel_markdown_lists_each_notice_with_its_link() {
+        assert_eq!(panel_markdown(&[]), "# 提醒\n\n暂无提醒。\n");
+        let ns = vec![
+            Notice { from: "dws".into(), text: "钉钉新消息 2 条".into(), md: Some("~/.rumi/inbox/latest.md".into()) },
+            Notice { from: "goal".into(), text: "第一行\n第二行".into(), md: None },
+        ];
+        let md = panel_markdown(&ns);
+        assert!(md.contains("- **dws**：钉钉新消息 2 条　详情 ~/.rumi/inbox/latest.md"), "{md}");
+        assert!(md.contains("- **goal**：第一行 第二行"), "换行折成一行：{md}");
     }
 
     #[test]
-    fn line_carries_md_and_spans_link_it() {
-        let n = Notice { from: "dws".into(), text: "许倩 在群里 @你".into(), md: Some("~/.rumi/inbox/dingtalk/latest.md".into()) };
-        let line = n.line();
-        assert!(line.starts_with("通知｜dws｜许倩 在群里 @你"));
-        assert!(line.ends_with("详情 ~/.rumi/inbox/dingtalk/latest.md"));
+    fn spans_style_md_link_and_dim_the_rest() {
+        let line = "通知｜dws｜许倩 在群里 @你　详情 ~/.rumi/inbox/dingtalk/latest.md";
         let p = crate::theme::load();
-        let spans = spans(&line, &p);
+        let spans = spans(line, &p);
         let link = spans.iter().find(|s| s.content.trim_end() == "~/.rumi/inbox/dingtalk/latest.md").expect("md span");
         assert!(link.style.add_modifier.contains(Modifier::UNDERLINED) && link.style.fg == Some(p.mention));
         assert!(spans.iter().filter(|s| s.content != link.content).all(|s| s.style.fg == Some(p.dim)));
-        // 没有 md 时不该出现「详情」。
-        assert_eq!(Notice { from: "x".into(), text: "t".into(), md: None }.line(), "通知｜x｜t");
     }
 }
