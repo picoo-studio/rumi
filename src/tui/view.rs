@@ -195,9 +195,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
 const JUMP_LABEL: &str = "    ↓    ";
 const JUMP_TOP: u16 = 2;
 const JUMP_H: u16 = JUMP_TOP + 2; // 上空白 ×2 + 按钮行 + 下空白 ×1
+/// 往上拉至少一屏的 1/3 才浮「↓」：刚滚一下不挡内容。
+fn jump_threshold(height: u16) -> usize { (height as usize / 3).max(1) }
 fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     ui.jump_hit = None;
-    if ui.scroll_from_bottom == 0 { return; }
+    if ui.scroll_from_bottom < jump_threshold(area.height) { return; }
     let w = UnicodeWidthStr::width(JUMP_LABEL) as u16;
     let pad_x = 3u16;
     let bw = w + pad_x * 2;
@@ -384,7 +386,8 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if let Some(toast) = ui.active_toast() {
         spans.push(Span::styled(toast.to_string(), Style::default().fg(p.dim)));
     } else if ui.scroll_from_bottom > 0 {
-        spans.push(Span::styled("已向上滚动 · End 或点底部「↓」跳回最新", Style::default().fg(p.dim)));
+        let tail = if ui.jump_hit.is_some() { " · End 或点底部「↓」跳回最新" } else { " · End 跳回最新" };
+        spans.push(Span::styled(format!("已向上滚动{tail}"), Style::default().fg(p.dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -677,6 +680,25 @@ mod tests {
             .find(|&(x, y)| buffer[(x, y)].symbol() == ch).map(|(x, y)| buffer[(x, y)].fg);
         assert_eq!(fg_of("问"), Some(body), "用户那一句落二档正文色");
         assert_eq!(fg_of("答"), Some(body), "答复同样是二档正文色");
+    }
+
+    #[test]
+    fn jump_pill_waits_for_a_third_of_the_screen() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
+        let body: String = (0..40).map(|i| format!("行{i}")).collect::<Vec<_>>().join("\n");
+        ui.entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
+                          Entry::Assistant { text: body, ts: "10:00:00".into() }];
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        assert_eq!(jump_threshold(12), 4, "12 行高门槛是 4 行");
+        for scroll in 1..4usize {
+            ui.scroll_from_bottom = scroll;
+            terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+            assert!(ui.jump_hit.is_none(), "往上拉不到 1/3（{scroll} 行）不应出现按钮");
+        }
+        ui.scroll_from_bottom = 4;
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
+        assert!(ui.jump_hit.is_some(), "刚好到 1/3 才浮按钮");
     }
 
     #[test]
