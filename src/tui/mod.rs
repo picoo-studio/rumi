@@ -201,7 +201,7 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
             crate::update::run_at(&cwd, crate::update::UpdateOptions { progress: false })
         })
         .await
-        .map_err(|e| format!("更新任务失败：{e}"))
+        .map_err(|e| format!("更新失败：{e}"))
         .and_then(|res| res);
         let _ = tx.send(AgentMsg::UpdateDone(result));
     });

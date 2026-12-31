@@ -45,7 +45,7 @@ pub(crate) fn send(args: &[String]) -> anyhow::Result<()> {
     let [flag, id] = opts else { bail!("{SEND_HELP}") };
     anyhow::ensure!(flag == "--session", "{SEND_HELP}");
     crate::inbox::send(id, prompt)?;
-    println!("已入队：{id}（不代表执行完成）");
+    println!("已发送给会话 {id}（不代表已执行）");
     Ok(())
 }
 
@@ -97,7 +97,7 @@ pub(crate) async fn headless(agent: &Agent, prompt: &str, model: &str, trace: Op
                 return done;
             }
         }
-        Err("运行结束，但未收到最终回执".to_string())
+        Err("运行结束，但没收到最终结果".to_string())
     };
     let (_, result) = tokio::join!(work, result);
     if let Some(path) = trace {

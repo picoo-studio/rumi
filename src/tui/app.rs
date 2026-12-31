@@ -374,12 +374,11 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
         Ok(clipboard::Content::Text(text)) => insert_text(ui, &text),
         Ok(clipboard::Content::Png(png)) => match clipboard::save(&clipboard::dir(&data_dir), &png) {
             Ok(path) => {
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("clipboard.png").to_string();
-                let tag = format!("[图片 {fname}]");
-                if ui.input.contains(&tag) { ui.push_hint(format!("图片已在输入框：{fname}")); return; }
+                let tag = format!("[图片 {}]", ui.pending_images.len() + 1);
+                if ui.input.contains(&tag) { ui.push_hint("这张图片已经在输入框里了"); return; }
                 insert_text(ui, &format!("{tag} "));
                 ui.pending_images.push((tag, path));
-                ui.push_hint(format!("已粘贴图片：{fname}"));
+                ui.push_hint("已粘贴图片");
             }
             Err(err) => ui.push_error(err),
         },
@@ -403,25 +402,25 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens = 0;
             ui.token_anim = None;
             match history::archive(&ui.cwd) {
-                Some(path) => ui.push_hint(format!("已清空对话（旧历史已归档：{}）", path.file_name().and_then(|n| n.to_str()).unwrap_or("archive"))),
+                Some(_) => ui.push_hint("已清空对话，上一轮已存档"),
                 None => ui.push_hint("已清空对话"),
             }
         }
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
         "/lesson" => {
             let note = text.trim_start().strip_prefix("/lesson").unwrap_or("").trim();
-            let Some(dir) = crate::data_dir() else { ui.push_error("找不到 HOME 目录"); return true; };
+            let Some(dir) = crate::data_dir() else { ui.push_error("找不到用户主目录"); return true; };
             let path = dir.join("lessons.md");
-            if note.is_empty() { ui.push_notice(format!("用法：/lesson <一句经验>（文件：{}）", path.display())); return true; }
+            if note.is_empty() { ui.push_notice("用法：/lesson <一句经验>"); return true; }
             let _ = std::fs::create_dir_all(&dir);
             let res = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .and_then(|mut f| std::io::Write::write_all(&mut f, format!("- {note}\n").as_bytes()));
             match res {
-                Ok(()) => ui.push_notice("已记入 lessons.md（/restart 生效）"),
+                Ok(()) => ui.push_notice("已记住这条经验（/restart 后生效）"),
                 Err(e) => ui.push_error(format!("写入失败：{e}")),
             }
         }
-        "/session" => ui.push_notice(format!("Rumi 会话：{}（在线时可用 rumi send --session 投递）", history::session_key(&ui.cwd))),
+        "/session" => ui.push_notice(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }

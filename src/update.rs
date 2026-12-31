@@ -32,24 +32,23 @@ pub(crate) fn run_at(cwd: &Path, options: UpdateOptions) -> Result<String, Strin
     let repo = primary_repo_root(cwd)?;
     ensure_clean_main(&repo)?;
 
-    stage(started, 1, "拉取主线");
+    stage(started, 1, "拉取最新代码");
     let sha = origin_main_sha(&repo)?;
     checkout_fetched_main(&repo, &sha)?;
 
-    stage(started, 2, "编译 release");
+    stage(started, 2, "编译新版本");
     let binary = build_release(&repo, options.progress)?;
 
     stage(started, 3, "校验并安装");
-    if git_stdout(&repo, &["rev-parse", "HEAD"], "读取源码提交失败")? != sha {
-        return Err("构建期间源码 HEAD 已变化，未安装".into());
+    if git_stdout(&repo, &["rev-parse", "HEAD"], "读不到当前版本")? != sha {
+        return Err("更新期间代码有变动，未安装（请重试）".into());
     }
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let installed = install_binary(&binary, &current)?;
-    let version = short_sha(&sha);
     Ok(if installed {
-        format!("已安装新版本（{version}），重启后生效")
+        "已更新到最新版本，重启后生效".to_string()
     } else {
-        format!("已是当前版本（{version}），无需安装")
+        "已是最新版本，无需安装".to_string()
     })
 }
 
@@ -109,7 +108,7 @@ fn newer_main(remote_sha: &str, local_sha: &str) -> bool {
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<Output, String> {
     Command::new("git").args(args).current_dir(cwd).output()
-        .map_err(|e| format!("git 执行失败：{e}"))
+        .map_err(|e| format!("更新失败：无法调用 Git（{e}）"))
 }
 
 fn git_stdout(cwd: &Path, args: &[&str], err_label: &str) -> Result<String, String> {
@@ -156,47 +155,47 @@ fn write_marker(bin: &Path, repo: &Path) {
 }
 
 fn primary_repo_root_at(cwd: &Path) -> Result<PathBuf, String> {
-    let raw = git_stdout(cwd, &["rev-parse", "--git-common-dir"], "定位主仓 git 目录失败")?;
+    let raw = git_stdout(cwd, &["rev-parse", "--git-common-dir"], "定位 rumi 源码目录失败")?;
     let p = PathBuf::from(&raw);
     let common = std::fs::canonicalize(if p.is_absolute() { p } else { cwd.join(p) })
-        .map_err(|e| format!("解析 git 目录失败（{raw}）：{e}"))?;
+        .map_err(|e| format!("更新失败：找不到 rumi 源码目录（{e}）"))?;
     if common.file_name() == Some(OsStr::new(".git")) {
         if let Some(parent) = common.parent() { return Ok(parent.to_path_buf()); }
     }
-    git_stdout(cwd, &["rev-parse", "--show-toplevel"], "定位仓库根目录失败").map(PathBuf::from)
+    git_stdout(cwd, &["rev-parse", "--show-toplevel"], "找不到 rumi 源码目录").map(PathBuf::from)
 }
 
 fn ensure_clean_main(repo: &Path) -> Result<String, String> {
     let br = git_output(repo, &["symbolic-ref", "--short", "-q", "HEAD"])?;
     if !br.status.success() || String::from_utf8_lossy(&br.stdout).trim() != "main" {
-        return Err("主仓目录不在 main，跳过更新".into());
+        return Err("当前不在 main 分支，已跳过更新".into());
     }
-    if !git_stdout(repo, &["status", "--porcelain"], "读取工作区状态失败")?.is_empty() {
-        return Err("工作区不干净，跳过更新".into());
+    if !git_stdout(repo, &["status", "--porcelain"], "读不到工作区状态")?.is_empty() {
+        return Err("有未提交的改动，已跳过更新".into());
     }
-    let head = git_stdout(repo, &["rev-parse", "HEAD"], "读取源码提交失败")?;
-    if head.is_empty() { return Err("HEAD 为空".into()); }
+    let head = git_stdout(repo, &["rev-parse", "HEAD"], "读不到当前版本")?;
+    if head.is_empty() { return Err("读不到当前版本".into()); }
     Ok(head)
 }
 
 fn origin_main_sha(repo: &Path) -> Result<String, String> {
     let out = git_output(repo, &["fetch", "origin", "main"])?;
-    if !out.status.success() { return Err(format!("git fetch 失败：{}", out.status)); }
-    let sha = git_stdout(repo, &["rev-parse", "refs/remotes/origin/main"], "读取 origin/main 失败")?;
-    if sha.is_empty() { return Err("origin/main 为空".into()); }
+    if !out.status.success() { return Err(format!("拉取最新代码失败：{}", out.status)); }
+    let sha = git_stdout(repo, &["rev-parse", "refs/remotes/origin/main"], "读不到远端最新版本")?;
+    if sha.is_empty() { return Err("远端最新版本为空".into()); }
     Ok(sha)
 }
 
 fn checkout_fetched_main(repo: &Path, target_sha: &str) -> Result<(), String> {
     if !matches!(target_sha.len(), 40 | 64) || !target_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("无效的目标提交 SHA".into());
+        return Err("版本号不合法".into());
     }
     if ensure_clean_main(repo)? != target_sha {
         let merge = git_output(repo, &["merge", "--ff-only", target_sha])?;
-        if !merge.status.success() { return Err(format!("git merge --ff-only 失败：{}", merge.status)); }
-        let after = git_stdout(repo, &["rev-parse", "HEAD"], "读取源码提交失败")?;
+        if !merge.status.success() { return Err(format!("更新代码失败：{}", merge.status)); }
+        let after = git_stdout(repo, &["rev-parse", "HEAD"], "读不到当前版本")?;
         if after != target_sha {
-            return Err(format!("更新后源码提交不匹配：期望 {target_sha}，实际 {}", short_sha(&after)));
+            return Err("更新后版本对不上，已中止".into());
         }
     }
     Ok(())
@@ -206,8 +205,8 @@ fn build_release(cwd: &Path, show_progress: bool) -> Result<PathBuf, String> {
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--release", "--message-format=json-render-diagnostics"]).current_dir(cwd);
     if show_progress { cmd.stderr(Stdio::inherit()); }
-    let build = cmd.output().map_err(|e| format!("cargo 执行失败：{e}"))?;
-    if !build.status.success() { return Err(format!("cargo build --release 失败：{}", build.status)); }
+    let build = cmd.output().map_err(|e| format!("无法启动编译（{e}）"))?;
+    if !build.status.success() { return Err(format!("编译失败：{}", build.status)); }
     built_release_path(&build.stdout)
 }
 
@@ -221,23 +220,23 @@ fn built_release_path(output: &[u8]) -> Result<PathBuf, String> {
     let mut path = None;
     for line in output.split(|&b| b == b'\n').filter(|l| l.starts_with(b"{")) {
         if let Msg::CompilerArtifact { target, executable: Some(exe) } =
-            serde_json::from_slice::<Msg>(line).map_err(|e| format!("读取 Cargo 构建结果失败：{e}"))?
+            serde_json::from_slice::<Msg>(line).map_err(|e| format!("解析编译输出失败：{e}"))?
         {
             if target.name == RUMI_BIN_NAME && target.kind.iter().any(|k| k == "bin") {
-                if path.as_ref().is_some_and(|p| p != &exe) { return Err("Cargo 返回多个 Rumi 可执行产物".into()); }
+                if path.as_ref().is_some_and(|p| p != &exe) { return Err("编译产物不唯一，已中止".into()); }
                 path = Some(exe);
             }
         }
     }
-    path.ok_or_else(|| "Cargo 未返回 Rumi 可执行产物".into())
+    path.ok_or_else(|| "没找到编译出的程序".into())
 }
 
 fn install_binary(source: &Path, target: &Path) -> Result<bool, String> {
-    let src = std::fs::canonicalize(source).map_err(|e| format!("解析编译产物失败: {e}"))?;
-    let dst = std::fs::canonicalize(target).map_err(|e| format!("解析安装目标失败: {e}"))?;
+    let src = std::fs::canonicalize(source).map_err(|e| format!("找不到新程序：{e}"))?;
+    let dst = std::fs::canonicalize(target).map_err(|e| format!("找不到当前程序：{e}"))?;
     if src == dst { return Ok(false); }
-    let parent = dst.parent().ok_or_else(|| "安装目标没有父目录".to_string())?;
-    let meta = std::fs::metadata(&dst).map_err(|e| format!("读取安装目标权限失败: {e}"))?;
+    let parent = dst.parent().ok_or_else(|| "无法定位安装目录".to_string())?;
+    let meta = std::fs::metadata(&dst).map_err(|e| format!("读不到当前程序权限：{e}"))?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let temp = parent.join(format!(".rumi-update-{}-{nanos}", std::process::id()));
     let res = (|| -> Result<(), String> {
@@ -249,7 +248,7 @@ fn install_binary(source: &Path, target: &Path) -> Result<bool, String> {
         std::fs::rename(&temp, &dst).map_err(|e| e.to_string())
     })();
     if res.is_err() { let _ = std::fs::remove_file(&temp); }
-    res.map_err(|e| format!("原子替换 {} 失败: {e}", dst.display()))?;
+    res.map_err(|e| format!("安装失败：{e}"))?;
     if let Some(repo) = exe_repo_candidate(&src) {
         write_marker(&dst, &repo);
     }

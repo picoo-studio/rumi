@@ -105,7 +105,7 @@ fn host_local(name: &str) -> anyhow::Result<()> {
     let _ = std::io::Write::flush(&mut std::io::stdout());
     cmd.args(new_session_args(name, &cwd, &exe));
     let err = cmd.exec(); // 成功不返回
-    Err(anyhow::anyhow!("启动 tmux 常驻会话失败：{err}"))
+    Err(anyhow::anyhow!("启动常驻会话失败：{err}"))
 }
 
 /// 外层终端标题里的机器名（`rumi (mac)` / `rumi (smc)`）。
@@ -124,9 +124,9 @@ pub(crate) fn land(args: &[String]) -> anyhow::Result<()> {
         LandArgs::Help => { println!("{LAND_HELP}"); return Ok(()); }
         LandArgs::Target { host, port } => (host, port),
     };
-    let mut child = ssh_cmd(&host, port.as_deref()).spawn().map_err(|err| anyhow::anyhow!("ssh 启动失败：{err}"))?;
+    let mut child = ssh_cmd(&host, port.as_deref()).spawn().map_err(|err| anyhow::anyhow!("连接远端失败：{err}"))?;
     watch_cmd_v(host, port);
-    let status = child.wait().context("等 ssh 退出失败")?;
+    let status = child.wait().context("远端没有响应")?;
     std::process::exit(status.code().unwrap_or(1));
 }
 

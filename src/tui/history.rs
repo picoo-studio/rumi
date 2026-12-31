@@ -94,8 +94,8 @@ pub(super) fn save(cwd: &Path, entries: &[Entry], messages: &[Message], input_hi
 }
 
 fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String], context_tokens: u64) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| "历史文件路径没有父目录".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("创建历史目录失败：{e}"))?;
+    let parent = path.parent().ok_or_else(|| "对话记录路径异常".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("无法创建对话记录目录：{e}"))?;
     let start = input_hist.len().saturating_sub(MAX_INPUT_HIST);
     let bytes = serde_json::to_vec(&PersistedHistory {
         version: FORMAT_VERSION,
@@ -104,7 +104,7 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
         messages: messages.to_vec(),
         input_hist: input_hist[start..].to_vec(),
         context_tokens,
-    }).map_err(|e| format!("序列化历史失败：{e}"))?;
+    }).map_err(|e| format!("保存对话记录失败：{e}"))?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let temp = parent.join(format!(".history-{}-{nanos}.tmp", std::process::id()));
     let res = (|| -> Result<(), String> {
@@ -113,7 +113,7 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
         fs::rename(&temp, path).map_err(|e| e.to_string())
     })();
     if res.is_err() { let _ = fs::remove_file(&temp); }
-    res.map_err(|e| format!("保存历史失败：{e}"))
+    res.map_err(|e| format!("保存对话记录失败：{e}"))
 }
 
 /// 把一份历史文件挪进同目录下的 `archive/`（不删除）；重名时加序号。返回归档路径。

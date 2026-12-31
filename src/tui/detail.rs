@@ -123,7 +123,7 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
         Target::Closed => (DetailView { kind_tag: "", title: String::new(), summary: None, body: Vec::new(), toc: Vec::new() }, false),
         Target::Doc(path) => {
             let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc").to_string();
-            let content = fs::read_to_string(&path).unwrap_or_else(|e| format!("读取失败：{e}"));
+            let content = fs::read_to_string(&path).unwrap_or_else(|e| format!("打不开这个文件：{e}"));
             let (_, body_raw) = markdown::strip_frontmatter(&content);
             let est_toc = markdown::count_toc_headings(body_raw, Some(&name)) >= TOC_MIN;
             let (_, _, _, body_w) = toc_layout(est_toc, text_width);

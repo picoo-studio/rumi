@@ -102,7 +102,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                     ui.token_glow_until = Some(now + Duration::from_millis(TOKEN_HOLD_MS));
                     ui.history = c.history;
                     ui.entries = vec![
-                        Entry::System { text: format!("上下文已压缩：较早的 {} 条消息 → 摘要，保留最近 {} 条原文；旧历史归档：{}", c.old_count, c.kept_count, c.archived.clone().unwrap_or_else(|| "无".into())) },
+                        Entry::System { text: format!("上下文已压缩：较早的 {} 条消息 → 摘要，保留最近 {} 条原文{}", c.old_count, c.kept_count, if c.archived.is_some() { "，旧历史已存档" } else { "" }) },
                         Entry::Assistant { text: c.summary, ts: hhmmss_now() },
                     ];
                     ui.transcript_cache.clear(); ui.scroll_from_bottom = 0;

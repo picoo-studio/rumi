@@ -25,7 +25,7 @@ use tokio::process::Command;
 fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
     if let Some(arg) = args.first() {
         match arg.as_str() {
-            "-h" | "--help" => { println!("用法: rumi update\n从 origin/main 拉取、编译 release 并原子替换二进制。"); return Ok(()); }
+            "-h" | "--help" => { println!("用法: rumi update\n检查并安装最新版本：从远端拉取源码、编译后替换当前程序。"); return Ok(()); }
             other if other.starts_with('-') => anyhow::bail!("update 不支持参数 {other}"),
             other => anyhow::bail!("update 不支持位置参数 {other}"),
         }
@@ -94,7 +94,7 @@ pub(crate) fn mcp_instructions_block() -> String {
 fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).or_else(|| data_dir().map(|d| d.join("mcp.json"))) else { return Default::default() };
     let Ok(raw) = std::fs::read_to_string(&path) else { return Default::default() };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| eprintln!("[rumi] mcp.json 解析失败：{e}")) else { return Default::default() };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| eprintln!("[rumi] MCP 配置有误，已忽略：{e}")) else { return Default::default() };
     val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object).cloned().unwrap_or_default()
 }
 
@@ -209,7 +209,7 @@ struct Knobs { max_turns: usize, max_tokens: Option<u64>, params: Option<serde_j
 async fn first_gateway_model(base_url: &str) -> anyhow::Result<String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let body: serde_json::Value = reqwest::Client::new().get(&url).timeout(Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
-    first_model_id(&body).ok_or_else(|| anyhow::anyhow!("{url} 的响应里没有 data[].id"))
+    first_model_id(&body).ok_or_else(|| anyhow::anyhow!("网关返回的数据里没有模型 id：{url}"))
 }
 
 /// 取 `/models` 响应里的第一个非空 id。
@@ -270,7 +270,7 @@ async fn main() -> anyhow::Result<()> {
         Some(m) => m,
         None => {
             // 没配模型名：问网关 `/models` 要列表，取第一个 id，并回填 llm.json。
-            let m = first_gateway_model(&base_url).await.map_err(|e| anyhow::anyhow!("没配模型名（~/.rumi/llm.json 的 model 或 MAGPIE_MODEL），且从网关 /models 取不到：{e}"))?;
+            let m = first_gateway_model(&base_url).await.map_err(|e| anyhow::anyhow!("没配模型名，自动从网关取也失败：{e}（可在 ~/.rumi/llm.json 里填 model）"))?;
             backfill_llm(&base_url, &m);
             m
         }

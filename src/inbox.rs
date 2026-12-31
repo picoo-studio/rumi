@@ -19,7 +19,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn endpoint(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
     if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-        bail!("无效的 Rumi 会话 ID；在目标窗口运行 /session 查看");
+        bail!("会话 ID 不对（在目标窗口输入 /session 可查看）");
     }
     let dir = root.join("inbox");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -29,13 +29,13 @@ fn endpoint(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
     }
     let meta = fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-        bail!("Rumi 收件箱目录须为私有目录（0700）：{}", dir.display());
+        bail!("本地消息目录权限不安全，无法启动：{}", dir.display());
     }
     Ok(dir.join(format!("{id}.sock")))
 }
 
 fn root() -> anyhow::Result<PathBuf> {
-    let dir = crate::data_dir().context("找不到 HOME 目录")?;
+    let dir = crate::data_dir().context("找不到用户主目录")?;
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -55,14 +55,14 @@ impl Inbox {
     fn open_at(root: &Path, id: &str) -> anyhow::Result<Self> {
         let path = endpoint(root, id)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
-        lock.try_lock().context("此 Rumi 会话已在线，或无法取得会话锁（同一会话只允许一个 TUI；另开会话请换一个 tmux 会话或设 RUMI_SESSION）")?;
+        lock.try_lock().context("同一会话只能开一个窗口：这个会话已经在别处打开了")?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
-            Ok(_) => bail!("收件箱路径已被非 socket 文件占用"),
+            Ok(_) => bail!("本地消息通道被别的文件占用了，无法启动"),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        let listener = UnixListener::bind(&path).context("无法监听 Rumi 本地收件箱")?;
+        let listener = UnixListener::bind(&path).context("无法接收其他窗口发来的消息")?;
         let (tx, rx) = mpsc::channel(MAX_PENDING);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -100,9 +100,9 @@ pub(crate) fn send(id: &str, text: &str) -> anyhow::Result<()> {
 
 fn send_at(root: &Path, id: &str, text: &str) -> anyhow::Result<()> {
     if text.trim().is_empty() || text.len() > MAX_BYTES {
-        bail!("消息不能为空，且不能超过 {MAX_BYTES} 字节");
+        bail!("消息不能为空，也不能超过 {} KB", MAX_BYTES / 1024);
     }
-    let mut stream = BlockingStream::connect(endpoint(root, id)?).context("目标 Rumi 会话不在线或无法连接；未投递")?;
+    let mut stream = BlockingStream::connect(endpoint(root, id)?).context("目标窗口没打开，消息未发送")?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let reply = (|| -> io::Result<String> {
@@ -112,12 +112,12 @@ fn send_at(root: &Path, id: &str, text: &str) -> anyhow::Result<()> {
         stream.take(32).read_to_string(&mut reply)?;
         Ok(reply)
     })()
-    .context("投递确认缺失，可能已入队；请先查看目标会话，不要盲目重发")?;
+    .context("没收到确认，消息可能已经送达；先看一眼目标窗口再决定是否重发")?;
     match reply.as_str() {
         "queued" => Ok(()),
-        "full" => bail!("目标会话队列已满，未入队"),
-        "closed" | "invalid" => bail!("目标会话拒绝消息，未入队"),
-        _ => bail!("投递结果不明，请先查看目标会话，不要盲目重发"),
+        "full" => bail!("对方待处理的消息已满，未发送"),
+        "closed" | "invalid" => bail!("对方没有接收这条消息，未发送"),
+        _ => bail!("不确定是否送达；先看一眼目标窗口再决定是否重发"),
     }
 }
 
@@ -138,7 +138,7 @@ mod tests {
             for i in 0..MAX_PENDING {
                 send_at(&dir, id, &format!("任务 {i}")).unwrap();
             }
-            assert!(send_at(&dir, id, "queue full").unwrap_err().to_string().contains("队列已满"));
+            assert!(send_at(&dir, id, "queue full").unwrap_err().to_string().contains("已满"));
         })
         .await
         .unwrap();

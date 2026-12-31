@@ -40,13 +40,13 @@ pub(crate) fn enter(cwd: &Path) -> anyhow::Result<()> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_dir()) else { return Ok(()) };
     if !should_enter(std::env::var_os(ENV).is_some(), std::env::var_os(SKIP).is_some(), cfg!(target_os = "macos"), &home, cwd) { return Ok(()); }
     if !Path::new(SANDBOX_EXEC).is_file() {
-        eprintln!("[rumi] 找不到 {SANDBOX_EXEC}，本次 headless 未进沙箱");
+        eprintln!("[rumi] 缺少 sandbox-exec，本次未启用沙箱隔离");
         return Ok(());
     }
     let exe = std::env::current_exe()?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let err = Command::new(SANDBOX_EXEC).arg("-p").arg(profile(&home)).arg(&exe).args(args).env(ENV, "1").exec();
-    Err(anyhow::anyhow!("无法进入 sandbox-exec（{SANDBOX_EXEC}）：{err}"))
+    Err(anyhow::anyhow!("无法启用沙箱隔离：{err}"))
 }
 
 #[cfg(test)]

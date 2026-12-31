@@ -99,9 +99,8 @@ pub(crate) async fn run(client: &OpenAI, model: &str, cwd: &Path, messages: Vec<
         return Err("模型没有返回摘要".into());
     }
     let archived = history::archive(cwd).map(|p| p.file_name().and_then(|n| n.to_str()).unwrap_or("archive").to_string());
-    let name = archived.clone().unwrap_or_else(|| "无".to_string());
     let mut history = Vec::with_capacity(keep.len() + 1);
-    history.push(Message::system(format!("以下是本次对话较早部分的压缩摘要（原始对话已归档到 {name}，需要细节时可查）。\n\n{summary}")));
+    history.push(Message::system(format!("以下是本次对话较早部分的压缩摘要。\n\n{summary}")));
     history.extend(keep.iter().map(fold_big_tool_results));
     let context_tokens = estimate_tokens(&history) + fixed_overhead(&messages, reported);
     Ok(Compaction { summary, history, old_count: old.len(), kept_count: keep.len(), archived, context_tokens })

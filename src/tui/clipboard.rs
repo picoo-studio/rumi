@@ -18,7 +18,7 @@ pub(super) fn dir(data: &Path) -> PathBuf { data.join("cache/clipboard") }
 
 /// 把一张 PNG 写成递增编号的临时文件，永不复盖已有文件；同一内容（重复贴图）直接复用已有文件名。
 pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("截图目录建不了: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("存不了截图：{e}"))?;
     // 同内容已在目录里 → 复用旧文件，不每次贴同张图都新增一个文件。
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -38,12 +38,12 @@ pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("截图存不了: {e}")),
+            Err(e) => return Err(format!("截图保存失败：{e}")),
         };
-        file.write_all(png).and_then(|()| file.flush()).map_err(|e| format!("截图写入失败: {e}"))?;
+        file.write_all(png).and_then(|()| file.flush()).map_err(|e| format!("写入截图失败：{e}"))?;
         return Ok(path);
     }
-    Err("截图临时文件已排满，先清理旧文件".into())
+    Err("截图缓存已满，先清理旧截图".into())
 }
 
 /// 剪贴板此刻有没有文字类型（有则让 Terminal 自己走 Event::Paste，避免粘两遍）。
@@ -62,13 +62,13 @@ pub(super) fn write(text: &str) -> Result<(), String> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| format!("ssh 启动失败：{e}"))?;
+            .map_err(|e| format!("连不上远端机器：{e}"))?;
         if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(text.as_bytes()); }
-        let status = child.wait().map_err(|e| format!("等 ssh 退出失败：{e}"))?;
-        return if status.success() { Ok(()) } else { Err(format!("远端写剪贴板失败：{status}")) };
+        let status = child.wait().map_err(|e| format!("远端机器没有响应：{e}"))?;
+        return if status.success() { Ok(()) } else { Err(format!("远端机器复制失败（{status}）")) };
     }
-    let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
-    clipboard.set_text(text.to_string()).map_err(|e| format!("写剪贴板失败: {e}"))
+    let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板：{e}"))?;
+    clipboard.set_text(text.to_string()).map_err(|e| format!("复制失败：{e}"))
 }
 
 /// 当前最活跃的 tmux client 来自 SSH（SMC 这类另一台机器）→ 剪贴板/链接得去那台机器上读。
@@ -134,7 +134,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 
 pub(super) fn read() -> Result<Content, String> {
     if let Some(content) = read_remote() { return Ok(content); }
-    let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
+    let mut clipboard = Clipboard::new().map_err(|e| format!("无法打开剪贴板：{e}"))?;
     if let Ok(text) = clipboard.get_text() { return Ok(Content::Text(text)); }
     let image = clipboard.get_image().map_err(|_| "剪贴板没有可粘贴的文字或图片".to_string())?;
     encode_png(&image).map(Content::Png)
@@ -145,13 +145,13 @@ pub(super) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Vec<u8>, Stri
     let (width, height) = (image.width, image.height);
     let row = width * 4;
     if width == 0 || height == 0 || image.bytes.len() < row * height {
-        return Err("图片没有可粘贴的像素".into());
+        return Err("这张图片没有可粘贴的内容".into());
     }
     let mut raw = Vec::with_capacity((row + 1) * height);
     for line in image.bytes.chunks_exact(row).take(height) { raw.push(0); raw.extend_from_slice(line); }
     let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    zlib.write_all(&raw).map_err(|e| format!("图片压缩失败: {e}"))?;
-    let idat = zlib.finish().map_err(|e| format!("图片压缩失败: {e}"))?;
+    zlib.write_all(&raw).map_err(|e| format!("图片压缩失败：{e}"))?;
+    let idat = zlib.finish().map_err(|e| format!("图片压缩失败：{e}"))?;
     let (mut png, mut ihdr) = (b"\x89PNG\r\n\x1a\n".to_vec(), Vec::with_capacity(13));
     ihdr.extend_from_slice(&(width as u32).to_be_bytes()); ihdr.extend_from_slice(&(height as u32).to_be_bytes()); ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     push_chunk(&mut png, b"IHDR", &ihdr); push_chunk(&mut png, b"IDAT", &idat); push_chunk(&mut png, b"IEND", &[]);
