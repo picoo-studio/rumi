@@ -156,12 +156,15 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
         if ui.should_quit { ui.cancel_active(); break; }
     }
     let want_restart = ui.want_restart;
+    let want_land = ui.want_land.take();
     drop(_guard);
     drop(inbox);
     if want_restart {
         use std::os::unix::process::CommandExt;
         return Err(std::process::Command::new(std::env::current_exe()?).args(std::env::args_os().skip(1)).exec().into());
     }
+    // `/land <host>`：终端已经恢复，直接进那条 ssh（成功不返回；失败把错误交回去）。
+    if let Some(args) = want_land { return crate::session::land(&args); }
     Ok(())
 }
 

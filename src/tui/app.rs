@@ -109,6 +109,8 @@ pub(super) struct UiState {
     /// `None`／到点后不占额外重绘。
     pub(super) token_anim: Option<TokenAnim>,
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: Option<String>, pub(super) compact_running: bool,
+    /// `/land <host>` 的参数：退出 TUI 后交给 `session::land`（只退界面，不另开机制）。
+    pub(super) want_land: Option<Vec<String>>,
     /// 后台检查到主线有新提交（`update::watch` 写）：底栏版本号整段可点、染主题色，点一下 update + restart。
     pub(super) update_available: bool,
     /// 点过一次「更新后自动重启」：`UpdateDone` 成功后直接重启。
@@ -142,7 +144,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }
     }
@@ -404,6 +406,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
+        "/land" => { land_command(text, ui); }
         "/help" | "/?" => {
             ui.entries.push(Entry::Assistant { text: help_from_readme(), ts: hhmmss_now() });
             ui.scroll_from_bottom = 0;
@@ -412,6 +415,19 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         _ => return false,
     }
     true
+}
+
+/// `/land <host> [--port <端口>]`：参数跟 CLI 的 `rumi land` 共用 `session::parse_land_args`；
+/// 正在生成时先拦一句（不丢本轮），拦下后退出 TUI，由 `tui::run` 末尾 exec 到对端。
+fn land_command(text: &str, ui: &mut UiState) {
+    if ui.running { ui.push_notice("正在生成中，等这轮结束再 /land"); return; }
+    let args: Vec<String> = text.split_whitespace().skip(1).map(str::to_string).collect();
+    if args.is_empty() { ui.push_notice("用法：/land <host> [--port <端口>]"); return; }
+    match crate::session::parse_land_args(&args) {
+        Ok(crate::session::LandArgs::Target { .. }) => { ui.want_land = Some(args); ui.should_quit = true; }
+        Ok(crate::session::LandArgs::Help) => ui.push_notice("用法：/land <host> [--port <端口>]"),
+        Err(err) => ui.push_error(err.to_string()),
+    }
 }
 
 fn help_from_readme() -> String {
@@ -450,7 +466,27 @@ mod tests {
         let help = help_from_readme();
         assert!(help.contains("/restart"));
         assert!(help.contains("/lesson"));
+        assert!(help.contains("/land"), "速览里带上 /land");
         assert!(!help.contains("cargo run"));
+    }
+
+    #[test]
+    fn land_waits_for_the_running_turn_and_passes_the_args_to_ssh() {
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.running = true;
+        assert!(handle_command("/land mac-studio", &mut ui));
+        assert!(ui.want_land.is_none() && !ui.should_quit, "正在生成中：先拦一句，不退出、不丢本轮");
+        assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("正在生成中")), "给出提示");
+        ui.running = false;
+        assert!(handle_command("/land", &mut ui));
+        assert!(ui.want_land.is_none() && !ui.should_quit, "没给 host：只提示用法");
+        assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("/land <host>")), "提示用法");
+        assert!(handle_command("/land a b", &mut ui));
+        assert!(ui.want_land.is_none(), "两个目标：报错不放行");
+        assert!(matches!(ui.entries.last(), Some(Entry::Error { .. })), "报错进对话流");
+        assert!(handle_command("/land mac-studio-direct --port 9802", &mut ui));
+        assert_eq!(ui.want_land, Some(vec!["mac-studio-direct".into(), "--port".into(), "9802".into()]), "原样把参数交给 session::land");
+        assert!(ui.should_quit, "拦完之后退出 TUI，让 tui::run 去 exec");
     }
 
     #[test]

@@ -129,11 +129,11 @@ pub(crate) fn land(args: &[String]) -> anyhow::Result<()> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum LandArgs { Help, Target { host: String, port: Option<String> } }
+pub(crate) enum LandArgs { Help, Target { host: String, port: Option<String> } }
 
-/// 解析 `land` 的参数：只认一个位置参数 `<host>`，端口不写就不给 ssh 传 `-p`
+/// 解析 `land` 的参数（CLI 与 TUI 的 `/land` 共用这一份）：只认一个位置参数 `<host>`，端口不写就不给 ssh 传 `-p`
 ///（端口、口令、跳板全由 `~/.ssh/config` 决定），`--port` 只在要临时盖掉它时才用。
-fn parse_land_args(args: &[String]) -> anyhow::Result<LandArgs> {
+pub(crate) fn parse_land_args(args: &[String]) -> anyhow::Result<LandArgs> {
     let (mut host, mut port) = (None, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
