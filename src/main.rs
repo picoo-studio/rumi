@@ -36,6 +36,20 @@ fn run_update_cli(args: &[String]) -> anyhow::Result<()> {
 }
 
 pub(crate) fn data_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rumi")) }
+/// 本机是否注入了 manas（数据目录下 executors/manas/mcp.py 存在）。
+pub(crate) fn manas_injected() -> bool {
+    data_dir().is_some_and(|d| d.join("executors").join("manas").join("mcp.py").is_file())
+}
+
+/// 对话里的自称：注入 manas 后叫 manas，否则 rumi（默认 rumi，单测不依赖本机注入状态）。
+static AGENT_IS_MANAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_agent_is_manas(v: bool) { AGENT_IS_MANAS.store(v, std::sync::atomic::Ordering::Relaxed); }
+
+pub(crate) fn agent_name() -> &'static str {
+    if AGENT_IS_MANAS.load(std::sync::atomic::Ordering::Relaxed) { "manas" } else { "rumi" }
+}
+
 
 /// `0.4.0 (短sha)`：`--version`、preamble、TUI 右下角共用（sha 由 `build.rs` 编进二进制）。
 pub(crate) fn version_tag() -> String { format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")) }
@@ -294,9 +308,17 @@ async fn main() -> anyhow::Result<()> {
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
     // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、MCP 段（没配 server 就没有）与 lessons 段（没 lessons.md 就没有）；MCP server 简介由 ContextHook 每轮追在最后。
+    let injected = manas_injected();
+    set_agent_is_manas(injected);
+    let alias = if injected {
+        "\n你现在叫 manas（本机已注入 manas 执行器，executors/manas）：对话里自称 manas；rumi 只是程序名。"
+    } else {
+        ""
+    };
     let preamble = format!(
-        "{}\nmanas 版本：{}\n工作目录：{}{}{}",
+        "{}{}\nrumi 版本：{}\n工作目录：{}{}{}",
         include_str!("preamble.md").trim_end(),
+        alias,
         version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
         mcp_preamble(&mcp_servers()),
@@ -323,6 +345,15 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_name_switches_with_manas_injection() {
+        set_agent_is_manas(false);
+        assert_eq!(agent_name(), "rumi", "未注入 manas 时自称 rumi");
+        set_agent_is_manas(true);
+        assert_eq!(agent_name(), "manas", "注入 manas 后自称 manas");
+        set_agent_is_manas(false);
+    }
 
     #[test]
     fn mcp_preamble_absent_without_any_server() {
