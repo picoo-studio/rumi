@@ -34,6 +34,10 @@ const READ_WIDTH_MAX: usize = 96;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Target { #[default] Closed, Doc(PathBuf), Notices }
 
+/// 顶栏右侧三个可点控件（命中区 `UiState.panel_hits`）：`‹` 后退、`›` 前进、`×` 关闭。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelBtn { Back, Forward, Close }
+
 struct CachedDetail {
     target: Target, text_width: usize, fetched_at: Instant,
     view: DetailView, body_w: usize, toc_sidebar: bool, toc_w: usize, toc_take: usize,
@@ -56,19 +60,41 @@ fn file_stamp(target: &Target) -> Option<FileStamp> {
 #[derive(Default)]
 pub(super) struct PanelState {
     pub(super) target: Target, pub(super) scroll: usize,
+    /// 后退/前进栈：面板里点另一篇 md 压栈，可原路退回（关闭面板即清空）。
+    back: Vec<Target>, forward: Vec<Target>,
     scroll_memo: HashMap<Target, usize>, cache: Option<CachedDetail>,
 }
 
 impl PanelState {
     pub(super) fn is_open(&self) -> bool { self.target != Target::Closed }
-    pub(super) fn switch(&mut self, target: Target) {
+    /// 换到另一个目标（保留滚动位置记忆、丢缓存）；不动后退/前进栈。
+    fn retarget(&mut self, target: Target) {
         if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
         self.scroll = self.scroll_memo.get(&target).copied().unwrap_or(0);
         self.target = target; self.cache = None;
     }
+    /// 打开／点链接跳到另一篇：面板本来开着就把当前这篇压进后退栈、清空前进栈。
+    pub(super) fn switch(&mut self, target: Target) {
+        if self.target == target { return; }
+        if self.is_open() { self.back.push(self.target.clone()); self.forward.clear(); }
+        self.retarget(target);
+    }
+    pub(super) fn can_back(&self) -> bool { !self.back.is_empty() }
+    pub(super) fn can_forward(&self) -> bool { !self.forward.is_empty() }
+    pub(super) fn back(&mut self) {
+        let Some(prev) = self.back.pop() else { return };
+        self.forward.push(self.target.clone());
+        self.retarget(prev);
+    }
+    pub(super) fn forward(&mut self) {
+        let Some(next) = self.forward.pop() else { return };
+        self.back.push(self.target.clone());
+        self.retarget(next);
+    }
     pub(super) fn close(&mut self) {
         if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
         self.target = Target::Closed; self.scroll = 0; self.cache = None;
+        self.back.clear(); self.forward.clear();
     }
     /// 内容来源变了（新通知到）→ 丢掉缓存，下一帧重排。
     pub(super) fn invalidate(&mut self) { self.cache = None; }
@@ -157,8 +183,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let body_x = inner.x.saturating_add(toc_take as u16);
 
     let (mut top_y, mut remain_h) = (inner.y, inner.height);
-    let top_line = build_top_bar(&palette, cached.view.kind_tag, &cached.view.title, text_width);
+    let (top_line, btn_hits) = build_top_bar(&palette, cached.view.kind_tag, &cached.view.title, text_width, ui.panel.can_back(), ui.panel.can_forward());
     frame.render_widget(Paragraph::new(vec![top_line]), Rect::new(inner.x, top_y, text_w, 1));
+    for (lo, hi, btn) in btn_hits { ui.panel_hits.push((top_y, inner.x.saturating_add(lo), inner.x.saturating_add(hi), btn)); }
     top_y = top_y.saturating_add(1); remain_h = remain_h.saturating_sub(1);
 
     if let Some(summary_line) = &cached.view.summary {
@@ -200,10 +227,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     scrollbar_always(frame, inner, total, start, &palette);
 }
 
-fn build_top_bar(palette: &crate::theme::Palette, kind_tag: &str, title: &str, width: usize) -> Line<'static> {
+/// 顶栏：徽章 + 标题在左，右侧三个可点控件（各 1 列、中间 1 列间隔）：《 后退、》 前进、× 关闭；
+/// 栈空的那枚不点亮也不给命中区。返回顶栏与按钮列段（相对行首，命中区由 draw 加 x 坐标）。
+fn build_top_bar(palette: &crate::theme::Palette, kind_tag: &str, title: &str, width: usize, can_back: bool, can_forward: bool) -> (Line<'static>, Vec<(u16, u16, PanelBtn)>) {
     let (mut spans, mut left_used, dim) = (Vec::new(), 0usize, Style::default().fg(palette.dim));
-    let show_right = width > left_used + 7;
-    let total_budget = width.saturating_sub(left_used + usize::from(show_right) * 2);
+    let btns: [(PanelBtn, &str, bool); 3] = [(PanelBtn::Back, "‹", can_back), (PanelBtn::Forward, "›", can_forward), (PanelBtn::Close, "×", true)];
+    let right_w = btns.len() * 2 - 1;                   // 3 枚 + 2 个间隔
+    let show_right = width > left_used + right_w + 2;
+    let total_budget = width.saturating_sub(usize::from(show_right) * (right_w + 1));
     let mut title_budget = total_budget;
     if !kind_tag.is_empty() {
         let bw = UnicodeWidthStr::width(kind_tag);
@@ -217,12 +248,19 @@ fn build_top_bar(palette: &crate::theme::Palette, kind_tag: &str, title: &str, w
     let shown = paint::fit(title, title_budget);
     left_used += UnicodeWidthStr::width(shown.as_str());
     spans.push(Span::styled(shown, Style::default().fg(palette.self_corner).add_modifier(Modifier::BOLD)));
-    if show_right {
-        let gap = width.saturating_sub(left_used + 1);
-        if gap > 0 { spans.push(Span::raw(" ".repeat(gap))); }
-        spans.push(Span::styled("×", dim));
+    let mut hits = Vec::new();
+    if !show_right { return (Line::from(spans), hits); }
+    let gap = width.saturating_sub(left_used + right_w);
+    if gap > 0 { spans.push(Span::raw(" ".repeat(gap))); }
+    let mut col = width.saturating_sub(right_w);
+    for (i, (btn, glyph, enabled)) in btns.into_iter().enumerate() {
+        if i > 0 { spans.push(Span::raw(" ")); col += 1; }
+        let style = if enabled { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { dim };
+        spans.push(Span::styled(glyph.to_string(), style));
+        if enabled { hits.push((col as u16, (col + 1) as u16, btn)); }
+        col += 1;
     }
-    Line::from(spans)
+    (Line::from(spans), hits)
 }
 
 #[allow(clippy::too_many_arguments)]

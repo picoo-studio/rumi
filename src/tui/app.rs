@@ -120,6 +120,8 @@ pub(super) struct UiState {
     /// 执行器通知（不进对话流）：当前挂着的清单（每秒照磁盘重读）、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
     pub(super) notice_hit: Option<(u16, u16, u16)>,
+    /// 详情面板顶栏按钮（‹ › ×）的命中区（行, 列左, 列右, 按钮）；每帧重画时重建。
+    pub(super) panel_hits: Vec<(u16, u16, u16, super::detail::PanelBtn)>,
 }
 
 /// 底栏 token 数字的变化动画时长（≈ 400ms，按 80ms 的 tick 推进，约 5 帧）。
@@ -141,7 +143,7 @@ impl UiState {
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
-            notices: Vec::new(), notice_hit: None,
+            notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }
     }
 
@@ -278,19 +280,26 @@ impl UiState {
     }
 }
 
+/// 面板开着、输入框为空时，这几个键归面板：`Esc` 关、`[`/`]` 后退/前进、PageUp/PageDown 翻页。
+fn panel_key(code: KeyCode, ui: &mut UiState) -> bool {
+    if !ui.panel.is_open() { return false; }
+    match code {
+        KeyCode::Esc => ui.panel.close(),
+        KeyCode::Char('[') => ui.panel.back(),
+        KeyCode::Char(']') => ui.panel.forward(),
+        KeyCode::PageUp => ui.panel.scroll = ui.panel.scroll.saturating_sub(10),
+        KeyCode::PageDown => ui.panel.scroll = ui.panel.scroll.saturating_add(10),
+        _ => return false,
+    }
+    true
+}
+
 pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-    if ui.panel.is_open() && ui.input.is_empty() {
-        match key.code {
-            KeyCode::Esc => { ui.panel.close(); return; }
-            KeyCode::PageUp => { ui.panel.scroll = ui.panel.scroll.saturating_sub(10); return; }
-            KeyCode::PageDown => { ui.panel.scroll = ui.panel.scroll.saturating_add(10); return; }
-            _ => {}
-        }
-    }
+    if ui.input.is_empty() && panel_key(key.code, ui) { return; }
 
     match key.code {
         KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.push_hint("再按一次 Ctrl+C 退出"); },
@@ -438,6 +447,44 @@ mod tests {
         assert!(help.contains("/restart"));
         assert!(help.contains("/lesson"));
         assert!(!help.contains("cargo run"));
+    }
+
+    #[test]
+    fn panel_nav_stack_backs_and_forwards_between_docs() {
+        use super::super::detail::Target;
+        let mut p = PanelState::default();
+        let (a, b) = (Target::Doc("/tmp/a.md".into()), Target::Doc("/tmp/b.md".into()));
+        p.switch(a.clone());
+        assert!(p.is_open() && !p.can_back() && !p.can_forward(), "刚打开没历史");
+        p.switch(b.clone());
+        assert!(p.can_back() && !p.can_forward(), "点进第二篇：能退回");
+        p.back();
+        assert_eq!(p.target, a);
+        assert!(p.can_forward(), "退回后能前进");
+        p.forward();
+        assert_eq!(p.target, b);
+        p.back();
+        p.back();
+        assert_eq!(p.target, a, "栈空再按后退就不动");
+        p.close();
+        assert!(!p.is_open() && !p.can_back() && !p.can_forward(), "关面板清栈");
+    }
+
+    #[test]
+    fn panel_keys_close_and_step_history_only_when_panel_is_open() {
+        use super::super::detail::Target;
+        use crossterm::event::KeyCode;
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        let (a, b) = (Target::Doc("/tmp/a.md".into()), Target::Doc("/tmp/b.md".into()));
+        ui.panel.switch(a.clone());
+        ui.panel.switch(b);
+        assert!(panel_key(KeyCode::Char('['), &mut ui));
+        assert_eq!(ui.panel.target, a, "[ 后退");
+        assert!(panel_key(KeyCode::Char(']'), &mut ui));
+        assert_eq!(ui.panel.target, Target::Doc("/tmp/b.md".into()), "] 前进");
+        assert!(panel_key(KeyCode::Esc, &mut ui));
+        assert!(!ui.panel.is_open(), "Esc 关闭");
+        assert!(!panel_key(KeyCode::Char('['), &mut ui), "面板关了就不抢键");
     }
 
     #[test]

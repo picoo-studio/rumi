@@ -23,7 +23,7 @@ const BODY_INDENT: &str = "  ";
 enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
-    let area = frame.area(); ui.screen_width = area.width;
+    let area = frame.area(); ui.screen_width = area.width; ui.panel_hits.clear();
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
 
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
@@ -850,6 +850,48 @@ mod tests {
         assert_eq!((hits[0].0, hits[0].1), (3, 23));
         let link = Line::from(Span::styled("docs/My Doc.md", Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED)));
         assert_eq!(scan_md_links(&link, &palette).first().map(|h| (h.0, h.2.clone())), Some((0, "docs/My Doc.md".to_string())));
+    }
+
+    #[test]
+    fn panel_top_bar_buttons_are_clickable_and_navigate() {
+        use ratatui::{backend::TestBackend, Terminal};
+        use crossterm::event::{MouseButton, MouseEventKind};
+        use super::super::detail::{PanelBtn, Target};
+        let dir = std::env::temp_dir().join(format!("rumi-panel-nav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        std::fs::write(&a, "# A\n\n正文 A\n").unwrap();
+        std::fs::write(&b, "# B\n\n正文 B\n").unwrap();
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.panel.switch(Target::Doc(a.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let click = |ui: &mut UiState, col: u16, row: u16, tx: &tokio::sync::mpsc::UnboundedSender<crate::turn::AgentMsg>| {
+            super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), col, row, ui, tx);
+        };
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert_eq!(ui.panel_hits.len(), 1, "刚打开只有 × 可点：{:?}", ui.panel_hits);
+        let (y, lo, hi, btn) = ui.panel_hits[0];
+        assert_eq!(btn, PanelBtn::Close);
+        click(&mut ui, lo, y, &tx);
+        assert!(!ui.panel.is_open(), "点 × 要能关面板");
+        assert!(hi == lo + 1, "按钮占 1 列：{lo}..{hi}");
+        // 点进第二篇后：‹ × 可点（前进栈空，› 不点亮）；点 ‹ 退回后 › 才有。
+        ui.panel.switch(Target::Doc(a.clone()));
+        ui.panel.switch(Target::Doc(b.clone()));
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let btns = |ui: &UiState| ui.panel_hits.iter().map(|h| h.3).collect::<Vec<_>>();
+        assert_eq!(btns(&ui), vec![PanelBtn::Back, PanelBtn::Close], "点过链接才有后退，看不到「前进」");
+        let at = |ui: &UiState, want: PanelBtn| ui.panel_hits.iter().find(|h| h.3 == want).map(|h| (h.0, h.1)).expect("按钮命中区");
+        let (y, x) = at(&ui, PanelBtn::Back);
+        click(&mut ui, x, y, &tx);
+        assert_eq!(ui.panel.target, Target::Doc(a.clone()), "点 ‹ 退回上一篇");
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert_eq!(btns(&ui), vec![PanelBtn::Forward, PanelBtn::Close], "退回后能前进");
+        let (y, x) = at(&ui, PanelBtn::Forward);
+        click(&mut ui, x, y, &tx);
+        assert_eq!(ui.panel.target, Target::Doc(b), "点 › 前进");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

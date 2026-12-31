@@ -201,6 +201,11 @@ fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
 fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) -> bool {
     match kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(btn) = ui.panel_hits.iter().find(|(y, lo, hi, _)| row == *y && col >= *lo && col < *hi).map(|h| h.3) {
+                ui.select.clear();
+                match btn { detail::PanelBtn::Back => ui.panel.back(), detail::PanelBtn::Forward => ui.panel.forward(), detail::PanelBtn::Close => ui.panel.close() }
+                return true;
+            }
             if ui.notice_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
                 ui.select.clear(); open_notices(ui); return true;
             }
