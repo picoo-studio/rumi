@@ -30,12 +30,15 @@ pub(crate) fn macos_v_key_down() -> bool {
 }
 
 /// 从 `lsappinfo info -only pid` 的输出里取 pid。
-/// `-only` 通常返回 `"pid"=19969`，完整 info 则可能返回 `pid = 19969 …`。
+/// 实测两种形状：`"pid"=1492`（`-only` 的紧凑形）与整块信息里的 `    pid = 19969 !cgsConnection !signalled`；
+/// macOS 27 的整块还会在前面多印 `bundleID` / `bundle path` / `executable path` 几行，
+/// 所以按行取「键名就是 pid」那一行，不做整段 split——否则前面几行会把 `s.trim() == "pid"` 的判定带跑。
 fn parse_lsappinfo_pid(text: &str) -> Option<i32> {
-    text.split(['"', '=']).find(|s| s.trim() == "pid")?;
-    text.split_once("pid").map(|(_, tail)| tail)
-        .and_then(|tail| tail.trim_start_matches(['"', ' ', '=']).split_whitespace().next())
-        .and_then(|pid| pid.parse().ok())
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if key.trim().trim_matches('"') != "pid" { return None; }
+        value.split_whitespace().next()?.parse().ok()
+    })
 }
 
 /// 沿 ppid 链向上收集 pid（含自身）：用来认「承载本会话的终端 App」是哪个进程。
@@ -120,5 +123,12 @@ mod tests {
         assert_eq!(parse_lsappinfo_pid("\"pid\"=1492"), Some(1492), "macOS 的 -only 输出带引号");
         assert_eq!(parse_lsappinfo_pid("  [ NULL ]  [ NULL ]"), None);
         assert_eq!(parse_lsappinfo_pid(""), None);
+    }
+
+    #[test]
+    fn parses_pid_from_full_block_macos27_prints_for_only_pid() {
+        // macOS 27 实测：`info -only pid <ASN>` 不再只回一行，前面多印了 bundleID / bundle path / executable path。
+        let block = "[ NULL ]  [ NULL ]  \n    bundleID=[ NULL ] \n    bundle path=[ NULL ] \n    executable path=[ NULL ] \n    pid = 29727 !cgsConnection !signalled type=[ NULL ]  flavor=[ NULL ]  Version=[ NULL ]  Arch=!!none \n\n";
+        assert_eq!(parse_lsappinfo_pid(block), Some(29727), "取键名为 pid 那一行，不被前面几行带跑");
     }
 }
