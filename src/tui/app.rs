@@ -117,9 +117,8 @@ pub(super) struct UiState {
     pub(super) update_hit: Option<(u16, u16, u16)>,
     /// 底栏 token 的保持截止时间：压缩完成后一瞬间落位，不再缓动，但要亮着停一拍（到点落回 `dim`）。
     pub(super) token_glow_until: Option<Instant>,
-    /// 执行器通知（不进对话流）：最近若干条、未读条数、底栏徽标命中区（每帧重画时重建）。
+    /// 执行器通知（不进对话流）：当前挂着的清单（每秒照磁盘重读）、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
-    pub(super) notice_unread: usize,
     pub(super) notice_hit: Option<(u16, u16, u16)>,
 }
 
@@ -132,9 +131,6 @@ pub(super) const TOKEN_HOLD_MS: u64 = 1500;
 #[derive(Clone, Copy)]
 pub(super) struct TokenAnim { pub(super) from: u64, pub(super) to: u64, pub(super) started: Instant }
 
-/// 内存里最多留多少条通知给右侧面板看（更早的只留在 `~/.rumi/notify/`）。
-pub(super) const NOTICE_KEEP: usize = 50;
-
 impl UiState {
     pub(super) fn new(palette: Palette, model_name: String, cwd: PathBuf) -> Self {
         Self {
@@ -145,7 +141,7 @@ impl UiState {
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
-            notices: Vec::new(), notice_unread: 0, notice_hit: None,
+            notices: Vec::new(), notice_hit: None,
         }
     }
 
@@ -165,12 +161,13 @@ impl UiState {
         self.scroll_from_bottom = 0;
     }
 
-    /// 执行器通知入列：不进对话流，只累计未读＋留给底栏徽标/右侧面板（面板开着就作废缓存重排）。
-    pub(super) fn push_system_notice(&mut self, n: &crate::notify::Notice) {
-        self.notices.push(n.clone());
-        if self.notices.len() > NOTICE_KEEP { self.notices.remove(0); }
-        self.notice_unread = self.notice_unread.saturating_add(1);
+    /// 通知清单照磁盘重读：不进对话流，只留给底栏徽标/右侧面板；变了才返回 true。
+    /// 没有已读：看一眼不清零，源端撤了文件才消失（面板开着就作废缓存重排）。
+    pub(super) fn set_notices(&mut self, items: Vec<crate::notify::Notice>) -> bool {
+        if self.notices == items { return false; }
+        self.notices = items;
         if self.panel.target == super::detail::Target::Notices { self.panel.invalidate(); }
+        true
     }
 
     pub(super) fn push_error(&mut self, msg: impl Into<String>) {
@@ -444,23 +441,24 @@ mod tests {
     }
 
     #[test]
-    fn system_notices_queue_up_instead_of_polluting_the_transcript() {
+    fn notices_are_a_disk_snapshot_not_transcript_entries() {
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         let n = |from: &str, text: &str| crate::notify::Notice { from: from.into(), text: text.into(), md: Some("~/.rumi/notes/a.md".into()) };
         let sys = |ui: &UiState| -> Vec<String> {
             ui.entries.iter().filter_map(|e| match e { Entry::System { text } => Some(text.clone()), _ => None }).collect()
         };
-        ui.push_system_notice(&n("dws", "钉钉新消息 1 条｜第一条"));
-        ui.push_system_notice(&n("goal", "口径待你拍板 4 条"));
-        assert_eq!(ui.notices.len(), 2, "通知只进队列");
-        assert_eq!(ui.notice_unread, 2, "徽标数字等于未读数");
+        let snap = vec![n("dws", "钉钉新消息 1 条｜第一条"), n("goal", "口径待你拍板 4 条")];
+        assert!(ui.set_notices(snap.clone()), "清单变了要重绘");
+        assert!(!ui.set_notices(snap), "同一份清单不重复重绘");
+        assert_eq!(ui.notices.len(), 2, "通知只进清单");
+        assert_eq!(crate::notify::badge(&ui.notices), "dws 1 · goal 1", "徽标按来源分档数条数");
         assert!(sys(&ui).is_empty(), "通知不该再插进对话流：{:?}", sys(&ui));
         // 普通 push_notice（UI 提示）仍走对话流，两者不混。
         ui.push_notice("普通提示");
         assert_eq!(sys(&ui), vec!["普通提示".to_string()]);
-        for i in 0..(NOTICE_KEEP + 3) { ui.push_system_notice(&n("dws", &format!("第 {i} 条"))); }
-        assert_eq!(ui.notices.len(), NOTICE_KEEP, "队列有上限，不会无限涨");
-        assert!(ui.notices[0].text.contains("第 3 条"), "超出上限就丢最早的：{}", ui.notices[0].text);
+        // 现状语义：源端撤了文件（事情有结论）就消失，没有已读/未读这回事。
+        assert!(ui.set_notices(vec![n("goal", "口径待你拍板 4 条")]));
+        assert_eq!(crate::notify::badge(&ui.notices), "goal 1");
     }
 
     #[test]

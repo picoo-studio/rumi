@@ -109,9 +109,9 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
         Target::Notices => {
             let content = crate::notify::panel_markdown(&ui.notices);
             let (_, _, _, body_w) = toc_layout(false, text_width);
-            let doc = markdown::render_doc(ui, "提醒", &content, body_w, None);
-            let summary = Some(Line::styled(format!("执行器通知 {} 条；打开即置为已读，行尾 .md 可点看详情", ui.notices.len()), dim));
-            (DetailView { kind_tag: " 提醒 ", title: "提醒".into(), summary, body: doc.lines, toc: doc.toc }, false)
+            let doc = markdown::render_doc(ui, "通知", &content, body_w, None);
+            let summary = Some(Line::styled(format!("当前 {} 条；行尾 .md 可点看详情", ui.notices.len()), dim));
+            (DetailView { kind_tag: " 通知 ", title: "通知".into(), summary, body: doc.lines, toc: doc.toc }, false)
         }
     };
     let (sidebar, toc_w, toc_take, body_w) = toc_layout(has_toc, text_width);

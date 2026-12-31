@@ -1,4 +1,6 @@
-//! 执行器 → 用户的系统通知队列（`~/.rumi/notify/`）：TUI 轮询后存进内存队列、底栏徽标显示未读数，点开看右侧面板。
+//! 执行器 → 用户的通知清单（`~/.rumi/notify/`）：一件待过目的事一个文件，TUI 每秒读全量当**现状**显示——
+//! 没有已读、没有流水；源端有结论就把文件撤掉（协议见 `~/.rumi/executors/notify.py`）。
+//! 底栏徽标按来源分档数条数（`dws 1 · goal 2`），点开右侧面板看全文。
 
 use std::path::{Path, PathBuf};
 
@@ -7,16 +9,13 @@ use ratatui::text::Span;
 
 use crate::theme::Palette;
 
-/// 一次最多补显示多少条积压（更早的静默跳过，游标照推）。
-pub(crate) const BACKLOG_CAP: usize = 20;
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notice { pub from: String, pub text: String, pub md: Option<String> }
 
-/// 右侧面板正文：队列里的通知逐条列成 markdown（行尾 `.md` 可点开各自详情）。
+/// 右侧面板正文：清单逐条列成 markdown（行尾 `.md` 可点开各自详情）。
 pub(crate) fn panel_markdown(notices: &[Notice]) -> String {
-    if notices.is_empty() { return "# 提醒\n\n暂无提醒。\n".into(); }
-    let mut out = format!("# 提醒\n\n最近 {} 条（新的在下面）；行尾 `.md` 可点开详情。\n\n", notices.len());
+    if notices.is_empty() { return "# 通知\n\n暂无。\n".into(); }
+    let mut out = format!("# 通知\n\n当前 {} 条（新到的在下面）；行尾 `.md` 可点开详情。\n\n", notices.len());
     for n in notices {
         let text = n.text.replace('\n', " ");
         out.push_str(&format!("- **{}**：{}", n.from, text.trim()));
@@ -26,73 +25,53 @@ pub(crate) fn panel_markdown(notices: &[Notice]) -> String {
     out
 }
 
-/// 队列目录：`RUMI_NOTIFY_DIR` → `~/.rumi/notify`。
+/// 底栏徽标：按来源分档的条数（`dws 1 · goal 2`，按来源名排序，最多三档，多的收成 `+N`）；空清单返回空串（不画）。
+pub(crate) fn badge(notices: &[Notice]) -> String {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for n in notices {
+        match groups.iter_mut().find(|(f, _)| *f == n.from) {
+            Some((_, c)) => *c += 1,
+            None => groups.push((n.from.clone(), 1)),
+        }
+    }
+    if groups.is_empty() { return String::new(); }
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    let shown = groups.iter().take(3).map(|(f, c)| format!("{f} {c}")).collect::<Vec<_>>().join(" · ");
+    let rest = groups.len().saturating_sub(3);
+    if rest > 0 { format!("{shown} +{rest}") } else { shown }
+}
+
+/// 清单目录：`RUMI_NOTIFY_DIR` → `~/.rumi/notify`。
 pub(crate) fn dir() -> PathBuf {
     std::env::var_os("RUMI_NOTIFY_DIR").map(PathBuf::from)
         .or_else(|| crate::data_dir().map(|d| d.join("notify")))
         .unwrap_or_else(|| PathBuf::from(".rumi/notify"))
 }
 
-/// 投递游标是最后一个处理过的文件名（`<epoch_ms>-<任意>.json` 按名排序即按时间）；
-/// 已读游标 `.read` 是用户看过到哪一条——**未读数＝它之后的文件数（与磁盘一致：清理、重启都不会回到旧数字）**。
-pub(crate) struct Inbox { dir: PathBuf, cursor: String, read: String }
+/// 现在挂着的事：目录下 `*.json`（跳过 `.` 开头），`expires_at` 已过的不算；按 `at` 升序（同时刻按文件名）。
+pub(crate) fn items() -> Vec<Notice> { items_at(&dir()) }
 
-impl Inbox {
-    pub(crate) fn open() -> Self { Self::at(dir()) }
-
-    pub(crate) fn at(dir: PathBuf) -> Self {
-        let read_stamp = |name: &str| std::fs::read_to_string(dir.join(name)).map(|s| s.trim().to_string()).unwrap_or_default();
-        let (cursor, read) = (read_stamp(".cursor"), read_stamp(".read"));
-        Self { dir, cursor, read }
+fn items_at(d: &Path) -> Vec<Notice> {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut rows: Vec<(u64, String, Notice)> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
+    for e in rd.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".json") || name.starts_with('.') { continue; }
+        if let Some((at, n)) = read_notice(&e.path(), now_ms) { rows.push((at, name, n)); }
     }
-
-    /// 队列里的通知文件名（按名排序＝按时间）。
-    fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".json") && !n.starts_with('.')).collect(),
-            Err(_) => return Vec::new(),
-        };
-        names.sort();
-        names
-    }
-
-    /// 游标之后的新通知（按文件名序）；读不动的坏文件跳过，游标仍推进到最新。
-    pub(crate) fn poll(&mut self) -> Vec<Notice> {
-        let names = self.names();
-        let from = names.partition_point(|n| n.as_str() <= self.cursor.as_str());
-        if from == names.len() { return Vec::new(); }
-        let start = from.max(names.len().saturating_sub(BACKLOG_CAP));
-        let out = names[start..].iter().filter_map(|n| read_notice(&self.dir.join(n))).collect();
-        self.cursor = names[names.len() - 1].clone();
-        let _ = std::fs::write(self.dir.join(".cursor"), &self.cursor);
-        out
-    }
-
-    /// 未读＝`.read` 之后的文件数（底栏徽标数字的唯一来源）。
-    pub(crate) fn unread(&self) -> usize { self.names().iter().filter(|n| n.as_str() > self.read.as_str()).count() }
-
-    /// `.read` 之后的最近 `limit` 条正文（面板内容也以磁盘为准：重启后未读仍看得到）。
-    pub(crate) fn unread_notices(&self, limit: usize) -> Vec<Notice> {
-        let names = self.names();
-        let from = names.partition_point(|n| n.as_str() <= self.read.as_str());
-        let start = from.max(names.len().saturating_sub(limit));
-        names[start..].iter().filter_map(|n| read_notice(&self.dir.join(n))).collect()
-    }
-
-    /// 面板展开＝已看到最新：写 `.read`（不改 `.cursor`，不会重放进对话流）。
-    pub(crate) fn mark_read(&mut self) {
-        if let Some(last) = self.names().last() {
-            self.read = last.clone();
-            let _ = std::fs::write(self.dir.join(".read"), &self.read);
-        }
-    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, n)| n).collect()
 }
 
-fn read_notice(path: &Path) -> Option<Notice> {
+/// 读一条：坏文件、缺 `text`/`title`、已过期都跳过。
+fn read_notice(path: &Path, now_ms: u64) -> Option<(u64, Notice)> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    if v.get("expires_at").and_then(|x| x.as_u64()).is_some_and(|t| t <= now_ms) { return None; }
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
     let text = s("text").or_else(|| s("title"))?;
-    Some(Notice { from: s("from").unwrap_or_else(|| "执行器".into()), text, md: s("md") })
+    let at = v.get("at").and_then(|x| x.as_u64()).unwrap_or(0);
+    Some((at, Notice { from: s("from").unwrap_or_else(|| "执行器".into()), text, md: s("md") }))
 }
 
 /// 系统消息的 spans：`.md` 目标用链接样式（与 markdown 渲染同色同下划线，点开走右侧栏），其余 dim。
@@ -118,73 +97,44 @@ mod tests {
     }
 
     #[test]
-    fn poll_is_ordered_cursored_and_idempotent() {
-        let d = tmpdir("basic");
-        std::fs::write(d.join("1798600002000-b.json"), r#"{"from":"dws","text":"第二条","md":"~/.rumi/notes/a.md"}"#).unwrap();
-        std::fs::write(d.join("1798600001000-a.json"), r#"{"title":"第一条"}"#).unwrap();
-        std::fs::write(d.join("1798600001500-bad.json"), "{not json").unwrap();
+    fn items_are_a_snapshot_sorted_by_time_and_skip_expired() {
+        let d = tmpdir("items");
+        std::fs::write(d.join("goal-b.json"), r#"{"from":"goal","text":"第二条","at":2000,"md":"~/.rumi/notes/a.md"}"#).unwrap();
+        std::fs::write(d.join("goal-a.json"), r#"{"title":"第一条","at":1000}"#).unwrap();
+        std::fs::write(d.join("dws-x.json"), r#"{"from":"dws","text":"过期了","at":500,"expires_at":1}"#).unwrap();
+        std::fs::write(d.join("goal-bad.json"), "{not json").unwrap();
         std::fs::write(d.join(".tmp.json"), r#"{"text":"临时文件不该读"}"#).unwrap();
 
-        let mut inbox = Inbox::at(d.clone());
-        let got = inbox.poll();
+        let got = items_at(&d);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].text, "第一条");
         assert_eq!(got[0].from, "执行器");
-        assert_eq!(got[1], Notice { from: "dws".into(), text: "第二条".into(), md: Some("~/.rumi/notes/a.md".into()) });
-        assert!(inbox.poll().is_empty(), "游标之后没有新文件就不该重复出");
+        assert_eq!(got[1], Notice { from: "goal".into(), text: "第二条".into(), md: Some("~/.rumi/notes/a.md".into()) });
 
-        // 重启（重新 open）也不重放。
-        assert!(Inbox::at(d.clone()).poll().is_empty());
-        // 新到一条只出新的那条。
-        std::fs::write(d.join("1798600003000-c.json"), r#"{"from":"watch","text":"第三条"}"#).unwrap();
-        let got = Inbox::at(d.clone()).poll();
-        assert_eq!(got.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), vec!["第三条"]);
+        // 现状语义：文件删了（事情有结论）就不再出现，没有已读这回事。
+        std::fs::remove_file(d.join("goal-a.json")).unwrap();
+        assert_eq!(items_at(&d).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn unread_is_derived_from_disk_not_from_memory() {
-        let d = tmpdir("unread");
-        std::fs::write(d.join("1798600001000-a.json"), r#"{"text":"第一条"}"#).unwrap();
-        std::fs::write(d.join("1798600002000-b.json"), r#"{"text":"第二条"}"#).unwrap();
-        let mut inbox = Inbox::at(d.clone());
-        assert_eq!(inbox.unread(), 2, "没有 .read 时全部算未读");
-        inbox.poll();
-        assert_eq!(inbox.unread(), 2, "投递不改变未读（未读＝用户看过没有）");
-        inbox.mark_read();
-        assert_eq!(inbox.unread(), 0, "展开面板＝已读，落到 .read");
-        assert_eq!(Inbox::at(d.clone()).unread(), 0, "重启也不回到旧数字");
-        std::fs::write(d.join("1798600003000-c.json"), r#"{"text":"第三条"}"#).unwrap();
-        assert_eq!(Inbox::at(d.clone()).unread(), 1, "新到一条只多 1");
-        assert_eq!(Inbox::at(d.clone()).unread_notices(10).len(), 1, "面板内容也只列未读的");
-        std::fs::remove_file(d.join("1798600003000-c.json")).unwrap();
-        assert_eq!(Inbox::at(d.clone()).unread(), 0, "磁盘上删了，未读随之归零");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn backlog_is_capped_and_cursor_advances() {
-        let d = tmpdir("cap");
-        for i in 0..(BACKLOG_CAP + 5) {
-            std::fs::write(d.join(format!("{:013}-n{i}.json", 1798600000000u64 + i as u64)), format!(r#"{{"text":"n{i}"}}"#)).unwrap();
-        }
-        let mut inbox = Inbox::at(d.clone());
-        let got = inbox.poll();
-        assert_eq!(got.len(), BACKLOG_CAP);
-        assert_eq!(got.first().map(|n| n.text.as_str()), Some("n5"));
-        assert_eq!(got.last().map(|n| n.text.as_str()), Some(format!("n{}", BACKLOG_CAP + 4).as_str()));
-        assert!(inbox.poll().is_empty());
-        let _ = std::fs::remove_dir_all(&d);
+    fn badge_groups_by_sender_and_names_them() {
+        let n = |from: &str| Notice { from: from.into(), text: "x".into(), md: None };
+        assert_eq!(badge(&[]), "", "清单空就不画");
+        assert_eq!(badge(&[n("goal")]), "goal 1");
+        assert_eq!(badge(&[n("goal"), n("dws"), n("goal")]), "dws 1 · goal 2", "按来源名排序、同一来源合并计数");
+        assert_eq!(badge(&[n("c"), n("b"), n("a"), n("d")]), "a 1 · b 1 · c 1 +1", "最多三档，多的收成 +N");
     }
 
     #[test]
     fn panel_markdown_lists_each_notice_with_its_link() {
-        assert_eq!(panel_markdown(&[]), "# 提醒\n\n暂无提醒。\n");
+        assert_eq!(panel_markdown(&[]), "# 通知\n\n暂无。\n");
         let ns = vec![
             Notice { from: "dws".into(), text: "钉钉新消息 2 条".into(), md: Some("~/.rumi/inbox/latest.md".into()) },
             Notice { from: "goal".into(), text: "第一行\n第二行".into(), md: None },
         ];
         let md = panel_markdown(&ns);
+        assert!(md.contains("当前 2 条"), "{md}");
         assert!(md.contains("- **dws**：钉钉新消息 2 条　详情 ~/.rumi/inbox/latest.md"), "{md}");
         assert!(md.contains("- **goal**：第一行 第二行"), "换行折成一行：{md}");
     }

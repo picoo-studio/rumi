@@ -64,9 +64,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     crate::update::watch(&ui.cwd, tx.clone());      // 后台看主线有无新提交：底条版本号带 ↑ 直接一点
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut paste_poll = tokio::time::interval(Duration::from_millis(40));
-    let mut notices = crate::notify::Inbox::open();
-    for n in notices.unread_notices(app::NOTICE_KEEP) { ui.push_system_notice(&n); }   // 未读与磁盘一致：重启也还在
-    ui.notice_unread = notices.unread();
+    ui.set_notices(crate::notify::items());          // 清单照磁盘：重启也还是现状（没有已读）
     let mut notice_poll = tokio::time::interval(Duration::from_millis(1000));
     let poll_macos_paste = cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none();
     let mut cmd_v_was_down = false;
@@ -142,9 +140,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             }, if flush_deadline.is_some() => {}
             _ = tick.tick(), if ui.running || ui.token_anim_running() => dirty = true,
             _ = notice_poll.tick() => {
-                for n in notices.poll() { ui.push_system_notice(&n); dirty = true; }
-                let unread = notices.unread();                       // 徽标数只看磁盘，不自增计数
-                if unread != ui.notice_unread { ui.notice_unread = unread; dirty = true; }
+                if ui.set_notices(crate::notify::items()) { dirty = true; }   // 现状：事情有结论、源端撤了文件就消失
             }
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();
@@ -234,15 +230,14 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
     }
 }
 
-/// 底栏「提醒 N」徽标点击：展开/收起右侧通知面板；展开即把未读清零（内容取自内存队列）。
+/// 底栏通知徽标点击：展开/收起右侧通知面板（清单取自磁盘，看一眼不清零）。
 fn open_notices(ui: &mut UiState) {
     if ui.panel.is_open() && ui.panel.target == detail::Target::Notices { ui.panel.close(); return; }
     if ui.screen_width < detail::MIN_TOTAL_WIDTH {
         ui.push_notice("窗口太窄，拉宽后才能打开侧边栏");
         return;
     }
-    ui.notice_unread = 0;
-    crate::notify::Inbox::open().mark_read();                     // 已读落到 .read：重启不回到旧数字
+    ui.set_notices(crate::notify::items());
     ui.panel.switch(detail::Target::Notices);
 }
 

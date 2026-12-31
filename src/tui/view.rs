@@ -46,7 +46,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
 const FOOTER_GAP: u16 = 2;
 
 /// 底栏：左端工作目录（家目录缩成 `~`，放不下保留尾部）；右端是一条会话状态带，从左到右为
-/// 会话累计 token（`120.0K`）、「提醒 N」未读徽标（有点击命中区，点开右侧通知面板）、版本号
+/// 会话累计 token（`120.0K`）、通知徽标（按来源分档数挂着的条数，如 `dws 1 · goal 2`；有点击命中区，
+/// 点开右侧通知面板）、版本号
 /// （sha 由 `build.rs` 编进二进制）——三项同为 `dim` 右对齐成组，相邻两项隔 `FOOTER_GAP` 列
 /// （文案本身不带尾空格，间距只在这里给），放不下的项整项不画。
 /// 后台查到主线有新提交时，版本号整段（含 `↑` 记号）染主题色 + 粗体、整段可点（命中区记在
@@ -65,12 +66,12 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let vstyle = if ui.update_available { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
     frame.render_widget(Paragraph::new(Line::from(Span::styled(version, vstyle))), right);
     if ui.update_available { ui.update_hit = Some((right.y, right.x, right.x + vw)); }
-    // 未读徽标画在版本号左侧（有未读才带数字，否则留一个淡的「提醒」当入口）。
-    let badge = notice_badge(ui.notice_unread, ui.notices.len());
+    // 通知徽标画在版本号左侧：按来源分档数挂着的条数（`dws 1 · goal 2`）；清单空就不画。
+    let badge = crate::notify::badge(&ui.notices);
     let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
     let mut right_used = vw + 1;
     if bw > 0 && area.width > right_used + FOOTER_GAP + bw {
-        let style = if ui.notice_unread > 0 { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
+        let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
         let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - bw, y: area.y, width: bw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
         ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
@@ -131,11 +132,6 @@ fn token_anim_value(a: &TokenAnim, now: Instant) -> u64 {
     let t = (now.saturating_duration_since(a.started).as_millis() as f64 / TOKEN_ANIM_MS as f64).min(1.0);
     let e = 1.0 - (1.0 - t) * (1.0 - t);
     (a.from as f64 + (a.to as f64 - a.from as f64) * e).round() as u64
-}
-
-/// 底栏未读徽标文案：有未读 `提醒 N`；没未读但有历史 `提醒`；一条通知都没有则不画。
-fn notice_badge(unread: usize, total: usize) -> String {
-    if unread > 0 { format!("提醒 {unread}") } else if total > 0 { "提醒".into() } else { String::new() }
 }
 
 /// 目录名放不下时保留尾部（叶子目录才认得出），前面补 `…`；截断点落在段名中间就整段丢掉。
@@ -591,34 +587,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notice_badge_counts_unread_and_stays_clickable() {
+    fn notice_badge_names_senders_and_stays_clickable() {
         use ratatui::{backend::TestBackend, Terminal};
-        assert_eq!(notice_badge(0, 0), "");
-        assert_eq!(notice_badge(0, 7), "提醒", "读过了但队列还在 → 留个入口");
-        assert_eq!(notice_badge(3, 7), "提醒 3", "文案不带尾空格，间隔由 FOOTER_GAP 给");
-        // 底栏真画一帧：徽标在版本号左边、命中区记下来。
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
-        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "待顶".into(), md: None });
-        ui.notice_unread = 1;
+        let notice = |from: &str| crate::notify::Notice { from: from.into(), text: "待顶".into(), md: None };
         let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
-        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
-        let (y, lo, hi) = ui.notice_hit.expect("未读时徽标要可点");
-        assert_eq!(y, 2);
-        assert_eq!(hi - lo, 6, "「提醒 1」占 6 列（尾空格不算命中区）");
-        // 宽字符后面那格是占位空格，比对时去掉空格。
-        let row: String = (lo..hi).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect();
-        assert_eq!(row.replace(' ', ""), "提醒1");
-        let accent = ui.palette.accent;
-        assert_eq!(terminal.backend().buffer()[(lo, y)].fg, accent, "有未读时「提醒」用主题色，不是链接蓝");
-        // 读了（未读 0）徽标去掉数字但仍可点，且退成淡色入口；队列空了就不再画。
-        ui.notice_unread = 0;
-        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
-        let (lo, hi) = ui.notice_hit.map(|(_, lo, hi)| (lo, hi)).unwrap();
-        assert_eq!(hi - lo, 4);
-        assert_eq!(terminal.backend().buffer()[(lo, y)].fg, ui.palette.dim, "无未读保持 dim 淡色入口");
-        ui.notices.clear();
+        // 清单空就不画（没有常驻的淡色入口）。
         terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
         assert!(ui.notice_hit.is_none(), "一条通知都没有就不画徽标");
+        ui.notices = vec![notice("goal")];
+        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
+        let (y, lo, hi) = ui.notice_hit.expect("有挂着的事时徽标要可点");
+        assert_eq!(y, 2);
+        assert_eq!(hi - lo, 6, "「goal 1」占 6 列（尾空格不算命中区）");
+        // 宽字符后面那格是占位空格，比对时去掉空格。
+        let row: String = (lo..hi).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect();
+        assert_eq!(row.replace(' ', ""), "goal1");
+        let accent = ui.palette.accent;
+        assert_eq!(terminal.backend().buffer()[(lo, y)].fg, accent, "徽标用主题色，不是链接蓝");
+        // 来源是现算的：新挂一个执行器写通知就多一档，不写死 dws/goal。
+        ui.notices = vec![notice("goal"), notice("dws"), notice("bench")];
+        terminal.draw(|frame| draw_footer_hint(frame, Rect::new(0, 2, 60, 1), &mut ui)).unwrap();
+        let (_, lo, hi) = ui.notice_hit.expect("徽标可点");
+        let row: String = (lo..hi).map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_string()).collect();
+        assert_eq!(row.replace(' ', ""), "bench1·dws1·goal1");
     }
 
     #[test]
@@ -626,7 +618,6 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
         ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "待顶".into(), md: None });
-        ui.notice_unread = 1;
         { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
         ui.token_anim = Some(TokenAnim { from: 93_200, to: 93_200, started: Instant::now() });
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
@@ -641,7 +632,7 @@ mod tests {
             band.push_str(s);
             x += UnicodeWidthStr::width(s).max(1) as u16;
         }
-        assert!(band.starts_with(&format!("93.2K  提醒 1  v{}", env!("CARGO_PKG_VERSION"))), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
+        assert!(band.starts_with(&format!("93.2K  goal 1  v{}", env!("CARGO_PKG_VERSION"))), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
         assert!(row.ends_with(") "), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
     }
 
