@@ -178,7 +178,18 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_stay_short_enough_for_the_candidate_column() {
+        // 60 列终端下：2 列提示符 + 28 列名字列 + 4 列空 → 说明只剩 26 列，超了就会被截成「…」。
+        for c in slash_commands() {
+            let w = UnicodeWidthStr::width(c.desc.as_str());
+            assert!(w <= 26, "`{}` 的描述 {w} 列，60 列终端下会截断：{}", c.cmd, c.desc);
+        }
+    }
+
+    #[test]
     fn label_column_comes_from_the_whole_list_not_the_filtered_one() {
+        assert_eq!(slash_commands().len(), 9, "只认「斜杠命令」列表里的 9 条；下面「细节」小节不进候选");
+        assert!(slash_commands().iter().all(|c| !c.desc.is_empty()), "每条命令都得有一句描述");
         assert_eq!(cmd_label_col(), slash_commands().iter().map(SlashCmd::label_width).max().unwrap());
         assert!(cmd_label_col() >= UnicodeWidthStr::width("/land <host> [--port <端口>]"), "最长的就是 /land 那条");
     }

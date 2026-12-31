@@ -1120,7 +1120,7 @@ mod tests {
         let clear = shown.iter().find(|r| r.contains("/clear")).unwrap();
         let compact = shown.iter().find(|r| r.contains("/compact")).unwrap();
         assert_eq!(clear.find('清').unwrap(), 34, "说明从固定列起（2 列提示符 + 28 列名字列 + 4 列空）：{clear:?}");
-        assert_eq!(compact.find('手').unwrap(), clear.find('清').unwrap(), "长短名字后面的说明对齐：{compact:?}");
+        assert_eq!(compact.find('压').unwrap(), clear.find('清').unwrap(), "长短名字后面的说明对齐：{compact:?}");
         assert!(shown[11].contains('v'), "底栏版本号仍在最后一行（候选把它上面的东西顶上去，不是盖掉）");
     }
 
