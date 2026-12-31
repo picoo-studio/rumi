@@ -3,7 +3,7 @@
 常驻会话、跨设备剪贴板、链接远端打开全部进了 `rumi` 二进制，不再靠 wrapper / `~/.rumi/bin` 钩子脚本：
 - 裸 `rumi` 的交互启动会 `exec` 进 tmux 会话（`tmux new-session -A -s $RUMI_SESSION`，socket 目录固定 `~/.rumi/tmux`，
   启动前清掉连不上的空壳 socket），外层终端标题写成 `rumi (<机器名>)`；
-- 另一台机器用 `rumi land <host>` 经 ssh 落到那台机器上的会话（端口默认 `8787`，可用 `--port` 改），
+- 另一台机器用 `rumi land <host>` 经 ssh 落到那台机器上的会话（端口走 ssh 配置，要临时盖掉才 `--port`），
   或者在它的 `~/.zshrc` 里写一行 `export RUMI_ATTACH=<user@host>`（更新不会覆盖配置，比 wrapper 稳）：
   以后裸 `rumi` 就直走 ssh 去落会话；
 - 两端 `RUMI_SESSION` 同名（Mac `~/.zshrc` 里 `export RUMI_SESSION=rumi`），历史与收件箱 session key 才对得上；

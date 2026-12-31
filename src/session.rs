@@ -13,8 +13,7 @@ use std::process::Command;
 use anyhow::{Context, bail};
 
 pub(crate) const DEFAULT_SESSION: &str = "rumi";
-pub(crate) const LAND_HELP: &str = "用法: rumi land <host> [--port <端口>]（经 ssh 落到那台机器上的常驻会话，端口默认 8787）";
-pub(crate) const LAND_DEFAULT_PORT: &str = "8787";
+pub(crate) const LAND_HELP: &str = "用法: rumi land <host> [--port <端口>]（经 ssh 落到那台机器上的常驻会话；不传 --port 就走 ssh 配置里的端口）";
 
 /// 会话名：`RUMI_SESSION` 优先（跨机/跨 tmux 固定同一个会话，历史才连得上），否则 `rumi`。
 fn session_name_of(env: Option<&str>) -> String {
@@ -116,30 +115,31 @@ fn host_label() -> String {
     if short.is_empty() { DEFAULT_SESSION.to_string() } else { short }
 }
 
-/// `rumi land <host> [--port <端口>]`：ssh 落到那台机器上的常驻会话（端口默认 8787）。
+/// `rumi land <host> [--port <端口>]`：ssh 落到那台机器上的常驻会话（不传 `--port` 就完全交给 ssh 配置）。
 /// 对端跑的是它自己的 `rumi`（无参数），那台机器上的 rumi 会自己进 tmux 常驻会话。
 pub(crate) fn land(args: &[String]) -> anyhow::Result<()> {
     let (host, port) = match parse_land_args(args)? {
         LandArgs::Help => { println!("{LAND_HELP}"); return Ok(()); }
         LandArgs::Target { host, port } => (host, port),
     };
-    let mut child = ssh_cmd(&host, &port).spawn().map_err(|err| anyhow::anyhow!("ssh 启动失败：{err}"))?;
-    watch_cmd_v(host, Some(port));
+    let mut child = ssh_cmd(&host, port.as_deref()).spawn().map_err(|err| anyhow::anyhow!("ssh 启动失败：{err}"))?;
+    watch_cmd_v(host, port);
     let status = child.wait().context("等 ssh 退出失败")?;
     std::process::exit(status.code().unwrap_or(1));
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum LandArgs { Help, Target { host: String, port: String } }
+enum LandArgs { Help, Target { host: String, port: Option<String> } }
 
-/// 解析 `land` 的参数：只认一个位置参数 `<host>`，`--port` 可覆盖默认端口 8787。
+/// 解析 `land` 的参数：只认一个位置参数 `<host>`，端口不写就不给 ssh 传 `-p`
+///（端口、口令、跳板全由 `~/.ssh/config` 决定），`--port` 只在要临时盖掉它时才用。
 fn parse_land_args(args: &[String]) -> anyhow::Result<LandArgs> {
-    let (mut host, mut port) = (None, LAND_DEFAULT_PORT.to_string());
+    let (mut host, mut port) = (None, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(LandArgs::Help),
-            "-p" | "--port" => port = it.next().context(LAND_HELP)?.clone(),
+            "-p" | "--port" => port = Some(it.next().context(LAND_HELP)?.clone()),
             other if other.starts_with('-') => bail!("{LAND_HELP}"),
             other if host.is_none() => host = Some(other.to_string()),
             other => bail!("只有一个目标：{other} 多余（{LAND_HELP}）"),
@@ -149,12 +149,13 @@ fn parse_land_args(args: &[String]) -> anyhow::Result<LandArgs> {
     Ok(LandArgs::Target { host, port })
 }
 
-/// 落到对端的那条 ssh：`-p <端口>`、`-t` 分配终端、对端执行它自己的 `rumi`
-///（默认 `$HOME/.local/bin/rumi`，`RUMI_REMOTE_BIN` 可改）。
-fn ssh_cmd(host: &str, port: &str) -> Command {
+/// 落到对端的那条 ssh：端口只在给了 `--port` 时才显式 `-p`（否则听 ssh 配置）、
+/// `-t` 分配终端、对端执行它自己的 `rumi`（默认 `$HOME/.local/bin/rumi`，`RUMI_REMOTE_BIN` 可改）。
+fn ssh_cmd(host: &str, port: Option<&str>) -> Command {
     let remote = std::env::var("RUMI_REMOTE_BIN").unwrap_or_else(|_| "\"$HOME/.local/bin/rumi\"".to_string());
     let mut cmd = Command::new("ssh");
-    cmd.args(["-p", port]).arg("-t").arg(host).arg(remote);
+    if let Some(p) = port { cmd.args(["-p", p]); }
+    cmd.arg("-t").arg(host).arg(remote);
     cmd
 }
 
@@ -188,21 +189,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn land_takes_host_and_defaults_port_to_8787() {
+    fn land_takes_host_and_leaves_port_to_ssh_config() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(LAND_DEFAULT_PORT, "8787");
-        assert_eq!(parse_land_args(&args(&["mac-studio-direct"])).unwrap(), LandArgs::Target { host: "mac-studio-direct".into(), port: "8787".into() }, "只给 host 就用默认端口");
-        assert_eq!(parse_land_args(&args(&["--port", "9802", "briefguo@mac-studio"])).unwrap(), LandArgs::Target { host: "briefguo@mac-studio".into(), port: "9802".into() }, "--port 覆盖默认端口");
-        assert_eq!(parse_land_args(&args(&["-p", "2222", "h"])).unwrap(), LandArgs::Target { host: "h".into(), port: "2222".into() });
+        assert_eq!(parse_land_args(&args(&["mac-studio-direct"])).unwrap(), LandArgs::Target { host: "mac-studio-direct".into(), port: None }, "只给 host：不给 ssh 传 -p，端口听 ssh 配置");
+        assert_eq!(parse_land_args(&args(&["--port", "9802", "briefguo@mac-studio"])).unwrap(), LandArgs::Target { host: "briefguo@mac-studio".into(), port: Some("9802".into()) }, "--port 才显式指定端口");
+        assert_eq!(parse_land_args(&args(&["-p", "2222", "h"])).unwrap(), LandArgs::Target { host: "h".into(), port: Some("2222".into()) });
         assert_eq!(parse_land_args(&args(&["h", "--help"])).unwrap(), LandArgs::Help);
         assert!(parse_land_args(&args(&[])).is_err(), "没有 host 要报错");
         assert!(parse_land_args(&args(&["a", "b"])).is_err(), "只接受一个目标");
         assert!(parse_land_args(&args(&["--port"])).is_err(), "--port 缺值");
         assert!(parse_land_args(&args(&["-x", "h"])).is_err(), "不认识的旗标");
-        let ssh = ssh_cmd("mac-studio-direct", LAND_DEFAULT_PORT);
-        let argv: Vec<String> = ssh.get_args().map(|a| a.to_string_lossy().to_string()).collect();
-        assert_eq!(argv[..4], ["-p", "8787", "-t", "mac-studio-direct"], "端口、-t 与目标都对上：{argv:?}");
-        assert_eq!(argv.len(), 5, "末尾是对端要执行的 rumi：{argv:?}");
+        let argv_of = |port: Option<&str>| ssh_cmd("mac-studio-direct", port).get_args().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>();
+        let plain = argv_of(None);
+        assert_eq!(plain[..2], ["-t", "mac-studio-direct"], "没给端口就不带 -p：{plain:?}");
+        assert_eq!(plain.len(), 3, "末尾是对端要执行的 rumi：{plain:?}");
+        let explicit = argv_of(Some("9802"));
+        assert_eq!(explicit[..4], ["-p", "9802", "-t", "mac-studio-direct"], "给了端口才带 -p：{explicit:?}");
     }
 
     #[test]
