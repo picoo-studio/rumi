@@ -234,8 +234,9 @@ async fn main() -> anyhow::Result<()> {
 
     let llm: serde_json::Value = data_dir().and_then(|d| std::fs::read_to_string(d.join("llm.json")).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let opt = |env, key| std::env::var(env).ok().or_else(|| llm.get(key).and_then(|v| v.as_str()).map(str::to_string)).filter(|s| !s.is_empty());
-    let base_url = opt("MAGPIE_BASE_URL", "url").ok_or_else(|| anyhow::anyhow!("缺少 LLM 地址：请配置 ~/.rumi/llm.json 的 url 或 MAGPIE_BASE_URL"))?.trim_end_matches('/').trim_end_matches("/chat/completions").to_string();
-    let model_name = opt("MAGPIE_MODEL", "model").ok_or_else(|| anyhow::anyhow!("缺少模型名：请配置 ~/.rumi/llm.json 的 model 或 MAGPIE_MODEL"))?;
+    // 没配就走 magpie 默认（127.0.0.1:3425 / group/fastest-first），不要求先建 llm.json。
+    let base_url = opt("MAGPIE_BASE_URL", "url").unwrap_or_else(|| "http://127.0.0.1:3425/v1".to_string()).trim_end_matches('/').trim_end_matches("/chat/completions").to_string();
+    let model_name = opt("MAGPIE_MODEL", "model").unwrap_or_else(|| "group/fastest-first".to_string());
     let knobs = knobs_of(&llm);
     let client = OpenAIConfig::new(opt("MAGPIE_API_KEY", "api_key").unwrap_or_default()).with_base_url(base_url).with_route(Route::Chat).client();
 
