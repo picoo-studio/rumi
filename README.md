@@ -24,6 +24,7 @@
 ```bash
 cargo run            # 开发运行
 rumi update          # 自更新（拉 origin/main 并原子替换 release）
+rumi switch          # 在本机会话与 RUMI_ATTACH 远端之间选一个进去（rumi switch 本机 / 远端 / 2 直接指定）
 ```
 
 ### 无界面执行与投递

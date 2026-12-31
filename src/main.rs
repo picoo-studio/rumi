@@ -226,8 +226,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Some("update") => return run_update_cli(&args[1..]),
         Some("attach") => return session::attach(&args[1..]),
+        Some("switch") => { session::switch(&args[1..])?; None }
         Some("-V" | "--version") => { println!("rumi {}", version_tag()); return Ok(()); }
-        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n  {}\n  {}\n  {}\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本", cli::RUN_HELP.trim_start_matches("用法: "), cli::SEND_HELP.trim_start_matches("用法: "), session::ATTACH_HELP.trim_start_matches("用法: ")); return Ok(()); }
+        Some("-h" | "--help") => { println!("用法:\n  rumi\n  rumi update\n  {}\n  {}\n  {}\n  {}\n\n选项:\n  -h, --help     显示帮助\n  -V, --version  显示版本", cli::RUN_HELP.trim_start_matches("用法: "), cli::SEND_HELP.trim_start_matches("用法: "), session::ATTACH_HELP.trim_start_matches("用法: "), session::SWITCH_HELP.trim_start_matches("用法: ")); return Ok(()); }
         Some(other) => anyhow::bail!("未知命令：{other}（运行 rumi --help）"),
     };
 

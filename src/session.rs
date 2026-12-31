@@ -14,6 +14,7 @@ use anyhow::{Context, bail};
 
 pub(crate) const DEFAULT_SESSION: &str = "rumi";
 pub(crate) const ATTACH_HELP: &str = "用法: rumi attach <user@host> [--port <端口>]（经 ssh 接到那台机器上的常驻会话）";
+pub(crate) const SWITCH_HELP: &str = "用法: rumi switch [编号|本机|远端|<目标>]（在本机会话与 RUMI_ATTACH 远端之间选一个进去）";
 
 /// 会话名：`RUMI_SESSION` 优先（跨机/跨 tmux 固定同一个会话，历史才连得上），否则 `rumi`。
 fn session_name_of(env: Option<&str>) -> String {
@@ -85,20 +86,25 @@ fn should_attach(no_args: bool, stdio_tty: bool, in_tmux: bool, disabled: bool) 
 pub(crate) fn host_if_needed() -> anyhow::Result<()> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !should_host(true, tty, std::env::var_os("TMUX").is_some(), std::env::var_os("RUMI_NO_TMUX").is_some()) { return Ok(()); }
-    let Some(tmux) = tmux_bin() else { return Ok(()); };
+    let name = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
+    host_local(&name)
+}
+
+/// 本机 tmux 常驻会话（`tmux new-session -A -s <名字>`）：exec 进去，成功不返回；没有 tmux 就返回 Ok（照常本地直跑 TUI）。
+fn host_local(name: &str) -> anyhow::Result<()> {
+    let Some(tmux) = tmux_bin() else { return Ok(()) };
     let exe = std::env::current_exe().context("找不到自己的可执行文件")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let name = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
     let mut cmd = Command::new(&tmux);
     if let Some(dir) = socket_dir() {
         std::fs::create_dir_all(&dir).ok();
         clear_stale_socket(&dir);
         cmd.env("TMUX_TMPDIR", &dir);
     }
-    cmd.env("RUMI_SESSION", &name);
+    cmd.env("RUMI_SESSION", name);
     print!("\x1b]0;rumi ({})\x07", host_label());
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    cmd.args(new_session_args(&name, &cwd, &exe));
+    cmd.args(new_session_args(name, &cwd, &exe));
     let err = cmd.exec(); // 成功不返回
     Err(anyhow::anyhow!("启动 tmux 常驻会话失败：{err}"))
 }
@@ -135,6 +141,67 @@ pub(crate) fn attach(args: &[String]) -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
+/// `rumi switch [编号|本机|远端|<目标>]`：在本机会话与 `RUMI_ATTACH` 远端之间选一个进去
+///（不记环境变量：候选就这两条，带参可直接选）。
+pub(crate) fn switch(args: &[String]) -> anyhow::Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") { println!("{SWITCH_HELP}"); return Ok(()); }
+    let remote = std::env::var("RUMI_ATTACH").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let local_name = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
+    let choices = switch_choices(remote.as_deref());
+    let label = host_label();
+    let chosen = match args.first() {
+        Some(arg) => pick_choice(arg, &choices, remote.as_deref(), &label).ok_or_else(|| anyhow::anyhow!("没有这个会话：{arg}（{SWITCH_HELP}）"))?,
+        None if choices.len() == 1 => 0,
+        None => {
+            print!("{}", switch_menu(&choices, remote.as_deref(), &local_name, &label));
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            pick_choice(line.trim(), &choices, remote.as_deref(), &label).ok_or_else(|| anyhow::anyhow!("没选到有效会话（{SWITCH_HELP}）"))?
+        }
+    };
+    match &choices[chosen] {
+        SwitchChoice::Remote(t) => attach(std::slice::from_ref(t)),
+        SwitchChoice::Local => host_local(&local_name),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwitchChoice { Remote(String), Local }
+
+/// 候选：有 `RUMI_ATTACH` 就先列远端，再列本机（本机永远在）。
+fn switch_choices(remote: Option<&str>) -> Vec<SwitchChoice> {
+    let mut v: Vec<SwitchChoice> = remote.map(|t| SwitchChoice::Remote(t.to_string())).into_iter().collect();
+    v.push(SwitchChoice::Local);
+    v
+}
+
+fn switch_menu(choices: &[SwitchChoice], remote: Option<&str>, local_name: &str, label: &str) -> String {
+    let mut out = String::from("可用会话：\n");
+    for (i, c) in choices.iter().enumerate() {
+        out.push_str(&match c {
+            SwitchChoice::Remote(_) => format!("  {}) 远端  {}\n", i + 1, remote.unwrap_or("")),
+            SwitchChoice::Local => format!("  {}) 本机  {}（tmux 会话 {local_name}）\n", i + 1, label),
+        });
+    }
+    out.push_str("选哪个？[回车=第一个] ");
+    out
+}
+
+/// 把输入解成候选下标：空＝第一个；`1..n`＝编号；`本机`/`local`/主机短名＝本机；`远端`/`remote`/目标名＝远端。
+fn pick_choice(input: &str, choices: &[SwitchChoice], remote: Option<&str>, label: &str) -> Option<usize> {
+    let s = input.trim();
+    if s.is_empty() { return (!choices.is_empty()).then_some(0); }
+    if let Ok(n) = s.parse::<usize>() { return (n >= 1 && n <= choices.len()).then(|| n - 1); }
+    let low = s.to_lowercase();
+    let local = || choices.iter().position(|c| matches!(c, SwitchChoice::Local));
+    let remote_idx = || choices.iter().position(|c| matches!(c, SwitchChoice::Remote(_)));
+    if matches!(low.as_str(), "local" | "本机" | "loc") || low == label.to_lowercase() { return local(); }
+    if matches!(low.as_str(), "remote" | "远端" | "rem") { return remote_idx(); }
+    if remote.is_some_and(|r| r.to_lowercase() == low) { return remote_idx(); }
+    None
+}
+
 /// attach 时键盘在这台机器（SMC 这类客户端）：照 TUI 本机那套 CGEvent 读法盯 Cmd+V，
 /// 剪贴板只有图时给对端 tmux 发一个 C-v（一次性 ssh，按一次发一次；没有常驻进程、不装外部脚本）。
 #[cfg(target_os = "macos")]
@@ -163,6 +230,26 @@ fn watch_cmd_v(_dest: String, _port: Option<String>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_lists_remote_then_local_and_picks_by_number_or_name() {
+        let c = switch_choices(Some("mac-studio-direct"));
+        assert_eq!(c, vec![SwitchChoice::Remote("mac-studio-direct".into()), SwitchChoice::Local]);
+        assert_eq!(pick_choice("", &c, Some("mac-studio-direct"), "smc"), Some(0), "回车＝第一个（远端）");
+        assert_eq!(pick_choice(" 2 ", &c, Some("mac-studio-direct"), "smc"), Some(1));
+        assert_eq!(pick_choice("1", &c, Some("mac-studio-direct"), "smc"), Some(0));
+        assert_eq!(pick_choice("本机", &c, Some("mac-studio-direct"), "smc"), Some(1));
+        assert_eq!(pick_choice("local", &c, Some("mac-studio-direct"), "smc"), Some(1));
+        assert_eq!(pick_choice("SMC", &c, Some("mac-studio-direct"), "smc"), Some(1), "主机短名也认");
+        assert_eq!(pick_choice("远端", &c, Some("mac-studio-direct"), "smc"), Some(0));
+        assert_eq!(pick_choice("mac-studio-direct", &c, Some("mac-studio-direct"), "smc"), Some(0));
+        assert_eq!(pick_choice("3", &c, Some("mac-studio-direct"), "smc"), None, "编号越界");
+        assert_eq!(pick_choice("乱写", &c, Some("mac-studio-direct"), "smc"), None);
+        let only_local = switch_choices(None);
+        assert_eq!(only_local, vec![SwitchChoice::Local], "没配 RUMI_ATTACH 就只有本机");
+        assert_eq!(pick_choice("远端", &only_local, None, "smc"), None);
+        assert!(switch_menu(&c, Some("mac-studio-direct"), "rumi", "smc").contains("2) 本机"));
+    }
 
     #[test]
     fn attaches_only_when_target_is_configured() {
