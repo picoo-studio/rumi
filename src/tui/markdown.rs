@@ -72,18 +72,18 @@ fn wrap_link_lines(spans: Vec<LinkSpan>, width: usize, hang: usize) -> Vec<Rende
 }
 
 pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
-    render_with(ui, text, width.max(12), false, None, None).0
+    render_with(ui, text, width.max(12), false, None, None, dicts::table()).0
 }
 
 /// `doc_dir`：正在读的那篇笔记所在目录——笔记里的相对 `.md` 链接按它解析（不给就按 cwd）。
 pub(super) fn render_doc(ui: &UiState, doc_name: &str, text: &str, width: usize, doc_dir: Option<&Path>) -> RenderedDoc {
     let (frontmatter, body) = strip_frontmatter(text);
-    let (lines, toc) = render_with(ui, body, width.max(1), true, Some(doc_name), doc_dir);
+    let (lines, toc) = render_with(ui, body, width.max(1), true, Some(doc_name), doc_dir, dicts::table());
     RenderedDoc { frontmatter, lines, toc }
 }
 
-fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>, md_base: Option<&Path>) -> (Vec<RenderLine>, Vec<TocEntry>) {
-    let mut b = MdBuilder::new(ui, reader, skip_h1, width, md_base);
+fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>, md_base: Option<&Path>, dicts: Arc<dicts::Table>) -> (Vec<RenderLine>, Vec<TocEntry>) {
+    let mut b = MdBuilder::new(ui, reader, skip_h1, width, md_base, dicts);
     b.run(text);
     b.flush();
     while b.out.last().is_some_and(|l| l.line.spans.is_empty()) { b.out.pop(); }
@@ -143,19 +143,19 @@ struct MdBuilder<'a> {
     at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<Vec<LinkSpan>>,
     seen_body: bool, after_h: bool, item_loose: Vec<bool>, list_loose: Vec<bool>,
     pending_gap: bool, h2_count: usize, item_kw: bool, md_base: Option<PathBuf>,
-    /// 术语词表：只对话流有（读者面板/笔记不套），`None` 就不做词条链接。
+    /// 术语词表：对话流与 md 详情面板都套（`None` 就不做词条链接）。
     dicts: Option<Arc<dicts::Table>>,
 }
 
 impl<'a> MdBuilder<'a> {
-    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>) -> Self {
+    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>, dict: Arc<dicts::Table>) -> Self {
         Self {
             ui, reader, skip_h1, width, md_base: md_base.map(Path::to_path_buf), lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
-            h2_count: 0, item_kw: false, dicts: (!reader).then(dicts::table),
+            h2_count: 0, item_kw: false, dicts: Some(dict),
         }
     }
     fn style(&self) -> Style { *self.styles.last().unwrap_or(&Style::default()) }
@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn dict_terms_get_underline_links_only_in_chat() {
+    fn dict_terms_get_underline_links_in_chat_and_docs() {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("rumi-md-dict-{n}"));
         std::fs::create_dir_all(&root).unwrap();
@@ -939,8 +939,9 @@ mod tests {
         let bracket = paint_inline(&ui, "看【判据】", &root, base, true, Some(&t));
         let b = bracket.iter().find(|s| s.content == "判据").unwrap();
         assert_eq!(b.url.as_deref().map(|u| u.to_string()), path("判据.md"), "手写【判据】也接上词条");
-        let doc = render_doc(&ui, "笔记", "判据", 40, Some(&root));
-        assert!(doc.lines.iter().all(|l| l.web.is_empty()), "笔记/文档不套词条链接");
+        let doc = render_with(&ui, "判据 与 rumi", 40, true, None, Some(&root), Arc::new(super::dicts::load(&root)));
+        let webs: Vec<_> = doc.0.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
+        assert_eq!(webs, vec![root.join("判据.md").to_string_lossy().into_owned(), root.join("rumi.md").to_string_lossy().into_owned()], "md 详情面板也套词条链接");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
