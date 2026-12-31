@@ -41,10 +41,10 @@ rumi send --session <会话ID> -- '继续跟进当前任务，只读核查并汇
 
 由 cron 调用时请使用 `rumi` 的绝对路径；需要 UI 关闭后仍能执行时，用 `run --headless`，不是 `send`。Rumi 不创建定时任务，也不自动重发确认不明的投递。
 
-环境变量 / `~/.rumi/llm.json`（都不配就默认走本机 magpie）：
+环境变量 / `~/.rumi/llm.json`（地址默认走本机 magpie；模型不配就拉网关 `/models` 取第一个并回填 `llm.json`）：
 ```bash
 export MAGPIE_BASE_URL="http://127.0.0.1:3425/v1"   # 默认
-export MAGPIE_MODEL="group/fastest-first"          # 默认
+export MAGPIE_MODEL="..."                          # 不配就拉 {base_url}/models 取第一个 id 并回填 llm.json
 export MAGPIE_API_KEY="..."
 ```
 
