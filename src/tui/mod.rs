@@ -12,6 +12,7 @@ mod markdown;
 mod paint;
 pub(crate) mod platform;
 mod select;
+mod termbg;
 mod view;
 
 use std::io;
@@ -53,6 +54,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
     let _guard = TermGuard;
+    termbg::darken(); // 宿主终端窗口的背景压成纯黑（OSC 11；退出时 OSC 111 复位）
 
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear()?;
@@ -162,8 +164,10 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     drop(inbox);
     if want_restart {
         use std::os::unix::process::CommandExt;
+        // 不复位底色：下一个 rumi 进来会重新压黑（`/restart` 不该闪一下灰）。
         return Err(std::process::Command::new(std::env::current_exe()?).args(std::env::args_os().skip(1)).exec().into());
     }
+    termbg::restore(); // `/land` 也先复位：对端 rumi 要黑会自己再压一次
     // `/land <host>`：终端已经恢复，直接进那条 ssh（成功不返回；失败把错误交回去）。
     if let Some(args) = want_land { return crate::session::land(&args); }
     Ok(())
