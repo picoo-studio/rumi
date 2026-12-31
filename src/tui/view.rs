@@ -634,6 +634,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notices_panel_says_each_thing_once_and_hides_the_internal_path() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let md = std::env::temp_dir().join(format!("rumi-notice-panel-{}/latest.md", std::process::id()));
+        std::fs::create_dir_all(md.parent().unwrap()).unwrap();
+        std::fs::write(&md, "# 摘要\n").unwrap();
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
+        ui.notices = vec![crate::notify::Notice {
+            from: "dws".into(), text: "许倩：就 1.4".into(), md: Some(md.display().to_string()),
+        }];
+        ui.panel.switch(super::super::detail::Target::Notices);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let screen: String = (0..12).map(|y| row_of(terminal.backend().buffer(), y, 80)).collect();
+        let flat = screen.replace(' ', ""); // 宽字符后的占位格也是空格，比对时去掉
+        assert_eq!(flat.matches("通知").count(), 1, "标题只出现一次：{screen}");
+        assert_eq!(flat.matches("共1条").count(), 1, "条数只出现一次：{screen}");
+        assert!(!flat.contains("行尾") && !flat.contains("当前"), "不再有两遍计数/操作提示：{screen}");
+        assert!(flat.contains("dws：许倩：就1.4"), "来源沿用 from，正文就是人名：内容：{screen}");
+        assert!(!screen.contains("latest.md"), "内部路径不进屏幕：{screen}");
+        assert!(flat.contains("详情"), "详情写成一个可点标签：{screen}");
+        assert!(ui.link_hits.iter().any(|h| h.path.ends_with("latest.md")), "「详情」要点得开：{:?}", ui.link_hits.iter().map(|h| h.path.to_string()).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(md.parent().unwrap());
+    }
+
+    #[test]
     fn notice_badge_names_senders_and_stays_clickable() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());

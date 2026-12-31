@@ -12,7 +12,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::links::RenderLine;
+use super::links::{LinkSpan, RenderLine};
 use super::markdown::{self, TocEntry};
 use super::paint::{self, scrollbar_always};
 use super::UiState;
@@ -118,6 +118,30 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     (sidebar, toc_w, toc_take, body_w)
 }
 
+/// 通知清单正文：一条一项（`• 来源：内容　详情`）。是给用户看的，不是给执行器看的：
+/// 内部路径只进「详情」链接的目标，不上屏。
+fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
+    let p = ui.palette;
+    let dim = Style::default().fg(p.dim);
+    if ui.notices.is_empty() { return vec![RenderLine::from(Line::styled("暂无。", dim))]; }
+    let link = Style::default().fg(p.mention).add_modifier(Modifier::UNDERLINED);
+    let mut out = Vec::new();
+    for n in &ui.notices {
+        let mut spans = vec![
+            LinkSpan::styled("• ", dim),
+            LinkSpan::styled(n.from.clone(), Style::default().fg(p.body).add_modifier(Modifier::BOLD)),
+            LinkSpan::raw("："),
+            LinkSpan::raw(n.text.replace('\n', " ").trim().to_string()),
+        ];
+        if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) {
+            spans.push(LinkSpan::raw("　"));
+            spans.push(LinkSpan::styled("详情", link).web(Some(std::sync::Arc::from(md))));
+        }
+        out.extend(markdown::wrap_link_lines(spans, width.max(1), 2));
+    }
+    out
+}
+
 fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, usize, usize) {
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
@@ -135,11 +159,10 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
             (DetailView { kind_tag: " MD ", title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
         }
         Target::Notices => {
-            let content = crate::notify::panel_markdown(&ui.notices);
             let (_, _, _, body_w) = toc_layout(false, text_width);
-            let doc = markdown::render_doc(ui, "通知", &content, body_w, None);
-            let summary = Some(Line::styled(format!("当前 {} 条；行尾 .md 可点看详情", ui.notices.len()), dim));
-            (DetailView { kind_tag: " 通知 ", title: "通知".into(), summary, body: doc.lines, toc: doc.toc }, false)
+            // 标题只在顶栏徽章处出现一次；条数只在这行摘要里出现一次（正文不复述）。
+            let summary = (!ui.notices.is_empty()).then(|| Line::styled(format!("共 {} 条", ui.notices.len()), dim));
+            (DetailView { kind_tag: " 通知 ", title: String::new(), summary, body: notices_body(ui, body_w), toc: Vec::new() }, false)
         }
     };
     let (sidebar, toc_w, toc_take, body_w) = toc_layout(has_toc, text_width);

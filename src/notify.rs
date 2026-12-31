@@ -12,19 +12,6 @@ use crate::theme::Palette;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notice { pub from: String, pub text: String, pub md: Option<String> }
 
-/// 右侧面板正文：清单逐条列成 markdown（行尾 `.md` 可点开各自详情）。
-pub(crate) fn panel_markdown(notices: &[Notice]) -> String {
-    if notices.is_empty() { return "# 通知\n\n暂无。\n".into(); }
-    let mut out = format!("# 通知\n\n当前 {} 条（新到的在下面）；行尾 `.md` 可点开详情。\n\n", notices.len());
-    for n in notices {
-        let text = n.text.replace('\n', " ");
-        out.push_str(&format!("- **{}**：{}", n.from, text.trim()));
-        if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) { out.push_str(&format!("　详情 {md}")); }
-        out.push('\n');
-    }
-    out
-}
-
 /// 底栏徽标：按来源分档的条数（`dws 1 · goal 2`，按来源名排序，最多三档，多的收成 `+N`）；空清单返回空串（不画）。
 pub(crate) fn badge(notices: &[Notice]) -> String {
     let mut groups: Vec<(String, usize)> = Vec::new();
@@ -124,19 +111,6 @@ mod tests {
         assert_eq!(badge(&[n("goal")]), "goal 1");
         assert_eq!(badge(&[n("goal"), n("dws"), n("goal")]), "dws 1 · goal 2", "按来源名排序、同一来源合并计数");
         assert_eq!(badge(&[n("c"), n("b"), n("a"), n("d")]), "a 1 · b 1 · c 1 +1", "最多三档，多的收成 +N");
-    }
-
-    #[test]
-    fn panel_markdown_lists_each_notice_with_its_link() {
-        assert_eq!(panel_markdown(&[]), "# 通知\n\n暂无。\n");
-        let ns = vec![
-            Notice { from: "dws".into(), text: "钉钉新消息 2 条".into(), md: Some("~/.rumi/inbox/latest.md".into()) },
-            Notice { from: "goal".into(), text: "第一行\n第二行".into(), md: None },
-        ];
-        let md = panel_markdown(&ns);
-        assert!(md.contains("当前 2 条"), "{md}");
-        assert!(md.contains("- **dws**：钉钉新消息 2 条　详情 ~/.rumi/inbox/latest.md"), "{md}");
-        assert!(md.contains("- **goal**：第一行 第二行"), "换行折成一行：{md}");
     }
 
     #[test]
