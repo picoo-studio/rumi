@@ -25,8 +25,9 @@ enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width; ui.panel_hits.clear();
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
+    let cand_h = super::candidates::CAND_MAX.min(ui.candidates.len()) as u16;
 
-    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
+    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(cand_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
         let pw = detail::panel_width(chunks[0].width); let lw = chunks[0].width.saturating_sub(pw);
@@ -36,10 +37,11 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
-    draw_rule(frame, chunks[1], ui.palette); draw_composer(frame, chunks[2], &composer);
-    ui.input_cursor = Some((chunks[2].x.saturating_add(caret.0), chunks[2].y.saturating_add(caret.1)));
-    draw_rule(frame, chunks[3], ui.palette);
-    draw_footer_hint(frame, chunks[4], ui);
+    super::candidates::draw(frame, chunks[1], ui);
+    draw_rule(frame, chunks[2], ui.palette); draw_composer(frame, chunks[3], &composer);
+    ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
+    draw_rule(frame, chunks[4], ui.palette);
+    draw_footer_hint(frame, chunks[5], ui);
 }
 
 /// 底栏状态带相邻两项之间的空列数（右端另留 1 格边距）。
@@ -1098,6 +1100,23 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(row_of(buffer, 11, 60).trim_end().ends_with(footer_version().as_str()), "末行右端是版本号");
         assert!(!row_of(buffer, 0, 60).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))), "顶部不放版本号");
+    }
+
+    #[test]
+    fn candidates_float_above_the_input_box() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
+        ui.hosts = Some(Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let rows = |t: &Terminal<TestBackend>| (0..12).map(|r| row_of(t.backend().buffer(), r, 60)).collect::<Vec<_>>();
+        assert!(!rows(&terminal).iter().any(|r| r.contains("/clear")), "不敲 / 就不浮候选");
+        ui.input = "/".into();
+        ui.refresh_candidates();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let shown = rows(&terminal);
+        assert!(shown.iter().any(|r| r.contains("/clear")), "输入 / 后浮出命令候选：{shown:?}");
+        assert!(shown[11].contains('v'), "底栏版本号仍在最后一行（候选把它上面的东西顶上去，不是盖掉）");
     }
 
     #[test]

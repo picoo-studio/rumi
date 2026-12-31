@@ -14,6 +14,7 @@ use crate::theme::Palette;
 use crate::turn::AgentMsg;
 
 use super::agent::spawn_turn;
+use super::candidates::Candidate;
 use super::clipboard;
 use super::detail::PanelState;
 use super::history;
@@ -111,6 +112,12 @@ pub(super) struct UiState {
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: Option<String>, pub(super) compact_running: bool,
     /// `/land <host>` 的参数：退出 TUI 后交给 `session::land`（只退界面，不另开机制）。
     pub(super) want_land: Option<Vec<String>>,
+    /// 输入框浮着的候选（一个机制两种来源：斜杠命令 / `/land` 后的 host）与高亮下标。
+    pub(super) candidates: Vec<Candidate>, pub(super) cand_idx: usize,
+    /// 上次算候选时的输入（变了就清高亮、收起状态；`cand_hidden` 是 Esc 收起的）。
+    pub(super) cand_input: String, pub(super) cand_hidden: bool,
+    /// host 清单只读一次 ssh 配置（懒加载；单测直接塞一份进来，不碰真 `~/.ssh/config`）。
+    pub(super) hosts: Option<Vec<crate::session::LandHost>>,
     /// 后台检查到主线有新提交（`update::watch` 写）：底栏版本号整段可点、染主题色，点一下 update + restart。
     pub(super) update_available: bool,
     /// 点过一次「更新后自动重启」：`UpdateDone` 成功后直接重启。
@@ -145,6 +152,7 @@ impl UiState {
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
+            candidates: Vec::new(), cand_idx: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }
     }
@@ -301,6 +309,11 @@ fn panel_key(code: KeyCode, ui: &mut UiState) -> bool {
 }
 
 pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
+    handle_key_inner(key, ui, agent, tx);
+    ui.refresh_candidates(); // 每次按键后重算候选（纯内存过滤，只读一回 ssh 配置）
+}
+
+fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -310,7 +323,9 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     match key.code {
         KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.push_hint("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
-        KeyCode::Esc => { ui.select.clear(); if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } }
+        KeyCode::Esc => { ui.select.clear(); if !ui.dismiss_candidates() { if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } } }
+        KeyCode::Tab => ui.cand_step(1),
+        KeyCode::BackTab => ui.cand_step(-1),
         KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
         KeyCode::PageDown => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10),
         KeyCode::Enter if shift || alt => ui.insert_char('\n'),
@@ -318,6 +333,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
         KeyCode::Char('y') if ctrl => copy_to_clipboard("", ui),
         KeyCode::Enter => {
+            if ui.accept_candidate() { return; } // 候选在且补全能改掉输入：补全，不发送
             let text = ui.take_input();
             if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
             if ui.running {
@@ -422,7 +438,14 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
 fn land_command(text: &str, ui: &mut UiState) {
     if ui.running { ui.push_notice("正在生成中，等这轮结束再 /land"); return; }
     let args: Vec<String> = text.split_whitespace().skip(1).map(str::to_string).collect();
-    if args.is_empty() { ui.push_notice("用法：/land <host> [--port <端口>]"); return; }
+    if args.is_empty() {
+        // 空参：把可用 host 列出来（与 `rumi land` 空参、候选列表同一份清单）。
+        let hosts = ui.hosts.get_or_insert_with(crate::session::land_hosts);
+        let names: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        let text = if names.is_empty() { "用法：/land <host> [--port <端口>]（~/.ssh/config 里没有可用的 Host 条目）".to_string() } else { format!("可用 host：{}（用法：/land <host> [--port <端口>]）", names.join("、")) };
+        ui.push_notice(text);
+        return;
+    }
     match crate::session::parse_land_args(&args) {
         Ok(crate::session::LandArgs::Target { .. }) => { ui.want_land = Some(args); ui.should_quit = true; }
         Ok(crate::session::LandArgs::Help) => ui.push_notice("用法：/land <host> [--port <端口>]"),
@@ -473,20 +496,62 @@ mod tests {
     #[test]
     fn land_waits_for_the_running_turn_and_passes_the_args_to_ssh() {
         let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.hosts = Some(vec![host("mac-studio", "briefguo@100.83.197.97")]);
         ui.running = true;
         assert!(handle_command("/land mac-studio", &mut ui));
         assert!(ui.want_land.is_none() && !ui.should_quit, "正在生成中：先拦一句，不退出、不丢本轮");
         assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("正在生成中")), "给出提示");
         ui.running = false;
         assert!(handle_command("/land", &mut ui));
-        assert!(ui.want_land.is_none() && !ui.should_quit, "没给 host：只提示用法");
-        assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("/land <host>")), "提示用法");
+        assert!(ui.want_land.is_none() && !ui.should_quit, "没给 host：只列候选");
+        assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("可用 host：mac-studio")), "空参把可用 host 列出来");
         assert!(handle_command("/land a b", &mut ui));
         assert!(ui.want_land.is_none(), "两个目标：报错不放行");
         assert!(matches!(ui.entries.last(), Some(Entry::Error { .. })), "报错进对话流");
         assert!(handle_command("/land mac-studio-direct --port 9802", &mut ui));
         assert_eq!(ui.want_land, Some(vec!["mac-studio-direct".into(), "--port".into(), "9802".into()]), "原样把参数交给 session::land");
         assert!(ui.should_quit, "拦完之后退出 TUI，让 tui::run 去 exec");
+    }
+
+    fn host(alias: &str, detail: &str) -> crate::session::LandHost {
+        let (user, rest) = match detail.split_once('@') { Some((u, r)) => (Some(u.to_string()), r), None => (None, detail) };
+        let (hostname, port) = match rest.split_once(':') { Some((h, p)) => (Some(h.to_string()), Some(p.to_string())), None => (Some(rest.to_string()), None) };
+        crate::session::LandHost { alias: alias.to_string(), user, hostname, port }
+    }
+
+    #[test]
+    fn candidates_cover_slash_commands_then_land_hosts() {
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.hosts = Some(vec![host("mac-studio", "briefguo@100.83.197.97"), host("mac-studio-direct", "briefguo@wt.picoo.studio:9802")]);
+        ui.input = "/".into(); ui.refresh_candidates();
+        let labels: Vec<&str> = ui.candidates.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"/land <host> [--port <端口>]"), "命令来自 README（与 /help 同源）：{labels:?}");
+        assert!(ui.candidates.iter().any(|c| c.insert == "/clear "), "补全带尾空格：{labels:?}");
+        ui.input = "/l".into(); ui.refresh_candidates();
+        assert!(!ui.candidates.is_empty() && ui.candidates.iter().all(|c| c.label.starts_with("/l")), "按前缀过滤");
+        ui.input = "/land ".into(); ui.refresh_candidates();
+        assert_eq!(ui.candidates.len(), 2, "第二段浮的是 host");
+        assert_eq!(ui.candidates[1].label, "mac-studio-direct");
+        assert_eq!(ui.candidates[1].detail, "briefguo@wt.picoo.studio:9802", "行里带地址");
+        ui.input = "/land mac-studio-d".into(); ui.refresh_candidates();
+        assert_eq!(ui.candidates.len(), 1, "host 也按前缀过滤");
+        ui.input = "/land mac".into(); ui.refresh_candidates();
+        assert!(ui.accept_candidate());
+        assert_eq!(ui.input, "/land mac-studio", "Enter 补全第一个匹配，host 补完不加尾空格");
+        ui.input = "/land mac-studio".into(); ui.refresh_candidates();
+        assert!(!ui.accept_candidate(), "补全结果跟输入一样就不拦发送（否则永远发不出去）");
+        ui.input = "/land ".into(); ui.refresh_candidates();
+        ui.cand_step(1); assert_eq!(ui.cand_idx, 1);
+        ui.cand_step(1); assert_eq!(ui.cand_idx, 0, "Tab 循环");
+        ui.cand_step(-1); assert_eq!(ui.cand_idx, 1, "Shift+Tab 反向也循环");
+        assert!(ui.dismiss_candidates() && ui.candidates.is_empty(), "Esc 只收候选");
+        assert!(!ui.dismiss_candidates(), "没候选了不再拦 Esc");
+        ui.input = "/land ma".into(); ui.refresh_candidates();
+        assert!(!ui.candidates.is_empty(), "再动输入又把它叫回来");
+        ui.input = "/land mac-studio --port ".into(); ui.refresh_candidates();
+        assert!(ui.candidates.is_empty(), "第三段不列候选");
+        ui.input = "/compact ".into(); ui.refresh_candidates();
+        assert!(ui.candidates.is_empty(), "带空格的命令段（不是 /land）不列候选");
     }
 
     #[test]

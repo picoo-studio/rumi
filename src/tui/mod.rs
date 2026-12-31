@@ -2,6 +2,7 @@
 
 mod agent;
 mod app;
+mod candidates;
 pub(crate) mod clipboard;
 mod detail;
 mod dicts;

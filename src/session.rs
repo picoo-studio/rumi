@@ -117,7 +117,9 @@ fn host_label() -> String {
 
 /// `rumi land <host> [--port <端口>]`：ssh 落到那台机器上的常驻会话（不传 `--port` 就完全交给 ssh 配置）。
 /// 对端跑的是它自己的 `rumi`（无参数），那台机器上的 rumi 会自己进 tmux 常驻会话。
+/// 不带 host 就把候选 host 列出来（`/land` 空参、TUI 候选列表用的是同一份 `land_hosts`）。
 pub(crate) fn land(args: &[String]) -> anyhow::Result<()> {
+    if args.is_empty() { print!("{}", land_hosts_listing(&land_hosts())); return Ok(()); }
     let (host, port) = match parse_land_args(args)? {
         LandArgs::Help => { println!("{LAND_HELP}"); return Ok(()); }
         LandArgs::Target { host, port } => (host, port),
@@ -147,6 +149,78 @@ pub(crate) fn parse_land_args(args: &[String]) -> anyhow::Result<LandArgs> {
     }
     let host = host.with_context(|| LAND_HELP.to_string())?;
     Ok(LandArgs::Target { host, port })
+}
+
+/// 候选 host：`~/.ssh/config` 里写明的 `Host` 别名（跳过通配 `*`/`?`/`!`，`Include` 不展开）
+/// 加可选的 `RUMI_ATTACH`（没写进配置也能落）。只读一次配置文本，不跑 `ssh -G`（不启子进程）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LandHost { pub(crate) alias: String, pub(crate) user: Option<String>, pub(crate) hostname: Option<String>, pub(crate) port: Option<String> }
+
+impl LandHost {
+    /// `briefguo@wt.picoo.studio:9802`：ssh 配置里没写的部分不拼；啥都没写就是空串。
+    pub(crate) fn detail(&self) -> String {
+        if let Some(h) = &self.hostname {
+            let user = self.user.as_ref().map(|u| format!("{u}@")).unwrap_or_default();
+            let port = self.port.as_ref().map(|p| format!(":{p}")).unwrap_or_default();
+            return format!("{user}{h}{port}");
+        }
+        match (&self.user, &self.port) {
+            (Some(u), _) => u.clone(),
+            (None, Some(p)) => format!("端口 {p}"),
+            _ => String::new(),
+        }
+    }
+}
+
+/// 当前可用的 host 候选（`rumi land` 空参、`/land` 空参、`/land` 后那个候选列表共用这一份）。
+pub(crate) fn land_hosts() -> Vec<LandHost> {
+    let text = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ssh/config")).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    land_hosts_of(&text, std::env::var("RUMI_ATTACH").ok().as_deref())
+}
+
+/// 从 ssh 配置文本里抽候选（纯函数，单测直接喂文本）：`Host` 行开新块，块内的 `HostName`/`User`/`Port` 记到该块别名上。
+fn land_hosts_of(text: &str, attach: Option<&str>) -> Vec<LandHost> {
+    let (mut out, mut block): (Vec<LandHost>, Vec<usize>) = (Vec::new(), Vec::new());
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim(); // 行内注释也切掉
+        let mut it = line.split_whitespace();
+        let Some(key) = it.next() else { continue };
+        let rest: Vec<&str> = it.collect();
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                block.clear();
+                for pat in rest.iter().filter(|p| !p.contains('*') && !p.contains('?') && !p.starts_with('!')) {
+                    if out.iter().any(|h| &h.alias == pat) { continue; }
+                    out.push(LandHost { alias: (*pat).to_string(), user: None, hostname: None, port: None });
+                    block.push(out.len() - 1);
+                }
+            }
+            k @ ("hostname" | "user" | "port") => {
+                let Some(value) = rest.first() else { continue };
+                for i in &block {
+                    let h = &mut out[*i];
+                    match k { "hostname" => h.hostname = Some((*value).to_string()), "user" => h.user = Some((*value).to_string()), _ => h.port = Some((*value).to_string()) }
+                }
+            }
+            _ => {}
+        }
+    }
+    let attach = attach.map(str::trim).filter(|s| !s.is_empty()).filter(|a| out.iter().all(|h| &h.alias != a));
+    if let Some(a) = attach {
+        out.insert(0, LandHost { alias: a.to_string(), user: None, hostname: None, port: None });
+    }
+    out
+}
+
+/// `rumi land` 空参的清单：`别名  地址`，一个一行；一个候选都没有就把用法摆出来。
+pub(crate) fn land_hosts_listing(hosts: &[LandHost]) -> String {
+    if hosts.is_empty() { return format!("{LAND_HELP}\n（~/.ssh/config 里没有可用的 Host 条目）\n"); }
+    let mut out = String::from("可用 host（rumi land <host> 落过去）：\n");
+    for h in hosts {
+        let d = h.detail();
+        if d.is_empty() { out.push_str(&format!("  {}\n", h.alias)); } else { out.push_str(&format!("  {}  {d}\n", h.alias)); }
+    }
+    out
 }
 
 /// 落到对端的那条 ssh：端口只在给了 `--port` 时才显式 `-p`（否则听 ssh 配置）、
@@ -205,6 +279,24 @@ mod tests {
         assert_eq!(plain.len(), 3, "末尾是对端要执行的 rumi：{plain:?}");
         let explicit = argv_of(Some("9802"));
         assert_eq!(explicit[..4], ["-p", "9802", "-t", "mac-studio-direct"], "给了端口才带 -p：{explicit:?}");
+    }
+
+    #[test]
+    fn land_hosts_come_from_ssh_config_and_rumi_attach() {
+        let cfg = "\nHost mac-studio\n  HostName 100.83.197.97\n  User briefguo\n\nHost mac-studio-direct\n  HostName wt.picoo.studio\n  Port 9802\n\nHost *\n  ServerAliveInterval 30\n\nHost build-* staging # 行内注释\n  User ci\n";
+        let hosts = land_hosts_of(cfg, None);
+        assert_eq!(hosts.iter().map(|h| h.alias.as_str()).collect::<Vec<_>>(), vec!["mac-studio", "mac-studio-direct", "staging"], "通配条目不当候选");
+        assert_eq!(hosts[0].detail(), "briefguo@100.83.197.97", "User@HostName");
+        assert_eq!(hosts[1].detail(), "wt.picoo.studio:9802", "没写 User 就只拼 HostName:Port");
+        assert_eq!(hosts[2].detail(), "ci", "只写 User 就只有 User");
+        let with_attach = land_hosts_of(cfg, Some("briefguo@mac-studio"));
+        assert_eq!(with_attach[0].alias, "briefguo@mac-studio", "RUMI_ATTACH 排在第一条");
+        assert_eq!(with_attach.len(), hosts.len() + 1);
+        let dup = land_hosts_of(cfg, Some("mac-studio"));
+        assert_eq!(dup.len(), hosts.len(), "已在配置里就不重复列");
+        assert!(land_hosts_listing(&[]).contains("没有可用的 Host 条目"), "一个都没有时给用法");
+        let text = land_hosts_listing(&hosts);
+        assert!(text.contains("  mac-studio-direct  wt.picoo.studio:9802"), "清单带别名与地址：{text}");
     }
 
     #[test]
