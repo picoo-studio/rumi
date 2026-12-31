@@ -18,6 +18,8 @@ pub struct Palette {
     pub online: Color,
     pub ink: Color,
     pub code_bg: Color,
+    /// 整屏底色：纯黑（无色模式退回终端默认）。
+    pub bg: Color,
     pub rule: Color,
     pub mention: Color,
     pub reply: Color,
@@ -36,6 +38,8 @@ const RULE: (u8, u8, u8) = PEER;
 const MENTION: (u8, u8, u8) = (90, 170, 255);
 const REPLY: (u8, u8, u8) = (168, 168, 168);
 const CODE_BG: (u8, u8, u8) = (48, 48, 58);
+/// 整屏底色：纯黑。终端自己给的背景常常是半深灰，压不住对比度，干脆自己铺一层黑。
+const BG: (u8, u8, u8) = (0, 0, 0);
 
 pub fn load() -> Palette { Palette::resolve(detect_level()) }
 
@@ -68,7 +72,7 @@ impl Palette {
             ColorLevel::None => {
                 let r = Color::Reset;
                 Self { accent: r, you: r, peer: r, self_corner: r, body: r, dim: r,
-                       err: r, online: r, ink: r, code_bg: r, rule: r, mention: r, reply: r }
+                       err: r, online: r, ink: r, code_bg: r, bg: r, rule: r, mention: r, reply: r }
             }
             ColorLevel::TrueColor => Self::mapped(rgb, rgb(BODY), rgb(CODE_BG), rgb(REPLY)),
             ColorLevel::Ansi256 => Self::mapped(idx, Color::Indexed(252), Color::Indexed(237), Color::Indexed(248)),
@@ -78,7 +82,7 @@ impl Palette {
     fn mapped(f: fn((u8, u8, u8)) -> Color, body: Color, code_bg: Color, reply: Color) -> Self {
         Self {
             accent: f(ACCENT), you: f(YOU), peer: f(PEER), self_corner: f(SELF_CORNER),
-            body, dim: f(DIM), err: f(ERR),
+            body, dim: f(DIM), err: f(ERR), bg: f(BG),
             online: f(ONLINE), ink: Color::Black, code_bg, rule: f(RULE), mention: f(MENTION), reply,
         }
     }
@@ -98,6 +102,13 @@ mod tests {
     fn lum(c: Color) -> f64 {
         let Color::Rgb(r, g, b) = c else { panic!("需 TrueColor 才能量明度：{c:?}") };
         0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
+    }
+
+    #[test]
+    fn screen_background_is_pure_black_only_when_color_is_on() {
+        assert_eq!(Palette::resolve(ColorLevel::TrueColor).bg, Color::Rgb(0, 0, 0), "TrueColor：整屏纯黑");
+        assert_eq!(Palette::resolve(ColorLevel::Ansi256).bg, Color::Indexed(16), "256 色：纯黑（16 号）");
+        assert_eq!(Palette::resolve(ColorLevel::None).bg, Color::Reset, "无色模式不铺底，交给终端");
     }
 
     #[test]

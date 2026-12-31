@@ -146,8 +146,9 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if area.is_empty() || !ui.panel.is_open() { return; }
-    frame.render_widget(Clear, area);
     let palette = ui.palette;
+    frame.render_widget(Clear, area); // 先把底下的对话擦掉
+    frame.buffer_mut().set_style(area, Style::default().bg(palette.bg)); // 再补回整屏底色（Clear 会重置成终端默认）
 
     let inner = Rect {
         x: area.x.saturating_add(PAD_X),
