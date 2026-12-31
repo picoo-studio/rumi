@@ -27,7 +27,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     // 整屏先铺一层纯黑底（终端默认背景常是半深灰，压不住对比度）；后面画的 span 不带底色就透出它。
     frame.buffer_mut().set_style(area, Style::default().bg(ui.palette.bg));
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
-    let cand_h = super::candidates::CAND_MAX.min(ui.candidates.len()) as u16;
+    // 候选区比列表多一行：顶上那行留空，不让候选直接贴在对话流上。
+    let cand_h = if ui.candidates.is_empty() { 0 } else { (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16 };
 
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(cand_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
@@ -1102,6 +1103,9 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(row_of(buffer, 11, 60).trim_end().ends_with(footer_version().as_str()), "末行右端是版本号");
         assert_eq!(buffer[(0, 0)].bg, ui.palette.bg, "整屏铺了纯黑底（不是终端默认背景）");
+        for (x, y) in [(0, 0), (59, 0), (0, 11), (59, 11), (30, 0), (30, 11), (0, 6), (59, 6)] {
+            assert_eq!(buffer[(x, y)].bg, ui.palette.bg, "四边与四角都是纯黑（rumi 没留 padding）：({x},{y})");
+        }
         assert!(!row_of(buffer, 0, 60).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))), "顶部不放版本号");
     }
 

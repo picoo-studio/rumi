@@ -110,7 +110,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &UiState) {
     let indent = UnicodeWidthStr::width(PROMPT).min(width);
     let col = ui.cand_col.min(width.saturating_sub(indent + CAND_GAP + MIN_DETAIL_COLS));
     let start = ui.cand_idx.saturating_sub(CAND_MAX - 1).min(ui.candidates.len().saturating_sub(CAND_MAX));
-    let rows: Vec<Line<'static>> = ui.candidates.iter().enumerate().skip(start).take(CAND_MAX).map(|(i, c)| row_line(c, i == ui.cand_idx, col, indent, width, &p)).collect();
+    // 头一行留空（`view::draw` 给的区高度 = 列表行数 + 1），候选从第二行起。
+    let mut rows = vec![Line::default()];
+    rows.extend(ui.candidates.iter().enumerate().skip(start).take(CAND_MAX).map(|(i, c)| row_line(c, i == ui.cand_idx, col, indent, width, &p)));
     frame.render_widget(Paragraph::new(rows), area);
 }
 
@@ -175,6 +177,21 @@ mod tests {
         let sel = row_line(&short, true, col, 2, 90, &p);
         assert!(sel.spans.iter().all(|s| s.style.bg == Some(p.accent)), "选中行连补的空格也带 accent 底");
         assert_eq!(UnicodeWidthStr::width(text(&sel).as_str()), 90, "选中行补满整行");
+    }
+
+    #[test]
+    fn draw_leaves_one_blank_row_above_the_list() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
+        ui.hosts = Some(Vec::new());
+        ui.input = "/".into();
+        ui.refresh_candidates();
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, frame.area(), &ui)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = |y: u16| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(0).trim_end(), "", "第一行留空");
+        assert!(row(1).contains("/clear"), "第二行起才是候选：{:?}", row(1));
     }
 
     #[test]
