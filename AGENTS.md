@@ -27,7 +27,7 @@
 - **代码量与其上限见 `docs/ARCHITECTURE.md`「约束」**；同时遵守以下 3 条防压行护栏：
   1. **先统一排版再量非测试行数**：禁止靠「把多行压成一行」腾预算；`#[cfg(test)]` 单测代码**不计入行数预算**（鼓励补测）。排版**沿用仓库既有紧凑风格**：`rustfmt.toml` 里的 `single_line_if_else_max_width` / `single_line_let_else_max_width` 是 nightly-only 选项，在 stable 上被忽略，故 `cargo fmt --check` 于基线即红，**不要跑 `cargo fmt`**（会整体重排十几个文件、覆盖既定风格）；新代码照抄邻近既有写法即可。
   2. **按职责分层控体量**：核心骨架（`main.rs` + `agent.rs` + `app.rs` + `mod.rs` + `history.rs`）合计软上限 **≤ 1,000 行**；单文件超过 **~500 行**时，继续加功能前先评估抽重复或拆分（非测试总量仍受 `docs/ARCHITECTURE.md` 上限约束）。
-  3. **复杂度红线**：`Cargo.toml` 新增依赖必须说明为何无法复用现有 `rig` / `std`；**rumi TUI 的能力一律由 rumi 自己实现**（输入/粘贴、剪贴板、跨设备会话、链接打开、显示与交互等），不靠外挂脚本、`~/.rumi/bin` 钩子或外部常驻进程；为这些能力在内核里起的、随进程生命周期存在的轻量线程/轮询（如 attach 期的 Cmd+V 检测）不算「塞常驻监听」；`scripts/` 只留纯一次性运维胶水（如 `tmux.conf`）；新增路径时同步删掉旧路，不叠兼容层。
+  3. **复杂度红线**：`Cargo.toml` 新增依赖必须说明为何无法复用现有 `rig` / `std`；**rumi TUI 的能力一律由 rumi 自己实现**（输入/粘贴、剪贴板、跨设备会话、链接打开、显示与交互等），不靠外挂脚本、`~/.rumi/bin` 钩子或外部常驻进程；为这些能力在内核里起的、随进程生命周期存在的轻量线程/轮询（如 land 期的 Cmd+V 检测）不算「塞常驻监听」；`scripts/` 只留纯一次性运维胶水（如 `tmux.conf`）；新增路径时同步删掉旧路，不叠兼容层。
 
 ## 5. 验证
 - 构建缓存共享：靠各机环境变量 `export CARGO_TARGET_DIR=$HOME/Documents/GitHub/rumi/target`（写进 shell rc），**仓库内 `.cargo/config.toml` 不写机器绝对路径**（换机即编译失败，cargo 也不展开 `~`）；设了变量则 worktree 直接复用主仓依赖产物（不再各自冷编译）；多 worktree 同时构建会在 cargo 文件锁上排队。

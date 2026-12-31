@@ -13,8 +13,8 @@ use std::process::Command;
 use anyhow::{Context, bail};
 
 pub(crate) const DEFAULT_SESSION: &str = "rumi";
-pub(crate) const ATTACH_HELP: &str = "用法: rumi attach <user@host> [--port <端口>]（经 ssh 接到那台机器上的常驻会话）";
-pub(crate) const SWITCH_HELP: &str = "用法: rumi switch [编号|本机|远端|<目标>]（在本机会话与 RUMI_ATTACH 远端之间选一个进去）";
+pub(crate) const LAND_HELP: &str = "用法: rumi land <host> [--port <端口>]（经 ssh 落到那台机器上的常驻会话，端口默认 8787）";
+pub(crate) const LAND_DEFAULT_PORT: &str = "8787";
 
 /// 会话名：`RUMI_SESSION` 优先（跨机/跨 tmux 固定同一个会话，历史才连得上），否则 `rumi`。
 fn session_name_of(env: Option<&str>) -> String {
@@ -65,19 +65,19 @@ fn clear_one(sock: &Path) -> bool {
     }
 }
 
-/// 裸 `rumi` 的编排：`RUMI_ATTACH` 有值、在终端、不在 tmux 里 → ssh 去那台机器上的常驻会话
+/// 裸 `rumi` 的编排：`RUMI_ATTACH` 有值、在终端、不在 tmux 里 → `land` 去那台机器上的常驻会话
 ///（SMC 这类“只当客户端”的机器就靠这一行配置，不靠会被 update 覆盖的 wrapper）；
 /// 否则本机自托管进 tmux 常驻会话。
 pub(crate) fn enter() -> anyhow::Result<()> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let target = std::env::var("RUMI_ATTACH").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     match target {
-        Some(target) if should_attach(true, tty, std::env::var_os("TMUX").is_some(), std::env::var_os("RUMI_NO_ATTACH").is_some()) => attach(&[target]),
+        Some(target) if should_attach(true, tty, std::env::var_os("TMUX").is_some(), std::env::var_os("RUMI_NO_ATTACH").is_some()) => land(&[target]),
         _ => host_if_needed(),
     }
 }
 
-/// 什么时候去接别人的会话：无参数、在终端、不在 tmux 里、没被 `RUMI_NO_ATTACH` 关掉。
+/// 什么时候去落别人的会话：无参数、在终端、不在 tmux 里、没被 `RUMI_NO_ATTACH` 关掉。
 fn should_attach(no_args: bool, stdio_tty: bool, in_tmux: bool, disabled: bool) -> bool {
     no_args && stdio_tty && !in_tmux && !disabled
 }
@@ -116,93 +116,49 @@ fn host_label() -> String {
     if short.is_empty() { DEFAULT_SESSION.to_string() } else { short }
 }
 
-/// `rumi attach <user@host> [--port <端口>]`：ssh 到另一台机器并把它上面的常驻会话接过来。
-/// 对端跑的是它自己的 `rumi`（无参数），那台机器上的 rumi 会自己 attach 到同一会话。
-pub(crate) fn attach(args: &[String]) -> anyhow::Result<()> {
-    let (mut dest, mut port) = (None, None);
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "--help" => { println!("{ATTACH_HELP}"); return Ok(()); }
-            "-p" | "--port" => port = Some(it.next().context(ATTACH_HELP)?.clone()),
-            other if other.starts_with('-') => bail!("{ATTACH_HELP}"),
-            other if dest.is_none() => dest = Some(other.to_string()),
-            _ => bail!("{ATTACH_HELP}"),
-        }
-    }
-    let dest = dest.with_context(|| ATTACH_HELP.to_string())?;
-    let remote = std::env::var("RUMI_REMOTE_BIN").unwrap_or_else(|_| "\"$HOME/.local/bin/rumi\"".to_string());
-    let mut cmd = Command::new("ssh");
-    if let Some(p) = &port { cmd.args(["-p", p]); }
-    cmd.arg("-t").arg(&dest).arg(&remote);
-    let mut child = cmd.spawn().map_err(|err| anyhow::anyhow!("ssh 启动失败：{err}"))?;
-    watch_cmd_v(dest.clone(), port);
+/// `rumi land <host> [--port <端口>]`：ssh 落到那台机器上的常驻会话（端口默认 8787）。
+/// 对端跑的是它自己的 `rumi`（无参数），那台机器上的 rumi 会自己进 tmux 常驻会话。
+pub(crate) fn land(args: &[String]) -> anyhow::Result<()> {
+    let (host, port) = match parse_land_args(args)? {
+        LandArgs::Help => { println!("{LAND_HELP}"); return Ok(()); }
+        LandArgs::Target { host, port } => (host, port),
+    };
+    let mut child = ssh_cmd(&host, &port).spawn().map_err(|err| anyhow::anyhow!("ssh 启动失败：{err}"))?;
+    watch_cmd_v(host, Some(port));
     let status = child.wait().context("等 ssh 退出失败")?;
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// `rumi switch [编号|本机|远端|<目标>]`：在本机会话与 `RUMI_ATTACH` 远端之间选一个进去
-///（不记环境变量：候选就这两条，带参可直接选）。
-pub(crate) fn switch(args: &[String]) -> anyhow::Result<()> {
-    if args.iter().any(|a| a == "-h" || a == "--help") { println!("{SWITCH_HELP}"); return Ok(()); }
-    let remote = std::env::var("RUMI_ATTACH").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let local_name = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
-    let choices = switch_choices(remote.as_deref());
-    let label = host_label();
-    let chosen = match args.first() {
-        Some(arg) => pick_choice(arg, &choices, remote.as_deref(), &label).ok_or_else(|| anyhow::anyhow!("没有这个会话：{arg}（{SWITCH_HELP}）"))?,
-        None if choices.len() == 1 => 0,
-        None => {
-            print!("{}", switch_menu(&choices, remote.as_deref(), &local_name, &label));
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            pick_choice(line.trim(), &choices, remote.as_deref(), &label).ok_or_else(|| anyhow::anyhow!("没选到有效会话（{SWITCH_HELP}）"))?
+#[derive(Debug, PartialEq, Eq)]
+enum LandArgs { Help, Target { host: String, port: String } }
+
+/// 解析 `land` 的参数：只认一个位置参数 `<host>`，`--port` 可覆盖默认端口 8787。
+fn parse_land_args(args: &[String]) -> anyhow::Result<LandArgs> {
+    let (mut host, mut port) = (None, LAND_DEFAULT_PORT.to_string());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(LandArgs::Help),
+            "-p" | "--port" => port = it.next().context(LAND_HELP)?.clone(),
+            other if other.starts_with('-') => bail!("{LAND_HELP}"),
+            other if host.is_none() => host = Some(other.to_string()),
+            other => bail!("只有一个目标：{other} 多余（{LAND_HELP}）"),
         }
-    };
-    match &choices[chosen] {
-        SwitchChoice::Remote(t) => attach(std::slice::from_ref(t)),
-        SwitchChoice::Local => host_local(&local_name),
     }
+    let host = host.with_context(|| LAND_HELP.to_string())?;
+    Ok(LandArgs::Target { host, port })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SwitchChoice { Remote(String), Local }
-
-/// 候选：有 `RUMI_ATTACH` 就先列远端，再列本机（本机永远在）。
-fn switch_choices(remote: Option<&str>) -> Vec<SwitchChoice> {
-    let mut v: Vec<SwitchChoice> = remote.map(|t| SwitchChoice::Remote(t.to_string())).into_iter().collect();
-    v.push(SwitchChoice::Local);
-    v
+/// 落到对端的那条 ssh：`-p <端口>`、`-t` 分配终端、对端执行它自己的 `rumi`
+///（默认 `$HOME/.local/bin/rumi`，`RUMI_REMOTE_BIN` 可改）。
+fn ssh_cmd(host: &str, port: &str) -> Command {
+    let remote = std::env::var("RUMI_REMOTE_BIN").unwrap_or_else(|_| "\"$HOME/.local/bin/rumi\"".to_string());
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-p", port]).arg("-t").arg(host).arg(remote);
+    cmd
 }
 
-fn switch_menu(choices: &[SwitchChoice], remote: Option<&str>, local_name: &str, label: &str) -> String {
-    let mut out = String::from("可用会话：\n");
-    for (i, c) in choices.iter().enumerate() {
-        out.push_str(&match c {
-            SwitchChoice::Remote(_) => format!("  {}) 远端  {}\n", i + 1, remote.unwrap_or("")),
-            SwitchChoice::Local => format!("  {}) 本机  {}（tmux 会话 {local_name}）\n", i + 1, label),
-        });
-    }
-    out.push_str("选哪个？[回车=第一个] ");
-    out
-}
-
-/// 把输入解成候选下标：空＝第一个；`1..n`＝编号；`本机`/`local`/主机短名＝本机；`远端`/`remote`/目标名＝远端。
-fn pick_choice(input: &str, choices: &[SwitchChoice], remote: Option<&str>, label: &str) -> Option<usize> {
-    let s = input.trim();
-    if s.is_empty() { return (!choices.is_empty()).then_some(0); }
-    if let Ok(n) = s.parse::<usize>() { return (n >= 1 && n <= choices.len()).then(|| n - 1); }
-    let low = s.to_lowercase();
-    let local = || choices.iter().position(|c| matches!(c, SwitchChoice::Local));
-    let remote_idx = || choices.iter().position(|c| matches!(c, SwitchChoice::Remote(_)));
-    if matches!(low.as_str(), "local" | "本机" | "loc") || low == label.to_lowercase() { return local(); }
-    if matches!(low.as_str(), "remote" | "远端" | "rem") { return remote_idx(); }
-    if remote.is_some_and(|r| r.to_lowercase() == low) { return remote_idx(); }
-    None
-}
-
-/// attach 时键盘在这台机器（SMC 这类客户端）：照 TUI 本机那套 CGEvent 读法盯 Cmd+V，
+/// land 时键盘在这台机器（SMC 这类客户端）：照 TUI 本机那套 CGEvent 读法盯 Cmd+V，
 /// 剪贴板只有图时给对端 tmux 发一个 C-v（一次性 ssh，按一次发一次；没有常驻进程、不装外部脚本）。
 #[cfg(target_os = "macos")]
 fn watch_cmd_v(dest: String, port: Option<String>) {
@@ -232,28 +188,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switch_lists_remote_then_local_and_picks_by_number_or_name() {
-        let c = switch_choices(Some("mac-studio-direct"));
-        assert_eq!(c, vec![SwitchChoice::Remote("mac-studio-direct".into()), SwitchChoice::Local]);
-        assert_eq!(pick_choice("", &c, Some("mac-studio-direct"), "smc"), Some(0), "回车＝第一个（远端）");
-        assert_eq!(pick_choice(" 2 ", &c, Some("mac-studio-direct"), "smc"), Some(1));
-        assert_eq!(pick_choice("1", &c, Some("mac-studio-direct"), "smc"), Some(0));
-        assert_eq!(pick_choice("本机", &c, Some("mac-studio-direct"), "smc"), Some(1));
-        assert_eq!(pick_choice("local", &c, Some("mac-studio-direct"), "smc"), Some(1));
-        assert_eq!(pick_choice("SMC", &c, Some("mac-studio-direct"), "smc"), Some(1), "主机短名也认");
-        assert_eq!(pick_choice("远端", &c, Some("mac-studio-direct"), "smc"), Some(0));
-        assert_eq!(pick_choice("mac-studio-direct", &c, Some("mac-studio-direct"), "smc"), Some(0));
-        assert_eq!(pick_choice("3", &c, Some("mac-studio-direct"), "smc"), None, "编号越界");
-        assert_eq!(pick_choice("乱写", &c, Some("mac-studio-direct"), "smc"), None);
-        let only_local = switch_choices(None);
-        assert_eq!(only_local, vec![SwitchChoice::Local], "没配 RUMI_ATTACH 就只有本机");
-        assert_eq!(pick_choice("远端", &only_local, None, "smc"), None);
-        assert!(switch_menu(&c, Some("mac-studio-direct"), "rumi", "smc").contains("2) 本机"));
+    fn land_takes_host_and_defaults_port_to_8787() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(LAND_DEFAULT_PORT, "8787");
+        assert_eq!(parse_land_args(&args(&["mac-studio-direct"])).unwrap(), LandArgs::Target { host: "mac-studio-direct".into(), port: "8787".into() }, "只给 host 就用默认端口");
+        assert_eq!(parse_land_args(&args(&["--port", "9802", "briefguo@mac-studio"])).unwrap(), LandArgs::Target { host: "briefguo@mac-studio".into(), port: "9802".into() }, "--port 覆盖默认端口");
+        assert_eq!(parse_land_args(&args(&["-p", "2222", "h"])).unwrap(), LandArgs::Target { host: "h".into(), port: "2222".into() });
+        assert_eq!(parse_land_args(&args(&["h", "--help"])).unwrap(), LandArgs::Help);
+        assert!(parse_land_args(&args(&[])).is_err(), "没有 host 要报错");
+        assert!(parse_land_args(&args(&["a", "b"])).is_err(), "只接受一个目标");
+        assert!(parse_land_args(&args(&["--port"])).is_err(), "--port 缺值");
+        assert!(parse_land_args(&args(&["-x", "h"])).is_err(), "不认识的旗标");
+        let ssh = ssh_cmd("mac-studio-direct", LAND_DEFAULT_PORT);
+        let argv: Vec<String> = ssh.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(argv[..4], ["-p", "8787", "-t", "mac-studio-direct"], "端口、-t 与目标都对上：{argv:?}");
+        assert_eq!(argv.len(), 5, "末尾是对端要执行的 rumi：{argv:?}");
     }
 
     #[test]
     fn attaches_only_when_target_is_configured() {
-        assert!(should_attach(true, true, false, false), "设了 RUMI_ATTACH + 终端 + 不在 tmux → 去接对端会话");
+        assert!(should_attach(true, true, false, false), "设了 RUMI_ATTACH + 终端 + 不在 tmux → 去落对端会话");
         assert!(!should_attach(false, true, false, false), "带参数不接（update / send / headless）");
         assert!(!should_attach(true, false, false, false), "非交互不接");
         assert!(!should_attach(true, true, true, false), "已在 tmux 里不接");
