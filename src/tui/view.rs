@@ -24,8 +24,6 @@ enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width; ui.panel_hits.clear();
-    // 整屏先铺一层纯黑底（终端默认背景常是半深灰，压不住对比度）；后面画的 span 不带底色就透出它。
-    frame.buffer_mut().set_style(area, Style::default().bg(ui.palette.bg));
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
     // 候选区比列表多一行：顶上那行留空，不让候选直接贴在对话流上。
     let cand_h = if ui.candidates.is_empty() { 0 } else { (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16 };
@@ -328,7 +326,7 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
     if area.width <= bw + 2 || area.height <= JUMP_H { return; }
     let x = area.x + (area.width - bw) / 2;
     let y = area.y + area.height - JUMP_H; // 贴底：块的下留白行就是底部空的那一行
-    let clear = Style::default().bg(ui.palette.bg); // 四周空白统一抹回整屏底色，不看底下有没有底色
+    let clear = Style::default().bg(Color::Reset); // 四周空白统一抹回终端默认背景，不看底下有没有底色
     let blank = || Line::from(Span::styled(" ".repeat(bw as usize), clear));
     let label = Style::default().bg(ui.palette.accent).fg(ui.palette.ink).add_modifier(Modifier::BOLD);
     let mid = Line::from(vec![Span::styled(" ".repeat(pad_x as usize), clear), Span::styled(JUMP_LABEL, label), Span::styled(" ".repeat(pad_x as usize), clear)]);
@@ -1102,10 +1100,6 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(row_of(buffer, 11, 60).trim_end().ends_with(footer_version().as_str()), "末行右端是版本号");
-        assert_eq!(buffer[(0, 0)].bg, ui.palette.bg, "整屏铺了纯黑底（不是终端默认背景）");
-        for (x, y) in [(0, 0), (59, 0), (0, 11), (59, 11), (30, 0), (30, 11), (0, 6), (59, 6)] {
-            assert_eq!(buffer[(x, y)].bg, ui.palette.bg, "四边与四角都是纯黑（rumi 没留 padding）：({x},{y})");
-        }
         assert!(!row_of(buffer, 0, 60).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))), "顶部不放版本号");
     }
 
@@ -1246,14 +1240,14 @@ mod tests {
         assert!(!row_of(btn_row).contains("回到最新"), "按钮不带文字");
         // 按钮本体只占一行：按钮行带 accent 底色（不与 code_bg 撞色），箭头黑字，上下空白与左右各 3 格都是终端默认背景。
         let bg = ui.palette.accent;
-        let clear = ui.palette.bg;
+        let clear = Color::Reset;
         let midx = (lo + hi) / 2;
         assert_eq!(buffer[(midx, btn_row)].bg, bg, "按钮行是按钮底色");
         assert_eq!(buffer[(midx, btn_row)].fg, ui.palette.ink, "箭头用黑字，压在带底色内容上也看得穿");
         assert_ne!(bg, ui.palette.code_bg, "按钮底色不得与行内代码底色撞色");
         for r in [r0, r0 + 1, r1 - 1] {
             assert_eq!(buffer[(midx, r)].symbol(), " ", "第 {r} 行是空白");
-            assert_eq!(buffer[(midx, r)].bg, clear, "第 {r} 行空白是整屏底色");
+            assert_eq!(buffer[(midx, r)].bg, clear, "第 {r} 行空白是终端默认背景");
         }
         for c in [lo, lo + 1, lo + 2, hi - 3, hi - 2, hi - 1] { assert_eq!(buffer[(c, btn_row)].bg, clear, "第 {c} 列应是背景色空白"); }
         assert_eq!(buffer[(lo + 3, btn_row)].bg, bg, "第 4 列才是按钮底色起点");
@@ -1282,7 +1276,7 @@ mod tests {
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         let buffer = terminal.backend().buffer();
         let (r0, r1, lo, hi) = ui.jump_hit.expect("按钮命中区没记下来");
-        let (pill, code_bg, clear) = (ui.palette.accent, ui.palette.code_bg, ui.palette.bg);
+        let (pill, code_bg, clear) = (ui.palette.accent, ui.palette.code_bg, Color::Reset);
         let probe = 29u16; // 既在按钮块内（22..37），也在行内代码底色内
         assert!(lo <= probe && probe < hi, "探针列应在块内：{lo}..{hi}");
         // 证据：块正上方那一行同一列确实压着 code_bg 的行内代码。
