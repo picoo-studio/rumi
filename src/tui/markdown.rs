@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::dicts;
 use super::links::{LinkSpan, RenderLine, web_url};
 use super::paint::{span_width, wrap_link_spans, wrap_spans_hanging};
 use super::UiState;
@@ -142,6 +143,8 @@ struct MdBuilder<'a> {
     at_start: bool, table: Option<TableBuild>, active_h: Option<u8>, pending_h1: Option<Vec<LinkSpan>>,
     seen_body: bool, after_h: bool, item_loose: Vec<bool>, list_loose: Vec<bool>,
     pending_gap: bool, h2_count: usize, item_kw: bool, md_base: Option<PathBuf>,
+    /// 术语词表：只对话流有（读者面板/笔记不套），`None` 就不做词条链接。
+    dicts: Option<Arc<dicts::Table>>,
 }
 
 impl<'a> MdBuilder<'a> {
@@ -152,7 +155,7 @@ impl<'a> MdBuilder<'a> {
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
-            h2_count: 0, item_kw: false,
+            h2_count: 0, item_kw: false, dicts: (!reader).then(dicts::table),
         }
     }
     fn style(&self) -> Style { *self.styles.last().unwrap_or(&Style::default()) }
@@ -233,17 +236,17 @@ impl<'a> MdBuilder<'a> {
             return;
         }
         if self.table.is_some() {
-            self.push_spans(paint_inline(self.ui, text, self.md_base(), style, !self.in_link && !self.in_code));
+            self.push_spans(paint_inline(self.ui, text, self.md_base(), style, !self.in_link && !self.in_code, self.dicts.as_deref()));
             return;
         }
         let (ends_nl, hang) = (text.ends_with('\n'), self.hang());
         if !text.contains('\n') {
-            self.push_spans(paint_inline(self.ui, text, self.md_base(), style, !self.in_link && !self.in_code));
+            self.push_spans(paint_inline(self.ui, text, self.md_base(), style, !self.in_link && !self.in_code, self.dicts.as_deref()));
             return;
         }
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
-            if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, self.md_base(), style, !self.in_link && !self.in_code)); }
+            if !part.is_empty() { self.push_spans(paint_inline(self.ui, part, self.md_base(), style, !self.in_link && !self.in_code, self.dicts.as_deref())); }
             if parts.peek().is_some() { self.lines.push(MdLine::new(hang)); self.at_start = true; }
         }
         if ends_nl { self.start_line(hang, false); }
@@ -511,9 +514,10 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink: bool) -> Vec<LinkSpan> {
+fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink: bool, dict: Option<&dicts::Table>) -> Vec<LinkSpan> {
+    let dict = dict.filter(|t| !t.is_empty());
     let may_md = autolink && (text.contains(".md") || text.contains(".MD"));
-    if !text.contains('【') && !may_md && (!autolink || (!text.contains('-') && !text.contains("://"))) {
+    if dict.is_none() && !text.contains('【') && !may_md && (!autolink || (!text.contains('-') && !text.contains("://"))) {
         return vec![LinkSpan::styled(text.to_string(), base)];
     }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
@@ -527,7 +531,9 @@ fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink:
                 let name = &text[body..body + close];
                 if !name.is_empty() && !name.contains(['【', '】', '\n']) {
                     if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
-                    spans.push(LinkSpan::styled(name.to_string(), term_st));
+                    let mut sp = LinkSpan::styled(name.to_string(), term_st);
+                    if let Some(path) = dict.and_then(|d| d.lookup(name)) { sp = sp.web(Some(path)); }
+                    spans.push(sp);
                     i = body + close + '】'.len_utf8(); plain = i; continue;
                 }
             }
@@ -547,6 +553,12 @@ fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink:
                 let target = resolve_md_target(raw, md_base).map(|_| Arc::from(raw));
                 spans.push(LinkSpan::styled(raw.to_string(), base).web(target));
                 i = end; plain = end; continue;
+            }
+            // 术语词条：只加下划线不改前景色（仍是正文色），目标是词条文件、点开走右侧面板。
+            if let Some((end, path)) = dict.and_then(|d| d.match_at(text, i)) {
+                if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+                spans.push(LinkSpan::styled(text[i..end].to_string(), base.add_modifier(Modifier::UNDERLINED)).web(Some(path)));
+                i = end; plain = i; continue;
             }
         }
         i += ch.len_utf8();
@@ -902,5 +914,33 @@ mod tests {
         assert!(join(&render_doc(&ui, "表", md, 112, None).lines).contains('┌'));
         let url = "https://tracker.example.test/?tenantCode=TNT221031&portfolioCode=POC250807";
         assert!(join(&render_doc(&ui, "链", &format!("会话：{url}"), 80, None).lines).contains("tracker.example.test ↗"));
+    }
+
+    #[test]
+    fn dict_terms_get_underline_links_only_in_chat() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rumi-md-dict-{n}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("判据.md"), "# 判据\n\n事前定的标准。\n").unwrap();
+        std::fs::write(root.join("rumi.md"), "# rumi\n\n执行助手。\n").unwrap();
+        let t = super::dicts::load(&root);
+        let ui = truecolor_ui();
+        let base = Style::default().fg(ui.palette.body);
+        let path = |name: &str| Some(root.join(name).to_string_lossy().into_owned());
+        let spans = paint_inline(&ui, "先看判据，再看 rumi 与 rumi_task。", &root, base, true, Some(&t));
+        let term = spans.iter().find(|s| s.content == "判据").expect("判据 要独立成 span");
+        assert!(term.style.add_modifier.contains(Modifier::UNDERLINED), "加下划线");
+        assert_eq!(term.style.fg, Some(ui.palette.body), "不改前景色（正文色），不染链接蓝");
+        assert_eq!(term.url.as_deref().map(|u| u.to_string()), path("判据.md"), "点开指向词条文件");
+        assert!(spans.iter().any(|s| s.content == "rumi" && s.url.as_deref().map(|u| u.to_string()) == path("rumi.md")));
+        assert!(spans.iter().any(|s| s.content.contains("rumi_task") && s.url.is_none()), "词内不命中");
+        let code = paint_inline(&ui, "判据", &root, base, false, Some(&t));
+        assert!(code.iter().all(|s| s.url.is_none() && !s.style.add_modifier.contains(Modifier::UNDERLINED)), "行内代码/链接内不套");
+        let bracket = paint_inline(&ui, "看【判据】", &root, base, true, Some(&t));
+        let b = bracket.iter().find(|s| s.content == "判据").unwrap();
+        assert_eq!(b.url.as_deref().map(|u| u.to_string()), path("判据.md"), "手写【判据】也接上词条");
+        let doc = render_doc(&ui, "笔记", "判据", 40, Some(&root));
+        assert!(doc.lines.iter().all(|l| l.web.is_empty()), "笔记/文档不套词条链接");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

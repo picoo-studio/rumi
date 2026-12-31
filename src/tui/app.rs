@@ -280,11 +280,15 @@ impl UiState {
     }
 }
 
-/// 面板开着、输入框为空时，这几个键归面板：`Esc` 关、`[`/`]` 后退/前进、PageUp/PageDown 翻页。
+/// 面板开着、输入框为空时，这几个键归面板：`Esc` 先退一级历史、退到根再关（`[`/`]` 后退/前进、PageUp/PageDown 翻页）。
+fn panel_esc(ui: &mut UiState) {
+    if ui.panel.can_back() { ui.panel.back(); } else { ui.panel.close(); }
+}
+
 fn panel_key(code: KeyCode, ui: &mut UiState) -> bool {
     if !ui.panel.is_open() { return false; }
     match code {
-        KeyCode::Esc => ui.panel.close(),
+        KeyCode::Esc => panel_esc(ui),
         KeyCode::Char('[') => ui.panel.back(),
         KeyCode::Char(']') => ui.panel.forward(),
         KeyCode::PageUp => ui.panel.scroll = ui.panel.scroll.saturating_sub(10),
@@ -304,7 +308,7 @@ pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mp
     match key.code {
         KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.push_hint("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
-        KeyCode::Esc => { ui.select.clear(); if ui.panel.is_open() { ui.panel.close(); } else if ui.running { ui.cancel_active(); } }
+        KeyCode::Esc => { ui.select.clear(); if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } }
         KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
         KeyCode::PageDown => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10),
         KeyCode::Enter if shift || alt => ui.insert_char('\n'),
@@ -483,7 +487,10 @@ mod tests {
         assert!(panel_key(KeyCode::Char(']'), &mut ui));
         assert_eq!(ui.panel.target, Target::Doc("/tmp/b.md".into()), "] 前进");
         assert!(panel_key(KeyCode::Esc, &mut ui));
-        assert!(!ui.panel.is_open(), "Esc 关闭");
+        assert_eq!(ui.panel.target, a, "Esc 先回退一级，不直接关");
+        assert!(ui.panel.is_open(), "还有历史时 Esc 不关闭");
+        assert!(panel_key(KeyCode::Esc, &mut ui));
+        assert!(!ui.panel.is_open(), "退到根（history 空）再 Esc 才关闭");
         assert!(!panel_key(KeyCode::Char('['), &mut ui), "面板关了就不抢键");
     }
 

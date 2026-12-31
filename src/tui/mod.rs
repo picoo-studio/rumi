@@ -4,6 +4,7 @@ mod agent;
 mod app;
 pub(crate) mod clipboard;
 mod detail;
+mod dicts;
 pub(crate) mod history;
 mod links;
 mod markdown;
