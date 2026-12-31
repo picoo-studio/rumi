@@ -123,11 +123,9 @@ impl UiState {
         self.cand_idx = (self.cand_idx as isize + d).rem_euclid(self.candidates.len() as isize) as usize;
     }
 
-    /// `Enter`：有候选且补全后的输入跟现在的不一样 → 补全（返回 true，不发送）；
-    /// 已经相同（就是自己敲的那条）→ 返回 false，照旧发送（否则永远发不出去）。
-    pub(super) fn accept_candidate(&mut self) -> bool {
+    /// `Tab`：把高亮那条补全进输入（不发送）；候选重新算（`/land` 补完自然变成 host 候选）。
+    pub(super) fn complete_candidate(&mut self) -> bool {
         let Some(c) = self.candidates.get(self.cand_idx) else { return false };
-        if c.insert == self.input { return false; }
         self.input = c.insert.clone();
         self.cursor = self.input.len();
         true

@@ -324,7 +324,7 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.push_hint("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
         KeyCode::Esc => { ui.select.clear(); if !ui.dismiss_candidates() { if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } } }
-        KeyCode::Tab => ui.cand_step(1),
+        KeyCode::Tab => { ui.complete_candidate(); }
         KeyCode::BackTab => ui.cand_step(-1),
         KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
         KeyCode::PageDown => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10),
@@ -333,7 +333,6 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
         KeyCode::Char('y') if ctrl => copy_to_clipboard("", ui),
         KeyCode::Enter => {
-            if ui.accept_candidate() { return; } // 候选在且补全能改掉输入：补全，不发送
             let text = ui.take_input();
             if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
             if ui.running {
@@ -351,6 +350,8 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Home => ui.cursor = 0,
         KeyCode::End if ctrl || ui.input.is_empty() => ui.scroll_from_bottom = 0,
         KeyCode::End => ui.cursor = ui.input.len(),
+        KeyCode::Up if !ui.candidates.is_empty() => ui.cand_step(-1),
+        KeyCode::Down if !ui.candidates.is_empty() => ui.cand_step(1),
         KeyCode::Up if !ui.input.contains('\n') => ui.hist_prev(),
         KeyCode::Down if !ui.input.contains('\n') => ui.hist_next(),
         KeyCode::Char(c) if !ctrl && !alt => {
@@ -536,10 +537,13 @@ mod tests {
         ui.input = "/land mac-studio-d".into(); ui.refresh_candidates();
         assert_eq!(ui.candidates.len(), 1, "host 也按前缀过滤");
         ui.input = "/land mac".into(); ui.refresh_candidates();
-        assert!(ui.accept_candidate());
-        assert_eq!(ui.input, "/land mac-studio", "Enter 补全第一个匹配，host 补完不加尾空格");
+        assert!(ui.complete_candidate());
+        assert_eq!(ui.input, "/land mac-studio", "Tab 补全高亮那条，host 补完不加尾空格");
         ui.input = "/land mac-studio".into(); ui.refresh_candidates();
-        assert!(!ui.accept_candidate(), "补全结果跟输入一样就不拦发送（否则永远发不出去）");
+        ui.cand_step(1);
+        assert_eq!(ui.cand_idx, 1);
+        assert!(ui.complete_candidate());
+        assert_eq!(ui.input, "/land mac-studio-direct", "上下选完再 Tab：补开的是选中的那条");
         ui.input = "/land ".into(); ui.refresh_candidates();
         ui.cand_step(1); assert_eq!(ui.cand_idx, 1);
         ui.cand_step(1); assert_eq!(ui.cand_idx, 0, "Tab 循环");
