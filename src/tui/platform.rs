@@ -29,9 +29,13 @@ pub(crate) fn macos_v_key_down() -> bool {
     false
 }
 
-/// 从 `lsappinfo info -only pid` 的输出里取 pid（形如 `pid = 19969 !cgsConnection …`）。
+/// 从 `lsappinfo info -only pid` 的输出里取 pid。
+/// `-only` 通常返回 `"pid"=19969`，完整 info 则可能返回 `pid = 19969 …`。
 fn parse_lsappinfo_pid(text: &str) -> Option<i32> {
-    text.split("pid = ").nth(1)?.split_whitespace().next()?.parse().ok()
+    text.split(['"', '=']).find(|s| s.trim() == "pid")?;
+    text.split_once("pid").map(|(_, tail)| tail)
+        .and_then(|tail| tail.trim_start_matches(['"', ' ', '=']).split_whitespace().next())
+        .and_then(|pid| pid.parse().ok())
 }
 
 /// 沿 ppid 链向上收集 pid（含自身）：用来认「承载本会话的终端 App」是哪个进程。
@@ -113,6 +117,7 @@ mod tests {
     #[test]
     fn parses_lsappinfo_pid_from_info_output() {
         assert_eq!(parse_lsappinfo_pid("    pid = 19969 !cgsConnection !signalled"), Some(19969));
+        assert_eq!(parse_lsappinfo_pid("\"pid\"=1492"), Some(1492), "macOS 的 -only 输出带引号");
         assert_eq!(parse_lsappinfo_pid("  [ NULL ]  [ NULL ]"), None);
         assert_eq!(parse_lsappinfo_pid(""), None);
     }
