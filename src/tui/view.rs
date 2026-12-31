@@ -777,11 +777,18 @@ mod tests {
         }
     }
 
+    fn tmp_md(tag: &str) -> String {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("rumi-view-{tag}-{n}.md"));
+        std::fs::write(&p, "x").unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn wrapped_bare_md_paths_stay_clickable() {
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
-        let target = "~/.rumi/notes/P-餐饮模版-自助餐缺陷跟进.md";
+        let target = tmp_md("bare").as_str().to_string();
         let lines = render_assistant_body(&ui, &format!("见 {target} 尾部"), 40);
         assert!(lines.len() > 1, "用例需要折行");
         let mut seen = Vec::new();
@@ -791,14 +798,14 @@ mod tests {
             seen.extend(hits.iter().map(|h| h.path.to_string()));
         }
         assert!(!seen.is_empty(), "裸写的 .md 路径折行后没有命中");
-        assert!(seen.iter().all(|p| p == target), "每段都要指回完整路径：{seen:?}");
+        assert!(seen.iter().all(|p| p == &target), "每段都要指回完整路径：{seen:?}");
     }
 
     #[test]
     fn wrapped_md_links_stay_clickable_on_every_fragment() {
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
-        let target = "~/.rumi/notes/P-餐饮模版-自助餐缺陷跟进.md";
+        let target = tmp_md("link").as_str().to_string();
         let lines = render_assistant_body(&ui, &format!("细节在 [名字]({target}) 尾部"), 40);
         assert!(lines.len() > 1, "用例需要折行");
         let mut seen = Vec::new();
@@ -808,14 +815,14 @@ mod tests {
             seen.extend(hits.iter().map(|h| (h.path.to_string(), h.base_dir.is_some())));
         }
         assert!(!seen.is_empty(), "折行后整条链接丢了命中");
-        assert!(seen.iter().all(|(p, base)| p == target && *base), "每段都要指回完整目标并带上来源目录：{seen:?}");
+        assert!(seen.iter().all(|(p, base)| p == &target && *base), "每段都要指回完整目标并带上来源目录：{seen:?}");
     }
 
     #[test]
     fn wrapped_md_link_in_table_cell_is_clickable() {
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
-        let target = "~/.rumi/notes/A-Rumi-本机现场与卫生.md";
+        let target = tmp_md("cell").as_str().to_string();
         let md = format!("| 文件 | 改了什么 |\n|---|---|\n| [本机现场]({target}) | 目标跟文本一起走，折行后每段都能点 |");
         let lines = render_assistant_body(&ui, &md, 60);
         let mut seen = Vec::new();
@@ -825,7 +832,7 @@ mod tests {
             seen.extend(hits.iter().map(|h| h.path.to_string()));
         }
         assert!(!seen.is_empty(), "表格单元格里的 md 链接没有命中");
-        assert!(seen.iter().all(|p| p == target), "表格里的折行链接要指回完整目标：{seen:?}");
+        assert!(seen.iter().all(|p| p == &target), "表格里的折行链接要指回完整目标：{seen:?}");
     }
 
     #[test]
