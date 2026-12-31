@@ -1,6 +1,6 @@
 [package]
 name = "rumi"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rig = { version = "0.47.1", features = ["rmcp"] }
 rig-agent = "0.47.1"
 rig-core = "0.47.1"
