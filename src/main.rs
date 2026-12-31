@@ -97,6 +97,12 @@ fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     val.get("mcpServers").or_else(|| val.get("servers")).and_then(serde_json::Value::as_object).cloned().unwrap_or_default()
 }
 
+/// preamble 里的 MCP 段（说明段 ＋ 可用 server 名单）；没配任何 server 时返回空串，MCP 提示词整段不注入。
+fn mcp_preamble(servers: &serde_json::Map<String, serde_json::Value>) -> String {
+    if servers.is_empty() { return String::new(); }
+    format!("\n\n{}\n可用 MCP server：{}", include_str!("preamble_mcp.md").trim_end(), servers.keys().map(String::as_str).collect::<Vec<_>>().join("、"))
+}
+
 /// MCP 懒加载网关：启动不握手任何 server；模型点名 `server` 才连接一次，按 `tools` 白名单把该 server 的工具注册进注册表（`<server>__<tool>`），已加载时只回注册表里的名字（内存查表，不重连）。每次调用重读 `mcp.json`，改配置无需重启；省略 `server` 列出当前可用。
 fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
     DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), "按需加载 MCP server 的工具。", serde_json::json!({
@@ -287,17 +293,13 @@ async fn main() -> anyhow::Result<()> {
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
-    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、可用 MCP server 与 lessons；MCP server 简介由 ContextHook 每轮追在最后。
-    let mcp_list = {
-        let names: Vec<String> = mcp_servers().keys().cloned().collect();
-        if names.is_empty() { "（无）".to_string() } else { names.join("、") }
-    };
+    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、MCP 段（没配 server 就没有）与 lessons；MCP server 简介由 ContextHook 每轮追在最后。
     let preamble = format!(
-        "{}\nrumi 版本：{}\n工作目录：{}\n可用 MCP server：{}{}",
+        "{}\nrumi 版本：{}\n工作目录：{}{}{}",
         include_str!("preamble.md").trim_end(),
         version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
-        mcp_list,
+        mcp_preamble(&mcp_servers()),
         load_lessons(data_dir()),
     );
     let mut builder = AgentBuilder::new(client.completion(&model_name))
@@ -321,6 +323,17 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_preamble_absent_without_any_server() {
+        assert!(mcp_preamble(&Default::default()).is_empty(), "没配 MCP 时不注入任何 MCP 提示词");
+        assert!(!include_str!("preamble.md").contains("MCP"), "基础 preamble 里不该常驻 MCP 字样");
+        let mut one = serde_json::Map::new();
+        one.insert("aide".into(), serde_json::json!({"command": "aide"}));
+        let block = mcp_preamble(&one);
+        assert!(block.contains("MCP："), "配了就带说明段：{block}");
+        assert!(block.contains("可用 MCP server：aide"), "配了就带名单：{block}");
+    }
 
     #[test]
     fn version_tag_carries_package_version_and_git_sha() {
