@@ -269,6 +269,12 @@ fn open_link(col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<Ag
         });
         return;
     }
+    // 贴进来的图（占位里的真文件名）：点开交给预览.app；缓存被清掉就说一声，不当死链接。
+    let image = std::path::PathBuf::from(raw.as_ref());
+    if links::is_image_path(&image) {
+        if image.is_file() { links::open_in_preview(&image); } else { ui.push_notice("图片已不在（缓存已清）"); }
+        return;
+    }
     let path = base_dir.as_deref()
         .and_then(|dir| markdown::resolve_md_target(&raw, dir))
         .or_else(|| markdown::resolve_md_target(&raw, &ui.cwd));

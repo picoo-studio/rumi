@@ -12,6 +12,24 @@ pub(super) fn web_url(url: &str) -> Option<&str> {
     (!authority.starts_with(['/', '?', '#']) && !authority.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())).then_some(url)
 }
 
+/// 认识后缀的本地图片：不走详情面板，点开交给预览.app。
+pub(super) fn is_image_path(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic")
+    })
+}
+
+/// 图片交给系统「预览」打开（macOS）；其它平台不做事。
+pub(super) fn open_in_preview(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-a").arg("Preview").arg(path)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
 #[derive(Clone)]
 pub(super) struct LinkSpan {
     pub span: Span<'static>,
@@ -149,5 +167,13 @@ mod tests {
         assert_eq!(web_url("https://a.test/x"), Some("https://a.test/x"));
         assert_eq!(web_url("file:///etc/passwd"), None);
         assert_eq!(web_url("https://a.test/with space"), None);
+    }
+
+    #[test]
+    fn local_images_are_recognised_by_suffix() {
+        assert!(is_image_path(std::path::Path::new("/a/b/clipboard-51.png")));
+        assert!(is_image_path(std::path::Path::new("/a/b/Shot.PNG")), "大小写都认");
+        assert!(!is_image_path(std::path::Path::new("/a/b/notes.md")));
+        assert!(!is_image_path(std::path::Path::new("/a/b/rumi")));
     }
 }

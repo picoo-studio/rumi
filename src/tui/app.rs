@@ -374,7 +374,9 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
         Ok(clipboard::Content::Text(text)) => insert_text(ui, &text),
         Ok(clipboard::Content::Png(png)) => match clipboard::save(&clipboard::dir(&data_dir), &png) {
             Ok(path) => {
-                let tag = format!("[图片 {}]", ui.pending_images.len() + 1);
+                // 占位写磁盘上的真文件名：历史、/copy、重启后都指得回那张图。
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("clipboard.png").to_string();
+                let tag = format!("[图片 {name}]");
                 if ui.input.contains(&tag) { ui.push_hint("这张图片已经在输入框里了"); return; }
                 insert_text(ui, &format!("{tag} "));
                 ui.pending_images.push((tag, path));

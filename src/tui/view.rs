@@ -13,7 +13,7 @@ use crate::theme::Palette;
 
 use super::app::{Entry, Group, LinkHit, TOKEN_ANIM_MS, TokenAnim, UiState};
 use super::detail;
-use super::links::RenderLine;
+use super::links::{LinkSpan, RenderLine};
 use super::markdown::{self, wrap_lines};
 use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
@@ -193,8 +193,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     Entry::User { text, ts } => {
                         let mut b = vec![RenderLine::from(Line::from(Span::styled(ts.clone(), Style::default().fg(p.dim))).right_aligned())];
                         // 一轮对话的第一句（用户提问）也用二档正文色：不再抢一档白粗的位置。
-                        let bubble: Vec<Line<'static>> = wrap_lines(vec![Span::styled(text.clone(), Style::default().fg(p.body))], bubble_cap, 0).into_iter().map(Line::right_aligned).collect();
-                        b.extend(wrapped_lines(bubble));
+                        // 贴图占位 `[图片 <文件名>]` 染成链接（点开 = 预览.app）；图已不在就还是普通文字。
+                        let spans = user_bubble_spans(text, &p, clipboard_dir().as_deref());
+                        b.extend(markdown::wrap_link_lines(spans, bubble_cap, 0).into_iter()
+                            .map(|mut line| { line.line = line.line.right_aligned(); line }));
                         b.push(RenderLine::default());
                         b
                     }
@@ -423,6 +425,46 @@ fn wrapped_lines(lines: Vec<Line<'static>>) -> Vec<RenderLine> {
         row.wrapped = i > 0;
         row
     }).collect()
+}
+
+/// 贴图占位的写法：与 `app::paste_from_clipboard` 写进输入框的同一个形（`[图片 <文件名>]`）。
+const IMAGE_TAG_PREFIX: &str = "[图片 ";
+
+/// 贴图缓存目录：与 `clipboard::dir` 同一处。
+fn clipboard_dir() -> Option<std::path::PathBuf> { crate::data_dir().map(|d| d.join("cache/clipboard")) }
+
+/// 用户文本里的图片占位 → `(起, 止, 图片绝对路径)`；只收真在缓存目录里的图片文件（死路径不染链接、不可点）。
+fn image_tags(text: &str, dir: Option<&std::path::Path>) -> Vec<(usize, usize, std::path::PathBuf)> {
+    let mut out = Vec::new();
+    let Some(dir) = dir else { return out };
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(IMAGE_TAG_PREFIX) {
+        let start = from + rel;
+        let name_at = start + IMAGE_TAG_PREFIX.len();
+        let Some(len) = text[name_at..].find(']') else { break };
+        let end = name_at + len + 1;
+        from = end;
+        let name = &text[name_at..name_at + len];
+        if name.is_empty() || name.contains(['/', '\\']) || name.chars().any(|ch| ch.is_control()) { continue; }
+        let path = dir.join(name);
+        if super::links::is_image_path(&path) && path.is_file() { out.push((start, end, path)); }
+    }
+    out
+}
+
+/// 用户气泡的片段：占位那一段染成链接（目标 = 图片绝对路径），其余仍是二档正文色。
+fn user_bubble_spans(text: &str, p: &Palette, dir: Option<&std::path::Path>) -> Vec<LinkSpan> {
+    let body = Style::default().fg(p.body);
+    let link = Style::default().fg(p.mention).add_modifier(Modifier::UNDERLINED);
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (start, end, path) in image_tags(text, dir) {
+        if start > at { spans.push(LinkSpan::styled(text[at..start].to_string(), body)); }
+        spans.push(LinkSpan::styled(text[start..end].to_string(), link).web(Some(std::sync::Arc::from(path.display().to_string()))));
+        at = end;
+    }
+    if at < text.len() { spans.push(LinkSpan::styled(text[at..].to_string(), body)); }
+    spans
 }
 
 fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
@@ -1291,5 +1333,27 @@ mod tests {
             }
         }
         assert_eq!(buffer[(lo - 1, r0 + 2)].bg, code_bg, "块左侧那一列底色仍在，说明只抹了块内");
+    }
+
+    #[test]
+    fn a_pasted_image_tag_in_the_user_bubble_links_to_the_clipboard_file() {
+        let dir = std::env::temp_dir().join(format!("rumi-imgtag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("clipboard-51.png");
+        std::fs::write(&png, b"x").unwrap();
+        std::fs::write(dir.join("note.md"), b"# not an image").unwrap();
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let text = "看这个 [图片 clipboard-51.png] 和 [图片 gone.png] 还有 [图片 note.md]";
+        let lines = markdown::wrap_link_lines(user_bubble_spans(text, &p, Some(&dir)), 200, 0);
+        let webs: Vec<_> = lines.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
+        assert_eq!(webs, vec![png.display().to_string()], "只有真在缓存目录里的图才成链接，且指向那个文件");
+        let shown: String = lines.iter().flat_map(|l| l.line.spans.iter().map(|s| s.content.to_string())).collect();
+        assert_eq!(shown, text, "文字一个字符都不能少，占位文本仍是原样");
+        // 命中的列段也要对上：链接覆盖的正是 `[图片 clipboard-51.png]` 那一段。
+        let (start, end) = lines.iter().flat_map(|l| l.web.clone()).next().map(|(a, b, _)| (a, b)).unwrap();
+        let width = |s: &str| UnicodeWidthStr::width(s) as u16;
+        assert_eq!(start, width("看这个 "));
+        assert_eq!(end, width("看这个 [图片 clipboard-51.png]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
