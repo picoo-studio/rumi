@@ -18,6 +18,8 @@ use super::markdown::{self, wrap_lines};
 use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
 const INPUT_MAX_ROWS: usize = 6;
+/// 对话记录里助手的显示名（rumi 是程序名，对话里自称 manas）。
+pub(crate) const AGENT_NAME: &str = "manas";
 const BODY_INDENT: &str = "  ";
 
 enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
@@ -177,7 +179,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let groups = reply_groups(&ui.entries, ui.running);
 
     if ui.entries.is_empty() && !ui.running {
-        let welcome = vec![Line::default(), Line::styled(format!("  rumi · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
+        let welcome = vec![Line::default(), Line::styled(format!("  manas · {}", ui.model_name), Style::default().fg(ui.palette.dim))];
         total = welcome.len(); blocks.push(BlockRef::Owned(welcome.into_iter().map(RenderLine::from).collect()));
     } else {
         let p = ui.palette;
@@ -205,7 +207,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         // 合并组内只有首段带 `rumi 时间`，其余段直接接着写。
                         if !mark.grouped || mark.named {
                             b.push(Line::from(vec![
-                                Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD)),
+                                Span::styled(AGENT_NAME, Style::default().fg(p.peer).add_modifier(Modifier::BOLD)),
                                 Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
                             ]).into());
                         }
@@ -249,7 +251,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 cache.stream_prefix_lines = prefix;
             }
             let mut stream = Vec::with_capacity(1 + cache.stream_prefix_lines.len() + 8);
-            if !stream_grouped { stream.push(Line::from(Span::styled("rumi", Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into()); }
+            if !stream_grouped { stream.push(Line::from(Span::styled(AGENT_NAME, Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into()); }
             stream.extend(cache.stream_prefix_lines.iter().cloned());
             stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width));
             // 与已完成的助手消息一样，在正文和状态提示之间保留一个空行。
@@ -730,7 +732,7 @@ mod tests {
     #[test]
     fn compacting_brightens_at_once_and_lands_on_the_new_size_in_one_frame() {
         use ratatui::{backend::TestBackend, Terminal};
-        use crate::tui::app::TOKEN_HOLD_MS;
+use crate::tui::app::TOKEN_HOLD_MS;
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
         let (accent, dim) = (ui.palette.accent, ui.palette.dim);
         { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
@@ -1038,8 +1040,8 @@ mod tests {
         ui.scroll_from_bottom = 0;
         let rows = screen_rows(&mut ui, 60, 16);
         let joined = rows.join("\n");
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "{joined}");
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字");
+        assert_eq!(rows.iter().filter(|r| r.contains(AGENT_NAME)).count(), 1, "{joined}");
+        assert_eq!(rows.iter().filter(|r| r.contains(AGENT_NAME)).count(), 1, "只首段带名字");
         assert!(!joined.contains("20:42:56"), "中间段不再带时间标题：{joined}");
         let first_body = rows.iter().position(|r| r.contains("已加载 aide 服务")).unwrap();
         let second_body = rows.iter().position(|r| r.contains("共有 82 个会话")).unwrap();
@@ -1048,13 +1050,13 @@ mod tests {
         }
         assert!(!joined.contains("mcp") && !joined.contains("aide__list_sessions"), "工具动作不落行：{joined}");
         assert!(!joined.contains('│'), "不再有连接线：{joined}");
-        assert!(rows[rows.iter().position(|r| r.contains("rumi")).unwrap()].starts_with("rumi"), "{joined}");
+        assert!(rows[rows.iter().position(|r| r.contains(AGENT_NAME)).unwrap()].starts_with(AGENT_NAME), "{joined}");
         // 单段回复保持原样：有名字、无连接线。
         let single = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() }, Entry::Assistant { text: "只有一段。".into(), ts: "10:00:00".into() }];
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.entries = single;
         let joined = screen_rows(&mut ui, 60, 12).join("\n");
-        assert!(joined.contains("rumi  10:00:00") && !joined.contains('│'), "{joined}");
+        assert!(joined.contains("manas  10:00:00") && !joined.contains('│'), "{joined}");
     }
 
     #[test]
@@ -1070,7 +1072,7 @@ mod tests {
         ui.streaming = "第二段正在输出".into();
         let rows = screen_rows(&mut ui, 60, 16);
         let joined = rows.join("\n");
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "{joined}");
+        assert_eq!(rows.iter().filter(|r| r.contains(AGENT_NAME)).count(), 1, "{joined}");
         let streamed = rows.iter().position(|r| r.contains("第二段正在输出")).unwrap();
         assert!(rows[streamed].starts_with(BODY_INDENT), "{joined}");
     }
@@ -1098,7 +1100,7 @@ mod tests {
         assert!(row.starts_with(&format!("{BODY_INDENT}正在")), "没有前缀记号：{row:?}");
         assert!(row.contains("正在 edit：view.rs"), "运行中带参数：{row:?}");
         // 两个正文段仍属同一组：只有第一段带 rumi 时间，段间留空行。
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字：{joined}");
+        assert_eq!(rows.iter().filter(|r| r.contains(AGENT_NAME)).count(), 1, "只首段带名字：{joined}");
         let i_first = rows.iter().position(|r| r.contains("先看一下")).unwrap();
         let i_second = rows.iter().position(|r| r.contains("看完了")).unwrap();
         assert!(i_second > i_first + 1 && rows[i_first + 1].is_empty(), "段间仍留空行：{joined}");

@@ -295,7 +295,7 @@ async fn main() -> anyhow::Result<()> {
     let stats = turn::StatsHandle::default();
     // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、MCP 段（没配 server 就没有）与 lessons 段（没 lessons.md 就没有）；MCP server 简介由 ContextHook 每轮追在最后。
     let preamble = format!(
-        "{}\nrumi 版本：{}\n工作目录：{}{}{}",
+        "{}\nmanas 版本：{}\n工作目录：{}{}{}",
         include_str!("preamble.md").trim_end(),
         version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
