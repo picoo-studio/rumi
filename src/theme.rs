@@ -1,5 +1,5 @@
 //! 配色与色深：默认彩色（TrueColor / Ansi256），`NO_COLOR` / `TERM=dumb` / `RUMI_COLOR=0` 退回无色。
-//! 灰度只留三档：`SELF_CORNER`(255 白+加粗) → `BODY`(232 白正文) → `DIM`(104 次要/补充)。
+//! 灰度只留三档：`SELF_CORNER`(255 白+加粗) → `BODY`(232 白正文) → `DIM`(148 次要/补充，对黑底 ≈ 7:1)。
 
 use ratatui::style::Color;
 
@@ -28,7 +28,8 @@ const ACCENT: (u8, u8, u8) = PEER;
 const YOU: (u8, u8, u8) = (126, 214, 168);
 const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
 const BODY: (u8, u8, u8) = (232, 234, 240);
-const DIM: (u8, u8, u8) = (104, 106, 118);
+// 三档最暗的一档不能太暗：104 在黑底上只有 ~3.9:1，读引用/补充/候选说明很难受；148 ≈ 7.1:1。
+const DIM: (u8, u8, u8) = (148, 150, 162);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = PEER;
@@ -106,5 +107,6 @@ mod tests {
         assert!(ladder.windows(2).all(|w| w[0] > w[1]), "阶梯必须严格递减：{ladder:?}");
         assert!(ladder[1] >= 210.0, "正文必须是白的（对比度优先，不能再压灰）：{ladder:?}");
         assert!(ladder[1] - ladder[2] >= 80.0, "二档（正文）与三档（引用/补充）要拉得够开：{ladder:?}");
+        assert!(ladder[2] >= 140.0, "三档自己也不能暗到看不清（黑底上要够亮）：{ladder:?}");
     }
 }
