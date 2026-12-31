@@ -216,9 +216,12 @@ fn land_hosts_of(text: &str, attach: Option<&str>) -> Vec<LandHost> {
 pub(crate) fn land_hosts_listing(hosts: &[LandHost]) -> String {
     if hosts.is_empty() { return format!("{LAND_HELP}\n（~/.ssh/config 里没有可用的 Host 条目）\n"); }
     let mut out = String::from("可用 host（rumi land <host> 落过去）：\n");
+    // 别名列固定宽度，地址从同一列起。
+    let col = hosts.iter().map(|h| unicode_width::UnicodeWidthStr::width(h.alias.as_str())).max().unwrap_or(0);
     for h in hosts {
         let d = h.detail();
-        if d.is_empty() { out.push_str(&format!("  {}\n", h.alias)); } else { out.push_str(&format!("  {}  {d}\n", h.alias)); }
+        let pad = col.saturating_sub(unicode_width::UnicodeWidthStr::width(h.alias.as_str()));
+        if d.is_empty() { out.push_str(&format!("  {}\n", h.alias)); } else { out.push_str(&format!("  {}{}  {d}\n", h.alias, " ".repeat(pad))); }
     }
     out
 }

@@ -20,6 +20,13 @@ pub(super) struct Candidate { pub(super) label: String, pub(super) detail: Strin
 /// 一条斜杠命令：命令名、用法尾巴、说明。
 struct SlashCmd { cmd: String, usage: String, desc: String }
 
+impl SlashCmd {
+    /// 候选里的名字：命令名＋用法尾巴（`/land <host> [--port <端口>]`）。
+    fn label(&self) -> String { if self.usage.is_empty() { self.cmd.clone() } else { format!("{} {}", self.cmd, self.usage) } }
+    /// 上面的名字占多少列（不分配字符串，算列宽用）。
+    fn label_width(&self) -> usize { UnicodeWidthStr::width(self.cmd.as_str()) + if self.usage.is_empty() { 0 } else { 1 + UnicodeWidthStr::width(self.usage.as_str()) } }
+}
+
 /// 命令清单：只解析一次（README 是 `include_str!` 编进来的，不在每帧/每键重解析）。
 fn slash_commands() -> &'static [SlashCmd] {
     static CMDS: OnceLock<Vec<SlashCmd>> = OnceLock::new();
@@ -43,11 +50,7 @@ fn slash_commands() -> &'static [SlashCmd] {
 /// 输入第一段以 `/` 开头时的命令候选（prefix 过滤）；带了空格就不算命令段了。
 fn cmd_candidates(input: &str) -> Vec<Candidate> {
     if input.contains(' ') || input.contains('\n') || !input.starts_with('/') { return Vec::new(); }
-    slash_commands().iter().filter(|c| c.cmd.starts_with(input)).map(|c| Candidate {
-        label: if c.usage.is_empty() { c.cmd.clone() } else { format!("{} {}", c.cmd, c.usage) },
-        detail: c.desc.clone(),
-        insert: format!("{} ", c.cmd),
-    }).collect()
+    slash_commands().iter().filter(|c| c.cmd.starts_with(input)).map(|c| Candidate { label: c.label(), detail: c.desc.clone(), insert: format!("{} ", c.cmd) }).collect()
 }
 
 /// 是不是在 `/land` 的第二段（那一段的候选是 host 而不是命令）。
@@ -68,35 +71,46 @@ fn host_candidates(input: &str, hosts: &[crate::session::LandHost]) -> Vec<Candi
 
 /// 输入框上方的候选最多显示几行（多了在列表里滚，高亮那条一直在可视区）。
 pub(super) const CAND_MAX: usize = 6;
+/// 名字列与说明之间固定空几列（对齐后统一走它）。
+const CAND_GAP: usize = 4;
+/// 名字列再宽也要给说明留这么多列（窄屏时宁可截名字，不把说明挤没）。
+const MIN_DETAIL_COLS: usize = 18;
+
+/// 命令候选的名字列宽：按**整份命令清单**里最长的标签算，不随过滤变（打字时列不跳）。
+fn cmd_label_col() -> usize { slash_commands().iter().map(SlashCmd::label_width).max().unwrap_or(0) }
+
+/// 一条候选行：名字补到 `col` 列、隔 `CAND_GAP` 列后接说明（高亮那行整行 accent 底，不放下的就截断）。
+fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, width: usize, p: &crate::theme::Palette) -> Line<'static> {
+    let bg = |s: Style| if sel { s.bg(p.accent) } else { s };
+    let (label_fg, detail_fg) = if sel { (p.ink, p.ink) } else { (p.body, p.dim) };
+    let label = fit(&c.label, col);
+    let label_w = UnicodeWidthStr::width(label.as_str());
+    let detail_x = indent + col + CAND_GAP;
+    let detail = if c.detail.is_empty() || detail_x >= width { String::new() } else { fit(&c.detail, width - detail_x) };
+    let mut spans = vec![
+        Span::styled(" ".repeat(indent), bg(Style::default())),
+        Span::styled(label, bg(Style::default().fg(label_fg).add_modifier(Modifier::BOLD))),
+        Span::styled(" ".repeat(col.saturating_sub(label_w) + CAND_GAP), bg(Style::default())),
+    ];
+    let mut used = detail_x;
+    if !detail.is_empty() {
+        used += UnicodeWidthStr::width(detail.as_str());
+        spans.push(Span::styled(detail, bg(Style::default().fg(detail_fg))));
+    }
+    if sel && used < width { spans.push(Span::styled(" ".repeat(width - used), bg(Style::default()))); }
+    Line::from(spans)
+}
 
 /// 候选列表：贴在输入框上边框之上、跟输入文字左对齐，最多 `CAND_MAX` 行；
-/// 高亮那行整行 accent 底（名字粗体），说明放不下就截断。
+/// 名字列固定宽度（`UiState::cand_col`，按整份来源清单算，不随过滤变），说明从同一列起。
 pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &UiState) {
     if ui.candidates.is_empty() || area.height == 0 { return; }
     let p = ui.palette;
     let width = area.width as usize;
     let indent = UnicodeWidthStr::width(PROMPT).min(width);
+    let col = ui.cand_col.min(width.saturating_sub(indent + CAND_GAP + MIN_DETAIL_COLS));
     let start = ui.cand_idx.saturating_sub(CAND_MAX - 1).min(ui.candidates.len().saturating_sub(CAND_MAX));
-    let rows: Vec<Line<'static>> = ui.candidates.iter().enumerate().skip(start).take(CAND_MAX).map(|(i, c)| {
-        let sel = i == ui.cand_idx;
-        let bg = |s: Style| if sel { s.bg(p.accent) } else { s };
-        let (label_fg, detail_fg) = if sel { (p.ink, p.ink) } else { (p.body, p.dim) };
-        let label_w = UnicodeWidthStr::width(c.label.as_str());
-        let room = width.saturating_sub(indent + label_w + 2);
-        let detail = if c.detail.is_empty() || room == 0 { String::new() } else { fit(&c.detail, room) };
-        let mut spans = vec![
-            Span::styled(" ".repeat(indent), bg(Style::default())),
-            Span::styled(c.label.clone(), bg(Style::default().fg(label_fg).add_modifier(Modifier::BOLD))),
-        ];
-        let mut used = indent + label_w;
-        if !detail.is_empty() {
-            used += 2 + UnicodeWidthStr::width(detail.as_str());
-            spans.push(Span::styled("  ", bg(Style::default())));
-            spans.push(Span::styled(detail, bg(Style::default().fg(detail_fg))));
-        }
-        if sel && used < width { spans.push(Span::styled(" ".repeat(width - used), bg(Style::default()))); }
-        Line::from(spans)
-    }).collect();
+    let rows: Vec<Line<'static>> = ui.candidates.iter().enumerate().skip(start).take(CAND_MAX).map(|(i, c)| row_line(c, i == ui.cand_idx, col, indent, width, &p)).collect();
     frame.render_widget(Paragraph::new(rows), area);
 }
 
@@ -106,14 +120,16 @@ impl UiState {
     /// host 清单只读一次 ssh 配置，纯内存过滤，不碰磁盘。
     pub(super) fn refresh_candidates(&mut self) {
         if self.cand_input != self.input { self.cand_input = self.input.clone(); self.cand_hidden = false; self.cand_idx = 0; }
-        self.candidates = if self.cand_hidden {
-            Vec::new()
+        let (cands, col) = if self.cand_hidden {
+            (Vec::new(), self.cand_col)
         } else if host_stage(&self.input) {
             let hosts = self.hosts.get_or_insert_with(crate::session::land_hosts);
-            host_candidates(&self.input, hosts)
+            (host_candidates(&self.input, hosts), hosts.iter().map(|h| UnicodeWidthStr::width(h.alias.as_str())).max().unwrap_or(0))
         } else {
-            cmd_candidates(&self.input)
+            (cmd_candidates(&self.input), cmd_label_col())
         };
+        self.candidates = cands;
+        self.cand_col = col;
         self.cand_idx = self.cand_idx.min(self.candidates.len().saturating_sub(1));
     }
 
@@ -137,5 +153,33 @@ impl UiState {
         self.cand_hidden = true;
         self.candidates.clear();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_pad_the_label_column_so_details_line_up() {
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let short = Candidate { label: "/clear".into(), detail: "清空对话".into(), insert: "/clear ".into() };
+        let long = Candidate { label: "/land <host> [--port <端口>]".into(), detail: "落下对端".into(), insert: "/land ".into() };
+        let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        let at = |s: &str, pat: &str| UnicodeWidthStr::width(&s[..s.find(pat).unwrap()]);
+        let col = UnicodeWidthStr::width(long.label.as_str());
+        let a = text(&row_line(&short, false, col, 2, 90, &p));
+        let b = text(&row_line(&long, false, col, 2, 90, &p));
+        assert_eq!(at(&a, "清空对话"), 2 + col + CAND_GAP, "短名字补空格，说明落到固定列");
+        assert_eq!(at(&b, "落下对端"), 2 + col + CAND_GAP, "长名字占满列宽，说明也落到同一列");
+        let sel = row_line(&short, true, col, 2, 90, &p);
+        assert!(sel.spans.iter().all(|s| s.style.bg == Some(p.accent)), "选中行连补的空格也带 accent 底");
+        assert_eq!(UnicodeWidthStr::width(text(&sel).as_str()), 90, "选中行补满整行");
+    }
+
+    #[test]
+    fn label_column_comes_from_the_whole_list_not_the_filtered_one() {
+        assert_eq!(cmd_label_col(), slash_commands().iter().map(SlashCmd::label_width).max().unwrap());
+        assert!(cmd_label_col() >= UnicodeWidthStr::width("/land <host> [--port <端口>]"), "最长的就是 /land 那条");
     }
 }

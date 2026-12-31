@@ -114,6 +114,8 @@ pub(super) struct UiState {
     pub(super) want_land: Option<Vec<String>>,
     /// 输入框浮着的候选（一个机制两种来源：斜杠命令 / `/land` 后的 host）与高亮下标。
     pub(super) candidates: Vec<Candidate>, pub(super) cand_idx: usize,
+    /// 名字列固定宽度（按整份来源清单里最长的标签算，打字过滤时列不跳）。
+    pub(super) cand_col: usize,
     /// 上次算候选时的输入（变了就清高亮、收起状态；`cand_hidden` 是 Esc 收起的）。
     pub(super) cand_input: String, pub(super) cand_hidden: bool,
     /// host 清单只读一次 ssh 配置（懒加载；单测直接塞一份进来，不碰真 `~/.ssh/config`）。
@@ -152,7 +154,7 @@ impl UiState {
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
-            candidates: Vec::new(), cand_idx: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
+            candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }
     }
@@ -528,10 +530,15 @@ mod tests {
         let labels: Vec<&str> = ui.candidates.iter().map(|c| c.label.as_str()).collect();
         assert!(labels.contains(&"/land <host> [--port <端口>]"), "命令来自 README（与 /help 同源）：{labels:?}");
         assert!(ui.candidates.iter().any(|c| c.insert == "/clear "), "补全带尾空格：{labels:?}");
+        let widest = unicode_width::UnicodeWidthStr::width("/land <host> [--port <端口>]");
+        assert!(ui.cand_col >= widest, "名字列宽按最长的标签算：{}", ui.cand_col);
+        let col = ui.cand_col;
         ui.input = "/l".into(); ui.refresh_candidates();
         assert!(!ui.candidates.is_empty() && ui.candidates.iter().all(|c| c.label.starts_with("/l")), "按前缀过滤");
+        assert_eq!(ui.cand_col, col, "过滤窄了列宽也不变（打字时列不跳）");
         ui.input = "/land ".into(); ui.refresh_candidates();
         assert_eq!(ui.candidates.len(), 2, "第二段浮的是 host");
+        assert_eq!(ui.cand_col, unicode_width::UnicodeWidthStr::width("mac-studio-direct"), "host 的名字列宽按最长的别名算");
         assert_eq!(ui.candidates[1].label, "mac-studio-direct");
         assert_eq!(ui.candidates[1].detail, "briefguo@wt.picoo.studio:9802", "行里带地址");
         ui.input = "/land mac-studio-d".into(); ui.refresh_candidates();
