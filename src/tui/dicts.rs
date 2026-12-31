@@ -1,4 +1,5 @@
-//! `~/.rumi/dicts/` 术语库：一词一篇 `~/.rumi/dicts/<词>.md`（正文一句话）。
+//! 术语库：一词一篇 `<词>.md`（正文一句话）。目录：`RUMI_DICTS_DIR`，否则在 `~/.rumi` 下找
+//! `**/dicts`（找不到就算没有词表）。
 //! 对话记录里命中词条就给该词加下划线（不改前景色）并链到词条文件（点开走右侧面板）；
 //! 按目录 mtime 惰性重载——渲染热路径只 stat 一次目录，不读文件。
 
@@ -51,12 +52,37 @@ fn match_len(text: &str, i: usize, term: &str) -> Option<usize> {
     Some(end)
 }
 
-/// 词典目录：`RUMI_DICTS_DIR` → `~/.rumi/dicts`。
+/// 词典目录：`RUMI_DICTS_DIR` → 在 `~/.rumi` 下找 `dicts/`（`**/dicts`，含根）；找不到就是没有词表，不兜底。
 #[cfg(not(test))]
 fn dir() -> PathBuf {
-    std::env::var_os("RUMI_DICTS_DIR").map(PathBuf::from)
-        .or_else(|| crate::data_dir().map(|d| d.join("dicts")))
-        .unwrap_or_else(|| PathBuf::from(".rumi/dicts"))
+    if let Some(explicit) = std::env::var_os("RUMI_DICTS_DIR") { return PathBuf::from(explicit) }
+    let root = crate::data_dir().unwrap_or_else(|| PathBuf::from(".rumi"));
+    find_dicts(&root, MAX_SCAN_DEPTH).unwrap_or_else(|| root.join("dicts"))
+}
+
+const MAX_SCAN_DEPTH: usize = 5;
+/// 往下找 `dicts/`：深度 ≤ `depth`，跳过隐藏目录与运行态／构建目录，目录里至少要有一个 `.md`。
+fn find_dicts(root: &Path, depth: usize) -> Option<PathBuf> {
+    const SKIP: [&str; 12] = ["archive", "history", "cache", "logs", "rooms", "tmux", "inbox", "notify", "target", "node_modules", "worktrees", "__pycache__"];
+    if depth == 0 { return None }
+    let rd = std::fs::read_dir(root).ok()?;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_dir() { continue }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || SKIP.contains(&name.as_str()) { continue }
+        if name == "dicts" && has_md(&path) { return Some(path) }
+        subdirs.push(path);
+    }
+    subdirs.sort();
+    subdirs.into_iter().find_map(|p| find_dicts(&p, depth - 1))
+}
+
+fn has_md(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().ends_with(".md")))
+        .unwrap_or(false)
 }
 
 /// 读目录成表：`*.md` 的文件名（去 `.md`）即词条，跳过 `_`／`.` 开头；长词在前（同首字桶内最长优先）。
@@ -144,5 +170,19 @@ mod tests {
         let t = load(&tmpdir("missing").join("ghost"));
         assert!(t.is_empty());
         assert_eq!(t.match_at("判据", 0), None);
+    }
+
+    #[test]
+    fn dicts_dir_is_found_anywhere_under_root() {
+        let root = tmpdir("scan");
+        let want = root.join("executors").join("manas").join("dicts");
+        std::fs::create_dir_all(&want).unwrap();
+        std::fs::write(want.join("判据.md"), "一句话\n").unwrap();
+        std::fs::create_dir_all(root.join("a").join("dicts")).unwrap();          // 空 dicts 不算
+        let hidden = root.join(".hidden").join("dicts");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("判据.md"), "一句话\n").unwrap();              // 隐藏目录不扫
+        assert_eq!(find_dicts(&root, MAX_SCAN_DEPTH), Some(want));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
