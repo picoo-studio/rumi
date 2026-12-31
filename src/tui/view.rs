@@ -31,8 +31,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(cand_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
-        let pw = detail::panel_width(chunks[0].width); let lw = chunks[0].width.saturating_sub(pw);
-        (lw, Some(Rect { x: chunks[0].x.saturating_add(lw), y: chunks[0].y, width: pw, height: chunks[0].height }))
+        let pw = detail::panel_width(chunks[0].width);
+        let gap = detail::PANEL_GAP.min(chunks[0].width.saturating_sub(pw));
+        let lw = chunks[0].width.saturating_sub(pw + gap);
+        (lw, Some(Rect { x: chunks[0].x.saturating_add(lw + gap), y: chunks[0].y, width: pw, height: chunks[0].height }))
     } else { (chunks[0].width, None) };
 
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());

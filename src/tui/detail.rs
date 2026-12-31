@@ -17,11 +17,13 @@ use super::markdown::{self, TocEntry};
 use super::paint::{self, scrollbar_always};
 use super::UiState;
 
-pub(super) const MIN_TOTAL_WIDTH: u16 = 64;
-const CHAT_PERCENT: u16 = 36;
-const PANEL_MIN: u16 = 30;
-const MIN_TRANSCRIPT: u16 = 30;
-const PAD_X: u16 = 4;
+pub(super) const MIN_TRANSCRIPT: u16 = 40;
+pub(super) const PANEL_GAP: u16 = 2;
+pub(super) const PANEL_MIN: u16 = 30;
+// 开面板的最小总宽：对话区保底 + 空隙 + 面板最小宽，三者之和（64 时面板会被挤到 22 列）。
+pub(super) const MIN_TOTAL_WIDTH: u16 = MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN;
+const CHAT_PERCENT: u16 = 40;
+const PAD_X: u16 = 2;
 const PAD_TOP: u16 = 1;
 const TEXT_RESERVE: u16 = PAD_X + 1;
 const TOC_MIN: usize = 3;
@@ -103,7 +105,7 @@ impl PanelState {
 pub(super) fn panel_width(total: u16) -> u16 {
     (total.saturating_mul(100 - CHAT_PERCENT) / 100)
         .max(PANEL_MIN)
-        .min(total.saturating_sub(MIN_TRANSCRIPT))
+        .min(total.saturating_sub(MIN_TRANSCRIPT + PANEL_GAP))
 }
 
 struct DetailView { kind_tag: &'static str, title: String, summary: Option<Line<'static>>, body: Vec<RenderLine>, toc: Vec<TocEntry> }
@@ -285,4 +287,24 @@ fn draw_toc_sidebar(frame: &mut Frame, palette: &crate::theme::Palette, x: u16, 
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), Rect::new(x, y, width as u16, height as u16));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_keeps_chat_width_and_leaves_two_column_gap() {
+        for total in [MIN_TOTAL_WIDTH, 80, 100, 160, 220] {
+            let pw = panel_width(total);
+            let chat = total - pw - PANEL_GAP;
+            assert!(pw >= PANEL_MIN, "面板不小于 {PANEL_MIN} 列：total={total} panel={pw}");
+            assert!(chat >= MIN_TRANSCRIPT, "对话区保底 {MIN_TRANSCRIPT} 列：total={total} panel={pw} chat={chat}");
+            assert_eq!(chat + PANEL_GAP + pw, total, "对话 + 空隙 + 面板 占满整宽");
+        }
+        assert_eq!(PANEL_GAP, 2, "面板与对话区之间空 2 列");
+        assert_eq!(panel_width(160), 96, "屏宽 160 时面板占 60%，对话留 62 列");
+        assert_eq!(panel_width(100), 58, "够窄时先让对话区保底 40 列，面板收缩");
+        assert_eq!(MIN_TOTAL_WIDTH, MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN, "最小总宽＝三块之和");
+    }
 }
