@@ -1502,4 +1502,30 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(end, width("看这个 [图片 clipboard-51.png]"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wheel_asks_for_a_full_repaint() {
+        use crossterm::event::MouseEventKind;
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!ui.want_repaint, "平时只写增量");
+        super::super::handle_mouse(MouseEventKind::ScrollUp, 10, 5, &mut ui, &tx);
+        assert!(ui.want_repaint, "滚轮向上要整屏重写：终端可能把自己的滚动视图往回滚了");
+        assert_eq!(ui.scroll_from_bottom, super::super::WHEEL_STEP, "对话流自己也要滚");
+        // 滚轮向下同理（对话流已到底时也不做早退，否则终端滚回去就回不来）。
+        ui.want_repaint = false;
+        ui.scroll_from_bottom = 0;
+        super::super::handle_mouse(MouseEventKind::ScrollDown, 10, 5, &mut ui, &tx);
+        assert!(ui.want_repaint, "到底了照样要重写：这样终端视图被滚走也能拉回来");
+        assert_eq!(ui.scroll_from_bottom, 0, "到底就不往下滚了");
+        // 面板里滚也一样：视图被终端滚走跟谁在接收滚轮无关。
+        ui.want_repaint = false;
+        ui.panel.switch(super::super::detail::Target::Notices);
+        super::super::handle_mouse(MouseEventKind::ScrollUp, 10, 5, &mut ui, &tx);
+        assert!(ui.want_repaint, "面板里滚轮也整屏重写");
+        // 普通的左键点击不触发整屏重写（不要变成每帧清屏）。
+        ui.want_repaint = false;
+        super::super::handle_mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left), 0, 0, &mut ui, &tx);
+        assert!(!ui.want_repaint, "点一下不必清屏重写");
+    }
 }
