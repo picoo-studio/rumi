@@ -1,6 +1,6 @@
 [package]
 name = "rumi"
-version = "0.19.6"
+version = "0.19.7"
 edition = "2024"
 
 [dependencies]
@@ -19,7 +19,7 @@ rig-agent = "0.47.1"
 rig-core = "0.47.1"
 rig-tools = "0.47.1"
 rmcp = { version = "3.9", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 unicode-width = "0.2"
 
 # 改一个文件后重编 release 必须快（`/update` 的编译段）：牺牲一点峰值性能，
