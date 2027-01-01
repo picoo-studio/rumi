@@ -317,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(guard::GuardedSearch(Search { root: root.clone() }))
-        .tool(guard::GuardedList(List { root: root.clone() })).tool(Delete { root }).tool(shell)
+        .tool(guard::GuardedList(List { root: root.clone() })).tool(Delete { root }).tool(guard::GuardedShell(shell))
         .dynamic_tool(mcp_gateway(handle))
         .default_max_turns(knobs.max_turns);
     if let Some(n) = knobs.max_tokens { builder = builder.max_tokens(n); }
