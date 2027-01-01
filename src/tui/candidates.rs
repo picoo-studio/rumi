@@ -93,23 +93,25 @@ struct MentionAgent {
     #[serde(default)] capabilities: Vec<String>,
 }
 
-/// `@` 候选：按名字前缀过滤，**离线的（`stale` 或 `effective_status=offline`）不列**；说明行写「谁·什么状态·心跳多久前·能力」。
+/// `@` 候选：按名字前缀过滤，**在线的排前面、心跳旧/离线的也列出来但标状态**（01-01 用户定：在线的不能因为
+/// 没刷心跳就藏起来——有的 agent 没装周期自报，心跳只在它动手时才更新）；说明行写「主机·状态·心跳多久前·能力」。
 fn mention_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
     let Some((prefix, typed)) = at_stage(input) else { return Vec::new() };
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
     let Ok(file) = serde_json::from_slice::<MentionFile>(&bytes) else { return Vec::new() };
     let typed_lc = typed.to_lowercase();
-    let mut out: Vec<Candidate> = file.agents.into_iter()
-        .filter(|a| !a.agent_id.is_empty() && !a.stale && a.effective_status != "offline")
+    let mut out: Vec<(bool, Candidate)> = file.agents.into_iter()
+        .filter(|a| !a.agent_id.is_empty())
         .filter(|a| { let lc = a.agent_id.to_lowercase(); let tail = lc.rsplit(':').next().unwrap_or(&lc).to_string(); lc.starts_with(&typed_lc) || tail.starts_with(&typed_lc) })
         .map(|a| {
+            let offline = a.stale || a.effective_status == "offline";
             let hb = match a.heartbeat_age_min { Some(m) if m < 1.0 => "刚".to_string(), Some(m) => format!("{} 分钟前", m.round() as i64), None => "?".to_string() };
-            let detail = format!("{} · {} · 心跳 {} · {}", if a.host_type.is_empty() { "?" } else { &a.host_type },
-                                 if a.effective_status.is_empty() { "online" } else { &a.effective_status }, hb, a.capabilities.join(","));
-            Candidate { label: format!("@{}", a.agent_id), detail, insert: format!("{}@{} ", prefix, a.agent_id) }
+            let status = if offline { "offline（心跳旧）".to_string() } else if a.effective_status.is_empty() { "online".to_string() } else { a.effective_status.clone() };
+            let detail = format!("{} · {} · 心跳 {} · {}", if a.host_type.is_empty() { "?" } else { &a.host_type }, status, hb, a.capabilities.join(","));
+            (offline, Candidate { label: format!("@{}", a.agent_id), detail, insert: format!("{}@{} ", prefix, a.agent_id) })
         }).collect();
-    out.sort_by(|x, y| x.label.cmp(&y.label));
-    out
+    out.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.label.cmp(&y.1.label)));   // 在线的排前面，其次按名字
+    out.into_iter().map(|(_, c)| c).collect()
 }
 
 fn mention_candidates(input: &str) -> Vec<Candidate> {
@@ -287,17 +289,22 @@ mod mention_tests {
     }
 
     #[test]
-    fn mention_candidates_read_the_configured_file_and_skip_offline() {
+    fn mention_candidates_list_online_first_and_mark_the_stale_ones() {
         let p = write_list("main");
         let cs = mention_candidates_from("@d", &p);
         assert_eq!(cs.len(), 1, "{cs:?}");
         assert_eq!(cs[0].label, "@Mac:dsh");
         assert!(cs[0].detail.starts_with("desktop · online · 心跳 2 分钟前 · any,aide"), "{:?}", cs[0].detail);
         assert_eq!(cs[0].insert, "@Mac:dsh ", "补全整段带尾空格，接着打字");
-        let with_prefix = mention_candidates_from("这个给 @", &p);
-        assert_eq!(with_prefix.len(), 1, "离线的 srv:b 不列：{with_prefix:?}");
-        assert_eq!(with_prefix[0].insert, "这个给 @Mac:dsh ", "前缀原样保留");
-        assert!(mention_candidates_from("@srv", &p).is_empty(), "离线的人不该出现在候选里");
+        // @ 空 → 两个都列：在线的排前面，心跳旧/离线的照列但不许藏（01-01 用户定：在线的 dsh 不能因为没刷心跳就消失）
+        let all = mention_candidates_from("@", &p);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(all[0].label, "@Mac:dsh", "在线的排前面");
+        assert_eq!(all[1].label, "@srv:b", "心跳旧的也列出来");
+        assert!(all[1].detail.contains("offline（心跳旧）"), "状态写清楚：{:?}", all[1].detail);
+        let with_prefix = mention_candidates_from("这个给 @srv", &p);
+        assert_eq!(with_prefix.len(), 1, "{with_prefix:?}");
+        assert_eq!(with_prefix[0].insert, "这个给 @srv:b ", "前缀原样保留");
         let _ = std::fs::remove_file(&p);
     }
 
