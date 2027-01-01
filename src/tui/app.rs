@@ -409,19 +409,6 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             }
         }
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
-        "/lesson" => {
-            let note = text.trim_start().strip_prefix("/lesson").unwrap_or("").trim();
-            let Some(dir) = crate::data_dir() else { ui.push_error("找不到用户主目录"); return true; };
-            let path = dir.join("lessons.md");
-            if note.is_empty() { ui.push_hint("用法：/lesson <一句经验>"); return true; }
-            let _ = std::fs::create_dir_all(&dir);
-            let res = std::fs::OpenOptions::new().create(true).append(true).open(&path)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, format!("- {note}\n").as_bytes()));
-            match res {
-                Ok(()) => ui.push_hint("已记住这条经验（/restart 后生效）"),
-                Err(e) => ui.push_error(format!("写入失败：{e}")),
-            }
-        }
         "/session" => ui.push_hint(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
         "/update" => ui.want_update = true,
@@ -492,7 +479,6 @@ mod tests {
     fn help_extracts_readme_usage_section() {
         let help = help_from_readme();
         assert!(help.contains("/restart"));
-        assert!(help.contains("/lesson"));
         assert!(help.contains("/land"), "速览里带上 /land");
         assert!(!help.contains("cargo run"));
     }

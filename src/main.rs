@@ -48,15 +48,6 @@ fn preamble_with_name(base: &str, name: &str) -> String {
 /// `0.4.0 (短sha)`：`--version`、preamble、TUI 右下角共用（sha 由 `build.rs` 编进二进制）。
 pub(crate) fn version_tag() -> String { format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")) }
 
-/// preamble 里的 lessons 段（更新规矩 ＋ `lessons.md` 末尾 40 条非空行）；没 lessons.md 或文件里没非空行时返回空串，lessons 提示词整段不注入。
-fn lessons_preamble(dir: Option<PathBuf>) -> String {
-    let Some(raw) = dir.and_then(|d| std::fs::read_to_string(d.join("lessons.md")).ok()) else { return String::new() };
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() { return String::new() }
-    let start = lines.len().saturating_sub(40);
-    format!("\n\n{}\n\nLessons learned:\n{}", include_str!("preamble_lessons.md").trim_end(), turn::redact_home(&lines[start..].join("\n"), turn::home_dir().as_deref()))
-}
-
 /// MCP server 握手 `instructions` 的寄存处：server 名 → 说明正文（去空白、超长截断）。
 /// 懒加载网关在 [`expand_server`] 连上时写入；[`mcp_instructions_block`] 每轮拼到 preamble 后面，
 /// 让 server 自带的说明（如 aide 的 duty.md）真正进到模型眼前，而不是握手完就丢。
@@ -301,15 +292,14 @@ async fn main() -> anyhow::Result<()> {
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
     let stats = turn::StatsHandle::default();
-    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录、MCP 段（没配 server 就没有）与 lessons 段（没 lessons.md 就没有）；MCP server 简介由 ContextHook 每轮追在最后。
+    // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录与 MCP 段（没配 server 就没有）；MCP server 简介由 ContextHook 每轮追在最后。
     let name = agent_name();
     let preamble = format!(
-        "{}\nrumi 版本：{}\n工作目录：{}{}{}",
+        "{}\nrumi 版本：{}\n工作目录：{}{}",
         preamble_with_name(include_str!("preamble.md").trim_end(), &name),
         version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
         mcp_preamble(&mcp_servers()),
-        lessons_preamble(data_dir()),
     );
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
@@ -366,37 +356,6 @@ mod tests {
         assert_eq!(first_model_id(&body).as_deref(), Some("model-b"), "空 id 跳过");
         assert_eq!(first_model_id(&serde_json::json!({})), None);
         assert_eq!(first_model_id(&serde_json::json!({"data":[]})), None);
-    }
-
-    #[test]
-    fn lessons_preamble_absent_without_lessons_file() {
-        assert!(lessons_preamble(None).is_empty());
-        let dir = std::env::temp_dir().join(format!("rumi-lessons-none-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(lessons_preamble(Some(dir.clone())).is_empty(), "没 lessons.md 时不注入任何 lessons 提示词");
-        assert!(!include_str!("preamble.md").contains("lessons"), "基础 preamble 里不该常驻 lessons 字样");
-        std::fs::write(dir.join("lessons.md"), "\n\n").unwrap();
-        assert!(lessons_preamble(Some(dir.clone())).is_empty(), "空 lessons.md 也不注入");
-        std::fs::write(dir.join("lessons.md"), "- 有一条\n").unwrap();
-        let block = lessons_preamble(Some(dir.clone()));
-        assert!(block.contains("lessons："), "有 lessons 就带更新规矩：{block}");
-        assert!(block.contains("Lessons learned:\n- 有一条"), "有 lessons 就带正文：{block}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn load_lessons_caps_to_last_40_lines() {
-        let dir = std::env::temp_dir().join(format!("rumi-lessons-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let body = (1..=50).map(|i| format!("- lesson {i}\n")).collect::<String>();
-        std::fs::write(dir.join("lessons.md"), body).unwrap();
-        let out = lessons_preamble(Some(dir.clone()));
-        assert!(!out.contains("- lesson 10\n"));
-        assert!(out.contains("- lesson 11\n"));
-        assert!(out.contains("- lesson 50"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

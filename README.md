@@ -12,7 +12,6 @@
   - `/clear` — 清空对话（上一轮自动存档）
   - `/compact [N|N%]` — 压缩上下文，默认留 10 轮
   - `/copy [n|all]` — 复制上一条回复的 Markdown
-  - `/lesson <一句话>` — 记一条经验，重启后生效
   - `/update` — 检查更新并重编译安装
   - `/restart` — 原地重启，不断 tmux / SSH
   - `/land <host> [--port <端口>]` — 落到那台机器的会话
@@ -20,7 +19,6 @@
   - `/help`（`/?`）— 显示本速览
 - **细节**（不进候选，`/help` 里看）：
   - 清空与压缩都不删旧历史：原文件先存档到 `~/.rumi/history/archive/`；`/compact 20%` 可改保留比例，压缩前的历史同样先存档，同一会话接着聊
-  - 经验写进 `~/.rumi/lessons.md`（就是 `/lesson` 记的那些），重启后自动带上末尾 40 条
   - 落到别的机器：`/land` 与 `rumi land` 同一套参数（端口不写就走 `~/.ssh/config`），不带参数列出可用 host（`~/.ssh/config` 的 Host 别名＋`RUMI_ATTACH`），正在生成时会先拦一句
   - 会话 ID：`/session` 打印的就是 `rumi send --session <ID>` 要的那个；同工作区可并排多个会话（各 tmux 会话各一个，或 `RUMI_SESSION=<名>` 指定），新会话会带出工作区旧历史
 - **退出 / 停止**：`Ctrl+C` 运行中停本轮，空闲时 2 秒内连按两次退出；输入为空且空闲时 `Ctrl+D` 退出
