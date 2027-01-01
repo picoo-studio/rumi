@@ -164,13 +164,10 @@ impl UiState {
     }
 
     /// 临时提示：对话流里的一行（`Entry::Hint`），不落盘 → 重启后不存在。
+    /// 操作反馈（已停止本轮、正在编译更新、窗口太窄、未知命令…）一律走这里；
+    /// `Entry::System` 只留给真事件（如上下文已压缩），那种才该留在历史里。
     pub(super) fn push_hint(&mut self, msg: impl Into<String>) {
         self.entries.push(Entry::Hint { text: msg.into() });
-        self.scroll_from_bottom = 0;
-    }
-
-    pub(super) fn push_notice(&mut self, msg: impl Into<String>) {
-        self.entries.push(Entry::System { text: msg.into() });
         self.scroll_from_bottom = 0;
     }
 
@@ -228,7 +225,7 @@ impl UiState {
             }
         }
         self.flush_streaming();
-        self.entries.push(Entry::System { text: "已停止本轮".to_string() });
+        self.push_hint("已停止本轮");
         self.save_history();
     }
 
@@ -389,7 +386,7 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
 
 fn copy_to_clipboard(arg: &str, ui: &mut UiState) {
     let text = history::copy_text(arg, &ui.entries);
-    if text.trim().is_empty() { ui.push_notice("没有可复制的内容"); return; }
+    if text.trim().is_empty() { ui.push_hint("没有可复制的内容"); return; }
     match clipboard::write(&text) { Ok(()) => ui.push_hint(format!("已复制 {} 字", text.chars().count())), Err(err) => ui.push_error(err) }
 }
 
@@ -412,16 +409,16 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             let note = text.trim_start().strip_prefix("/lesson").unwrap_or("").trim();
             let Some(dir) = crate::data_dir() else { ui.push_error("找不到用户主目录"); return true; };
             let path = dir.join("lessons.md");
-            if note.is_empty() { ui.push_notice("用法：/lesson <一句经验>"); return true; }
+            if note.is_empty() { ui.push_hint("用法：/lesson <一句经验>"); return true; }
             let _ = std::fs::create_dir_all(&dir);
             let res = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .and_then(|mut f| std::io::Write::write_all(&mut f, format!("- {note}\n").as_bytes()));
             match res {
-                Ok(()) => ui.push_notice("已记住这条经验（/restart 后生效）"),
+                Ok(()) => ui.push_hint("已记住这条经验（/restart 后生效）"),
                 Err(e) => ui.push_error(format!("写入失败：{e}")),
             }
         }
-        "/session" => ui.push_notice(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
+        "/session" => ui.push_hint(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
@@ -430,7 +427,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             ui.entries.push(Entry::Assistant { text: help_from_readme() });
             ui.scroll_from_bottom = 0;
         }
-        _ if cmd.starts_with('/') => ui.push_notice(format!("未知命令：{cmd}（输入 /help 查看）")),
+        _ if cmd.starts_with('/') => ui.push_hint(format!("未知命令：{cmd}（输入 /help 查看）")),
         _ => return false,
     }
     true
@@ -439,19 +436,19 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
 /// `/land <host> [--port <端口>]`：参数跟 CLI 的 `rumi land` 共用 `session::parse_land_args`；
 /// 正在生成时先拦一句（不丢本轮），拦下后退出 TUI，由 `tui::run` 末尾 exec 到对端。
 fn land_command(text: &str, ui: &mut UiState) {
-    if ui.running { ui.push_notice("正在生成中，等这轮结束再 /land"); return; }
+    if ui.running { ui.push_hint("正在生成中，等这轮结束再 /land"); return; }
     let args: Vec<String> = text.split_whitespace().skip(1).map(str::to_string).collect();
     if args.is_empty() {
         // 空参：把可用 host 列出来（与 `rumi land` 空参、候选列表同一份清单）。
         let hosts = ui.hosts.get_or_insert_with(crate::session::land_hosts);
         let names: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
         let text = if names.is_empty() { "用法：/land <host> [--port <端口>]（~/.ssh/config 里没有可用的 Host 条目）".to_string() } else { format!("可用 host：{}（用法：/land <host> [--port <端口>]）", names.join("、")) };
-        ui.push_notice(text);
+        ui.push_hint(text);
         return;
     }
     match crate::session::parse_land_args(&args) {
         Ok(crate::session::LandArgs::Target { .. }) => { ui.want_land = Some(args); ui.should_quit = true; }
-        Ok(crate::session::LandArgs::Help) => ui.push_notice("用法：/land <host> [--port <端口>]"),
+        Ok(crate::session::LandArgs::Help) => ui.push_hint("用法：/land <host> [--port <端口>]"),
         Err(err) => ui.push_error(err.to_string()),
     }
 }
@@ -503,11 +500,11 @@ mod tests {
         ui.running = true;
         assert!(handle_command("/land mac-studio", &mut ui));
         assert!(ui.want_land.is_none() && !ui.should_quit, "正在生成中：先拦一句，不退出、不丢本轮");
-        assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("正在生成中")), "给出提示");
+        assert!(matches!(ui.entries.last(), Some(Entry::Hint { text }) if text.contains("正在生成中")), "给出提示");
         ui.running = false;
         assert!(handle_command("/land", &mut ui));
         assert!(ui.want_land.is_none() && !ui.should_quit, "没给 host：只列候选");
-        assert!(matches!(ui.entries.last(), Some(Entry::System { text }) if text.contains("可用 host：mac-studio")), "空参把可用 host 列出来");
+        assert!(matches!(ui.entries.last(), Some(Entry::Hint { text }) if text.contains("可用 host：mac-studio")), "空参把可用 host 列出来");
         assert!(handle_command("/land a b", &mut ui));
         assert!(ui.want_land.is_none(), "两个目标：报错不放行");
         assert!(matches!(ui.entries.last(), Some(Entry::Error { .. })), "报错进对话流");
@@ -619,9 +616,10 @@ mod tests {
         assert_eq!(ui.notices.len(), 2, "通知只进清单");
         assert_eq!(crate::notify::badge(&ui.notices), "dws 1 · goal 1", "徽标按来源分档数条数");
         assert!(sys(&ui).is_empty(), "通知不该再插进对话流：{:?}", sys(&ui));
-        // 普通 push_notice（UI 提示）仍走对话流，两者不混。
-        ui.push_notice("普通提示");
-        assert_eq!(sys(&ui), vec!["普通提示".to_string()]);
+        // 操作反馈（UI 提示）进对话流但只算临时提示，也不是通知。
+        ui.push_hint("普通提示");
+        assert!(sys(&ui).is_empty(), "操作提示不落成 System：{:?}", sys(&ui));
+        assert!(matches!(ui.entries.last(), Some(Entry::Hint { text }) if text == "普通提示"), "操作提示进对话流但为临时提示");
         // 现状语义：源端撤了文件（事情有结论）就消失，没有已读/未读这回事。
         assert!(ui.set_notices(vec![n("goal", "口径待你拍板 4 条")]));
         assert_eq!(crate::notify::badge(&ui.notices), "goal 1");

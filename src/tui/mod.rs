@@ -181,8 +181,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
 }
 
 fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, model: &str, arg: &str) {
-    if ui.running { ui.push_notice("正在生成中，等这轮结束再 /compact"); return; }
-    if ui.compact_running { ui.push_notice("已经在压缩上下文了"); return; }
+    if ui.running { ui.push_hint("正在生成中，等这轮结束再 /compact"); return; }
+    if ui.compact_running { ui.push_hint("已经在压缩上下文了"); return; }
     ui.compact_running = true; ui.push_hint("正在压缩上下文…");
     let keep_now = crate::compact::Keep::parse(arg);
     // 发起就把底栏数字开始往下降（保留段 + 固定开销，摘要还没回来）：亮起 + 动画同时起。
@@ -199,8 +199,8 @@ fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client:
 }
 
 fn spawn_update(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    if ui.update_running { ui.push_notice("更新仍在执行"); return; }
-    ui.update_running = true; ui.push_notice("正在编译更新…");
+    if ui.update_running { ui.push_hint("更新仍在执行"); return; }
+    ui.update_running = true; ui.push_hint("正在编译更新…");
     let tx = tx.clone();
     let cwd = ui.cwd.clone();
     tokio::spawn(async move {
@@ -255,7 +255,7 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
 fn open_notices(ui: &mut UiState) {
     if ui.panel.is_open() && ui.panel.target == detail::Target::Notices { ui.panel.close(); return; }
     if ui.screen_width < detail::MIN_TOTAL_WIDTH {
-        ui.push_notice("窗口太窄，拉宽后才能打开侧边栏");
+        ui.push_hint("窗口太窄，拉宽后才能打开侧边栏");
         return;
     }
     ui.set_notices(crate::notify::items());
@@ -279,7 +279,7 @@ fn open_link(col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<Ag
     // 贴进来的图（占位里的真文件名）：点开交给预览.app；缓存被清掉就说一声，不当死链接。
     let image = std::path::PathBuf::from(raw.as_ref());
     if links::is_image_path(&image) {
-        if image.is_file() { links::open_in_preview(&image); } else { ui.push_notice("图片已不在（缓存已清）"); }
+        if image.is_file() { links::open_in_preview(&image); } else { ui.push_hint("图片已不在（缓存已清）"); }
         return;
     }
     let path = base_dir.as_deref()
@@ -289,7 +289,7 @@ fn open_link(col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<Ag
     // 兜这一道只是应付渲染后文件被删/移走的极端情形。
     let Some(path) = path else { return; };
     if ui.screen_width < detail::MIN_TOTAL_WIDTH {
-        ui.push_notice("窗口太窄，拉宽后才能打开侧边栏");
+        ui.push_hint("窗口太窄，拉宽后才能打开侧边栏");
         return;
     }
     ui.panel.switch(detail::Target::Doc(path));

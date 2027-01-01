@@ -86,7 +86,18 @@ fn load_from(path: &Path) -> LoadedHistory {
         return LoadedHistory::default();
     };
     if parsed.version != FORMAT_VERSION { return LoadedHistory::default(); }
-    LoadedHistory { entries: parsed.entries, messages: parsed.messages, input_hist: parsed.input_hist, context_tokens: parsed.context_tokens }
+    LoadedHistory { entries: parsed.entries.into_iter().filter(persisted).collect(), messages: parsed.messages, input_hist: parsed.input_hist, context_tokens: parsed.context_tokens }
+}
+
+/// 进历史文件的条目：临时提示（`Entry::Hint`）不落盘，重启后不存在；
+/// `Entry::System` 只留真事件（目前唯一来源是「上下文已压缩：…」）——
+/// 旧版本把操作反馈（已停止本轮、正在编译更新…）也写成了 System，读写两头都丢掉。
+fn persisted(e: &Entry) -> bool {
+    match e {
+        Entry::Hint { .. } => false,
+        Entry::System { text } => text.starts_with("上下文已压缩"),
+        _ => true,
+    }
 }
 
 pub(super) fn save(cwd: &Path, entries: &[Entry], messages: &[Message], input_hist: &[String], context_tokens: u64) -> Result<(), String> {
@@ -99,8 +110,7 @@ fn save_to(path: &Path, entries: &[Entry], messages: &[Message], input_hist: &[S
     let start = input_hist.len().saturating_sub(MAX_INPUT_HIST);
     let bytes = serde_json::to_vec(&PersistedHistory {
         version: FORMAT_VERSION,
-        // 临时提示（`Entry::Hint`，原 toast）不落盘：重启后就该没了。
-        entries: entries.iter().filter(|e| !matches!(e, Entry::Hint { .. })).cloned().collect(),
+        entries: entries.iter().filter(|e| persisted(e)).cloned().collect(),
         messages: messages.to_vec(),
         input_hist: input_hist[start..].to_vec(),
         context_tokens,
@@ -190,13 +200,17 @@ mod tests {
         let entries = vec![
             Entry::User { text: "问".into() },
             Entry::Hint { text: "已复制 3 字".into() },
-            Entry::System { text: "提示".into() },
+            Entry::Hint { text: "已停止本轮".into() },
+            Entry::System { text: "上下文已压缩：较早的 2 条消息 → 摘要，保留最近 4 条原文".into() },
+            Entry::System { text: "已停止本轮".into() },
         ];
         save_to(&path, &entries, &[], &[], 0).unwrap();
         let loaded = load_from(&path);
-        assert_eq!(loaded.entries.len(), 2, "临时提示不落盘：{:?}", loaded.entries);
-        assert!(matches!(&loaded.entries[1], Entry::System { .. }), "System 通知照旧保留");
-        assert_eq!(copy_text("all", &entries), "我：问\n\n· 提示", "/copy all 不把临时提示带进去");
+        assert_eq!(loaded.entries.len(), 2, "临时提示（含旧版本写的已停止本轮 System）不落盘，重启后不存在：{:?}", loaded.entries);
+        assert!(matches!(&loaded.entries[1], Entry::System { text } if text.starts_with("上下文已压缩")), "压缩记录照旧保留");
+        let all = copy_text("all", &entries);
+        assert!(!all.contains("已复制 3 字"), "/copy all 不把临时提示带进去：{all}");
+        assert!(all.contains("上下文已压缩"), "记录性 System 照带：{all}");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -208,7 +222,7 @@ mod tests {
             Entry::User { text: "你好".into() },
             Entry::Tool { call_id: None, name: "read".into(), hint: "src/main.rs".into(), done: true, is_err: false },
             Entry::Assistant { text: "你好，有什么需要？".into() },
-            Entry::System { text: "提示".into() },
+            Entry::System { text: "上下文已压缩：较早的 2 条消息 → 摘要，保留最近 4 条原文".into() },
             Entry::Error { text: "出错".into() },
         ];
         let messages = vec![Message::from("你好"), Message::assistant("你好，有什么需要？")];

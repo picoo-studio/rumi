@@ -76,14 +76,14 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming();
             ui.entries.push(Entry::Error { text: err }); ui.save_history();
         }
-        AgentMsg::BrowserOpenFailed(err) => ui.push_notice(format!("无法打开浏览器：{err}")),
+        AgentMsg::BrowserOpenFailed(err) => ui.push_hint(format!("无法打开浏览器：{err}")),
         AgentMsg::UpdateAvailable(has) => ui.update_available = has,
         AgentMsg::UpdateDone(result) => {
             ui.update_running = false;
             match result {
                 // 点版本号触发的那次：装完就直接重启（重启后新 sha 一上去，底条提示自己就消了）。
                 Ok(msg) => {
-                    ui.push_notice(msg);
+                    ui.push_hint(msg);
                     ui.update_available = false;
                     if ui.restart_after_update { ui.restart_after_update = false; ui.want_restart = true; ui.should_quit = true; }
                 }
