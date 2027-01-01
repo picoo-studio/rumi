@@ -19,6 +19,8 @@ use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
 const INPUT_MAX_ROWS: usize = 6;
 const BODY_INDENT: &str = "  ";
+/// 一条回复（回话记录）下方的空行数：两行比一行更能把一轮跟下一轮分开（用户 01-01 定）。
+const REPLY_TAIL_BLANKS: usize = 2;
 
 enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
@@ -207,7 +209,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             b.push(Line::from(Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
                         }
                         b.extend(render_assistant_body(ui, text, width));
-                        b.push(RenderLine::default());
+                        // 回话记录（回复块）下方留两行空白：与下一轮用户提问分得更开（用户 01-01 定）。
+                        for _ in 0..REPLY_TAIL_BLANKS { b.push(RenderLine::default()); }
                         b
                     }
                     Entry::System { text } | Entry::Hint { text } => {
@@ -1052,6 +1055,24 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.entries = single;
         let joined = screen_rows(&mut ui, 60, 12).join("\n");
         assert!(joined.contains(name.as_str()) && !joined.contains('│') && !joined.contains("10:00:00"), "{joined}");
+    }
+
+    #[test]
+    fn reply_leaves_two_blank_rows_below() {
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = vec![
+            Entry::User { text: "问一".into() },
+            Entry::Assistant { text: "答一".into() },
+            Entry::User { text: "问二".into() },
+        ];
+        let rows = screen_rows(&mut ui, 60, 14);
+        let joined = rows.join("\n");
+        let i_ans = rows.iter().position(|r| r.contains("答一")).unwrap_or_else(|| panic!("缺答复行：{joined}"));
+        let i_next = rows.iter().position(|r| r.contains("问二")).unwrap_or_else(|| panic!("缺下一句：{joined}"));
+        assert_eq!(i_next - i_ans - 1, REPLY_TAIL_BLANKS, "回复下方留 {REPLY_TAIL_BLANKS} 行空白：{joined}");
+        for row in &rows[i_ans + 1..i_next] {
+            assert!(row.is_empty(), "回复下方这几行必须是空白：{row:?}");
+        }
     }
 
     #[test]
