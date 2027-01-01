@@ -1505,6 +1505,17 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
+    fn a_resize_schedules_one_follow_up_repaint() {
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        assert!(ui.resync_at.is_none(), "平时不定重排补画的闹钟");
+        super::super::note_resize(&mut ui);
+        let at = ui.resync_at.expect("重排后要补一次清屏＋全量重画");
+        let left = at.saturating_duration_since(Instant::now());
+        assert!(left <= super::super::RESYNC_DELAY, "补画时刻就在 RESYNC_DELAY 之内：{left:?}");
+        assert!(left > Duration::ZERO, "是往后定闹钟，不是立刻重画（立刻那一帧 ratatui 自己会清）");
+    }
+
+    #[test]
     fn wheel_at_the_edge_asks_for_a_full_repaint() {
         use crossterm::event::MouseEventKind;
         let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());

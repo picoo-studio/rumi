@@ -40,6 +40,13 @@ use platform::{macos_cmd_down, macos_v_key_down, macos_window_is_frontmost};
 const WHEEL_STEP: usize = 3;
 const FRAME_MIN: Duration = Duration::from_millis(16);
 const SCROLL_FRAME_MIN: Duration = Duration::from_millis(33);
+/// 窗口改尺寸后多久补一次「清屏＋全量重画」。macOS「终端」改尺寸时会把缓冲区内容重新折行（reflow），
+/// 这一下有时晚于程序自己那一帧（ratatui 的 autoresize 已经清屏重画过一次）→ 刚画好的帧又被折成乱码，
+/// 屏幕上就是新旧两套文字叠在一起。过一会儿再清一次屏、全量重写就盖掉了（用户 01-01 报）。
+const RESYNC_DELAY: Duration = Duration::from_millis(250);
+
+/// 记下「重排后要补画一次」：到点由绘制循环做一次清屏＋全量重画（见 `RESYNC_DELAY`）。
+fn note_resize(ui: &mut UiState) { ui.resync_at = Some(Instant::now() + RESYNC_DELAY); }
 
 struct TermGuard;
 
@@ -87,10 +94,12 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
         if dirty && last_draw.elapsed() >= frame_gap {
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             let draw_res = (|| -> io::Result<()> {
+                // 窗口刚改过尺寸：过一会儿补一次清屏＋全量重画（见 `note_resize`）。
+                if ui.resync_at.is_some_and(|at| Instant::now() >= at) { ui.resync_at = None; terminal.clear()?; }
                 // 滚到头还在滚：整屏重写把终端视图拉回底部。
                 // 只把两个缓冲区清空（diff 就成全部单元），**不发 `ESC[2J`**：清屏那一下在终端上是黑一帧再画，
                 // 滚起来就是闪（`0.24.3` 用 `terminal.clear()` 就这么闪，用户 01-01 报）。
-                if std::mem::take(&mut ui.want_repaint) { terminal.swap_buffers(); terminal.swap_buffers(); }
+                else if std::mem::take(&mut ui.want_repaint) { terminal.swap_buffers(); terminal.swap_buffers(); }
                 terminal.draw(|frame| view::draw(frame, &mut ui))?;
                 // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
                 if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; }
@@ -102,6 +111,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             last_draw = Instant::now();
             frame_gap = FRAME_MIN;
             dirty = false;
+            // 重排后那一下「补画」还没到点：定个闹钟到点再来一帧（不连续重画）。
+            if let Some(at) = ui.resync_at { dirty = true; frame_gap = at.saturating_duration_since(last_draw).max(FRAME_MIN); }
         }
         let flush_deadline = dirty.then(|| last_draw + frame_gap);
         tokio::select! {
@@ -125,7 +136,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                             dirty = true;
                         }
                     }
-                    Event::Resize(_, _) => { frame_gap = FRAME_MIN; dirty = true; }
+                    Event::Resize(_, _) => { frame_gap = FRAME_MIN; dirty = true; note_resize(&mut ui); }
                     Event::Paste(text) => {
                         if text.is_empty() { paste_from_clipboard(&mut ui); } else { insert_text(&mut ui, &text); }
                         frame_gap = FRAME_MIN;

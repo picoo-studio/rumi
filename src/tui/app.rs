@@ -121,6 +121,9 @@ pub(super) struct UiState {
     pub(super) want_repaint: bool,
     /// 上一帧算出的对话流可滚动上限（`max_scroll`）：滚轮在边界时用它判断“滚不动了”。
     pub(super) scroll_max: usize,
+    /// 重排（窗口改尺寸）后要补一次清屏＋全量重画的时刻：macOS「终端」的 reflow 有时晚于
+    /// 程序那一帧，不清一次屏就会把两套文字叠在屏上（见 `mod.rs::note_resize`）。
+    pub(super) resync_at: Option<Instant>,
     /// 输入框浮着的候选（一个机制两种来源：斜杠命令 / `/land` 后的 host）与高亮下标。
     pub(super) candidates: Vec<Candidate>, pub(super) cand_idx: usize,
     /// 名字列固定宽度（按整份来源清单里最长的标签算，打字过滤时列不跳）。
@@ -162,7 +165,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }
