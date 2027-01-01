@@ -168,26 +168,28 @@ fn format_tokens(n: u64) -> String {
     else { format!("{:.1}M", n as f64 / 1_000_000.0) }
 }
 
-/// 对话流顶部固定留的行数：任何状态（欢迎态、清空后只剩一条提示、正常对话）正文都不贴着顶栏。
-/// 这是视口留白、不参与滚动（滚动时正文也不贴顶），滚动条与「↓」按钮跟着这块区域走。
-const TRANSCRIPT_TOP_PAD: u16 = 1;
+/// 对话流顶部留白：内容最前面的一行空行，**不是视口留白**——不占掉正文的可用高度，
+/// 跟着正文一起滚（滚上去就滚走，滚动后顶行就是正文，不形成固定边界）；
+/// 内容不够一屏或滚到最顶端时，正文才不贴顶（欢迎态、只剩一条提示同理）。
+const TRANSCRIPT_TOP_BLANK: usize = 1;
 
 fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bool) {
     ui.link_hits.clear();
-    let area = Rect { y: area.y.saturating_add(TRANSCRIPT_TOP_PAD), height: area.height.saturating_sub(TRANSCRIPT_TOP_PAD), ..area };
     if area.is_empty() { return; }
     let width = (area.width.saturating_sub(SCROLLBAR_RESERVE) as usize).max(12);
     let view_h = area.height as usize;
 
     let mut cache = std::mem::take(&mut ui.transcript_cache); cache.prepare(width);
-    let mut blocks: Vec<BlockRef> = Vec::new(); let mut total = 0usize;
+    // 开头这块空行算进内容里（参与滚动，计入 total）。
+    let mut blocks: Vec<BlockRef> = vec![BlockRef::Owned(vec![RenderLine::default(); TRANSCRIPT_TOP_BLANK])];
+    let mut total = TRANSCRIPT_TOP_BLANK;
     // 同一回合的多段回复合成一组（只首段带名字），流式续段沿用同一套。
     let groups = reply_groups(&ui.entries, ui.running);
 
     if ui.entries.is_empty() && !ui.running {
-        // 顶行空白由 TRANSCRIPT_TOP_PAD 统一给，这里不再自带空行（否则空会话空两行）。
+        // 顶行空白由开头那个空行块给，欢迎行不再自带空行（否则空会话空两行）。
         let welcome = vec![Line::styled(format!("  {} · {}", crate::agent_name(), ui.model_name), Style::default().fg(ui.palette.dim))];
-        total = welcome.len(); blocks.push(BlockRef::Owned(welcome.into_iter().map(RenderLine::from).collect()));
+        total += welcome.len(); blocks.push(BlockRef::Owned(welcome.into_iter().map(RenderLine::from).collect()));
     } else {
         let p = ui.palette;
         let bubble_cap = (width * 3 / 4).max(16).min(width.saturating_sub(2).max(16));
@@ -1108,9 +1110,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
-    fn transcript_always_keeps_one_blank_row_on_top() {
+    fn transcript_top_blank_is_content_not_viewport() {
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
-        // 空会话：顶行空，欢迎行落在第 2 行（不再自己再空一行）。
+        // 空会话：内容最前面那行空行 → 欢迎行落在第 2 行。
         let rows = screen_rows(&mut ui, 60, 12);
         assert!(rows[0].is_empty(), "欢迎态顶部要空一行：{rows:?}");
         assert!(rows[1].contains(crate::agent_name().as_str()), "欢迎行贴第 2 行：{rows:?}");
@@ -1122,14 +1124,22 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert!(rows[0].is_empty(), "清空后顶部仍留一行：{rows:?}");
         assert!(rows[1].contains("已清空对话"), "提示落在第 2 行：{rows:?}");
 
-        // 正常对话（含滚到中途）也不贴顶。
+        // 长对话滚到中段：那行空白已随内容滚走，顶行就是正文（不留固定边界、不挤掉可用高度）。
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.entries = (0..40).flat_map(|i| [Entry::User { text: format!("问{i}") }, Entry::Assistant { text: format!("答{i}") }]).collect();
-        let rows = screen_rows(&mut ui, 60, 12);
-        assert!(rows[0].is_empty(), "有正文时顶部也留一行：{rows:?}");
         ui.scroll_from_bottom = 30;
         let rows = screen_rows(&mut ui, 60, 12);
-        assert!(rows[0].is_empty(), "滚动时顶部那行是固定留白、不跟着滚走：{rows:?}");
+        assert!(!rows[0].is_empty(), "滚动后顶行应是正文、不是留白：{rows:?}");
+        // 贴底看最新内容时，顶行也是正文（不再是 0.24.1 那条不动的留白）。
+        ui.scroll_from_bottom = 0;
+        let rows = screen_rows(&mut ui, 60, 12);
+        assert!(!rows[0].is_empty(), "贴底时顶部也不该固定空一行：{rows:?}");
+
+        // 滚到最顶端：开头那行空白还在，正文仍不贴顶。
+        ui.scroll_from_bottom = usize::MAX;
+        let rows = screen_rows(&mut ui, 60, 12);
+        assert!(rows[0].is_empty(), "滚到最顶端时开头那行空白回来：{rows:?}");
+        assert!(rows[1].contains("问0"), "紧接着是第一条内容：{rows:?}");
     }
 
     #[test]
