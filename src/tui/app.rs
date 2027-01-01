@@ -346,6 +346,7 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
         KeyCode::Char('y') if ctrl => copy_to_clipboard("", ui),
         KeyCode::Enter => {
+            if ui.accept_candidate() { return; }
             let text = ui.take_input();
             if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
             if ui.running {
@@ -561,6 +562,24 @@ mod tests {
         assert!(ui.candidates.is_empty(), "第三段不列候选");
         ui.input = "/compact ".into(); ui.refresh_candidates();
         assert!(ui.candidates.is_empty(), "带空格的命令段（不是 /land）不列候选");
+    }
+
+    #[test]
+    fn enter_completes_the_candidate_unless_it_would_change_nothing() {
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.hosts = Some(vec![host("mac-studio", "briefguo@100.83.197.97")]);
+        ui.input = "/cl".into(); ui.refresh_candidates();
+        assert!(ui.accept_candidate(), "Enter 拿候选补全，不发送");
+        assert_eq!(ui.input, "/clear ", "补的是高亮那条（Tab 那份 insert）");
+        assert_eq!(ui.cursor, ui.input.len(), "光标落到尾");
+        ui.refresh_candidates();
+        assert!(!ui.accept_candidate(), "补完再回车不再拦：输入已等于补全结果，照旧发送");
+        ui.input = "/land mac-studio".into(); ui.refresh_candidates();
+        assert!(!ui.accept_candidate(), "host 写得完全对上了也直接发送，不卡住");
+        ui.input = "/land mac".into(); ui.refresh_candidates();
+        assert!(ui.accept_candidate() && ui.input == "/land mac-studio", "只对了一半：Enter 补齐");
+        ui.input = "@zzz".into(); ui.refresh_candidates();
+        assert!(ui.candidates.is_empty() && !ui.accept_candidate(), "没候选就不拦 Enter");
     }
 
     #[test]

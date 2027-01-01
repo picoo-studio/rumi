@@ -202,6 +202,15 @@ impl UiState {
         true
     }
 
+    /// `Enter`：候选开着且补全会改到输入，就补进输入（这一下不发送，跟 `Tab` 一样）；
+    /// 输入已经等于补全结果时返回 false，让 `Enter` 照常发送（`/land mac-studio` 这种补完再回车不能发不出去）。
+    pub(super) fn accept_candidate(&mut self) -> bool {
+        match self.candidates.get(self.cand_idx) {
+            Some(c) if c.insert != self.input => self.complete_candidate(),
+            _ => false,
+        }
+    }
+
     /// `Esc`：候选开着就只收候选（返回 true），别的事不动。
     pub(super) fn dismiss_candidates(&mut self) -> bool {
         if self.candidates.is_empty() { return false; }
