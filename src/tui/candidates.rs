@@ -69,6 +69,53 @@ fn host_candidates(input: &str, hosts: &[crate::session::LandHost]) -> Vec<Candi
     hosts.iter().filter(|h| h.alias.starts_with(prefix)).map(|h| Candidate { label: h.alias.clone(), detail: h.detail(), insert: format!("/land {}", h.alias) }).collect()
 }
 
+/// 当前正在打的是不是一段 `@名字`（末尾 token 以 `@` 开头、里面还没空格）：返回（前缀文本, @ 后面已输入的部分）。
+pub(super) fn at_stage(input: &str) -> Option<(String, String)> {
+    if input.contains('\n') { return None; }
+    let tok_start = input.rfind(char::is_whitespace).map_or(0, |i| i + input[i..].chars().next().map_or(1, |c| c.len_utf8()));
+    let rest = input[tok_start..].strip_prefix('@')?;
+    if rest.contains(char::is_whitespace) { return None; }
+    Some((input[..tok_start].to_string(), rest.to_string()))
+}
+
+/// `@` 名单文件（`config::mentions_file()` 指的那份；collab 的 `heartbeat` 写）。
+#[derive(serde::Deserialize)]
+struct MentionFile { #[serde(default)] agents: Vec<MentionAgent> }
+
+/// 名单里的一条：只认要显示的四样（其余字段忽略，写多写少都不炸）。
+#[derive(serde::Deserialize)]
+struct MentionAgent {
+    agent_id: String,
+    #[serde(default)] host_type: String,
+    #[serde(default)] effective_status: String,
+    #[serde(default)] stale: bool,
+    #[serde(default)] heartbeat_age_min: Option<f64>,
+    #[serde(default)] capabilities: Vec<String>,
+}
+
+/// `@` 候选：按名字前缀过滤，**离线的（`stale` 或 `effective_status=offline`）不列**；说明行写「谁·什么状态·心跳多久前·能力」。
+fn mention_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
+    let Some((prefix, typed)) = at_stage(input) else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let Ok(file) = serde_json::from_slice::<MentionFile>(&bytes) else { return Vec::new() };
+    let typed_lc = typed.to_lowercase();
+    let mut out: Vec<Candidate> = file.agents.into_iter()
+        .filter(|a| !a.agent_id.is_empty() && !a.stale && a.effective_status != "offline")
+        .filter(|a| { let lc = a.agent_id.to_lowercase(); let tail = lc.rsplit(':').next().unwrap_or(&lc).to_string(); lc.starts_with(&typed_lc) || tail.starts_with(&typed_lc) })
+        .map(|a| {
+            let hb = match a.heartbeat_age_min { Some(m) if m < 1.0 => "刚".to_string(), Some(m) => format!("{} 分钟前", m.round() as i64), None => "?".to_string() };
+            let detail = format!("{} · {} · 心跳 {} · {}", if a.host_type.is_empty() { "?" } else { &a.host_type },
+                                 if a.effective_status.is_empty() { "online" } else { &a.effective_status }, hb, a.capabilities.join(","));
+            Candidate { label: format!("@{}", a.agent_id), detail, insert: format!("{}@{} ", prefix, a.agent_id) }
+        }).collect();
+    out.sort_by(|x, y| x.label.cmp(&y.label));
+    out
+}
+
+fn mention_candidates(input: &str) -> Vec<Candidate> {
+    crate::config::mentions_file().map(|p| mention_candidates_from(input, &p)).unwrap_or_default()
+}
+
 /// 输入框上方的候选最多显示几行（多了在列表里滚，高亮那条一直在可视区）。
 pub(super) const CAND_MAX: usize = 6;
 /// 名字列与说明之间固定空几列（对齐后统一走它）。
@@ -124,6 +171,10 @@ impl UiState {
         if self.cand_input != self.input { self.cand_input = self.input.clone(); self.cand_hidden = false; self.cand_idx = 0; }
         let (cands, col) = if self.cand_hidden {
             (Vec::new(), self.cand_col)
+        } else if at_stage(&self.input).is_some() {
+            let cands = mention_candidates(&self.input);
+            let col = cands.iter().map(|c| UnicodeWidthStr::width(c.label.as_str())).max().unwrap_or(0);
+            (cands, col)
         } else if host_stage(&self.input) {
             let hosts = self.hosts.get_or_insert_with(crate::session::land_hosts);
             (host_candidates(&self.input, hosts), hosts.iter().map(|h| UnicodeWidthStr::width(h.alias.as_str())).max().unwrap_or(0))
@@ -209,5 +260,53 @@ mod tests {
         assert!(slash_commands().iter().all(|c| !c.desc.is_empty()), "每条命令都得有一句描述");
         assert_eq!(cmd_label_col(), slash_commands().iter().map(SlashCmd::label_width).max().unwrap());
         assert!(cmd_label_col() >= UnicodeWidthStr::width("/land <host> [--port <端口>]"), "最长的就是 /land 那条");
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    fn write_list(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("rumi-mentions-{tag}-{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"updated_at":"2027-01-01T13:44:00+08:00","stale_after_min":5.0,"agents":[
+            {"agent_id":"Mac:dsh","host_type":"desktop","effective_status":"online","stale":false,"heartbeat_age_min":2.4,"capabilities":["any","aide"]},
+            {"agent_id":"srv:b","host_type":"server","effective_status":"offline","stale":true,"heartbeat_age_min":40.0,"capabilities":["any"]}
+        ]}"#).unwrap();
+        p
+    }
+
+    #[test]
+    fn at_stage_only_when_a_token_starts_with_at_and_has_no_space() {
+        assert_eq!(at_stage("@"), Some((String::new(), String::new())));
+        assert_eq!(at_stage("@ds"), Some((String::new(), "ds".into())));
+        assert_eq!(at_stage("你好 @Mac:dsh"), Some(("你好 ".into(), "Mac:dsh".into())), "前面有字也行，前缀原样保留");
+        assert!(at_stage("@dsh 说一下").is_none(), "@ 那段已经打完了（有空格）就不该再浮");
+        assert!(at_stage("hello").is_none());
+        assert!(at_stage("/land").is_none());
+    }
+
+    #[test]
+    fn mention_candidates_read_the_configured_file_and_skip_offline() {
+        let p = write_list("main");
+        let cs = mention_candidates_from("@d", &p);
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert_eq!(cs[0].label, "@Mac:dsh");
+        assert!(cs[0].detail.starts_with("desktop · online · 心跳 2 分钟前 · any,aide"), "{:?}", cs[0].detail);
+        assert_eq!(cs[0].insert, "@Mac:dsh ", "补全整段带尾空格，接着打字");
+        let with_prefix = mention_candidates_from("这个给 @", &p);
+        assert_eq!(with_prefix.len(), 1, "离线的 srv:b 不列：{with_prefix:?}");
+        assert_eq!(with_prefix[0].insert, "这个给 @Mac:dsh ", "前缀原样保留");
+        assert!(mention_candidates_from("@srv", &p).is_empty(), "离线的人不该出现在候选里");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn mention_candidates_are_empty_when_file_is_missing_or_broken() {
+        assert!(mention_candidates_from("@x", std::path::Path::new("/nonexistent/agents.json")).is_empty());
+        let p = std::env::temp_dir().join(format!("rumi-mentions-bad-{}.json", std::process::id()));
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(mention_candidates_from("@x", &p).is_empty(), "坏文件不该炸");
+        let _ = std::fs::remove_file(&p);
     }
 }
