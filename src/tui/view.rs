@@ -1517,6 +1517,33 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
+    fn edge_repaint_writes_every_cell_including_the_blank_ones() {
+        use ratatui::{Terminal, backend::CrosstermBackend};
+        #[derive(Clone)]
+        struct Sink(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.borrow_mut().extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
+        ui.entries.push(Entry::User { text: "问一句".into() });
+        let sink = Sink(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+        let mut terminal = Terminal::new(CrosstermBackend::new(sink.clone())).unwrap();
+        terminal.draw(|f| draw(f, &mut ui)).unwrap();
+        sink.0.borrow_mut().clear();
+        // 普通一帧：内容没变，几乎什么都不写。
+        terminal.draw(|f| draw(f, &mut ui)).unwrap();
+        let plain = sink.0.borrow().len();
+        sink.0.borrow_mut().clear();
+        super::super::force_full_cells(&mut terminal);
+        terminal.draw(|f| draw(f, &mut ui)).unwrap();
+        let full = sink.0.borrow().len();
+        assert!(full > plain * 3, "整屏重写要真把整屏写出去：full={full} plain={plain}");
+        let spaces = sink.0.borrow().iter().filter(|b| **b == b' ').count();
+        assert!(spaces > 200, "空格（空白格）也得写出去，不然屏上旧字擦不掉：{spaces}");
+    }
+
+    #[test]
     fn wheel_at_the_edge_asks_for_a_full_repaint() {
         use crossterm::event::MouseEventKind;
         let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());

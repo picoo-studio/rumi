@@ -48,6 +48,14 @@ const RESYNC_DELAY: Duration = Duration::from_millis(250);
 const RESYNC_STEP: Duration = Duration::from_millis(450);
 const RESYNC_LEFT: u8 = 2;
 
+/// 把「上一帧」缓冲填成哨兵（`?`）：下一次 draw 的 diff 就变成逐格全写——空格也真写出去，
+/// 屏幕上早先帧留下的字这才擦得掉（只清两个缓冲时空格与空格相等、diff 跳过，旧字永远留在屏上）。
+fn force_full_cells<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) {
+    terminal.swap_buffers(); // 上一帧缓冲 → current，填哨兵
+    for cell in &mut terminal.current_buffer_mut().content { cell.set_symbol("?"); }
+    terminal.swap_buffers(); // 它成了 previous，下一帧 diff 逐格全写
+}
+
 /// 记下「重排后要补画」：首补在 `RESYNC_DELAY` 之后，之后再隔 `RESYNC_STEP` 补 `RESYNC_LEFT` 次。
 fn note_resize(ui: &mut UiState) { ui.resync_at = Some(Instant::now() + RESYNC_DELAY); ui.resync_left = RESYNC_LEFT; }
 
@@ -103,10 +111,11 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     terminal.clear()?;
                     if ui.resync_left > 0 { ui.resync_left -= 1; ui.resync_at = Some(Instant::now() + RESYNC_STEP); }
                 }
-                // 滚到头还在滚：整屏重写把终端视图拉回底部。
-                // 只把两个缓冲区清空（diff 就成全部单元），**不发 `ESC[2J`**：清屏那一下在终端上是黑一帧再画，
-                // 滚起来就是闪（`0.24.3` 用 `terminal.clear()` 就这么闪，用户 01-01 报）。
-                else if std::mem::take(&mut ui.want_repaint) { terminal.swap_buffers(); terminal.swap_buffers(); }
+                // 滚到头还在滚：把**每个格子**都真写出去（空格也写），一是把终端被滚走的视图钉回来，
+                // 二是把早先帧留在屏上的字真擦掉。做法：把「上一帧」缓冲填成哨兵，这一帧的 diff 就成了整屏。
+                // 只清两个缓冲不行（`0.24.4` 那样）：空格与空格相等 → diff 跳过 → 屏上旧字永远擦不掉（用户 01-01 报错位混排）；
+                // 也不能用 `terminal.clear()`：清屏是黑一帧再画，滚起来就闪（`0.24.3` 的毛病）。
+                else if std::mem::take(&mut ui.want_repaint) { force_full_cells(&mut terminal); }
                 terminal.draw(|frame| view::draw(frame, &mut ui))?;
                 // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
                 if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; }
