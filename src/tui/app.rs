@@ -20,6 +20,10 @@ use super::detail::PanelState;
 use super::history;
 use super::links::RenderLine;
 
+/// 插话（运行中按回车）的提示文字：既是给用户看的回执，也是渲染时认「这一行是插话」的标记
+/// （view 靠它把插话归入同一轮，不再重复带发言名）。
+pub(super) const STEER_HINT: &str = "已插话（下一轮生效）";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Entry {
@@ -336,7 +340,7 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
             if ui.running {
                 ui.entries.push(Entry::User { text: text.clone() });
                 ui.steer.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-                ui.push_hint("已插话（下一轮生效）");
+                ui.push_hint(STEER_HINT);
                 return;
             }
             spawn_turn(text, ui, agent, tx);

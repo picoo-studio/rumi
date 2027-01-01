@@ -21,8 +21,18 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
     start_turn(prompt, attached, ui, agent, tx);
 }
 
+/// 插话续接：插话那一行用户消息在按回车时就进了对话流（app）。这里只起下一轮，不再补一行——
+/// 否则同一句插话会出现两次，后面那轮还会再带一次发言名。
+pub(super) fn continue_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
+    begin_turn(prompt, Vec::new(), ui, agent, tx, false);
+}
+
 pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    ui.entries.push(Entry::User { text: prompt.clone() });
+    begin_turn(prompt, attached, ui, agent, tx, true);
+}
+
+fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>, push_user: bool) {
+    if push_user { ui.entries.push(Entry::User { text: prompt.clone() }); }
     ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; ui.scroll_from_bottom = 0; ui.running = true;
 
     let history = turn::seed(&ui.history);

@@ -136,7 +136,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     apply_agent_msg(msg, &mut ui);
                     if !ui.running {
                         let rest: Vec<String> = ui.steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
-                        if !rest.is_empty() { agent::spawn_turn(rest.join("\n"), &mut ui, &agent, &tx); }
+                        if !rest.is_empty() { agent::continue_turn(rest.join("\n"), &mut ui, &agent, &tx); }
                     }
                     dirty = true;
                 }

@@ -418,11 +418,18 @@ fn spotlight_spans(palette: &Palette, text: &str) -> Vec<Span<'static>> {
 fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
     let mut out = vec![Group::default(); entries.len()];
     let mut k = 0usize;
+    // 插话（运行中追加的输入）不新起一轮：插话那行用户消息、紧随的「已插话」提示都算在这一组里，
+    // 后面接的正文不再重复带发言名（用户 01-01 定：追问那一轮内只展示一个人名）。
+    let is_steer = |i: usize| match &entries[i] {
+        Entry::User { .. } => matches!(entries.get(i + 1), Some(Entry::Hint { text }) if text == super::app::STEER_HINT),
+        Entry::Hint { text } => text == super::app::STEER_HINT,
+        _ => false,
+    };
+    let is_part = |i: usize| is_steer(i) || matches!(entries[i], Entry::Assistant { .. } | Entry::Tool { .. });
     while k < entries.len() {
-        let is_part = |e: &Entry| matches!(e, Entry::Assistant { .. } | Entry::Tool { .. });
-        if !is_part(&entries[k]) { k += 1; continue; }
+        if !is_part(k) { k += 1; continue; }
         let start = k;
-        while k < entries.len() && is_part(&entries[k]) { k += 1; }
+        while k < entries.len() && is_part(k) { k += 1; }
         let texts = entries[start..k].iter().filter(|e| matches!(e, Entry::Assistant { .. })).count();
         let merged = texts >= 2 || (texts >= 1 && k == entries.len() && tail_running);
         if !merged { continue; }
@@ -1110,6 +1117,23 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let (i_first, i_second, i_next) = (at("段一"), at("段二"), at("问二"));
         assert_eq!(i_second - i_first - 1, 1, "折叠回合的段间只空 1 行：{joined}");
         assert_eq!(i_next - i_second - 1, 1, "折叠回合结束后仍只空 1 行：{joined}");
+    }
+
+    #[test]
+    fn steer_round_keeps_a_single_name() {
+        // 运行中插话（追问）：插话那行不新起一轮——整轮只首次带发言名，后续正文直接接上。
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = vec![
+            Entry::User { text: "问一".into() },
+            Entry::Assistant { text: "答一。".into() },
+            Entry::User { text: "插话一句".into() },
+            Entry::Hint { text: crate::tui::app::STEER_HINT.into() },
+            Entry::Assistant { text: "答插话。".into() },
+        ];
+        let rows = screen_rows(&mut ui, 60, 20);
+        let joined = rows.join("\n");
+        assert_eq!(rows.iter().filter(|r| r.contains(crate::agent_name().as_str())).count(), 1, "追问那一轮内只一个人名：{joined}");
+        assert!(joined.contains("插话一句") && joined.contains("答插话"), "插话与后续答复都要看得见：{joined}");
     }
 
     #[test]
