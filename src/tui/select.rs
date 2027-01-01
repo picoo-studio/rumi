@@ -282,12 +282,15 @@ mod tests {
         ui.entries.push(Entry::Assistant { text: "hello world".into() });
         let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
         terminal.draw(|f| super::super::view::draw(f, &mut ui)).unwrap();
-        // 屏上第 2 行（y=1）是正文 "  hello world"：列 2..=6 是 hello。
-        super::down(2, 1, &mut ui);
-        super::drag(6, 1, &mut ui);
+        // 正文那一行（`  hello world`）在哪由尾部空行数决定，不写死行号；列 2..=6 是 hello。
+        let y = (0..8u16)
+            .find(|&y| (0..30u16).any(|x| terminal.backend().buffer()[(x, y)].symbol() == "h"))
+            .expect("屏幕上找不到正文那一行");
+        super::down(2, y, &mut ui);
+        super::drag(6, y, &mut ui);
         terminal.draw(|f| super::super::view::draw(f, &mut ui)).unwrap();
         let accent = ui.palette.accent;
-        let bg: Vec<_> = (0..10).map(|x| terminal.backend().buffer()[(x, 1)].bg).collect();
+        let bg: Vec<_> = (0..10).map(|x| terminal.backend().buffer()[(x, y)].bg).collect();
         assert!(bg[2..7].iter().all(|&c| c == accent), "{bg:?}");
         assert!(bg[..2].iter().chain(&bg[7..]).all(|&c| c != accent), "{bg:?}");
     }

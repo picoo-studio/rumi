@@ -19,8 +19,9 @@ use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
 const INPUT_MAX_ROWS: usize = 6;
 const BODY_INDENT: &str = "  ";
-/// 一条回复（回话记录）下方的空行数：两行比一行更能把一轮跟下一轮分开（用户 01-01 定）。
-const REPLY_TAIL_BLANKS: usize = 2;
+/// 单段回复（一段带发言名）下方的空行数：用户 01-01 先要 +1、再要 +2，定 4 行；
+/// 折叠成一回合的多段回复不照这个数，段间与结束仍只空 1 行。
+const REPLY_TAIL_BLANKS: usize = 4;
 
 enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
@@ -209,8 +210,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             b.push(Line::from(Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
                         }
                         b.extend(render_assistant_body(ui, text, width));
-                        // 回话记录（回复块）下方留两行空白：与下一轮用户提问分得更开（用户 01-01 定）。
-                        for _ in 0..REPLY_TAIL_BLANKS { b.push(RenderLine::default()); }
+                        // 回话下方空几行：只有单段回复（一段带发言名）才空 REPLY_TAIL_BLANKS 行；
+                        // 折叠成一个回合的多段回复（grouped）之间仍只空 1 行（用户 01-01 定）。
+                        let tail = if mark.grouped { 1 } else { REPLY_TAIL_BLANKS };
+                        for _ in 0..tail { b.push(RenderLine::default()); }
                         b
                     }
                     Entry::System { text } | Entry::Hint { text } => {
@@ -271,7 +274,22 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
     }
 
-    let max_scroll = total.saturating_sub(view_h);
+    // 尾部的空白行（回复下方的留白）只算视口余量，不参与滚动：不然屏幕矮时正文会被顶出去。
+    let mut tail_blank = 0usize;
+    'blocks: for block in blocks.iter().rev() {
+        let slice: &[RenderLine] = match block {
+            BlockRef::Cached(idx) => {
+                let mark = groups.get(*idx).copied().unwrap_or_default();
+                cache.get(*idx, mark).unwrap_or(&[])
+            }
+            BlockRef::Owned(lines) => lines,
+        };
+        for line in slice.iter().rev() {
+            let blank = line.web.is_empty() && line.line.spans.iter().all(|s| s.content.trim().is_empty());
+            if blank { tail_blank += 1; } else { break 'blocks; }
+        }
+    }
+    let max_scroll = total.saturating_sub(tail_blank).saturating_sub(view_h);
     ui.scroll_from_bottom = ui.scroll_from_bottom.min(max_scroll);
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
@@ -1058,21 +1076,40 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
-    fn reply_leaves_two_blank_rows_below() {
+    fn single_segment_reply_leaves_four_blank_rows() {
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.entries = vec![
             Entry::User { text: "问一".into() },
             Entry::Assistant { text: "答一".into() },
             Entry::User { text: "问二".into() },
         ];
-        let rows = screen_rows(&mut ui, 60, 14);
+        let rows = screen_rows(&mut ui, 60, 16);
         let joined = rows.join("\n");
         let i_ans = rows.iter().position(|r| r.contains("答一")).unwrap_or_else(|| panic!("缺答复行：{joined}"));
         let i_next = rows.iter().position(|r| r.contains("问二")).unwrap_or_else(|| panic!("缺下一句：{joined}"));
-        assert_eq!(i_next - i_ans - 1, REPLY_TAIL_BLANKS, "回复下方留 {REPLY_TAIL_BLANKS} 行空白：{joined}");
+        assert_eq!(i_next - i_ans - 1, REPLY_TAIL_BLANKS, "单段回复下方留 {REPLY_TAIL_BLANKS} 行空白：{joined}");
         for row in &rows[i_ans + 1..i_next] {
             assert!(row.is_empty(), "回复下方这几行必须是空白：{row:?}");
         }
+    }
+
+    #[test]
+    fn folded_reply_keeps_one_blank_row() {
+        let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = vec![
+            Entry::User { text: "问一".into() },
+            Entry::Assistant { text: "段一".into() },
+            t("shell"),
+            Entry::Assistant { text: "段二".into() },
+            Entry::User { text: "问二".into() },
+        ];
+        let rows = screen_rows(&mut ui, 60, 18);
+        let joined = rows.join("\n");
+        let at = |s: &str| rows.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("缺「{s}」：{joined}"));
+        let (i_first, i_second, i_next) = (at("段一"), at("段二"), at("问二"));
+        assert_eq!(i_second - i_first - 1, 1, "折叠回合的段间只空 1 行：{joined}");
+        assert_eq!(i_next - i_second - 1, 1, "折叠回合结束后仍只空 1 行：{joined}");
     }
 
     #[test]
