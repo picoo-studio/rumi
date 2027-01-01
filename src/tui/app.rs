@@ -19,13 +19,12 @@ use super::clipboard;
 use super::detail::PanelState;
 use super::history;
 use super::links::RenderLine;
-use super::platform::hhmmss_now;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Entry {
-    User { text: String, ts: String },
-    Assistant { text: String, ts: String },
+    User { text: String },
+    Assistant { text: String },
     Tool { #[serde(skip)] call_id: Option<CallId>, name: String, hint: String, done: bool, is_err: bool },
     System { text: String },
     /// 会话内的临时提示（原 toast）：进对话流、不落盘，重启即消失。
@@ -210,7 +209,7 @@ impl UiState {
     pub(super) fn flush_streaming(&mut self) {
         if !self.streaming.trim().is_empty() {
             let text = std::mem::take(&mut self.streaming);
-            self.entries.push(Entry::Assistant { text, ts: hhmmss_now() });
+            self.entries.push(Entry::Assistant { text });
         } else {
             self.streaming.clear();
         }
@@ -338,7 +337,7 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
             let text = ui.take_input();
             if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
             if ui.running {
-                ui.entries.push(Entry::User { text: text.clone(), ts: hhmmss_now() });
+                ui.entries.push(Entry::User { text: text.clone() });
                 ui.steer.lock().unwrap_or_else(|e| e.into_inner()).push(text);
                 ui.push_hint("已插话（下一轮生效）");
                 return;
@@ -428,7 +427,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/land" => { land_command(text, ui); }
         "/help" | "/?" => {
-            ui.entries.push(Entry::Assistant { text: help_from_readme(), ts: hhmmss_now() });
+            ui.entries.push(Entry::Assistant { text: help_from_readme() });
             ui.scroll_from_bottom = 0;
         }
         _ if cmd.starts_with('/') => ui.push_notice(format!("未知命令：{cmd}（输入 /help 查看）")),

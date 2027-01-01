@@ -279,7 +279,7 @@ mod tests {
         use super::super::app::Entry;
 
         let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
-        ui.entries.push(Entry::Assistant { text: "hello world".into(), ts: "10:00:00".into() });
+        ui.entries.push(Entry::Assistant { text: "hello world".into() });
         let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
         terminal.draw(|f| super::super::view::draw(f, &mut ui)).unwrap();
         // 屏上第 2 行（y=1）是正文 "  hello world"：列 2..=6 是 hello。

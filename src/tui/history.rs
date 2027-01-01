@@ -175,8 +175,8 @@ mod tests {
 
     #[test]
     fn copy_text_takes_last_reply_or_whole_transcript() {
-        let a = |x: &str| Entry::Assistant { text: x.into(), ts: "10:00:00".into() };
-        let e = [Entry::User { text: "问".into(), ts: "09:59:00".into() }, Entry::Tool { call_id: None, name: "shell".into(), hint: "ls".into(), done: true, is_err: false }, a("一"), a("二")];
+        let a = |x: &str| Entry::Assistant { text: x.into() };
+        let e = [Entry::User { text: "问".into() }, Entry::Tool { call_id: None, name: "shell".into(), hint: "ls".into(), done: true, is_err: false }, a("一"), a("二")];
         assert_eq!(copy_text("", &e), "二");
         assert_eq!(copy_text("2", &e), "一");
         assert_eq!(copy_text("9", &e), "");
@@ -188,7 +188,7 @@ mod tests {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("rumi-history-hint-{n}/hist.json"));
         let entries = vec![
-            Entry::User { text: "问".into(), ts: "10:00:00".into() },
+            Entry::User { text: "问".into() },
             Entry::Hint { text: "已复制 3 字".into() },
             Entry::System { text: "提示".into() },
         ];
@@ -205,9 +205,9 @@ mod tests {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("rumi-history-test-{n}/hist.json"));
         let entries = vec![
-            Entry::User { text: "你好".into(), ts: "10:00:00".into() },
+            Entry::User { text: "你好".into() },
             Entry::Tool { call_id: None, name: "read".into(), hint: "src/main.rs".into(), done: true, is_err: false },
-            Entry::Assistant { text: "你好，有什么需要？".into(), ts: "10:00:02".into() },
+            Entry::Assistant { text: "你好，有什么需要？".into() },
             Entry::System { text: "提示".into() },
             Entry::Error { text: "出错".into() },
         ];

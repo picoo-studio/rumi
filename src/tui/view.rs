@@ -190,8 +190,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let mark = groups.get(i).copied().unwrap_or_default();
             if cache.get(i, mark).is_none() {
                 let block = match &ui.entries[i] {
-                    Entry::User { text, ts } => {
-                        let mut b = vec![RenderLine::from(Line::from(Span::styled(ts.clone(), Style::default().fg(p.dim))).right_aligned())];
+                    Entry::User { text } => {
+                        let mut b: Vec<RenderLine> = Vec::new();
                         // 一轮对话的第一句（用户提问）也用二档正文色：不再抢一档白粗的位置。
                         // 贴图占位 `[图片 <文件名>]` 染成链接（点开 = 预览.app）；图已不在就还是普通文字。
                         let spans = user_bubble_spans(text, &p, clipboard_dir().as_deref());
@@ -200,14 +200,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b.push(RenderLine::default());
                         b
                     }
-                    Entry::Assistant { text, ts } => {
+                    Entry::Assistant { text } => {
                         let mut b: Vec<RenderLine> = Vec::new();
-                        // 合并组内只有首段带 `rumi 时间`，其余段直接接着写。
+                        // 合并组内只有首段带发言名（`manas`），其余段直接接着写；不再挂时间。
                         if !mark.grouped || mark.named {
-                            b.push(Line::from(vec![
-                                Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD)),
-                                Span::styled(format!("  {ts}"), Style::default().fg(p.dim)),
-                            ]).into());
+                            b.push(Line::from(Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
                         }
                         b.extend(render_assistant_body(ui, text, width));
                         b.push(RenderLine::default());
@@ -395,7 +392,7 @@ fn spotlight_spans(palette: &Palette, text: &str) -> Vec<Span<'static>> {
 }
 
 /// 同一回合里 rumi 的正文和工具行是连着的多段：出现 ≥2 段正文时并成一组，
-/// 只首段带 `rumi 时间`，其余段（含中间的工具行）直接接着排（不再画连接线）。
+/// 只首段带发言名，其余段（含中间的工具行）直接接着排（不再画连接线）；不显示消息时间。
 /// `tail_running`：回合还在跑时，末尾那条已有正文的 run 立即按合并渲染（流式续段不闪标题）。
 fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
     let mut out = vec![Group::default(); entries.len()];
@@ -979,8 +976,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let mut ui = UiState::new(p, "t".into(), ".".into());
         ui.entries = vec![
-            Entry::User { text: "q".into(), ts: "09:59:00".into() },
-            Entry::Assistant { text: "见 [MD](docs/ARCHITECTURE.md) 与 正文".into(), ts: "10:00:00".into() },
+            Entry::User { text: "q".into() },
+            Entry::Assistant { text: "见 [MD](docs/ARCHITECTURE.md) 与 正文".into() },
         ];
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
@@ -1023,11 +1020,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let t = |n: &str| Entry::Tool { call_id: None, name: n.into(), hint: String::new(), done: true, is_err: false };
         // 与真实历史一致的一回合：工具 → 正文 → 工具 → 正文（工具不落行，但分组仍按整回合算）。
         let entries = vec![
-            Entry::User { text: "aide list".into(), ts: "20:42:52".into() },
+            Entry::User { text: "aide list".into() },
             t("mcp"),
-            Entry::Assistant { text: "已加载 aide 服务。".into(), ts: "20:42:54".into() },
+            Entry::Assistant { text: "已加载 aide 服务。".into() },
             t("aide__list_sessions"),
-            Entry::Assistant { text: "共有 82 个会话。".into(), ts: "20:42:56".into() },
+            Entry::Assistant { text: "共有 82 个会话。".into() },
         ];
         let groups = reply_groups(&entries, false);
         assert!(groups[1].grouped && groups[2].grouped && groups[2].named && groups[3].grouped && groups[4].grouped && !groups[4].named, "{groups:?}");
@@ -1038,9 +1035,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.scroll_from_bottom = 0;
         let rows = screen_rows(&mut ui, 60, 16);
         let joined = rows.join("\n");
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "{joined}");
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字");
-        assert!(!joined.contains("20:42:56"), "中间段不再带时间标题：{joined}");
+        let name = crate::agent_name();
+        assert_eq!(rows.iter().filter(|r| r.contains(name.as_str())).count(), 1, "只首段带名字");
+        assert!(!joined.contains("20:42"), "不再显示消息时间（时间戳随 0.19.8 去掉）：{joined}");
         let first_body = rows.iter().position(|r| r.contains("已加载 aide 服务")).unwrap();
         let second_body = rows.iter().position(|r| r.contains("共有 82 个会话")).unwrap();
         for row in [first_body, second_body] {
@@ -1048,20 +1045,20 @@ use crate::tui::app::TOKEN_HOLD_MS;
         }
         assert!(!joined.contains("mcp") && !joined.contains("aide__list_sessions"), "工具动作不落行：{joined}");
         assert!(!joined.contains('│'), "不再有连接线：{joined}");
-        assert!(rows[rows.iter().position(|r| r.contains("rumi")).unwrap()].starts_with("rumi"), "{joined}");
+        assert!(rows[rows.iter().position(|r| r.contains(name.as_str())).unwrap()].starts_with(name.as_str()), "{joined}");
         // 单段回复保持原样：有名字、无连接线。
-        let single = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() }, Entry::Assistant { text: "只有一段。".into(), ts: "10:00:00".into() }];
+        let single = vec![Entry::User { text: "q".into() }, Entry::Assistant { text: "只有一段。".into() }];
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
         ui.entries = single;
         let joined = screen_rows(&mut ui, 60, 12).join("\n");
-        assert!(joined.contains("rumi  10:00:00") && !joined.contains('│'), "{joined}");
+        assert!(joined.contains(name.as_str()) && !joined.contains('│') && !joined.contains("10:00:00"), "{joined}");
     }
 
     #[test]
     fn running_turn_streams_the_next_segment_as_a_continuation() {
         let entries = vec![
-            Entry::User { text: "q".into(), ts: "09:59:00".into() },
-            Entry::Assistant { text: "第一段。".into(), ts: "10:00:00".into() },
+            Entry::User { text: "q".into() },
+            Entry::Assistant { text: "第一段。".into() },
             Entry::Tool { call_id: None, name: "shell".into(), hint: String::new(), done: true, is_err: false },
         ];
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
@@ -1070,7 +1067,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.streaming = "第二段正在输出".into();
         let rows = screen_rows(&mut ui, 60, 16);
         let joined = rows.join("\n");
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "{joined}");
+        assert_eq!(rows.iter().filter(|r| r.contains(crate::agent_name().as_str())).count(), 1, "{joined}");
         let streamed = rows.iter().position(|r| r.contains("第二段正在输出")).unwrap();
         assert!(rows[streamed].starts_with(BODY_INDENT), "{joined}");
     }
@@ -1080,11 +1077,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let mut ui = UiState::new(p, "t".into(), ".".into());
         ui.entries = vec![
-            Entry::User { text: "q".into(), ts: "09:59:00".into() },
-            Entry::Assistant { text: "先看一下。".into(), ts: "10:00:00".into() },
+            Entry::User { text: "q".into() },
+            Entry::Assistant { text: "先看一下。".into() },
             Entry::Tool { call_id: None, name: "shell".into(), hint: "git status".into(), done: true, is_err: true },
             Entry::Tool { call_id: None, name: "edit".into(), hint: "view.rs".into(), done: false, is_err: false },
-            Entry::Assistant { text: "看完了。".into(), ts: "10:00:05".into() },
+            Entry::Assistant { text: "看完了。".into() },
         ];
         ui.running = true;
         ui.active_tool = Some("edit".into());
@@ -1097,8 +1094,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert!(row.starts_with(BODY_INDENT), "与正文首字对齐：{row:?}");
         assert!(row.starts_with(&format!("{BODY_INDENT}正在")), "没有前缀记号：{row:?}");
         assert!(row.contains("正在 edit：view.rs"), "运行中带参数：{row:?}");
-        // 两个正文段仍属同一组：只有第一段带 rumi 时间，段间留空行。
-        assert_eq!(rows.iter().filter(|r| r.contains("rumi")).count(), 1, "只首段带名字：{joined}");
+        // 两个正文段仍属同一组：只有第一段带发言名，段间留空行。
+        assert_eq!(rows.iter().filter(|r| r.contains(crate::agent_name().as_str())).count(), 1, "只首段带名字：{joined}");
         let i_first = rows.iter().position(|r| r.contains("先看一下")).unwrap();
         let i_second = rows.iter().position(|r| r.contains("看完了")).unwrap();
         assert!(i_second > i_first + 1 && rows[i_first + 1].is_empty(), "段间仍留空行：{joined}");
@@ -1110,8 +1107,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let body = ui.palette.body;
         ui.entries = vec![
-            Entry::User { text: "问句甲乙".into(), ts: "09:59:00".into() },
-            Entry::Assistant { text: "答句丙丁".into(), ts: "10:00:00".into() },
+            Entry::User { text: "问句甲乙".into() },
+            Entry::Assistant { text: "答句丙丁".into() },
         ];
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
@@ -1258,8 +1255,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
     /// n 轮很短的一问一答（供「视口下方藏着几轮」这类测试用）。
     fn short_rounds(n: usize) -> Vec<Entry> {
         (0..n).flat_map(|i| [
-            Entry::User { text: format!("问{i}"), ts: "09:59:00".into() },
-            Entry::Assistant { text: format!("答{i}"), ts: "10:00:00".into() },
+            Entry::User { text: format!("问{i}") },
+            Entry::Assistant { text: format!("答{i}") },
         ]).collect()
     }
 
@@ -1272,7 +1269,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.scroll_from_bottom = usize::MAX / 2;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         assert!(ui.jump_hit.is_none(), "9 轮滚到顶，视口下方不够 10 轮 → 不出按钮");
-        ui.entries = short_rounds(12);
+        ui.entries = short_rounds(13);
         ui.scroll_from_bottom = usize::MAX / 2;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, false)).unwrap();
         assert!(ui.jump_hit.is_some(), "12 轮滚到顶，下面还藏着 10 轮 → 出按钮");
@@ -1283,8 +1280,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
         let body: String = (0..40).map(|i| format!("行{i}")).collect::<Vec<_>>().join("\n");
-        let mut entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
-                          Entry::Assistant { text: body, ts: "10:00:00".into() }];
+        let mut entries = vec![Entry::User { text: "q".into() },
+                          Entry::Assistant { text: body }];
         entries.extend(short_rounds(10));
         ui.entries = entries;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
@@ -1335,8 +1332,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), ".".into());
         // 每行都是一段长行内代码（带 code_bg）：按钮块整块压在带底色的内容上。
         let code = format!("`{}`", "x".repeat(52));
-        let mut entries = vec![Entry::User { text: "q".into(), ts: "09:59:00".into() },
-                          Entry::Assistant { text: (0..30).map(|_| code.clone()).collect::<Vec<_>>().join("\n"), ts: "10:00:00".into() }];
+        let mut entries = vec![Entry::User { text: "q".into() },
+                          Entry::Assistant { text: (0..30).map(|_| code.clone()).collect::<Vec<_>>().join("\n") }];
         entries.extend(short_rounds(10));
         ui.entries = entries;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();

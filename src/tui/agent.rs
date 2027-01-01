@@ -10,7 +10,6 @@ use tokio::sync::mpsc;
 use crate::turn::{self, AgentMsg};
 
 use super::app::{Entry, TOKEN_HOLD_MS, TokenAnim, UiState};
-use super::platform::hhmmss_now;
 
 pub(crate) use crate::turn::SteerQueue;
 
@@ -23,7 +22,7 @@ pub(super) fn spawn_turn(prompt: String, ui: &mut UiState, agent: &Agent, tx: &m
 }
 
 pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    ui.entries.push(Entry::User { text: prompt.clone(), ts: hhmmss_now() });
+    ui.entries.push(Entry::User { text: prompt.clone() });
     ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; ui.scroll_from_bottom = 0; ui.running = true;
 
     let history = turn::seed(&ui.history);
@@ -70,7 +69,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; }
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
-            if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output, ts: hhmmss_now() }); }
+            if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output }); }
             ui.history.extend(messages); ui.save_history();
         }
         AgentMsg::Failed(err) => {
@@ -103,7 +102,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                     ui.history = c.history;
                     ui.entries = vec![
                         Entry::System { text: format!("上下文已压缩：较早的 {} 条消息 → 摘要，保留最近 {} 条原文{}", c.old_count, c.kept_count, if c.archived.is_some() { "，旧历史已存档" } else { "" }) },
-                        Entry::Assistant { text: c.summary, ts: hhmmss_now() },
+                        Entry::Assistant { text: c.summary },
                     ];
                     ui.transcript_cache.clear(); ui.scroll_from_bottom = 0;
                     ui.save_history();
