@@ -40,13 +40,16 @@ use platform::{macos_cmd_down, macos_v_key_down, macos_window_is_frontmost};
 const WHEEL_STEP: usize = 3;
 const FRAME_MIN: Duration = Duration::from_millis(16);
 const SCROLL_FRAME_MIN: Duration = Duration::from_millis(33);
-/// 窗口改尺寸后多久补一次「清屏＋全量重画」。macOS「终端」改尺寸时会把缓冲区内容重新折行（reflow），
+/// 窗口改尺寸后多久开始补「清屏＋全量重画」。macOS「终端」改尺寸时会把缓冲区内容重新折行（reflow），
 /// 这一下有时晚于程序自己那一帧（ratatui 的 autoresize 已经清屏重画过一次）→ 刚画好的帧又被折成乱码，
-/// 屏幕上就是新旧两套文字叠在一起。过一会儿再清一次屏、全量重写就盖掉了（用户 01-01 报）。
+/// 屏幕上就是新旧两套文字叠着（用户 01-01 报）。折行的时刻拿不准，所以隔一会儿连补几次。
 const RESYNC_DELAY: Duration = Duration::from_millis(250);
+/// 补画之间的间隔与次数：首补之后再来 `RESYNC_LEFT` 次（拖得久一点才折完的那种也盖得住）。
+const RESYNC_STEP: Duration = Duration::from_millis(450);
+const RESYNC_LEFT: u8 = 2;
 
-/// 记下「重排后要补画一次」：到点由绘制循环做一次清屏＋全量重画（见 `RESYNC_DELAY`）。
-fn note_resize(ui: &mut UiState) { ui.resync_at = Some(Instant::now() + RESYNC_DELAY); }
+/// 记下「重排后要补画」：首补在 `RESYNC_DELAY` 之后，之后再隔 `RESYNC_STEP` 补 `RESYNC_LEFT` 次。
+fn note_resize(ui: &mut UiState) { ui.resync_at = Some(Instant::now() + RESYNC_DELAY); ui.resync_left = RESYNC_LEFT; }
 
 struct TermGuard;
 
@@ -94,8 +97,12 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
         if dirty && last_draw.elapsed() >= frame_gap {
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             let draw_res = (|| -> io::Result<()> {
-                // 窗口刚改过尺寸：过一会儿补一次清屏＋全量重画（见 `note_resize`）。
-                if ui.resync_at.is_some_and(|at| Instant::now() >= at) { ui.resync_at = None; terminal.clear()?; }
+                // 窗口刚改过尺寸：过一会儿补几次清屏＋全量重画（见 `note_resize`）。
+                if ui.resync_at.is_some_and(|at| Instant::now() >= at) {
+                    ui.resync_at = None;
+                    terminal.clear()?;
+                    if ui.resync_left > 0 { ui.resync_left -= 1; ui.resync_at = Some(Instant::now() + RESYNC_STEP); }
+                }
                 // 滚到头还在滚：整屏重写把终端视图拉回底部。
                 // 只把两个缓冲区清空（diff 就成全部单元），**不发 `ESC[2J`**：清屏那一下在终端上是黑一帧再画，
                 // 滚起来就是闪（`0.24.3` 用 `terminal.clear()` 就这么闪，用户 01-01 报）。

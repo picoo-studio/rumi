@@ -1513,6 +1513,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let left = at.saturating_duration_since(Instant::now());
         assert!(left <= super::super::RESYNC_DELAY, "补画时刻就在 RESYNC_DELAY 之内：{left:?}");
         assert!(left > Duration::ZERO, "是往后定闹钟，不是立刻重画（立刻那一帧 ratatui 自己会清）");
+        assert_eq!(ui.resync_left, super::super::RESYNC_LEFT, "首补之后还要隔一会儿再补几次（折行时刻拿不准）");
     }
 
     #[test]
