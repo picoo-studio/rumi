@@ -16,14 +16,21 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// 受 TCC 保护、在家目录顶层的目录名；整棵子树拒绝读写（对应 `SystemPolicyDesktop/Documents/DownloadsFolder` 与 App 数据权限）。
 pub(crate) const PROTECTED: [&str; 7] = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Movies", "Library"];
 
+/// 受保护目录里放行的窄子树（相对 HOME）。dws 的 macOS 凭据就在
+/// `~/Library/Application Support/dws-cli/`（`dws auth migrate-keychain` 迁完也还在那），
+/// 无头轮要靠它读写 AI 表格（manas 正本）——否则每轮写卡全部 EPERM。只开这一个子树，其余 Library 照旧拒。
+pub(crate) const ALLOW_WITHIN: [&str; 1] = ["Library/Application Support/dws-cli"];
+
 /// profile 里的路径字面量（转义 `\` 与 `"`）。
 fn literal(path: &Path) -> String { format!("\"{}\"", path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")) }
 
-/// sandbox profile：默认放行（网络、系统库、`~/.rumi` 照常），只拒读写受保护目录。
+/// sandbox profile：默认放行（网络、系统库、`~/.rumi` 照常），只拒读写受保护目录；再对 `ALLOW_WITHIN` 开窄口子
 pub(crate) fn profile(home: &Path) -> String {
     let mut out = String::from("(version 1)\n(allow default)\n(deny file-read* file-write*\n");
     for dir in PROTECTED { out.push_str(&format!("  (subpath {})\n", literal(&home.join(dir)))); }
     out.push_str(")\n");
+    // SBPL 后写的规则覆盖前写的：deny 整棵之后补 allow，只放行那几个子树。
+    for rel in ALLOW_WITHIN { out.push_str(&format!("(allow file-read* file-write* (subpath {}))\n", literal(&home.join(rel)))); }
     out
 }
 
@@ -61,6 +68,15 @@ mod tests {
         assert!(p.starts_with("(version 1)\n(allow default)\n(deny file-read* file-write*\n"));
         for dir in PROTECTED { assert!(p.contains(&format!("(subpath \"/Users/someone/{dir}\")")), "缺 {dir}: {p}"); }
         assert_eq!(literal(Path::new("/a\"b\\c")), "\"/a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn profile_allows_dws_credential_subtree_after_the_deny() {
+        let p = profile(&home());
+        let allow = "(allow file-read* file-write* (subpath \"/Users/someone/Library/Application Support/dws-cli\"))\n";
+        let deny_end = p.find("  (subpath \"/Users/someone/Library\")\n)\n").expect("Library 的 deny 行应在");
+        assert!(p[deny_end..].contains(allow), "allow 必须在 deny 之后才盖得住: {p}");
+        assert_eq!(ALLOW_WITHIN.len(), 1, "口子保持窄：只 dws 凭据一处");
     }
 
     #[test]
