@@ -1,5 +1,6 @@
 //! 输入框上方的候选：一个机制两种来源——第一段是斜杠命令（从内嵌 README「用法速览」抽，与 `/help` 同源），
-//! `/land` 的第二段是 host（`session::land_hosts()`，跟 `rumi land` 空参、`/land` 空参同一份清单）。
+//! 第二段是参数：`/land` 的 host（`session::land_hosts()`，跟 `rumi land` 空参、`/land` 空参同一份清单）、
+//! `/model` 的模型（网关 `/models`，启动时拿的那份）。
 
 use std::sync::OnceLock;
 
@@ -53,20 +54,37 @@ fn cmd_candidates(input: &str) -> Vec<Candidate> {
     slash_commands().iter().filter(|c| c.cmd.starts_with(input)).map(|c| Candidate { label: c.label(), detail: c.desc.clone(), insert: format!("{} ", c.cmd) }).collect()
 }
 
-/// 是不是在 `/land` 的第二段（那一段的候选是 host 而不是命令）。
-fn host_stage(input: &str) -> bool {
+/// 是不是在某个命令的参数段（第二段：那一段的候选是参数值而不是命令本身）。
+/// `<cmd> `（刚敲完空格）或 `<cmd> <已打一半>`（还没敲空格）算；敲到第三段就不算了。
+fn arg_stage(input: &str, cmd: &str) -> bool {
     let toks: Vec<&str> = input.split_whitespace().collect();
     match toks.len() {
-        1 => toks[0] == "/land" && input.ends_with(' '),
-        2 => toks[0] == "/land" && !input.ends_with(' '),
+        1 => toks[0] == cmd && input.ends_with(' '),
+        2 => toks[0] == cmd && !input.ends_with(' '),
         _ => false,
     }
 }
+
+/// 是不是在 `/land` 的第二段（那一段的候选是 host 而不是命令）。
+fn host_stage(input: &str) -> bool { arg_stage(input, "/land") }
+
+/// 是不是在 `/model` 的第二段（候选是模型清单）。
+fn model_stage(input: &str) -> bool { arg_stage(input, "/model") }
 
 /// `/land` 第二段的候选：别名 + 地址；补全不加尾空格，方便接着敲 `--port`。
 fn host_candidates(input: &str, hosts: &[crate::session::LandHost]) -> Vec<Candidate> {
     let prefix = input.split_whitespace().nth(1).unwrap_or("");
     hosts.iter().filter(|h| h.alias.starts_with(prefix)).map(|h| Candidate { label: h.alias.clone(), detail: h.detail(), insert: format!("/land {}", h.alias) }).collect()
+}
+
+/// `/model` 第二段的候选：id + 人看的名字（`display_name`）；id 或名字里含已打的一半就算命中
+/// （`/model deepseek` 能浮出 `qwenwork-enterprise/deepseek-v4-pro`）；补全不加尾空格，补完直接回车。
+fn model_candidates(input: &str, models: &[crate::models::ModelOption]) -> Vec<Candidate> {
+    let typed = input.split_whitespace().nth(1).unwrap_or("").to_lowercase();
+    models.iter()
+        .filter(|m| m.id.to_lowercase().contains(&typed) || m.name.to_lowercase().contains(&typed))
+        .map(|m| Candidate { label: m.id.clone(), detail: m.name.clone(), insert: format!("/model {}", m.id) })
+        .collect()
 }
 
 /// 当前正在打的是不是一段 `@名字`（末尾 token 以 `@` 开头、里面还没空格）：返回（前缀文本, @ 后面已输入的部分）。
@@ -180,6 +198,10 @@ impl UiState {
         } else if host_stage(&self.input) {
             let hosts = self.hosts.get_or_insert_with(crate::session::land_hosts);
             (host_candidates(&self.input, hosts), hosts.iter().map(|h| UnicodeWidthStr::width(h.alias.as_str())).max().unwrap_or(0))
+        } else if model_stage(&self.input) {
+            let cands = model_candidates(&self.input, &self.models);
+            let col = cands.iter().map(|c| UnicodeWidthStr::width(c.label.as_str())).max().unwrap_or(0);
+            (cands, col)
         } else {
             (cmd_candidates(&self.input), cmd_label_col())
         };
@@ -257,6 +279,30 @@ mod tests {
     }
 
     #[test]
+    fn model_stage_takes_the_second_segment_only() {
+        assert!(model_stage("/model "), "刚敲完命令和空格");
+        assert!(model_stage("/model deep"), "正在敲参数");
+        assert!(!model_stage("/model"), "还没敲空格：还是命令候选");
+        assert!(!model_stage("/model a b"), "第三段不归它");
+        assert!(!model_stage("/land "), "别的命令的第二段不抢");
+    }
+
+    #[test]
+    fn model_candidates_match_id_or_display_name() {
+        let models: Vec<crate::models::ModelOption> = [
+            ("qwenwork-enterprise/deepseek-v4-pro", "DeepSeek V4 Pro"),
+            ("copilot/gpt-5.3-codex", "GPT-5.3 Codex"),
+        ].iter().map(|(id, name)| crate::models::ModelOption { id: id.to_string(), name: name.to_string() }).collect();
+        let all = model_candidates("/model ", &models);
+        assert_eq!(all.len(), 2, "空参数列全量：{all:?}");
+        assert_eq!(all[0].detail, "DeepSeek V4 Pro", "说明给名字");
+        assert_eq!(all[0].insert, "/model qwenwork-enterprise/deepseek-v4-pro", "补全整段，无尾空格");
+        let by_suffix = model_candidates("/model deepseek", &models);
+        assert_eq!(by_suffix.len(), 1, "后缀命中：{by_suffix:?}");
+        assert_eq!(model_candidates("/model CODEX", &models).len(), 1, "不分大小写");
+    }
+
+    #[test]
     fn descriptions_stay_short_enough_for_the_candidate_column() {
         // 60 列终端下：2 列提示符 + 28 列名字列 + 4 列空 → 说明只剩 26 列，超了就会被截成「…」。
         for c in slash_commands() {
@@ -267,7 +313,7 @@ mod tests {
 
     #[test]
     fn label_column_comes_from_the_whole_list_not_the_filtered_one() {
-        assert_eq!(slash_commands().len(), 8, "只认「斜杠命令」列表里的 8 条；下面「细节」小节不进候选");
+        assert_eq!(slash_commands().len(), 9, "只认「斜杠命令」列表里的 9 条；下面「细节」小节不进候选");
         assert!(slash_commands().iter().all(|c| !c.desc.is_empty()), "每条命令都得有一句描述");
         assert_eq!(cmd_label_col(), slash_commands().iter().map(SlashCmd::label_width).max().unwrap());
         assert!(cmd_label_col() >= UnicodeWidthStr::width("/land <host> [--port <端口>]"), "最长的就是 /land 那条");

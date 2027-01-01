@@ -3,6 +3,7 @@ mod compact;
 mod config;
 mod guard;
 mod inbox;
+mod models;
 mod notify;
 mod sandbox;
 mod session;
@@ -204,30 +205,6 @@ where T: rmcp::transport::IntoTransport<rmcp::RoleClient, E, A>, E: std::error::
 /// 轮次与输出预算：`llm.json`（或 `RUMI_MAX_TURNS` / `RUMI_MAX_TOKENS`）可调，`params` 原样透传给网关。
 struct Knobs { max_turns: usize, max_tokens: Option<u64>, params: Option<serde_json::Value> }
 
-/// 从 OpenAI 兼容网关的 `/models` 取第一个模型 id（没配模型名时用）。
-async fn first_gateway_model(base_url: &str) -> anyhow::Result<String> {
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let body: serde_json::Value = reqwest::Client::new().get(&url).timeout(Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
-    first_model_id(&body).ok_or_else(|| anyhow::anyhow!("网关返回的数据里没有模型 id：{url}"))
-}
-
-/// 取 `/models` 响应里的第一个非空 id。
-fn first_model_id(body: &serde_json::Value) -> Option<String> {
-    body.get("data")?.as_array()?.iter().find_map(|m| m.get("id")?.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string))
-}
-
-/// 把解析到的模型名（以及缺的 url）回填进 `~/.rumi/llm.json`，下次直接命中、不再拉 `/models`。
-fn backfill_llm(base_url: &str, model: &str) {
-    let Some(dir) = data_dir() else { return };
-    let path = dir.join("llm.json");
-    let mut obj: serde_json::Map<String, serde_json::Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    obj.insert("model".into(), serde_json::Value::String(model.to_string()));
-    obj.entry("url".to_string()).or_insert_with(|| serde_json::Value::String(format!("{}/chat/completions", base_url.trim_end_matches('/'))));
-    if std::fs::create_dir_all(&dir).is_err() { return; }
-    let text = serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default();
-    let _ = std::fs::write(path, text + "\n");
-}
-
 fn knobs_of(llm: &serde_json::Value) -> Knobs {
     let num = |env: &str, key: &str| std::env::var(env).ok().and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| llm.get(key).and_then(serde_json::Value::as_u64)).filter(|n| *n > 0);
@@ -265,15 +242,26 @@ async fn main() -> anyhow::Result<()> {
     let opt = |env, key| std::env::var(env).ok().or_else(|| llm.get(key).and_then(|v| v.as_str()).map(str::to_string)).filter(|s| !s.is_empty());
     // 没配就走 magpie 默认（127.0.0.1:3425 / group/fastest-first），不要求先建 llm.json。
     let base_url = opt("MAGPIE_BASE_URL", "url").unwrap_or_else(|| "http://127.0.0.1:3425/v1".to_string()).trim_end_matches('/').trim_end_matches("/chat/completions").to_string();
+    // 可选模型清单（`/model` 用，一次 GET）：拿不到就空着（下面只补当前模型一条，仍能列/选回当前）。
+    // 每个都注册成 rig 的一条路由（标签＝网关模型名），`/model` 切换靠 `Select(标签)`，不重建 agent。
+    let (mut model_options, list_err) = match models::gateway_models(&base_url).await {
+        Ok(list) => (list, None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
     let model_name = match opt("MAGPIE_MODEL", "model") {
         Some(m) => m,
         None => {
-            // 没配模型名：问网关 `/models` 要列表，取第一个 id，并回填 llm.json。
-            let m = first_gateway_model(&base_url).await.map_err(|e| anyhow::anyhow!("没配模型名，自动从网关取也失败：{e}（可在 ~/.rumi/llm.json 里填 model）"))?;
-            backfill_llm(&base_url, &m);
+            // 没配模型名：取清单第一个 id，并回填 llm.json。
+            let m = model_options.first().map(|m| m.id.clone())
+                .ok_or_else(|| anyhow::anyhow!("没配模型名，自动从网关取也失败：{}（可在 ~/.rumi/llm.json 里填 model）", list_err.unwrap_or_else(|| "网关没给出模型".to_string())))?;
+            models::backfill_llm(&base_url, &m);
             m
         }
     };
+    if !model_options.iter().any(|m| m.id == model_name) {
+        model_options.insert(0, models::ModelOption { id: model_name.clone(), name: model_name.clone() });
+    }
+    let current_model: models::CurrentModel = std::sync::Arc::new(std::sync::Mutex::new(model_name.clone()));
     let knobs = knobs_of(&llm);
     let client = OpenAIConfig::new(opt("MAGPIE_API_KEY", "api_key").unwrap_or_default()).with_base_url(base_url).with_route(Route::Chat).client();
 
@@ -303,19 +291,20 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
-        .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()))
+        .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()).with_model(current_model.clone()))
         .tool_server_handle(handle.clone())
         .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
         .tool(Edit { root: root.clone(), seen }).tool(guard::GuardedSearch(Search { root: root.clone() }))
         .tool(guard::GuardedList(List { root: root.clone() })).tool(Delete { root }).tool(guard::GuardedShell(shell))
         .dynamic_tool(mcp_gateway(handle))
         .default_max_turns(knobs.max_turns);
+    for m in &model_options { builder = builder.model_route(m.id.clone(), client.completion(&m.id)); }
     if let Some(n) = knobs.max_tokens { builder = builder.max_tokens(n); }
     if let Some(p) = knobs.params { builder = builder.additional_params(p); }
     let agent = builder.build();
     match headless {
         Some((_, trace, prompt)) => cli::headless(&agent, prompt, &model_name, trace.as_deref(), &stats).await,
-        None => tui::run(agent, steer, model_name, cwd, stats, client).await,
+        None => tui::run(agent, steer, models::ModelCtl { options: model_options, current: current_model }, cwd, stats, client).await,
     }
 }
 
@@ -346,16 +335,6 @@ mod tests {
     fn version_tag_carries_package_version_and_git_sha() {
         assert!(version_tag().starts_with(env!("CARGO_PKG_VERSION")), "版本号在前");
         assert!(version_tag().contains(env!("RUMI_GIT_SHA")), "必须带 build.rs 编进来的短 sha");
-    }
-
-    #[test]
-    fn first_model_id_takes_first_nonempty_id_from_models_response() {
-        let body = serde_json::json!({"data":[{"id":"model-a"},{"id":"model-b"}]});
-        assert_eq!(first_model_id(&body).as_deref(), Some("model-a"), "取第一个 id");
-        let body = serde_json::json!({"data":[{"id":"  "},{"id":"model-b"}]});
-        assert_eq!(first_model_id(&body).as_deref(), Some("model-b"), "空 id 跳过");
-        assert_eq!(first_model_id(&serde_json::json!({})), None);
-        assert_eq!(first_model_id(&serde_json::json!({"data":[]})), None);
     }
 
     #[test]

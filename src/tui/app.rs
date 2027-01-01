@@ -81,7 +81,11 @@ pub(super) struct LinkHit {
 
 pub(super) struct UiState {
     pub(super) palette: Palette,
+    /// 当前模型（展示用；`/model` 切换时与 `current` 一起改）。
     pub(super) model_name: String,
+    /// 可选模型清单（网关 `/models`，启动时拿一次）＋ 当前模型共享槽（`ContextHook` 每轮读槽选模型）。
+    pub(super) models: Vec<crate::models::ModelOption>,
+    pub(super) current: crate::models::CurrentModel,
     pub(super) cwd: PathBuf,
     /// 底栏左侧要显示的目录：家目录前缀已经缩成 `~`（启动时算一次，不每帧拼）。
     pub(super) cwd_label: String,
@@ -160,8 +164,11 @@ pub(super) struct TokenAnim { pub(super) from: u64, pub(super) to: u64, pub(supe
 
 impl UiState {
     pub(super) fn new(palette: Palette, model_name: String, cwd: PathBuf) -> Self {
+        // 槽里先摆上启动时的模型：还没 `/model` 切过，`ContextHook` 选的就是它。
+        let current: crate::models::CurrentModel = Default::default();
+        *current.lock().unwrap_or_else(|e| e.into_inner()) = model_name.clone();
         Self {
-            palette, model_name, cwd_label: crate::turn::redact_home(&cwd.to_string_lossy(), crate::turn::home_dir().as_deref()), cwd, entries: Vec::new(), streaming: String::new(),
+            palette, model_name, models: Vec::new(), current, cwd_label: crate::turn::redact_home(&cwd.to_string_lossy(), crate::turn::home_dir().as_deref()), cwd, entries: Vec::new(), streaming: String::new(),
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
@@ -423,6 +430,7 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
         "/session" => ui.push_hint(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
+        "/model" => model_command(text, ui),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }
         "/land" => { land_command(text, ui); }
@@ -456,6 +464,33 @@ fn land_command(text: &str, ui: &mut UiState) {
     }
 }
 
+/// `/model`（空参）列可用模型；`/model <id|唯一后缀>` 切当前模型：只改共享槽，下一轮模型调用就生效
+/// （路由已注册，不重建 agent、不丢上下文），并写回 `~/.rumi/llm.json`（下次启动直接用它）。
+fn model_command(text: &str, ui: &mut UiState) {
+    if ui.running { ui.push_hint("正在生成中，等这轮结束再 /model"); return; }
+    let arg = text.trim().strip_prefix("/model").unwrap_or("").trim();
+    if arg.is_empty() {
+        let mut lines = vec![format!("**可用模型**（当前 `{}`）", ui.model_name)];
+        lines.extend(ui.models.iter().map(|m| format!("- `{}` — {}{}", m.id, m.name, if m.id == ui.model_name { " · 当前" } else { "" })));
+        ui.entries.push(Entry::Assistant { text: lines.join("\n") });
+        ui.scroll_from_bottom = 0;
+        return;
+    }
+    match crate::models::resolve(&ui.models, arg) {
+        Err(err) => ui.push_error(err),
+        Ok(m) if m.id == ui.model_name => ui.push_hint(format!("已经是 {} 了", m.id)),
+        Ok(m) => {
+            let id = m.id.clone();
+            *ui.current.lock().unwrap_or_else(|e| e.into_inner()) = id.clone();
+            ui.model_name = id.clone();
+            match crate::models::save_current(&id) {
+                Ok(_) => ui.push_hint(format!("模型已切到 {id}（下一轮生效，已写回 llm.json）")),
+                Err(err) => ui.push_hint(format!("模型已切到 {id}（下一轮生效；写回 llm.json 失败：{err}）")),
+            }
+        }
+    }
+}
+
 fn help_from_readme() -> String {
     let md = include_str!("../../README.md");
     let rest = md.split_once("## 用法速览").map(|(_, tail)| tail).unwrap_or(md);
@@ -477,6 +512,28 @@ fn strip_sgr_mouse_tail(input: &mut String, cursor: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_lists_switches_and_refuses_while_running() {
+        let mut ui = UiState::new(crate::theme::load(), "a/one".into(), ".".into());
+        ui.models = [("a/one", "One"), ("b/two", "Two")]
+            .iter().map(|(id, name)| crate::models::ModelOption { id: id.to_string(), name: name.to_string() }).collect();
+        ui.running = true;
+        assert!(handle_command("/model b/two", &mut ui));
+        assert_eq!(ui.model_name, "a/one", "生成中不切");
+        assert!(matches!(ui.entries.last(), Some(Entry::Hint { text }) if text.contains("正在生成中")));
+        ui.running = false;
+        assert!(handle_command("/model", &mut ui));
+        let Some(Entry::Assistant { text }) = ui.entries.iter().rev().find(|e| matches!(e, Entry::Assistant { .. })) else { panic!("清单进对话流") };
+        assert!(text.contains("`a/one` — One · 当前") && text.contains("`b/two` — Two"), "列出全部、标出当前：{text}");
+        assert!(handle_command("/model two", &mut ui));
+        assert_eq!(ui.model_name, "b/two", "唯一后缀能切");
+        assert_eq!(*ui.current.lock().unwrap(), "b/two", "共享槽也改了（ContextHook 下一轮读它）");
+        assert!(matches!(ui.entries.last(), Some(Entry::Hint { text }) if text.contains("模型已切到 b/two")));
+        assert!(handle_command("/model nope", &mut ui));
+        assert_eq!(ui.model_name, "b/two", "没这个模型就不动");
+        assert!(matches!(ui.entries.last(), Some(Entry::Error { text }) if text.contains("没有这个模型")));
+    }
 
     #[test]
     fn push_hint_adds_a_transient_transcript_line() {

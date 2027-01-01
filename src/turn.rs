@@ -5,7 +5,8 @@ use std::{io::Write, path::PathBuf, time::Instant};
 
 use futures::StreamExt;
 use rig_agent::agent::{
-    Agent, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, MultiTurnStreamItem, OutcomeAction, OutcomeEvent, RequestPatch,
+    Agent, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, ModelSelection, ModelSelectionAction, MultiTurnStreamItem, OutcomeAction,
+    OutcomeEvent, RequestPatch,
 };
 use rig_core::message::{Message, Text, ToolCall, ToolResult, UserContent};
 use rig_core::streaming::{Item, StreamEvent};
@@ -63,11 +64,25 @@ pub(crate) struct ContextHook {
     stats: StatsHandle,
     /// 基础 preamble（启动时那份）；有 server instructions 时以它为头拼接，没有就原样不发 patch。
     preamble: String,
+    /// 当前模型标签（与 TUI 的 `/model` 共享）：每次模型调用前选它；`None` 就用 agent 自己的默认模型。
+    model: Option<crate::models::CurrentModel>,
 }
 
 impl ContextHook {
     pub(crate) fn new(steer: SteerQueue, stats: StatsHandle, preamble: String) -> Self {
-        Self { steer, stats, preamble }
+        Self { steer, stats, preamble, model: None }
+    }
+
+    /// 接上 `/model` 的共享槽（`main` 建 agent 时给；单测不给也能用，`on_model_select` 就回落 `Continue`）。
+    pub(crate) fn with_model(mut self, model: crate::models::CurrentModel) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// 此刻该用的模型标签；没接槽或槽里是空串就返回 `None`（沿用默认模型）。
+    fn selected_label(&self) -> Option<String> {
+        let label = self.model.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (!label.trim().is_empty()).then_some(label)
     }
 
     /// 把已加载 server 的 instructions 追到 preamble 后面；没有说明时返回 `None`，不覆盖 agent 默认 preamble。
@@ -90,6 +105,14 @@ impl ContextHook {
 }
 
 impl AgentHook for ContextHook {
+    /// 每次模型调用前选模型：`/model` 切过的标签在这时生效（路由在 build 时已注册）。
+    fn on_model_select(&self, _ctx: &HookContext, _event: ModelSelection<'_>) -> ModelSelectionAction {
+        match self.selected_label() {
+            Some(label) => ModelSelectionAction::select(label),
+            None => ModelSelectionAction::Continue,
+        }
+    }
+
     async fn on_completion_call(&self, _ctx: &HookContext, event: CompletionCallEvent<'_>) -> CompletionCallAction {
         let steered = self.steered(event.history);
         let preamble = self.patched_preamble();
@@ -309,6 +332,19 @@ mod tests {
         assert_eq!(user_text(&out[0]), "hi");
         assert_eq!(user_text(&out[1]), "[用户插话] 换个话题");
         assert!(hook.steered(&history).is_none(), "队列已空，请求原样发出");
+    }
+
+    #[test]
+    fn selected_label_follows_the_shared_slot_and_clears_when_empty() {
+        let slot: crate::models::CurrentModel = std::sync::Arc::new(Mutex::new("qwenwork-enterprise/deepseek-flash".into()));
+        let hook = ContextHook::new(SteerQueue::default(), StatsHandle::default(), "p".into());
+        assert_eq!(hook.selected_label(), None, "没接槽就不发选择，沿用默认模型");
+        let hook = hook.with_model(slot.clone());
+        assert_eq!(hook.selected_label().as_deref(), Some("qwenwork-enterprise/deepseek-flash"));
+        *slot.lock().unwrap() = "copilot/gpt-5.3-codex".into();
+        assert_eq!(hook.selected_label().as_deref(), Some("copilot/gpt-5.3-codex"), "/model 改完下一轮就读到新标签");
+        *slot.lock().unwrap() = "  ".into();
+        assert_eq!(hook.selected_label(), None, "空标签回落默认模型，不把空名字当路由");
     }
 
     #[test]

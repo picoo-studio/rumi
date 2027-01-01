@@ -68,7 +68,7 @@ impl Drop for TermGuard {
     }
 }
 
-pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathBuf, stats: crate::turn::StatsHandle, client: rig::providers::openai::OpenAI) -> anyhow::Result<()> {
+pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, cwd: PathBuf, stats: crate::turn::StatsHandle, client: rig::providers::openai::OpenAI) -> anyhow::Result<()> {
     let mut inbox = crate::inbox::Inbox::open(&history::session_key(&cwd))?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -79,7 +79,9 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear()?;
 
-    let mut ui = UiState::new(crate::theme::load(), model_name.clone(), cwd);
+    let mut ui = UiState::new(crate::theme::load(), ctl.current.lock().unwrap_or_else(|e| e.into_inner()).clone(), cwd);
+    ui.models = ctl.options;
+    ui.current = ctl.current;
     ui.steer = steer;
     ui.stats = stats;
     ui.load_history();
@@ -138,7 +140,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
                         if ui.want_update { ui.want_update = false; spawn_update(&mut ui, &tx); }
-                        if let Some(arg) = ui.want_compact.take() { spawn_compact(&mut ui, &tx, &client, &model_name, &arg); }
+                        if let Some(arg) = ui.want_compact.take() { spawn_compact(&mut ui, &tx, &client, &arg); }
                         frame_gap = FRAME_MIN;
                         dirty = true;
                     }
@@ -219,7 +221,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     Ok(())
 }
 
-fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, model: &str, arg: &str) {
+fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client: &rig::providers::openai::OpenAI, arg: &str) {
     if ui.running { ui.push_hint("正在生成中，等这轮结束再 /compact"); return; }
     if ui.compact_running { ui.push_hint("已经在压缩上下文了"); return; }
     ui.compact_running = true; ui.push_hint("正在压缩上下文…");
@@ -229,7 +231,7 @@ fn spawn_compact(ui: &mut UiState, tx: &mpsc::UnboundedSender<AgentMsg>, client:
     if let Some(projected) = crate::compact::projected_tokens(&ui.history, keep_now, reported) {
         ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens = projected;
     }
-    let (client, model, cwd, tx, keep) = (client.clone(), model.to_string(), ui.cwd.clone(), tx.clone(), keep_now);
+    let (client, model, cwd, tx, keep) = (client.clone(), ui.model_name.clone(), ui.cwd.clone(), tx.clone(), keep_now);
     let messages = ui.history.clone();
     tokio::spawn(async move {
         let result = crate::compact::run(&client, &model, &cwd, messages, keep, reported).await;

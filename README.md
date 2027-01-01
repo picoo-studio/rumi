@@ -11,6 +11,7 @@
 - **斜杠命令**（输入 `/` 浮出候选：`↑`/`↓` 选、`Tab`/`Enter` 补全、`Esc` 收起；候选浮着时 `↑`/`↓` 走候选，收起后才翻输入历史。每条就一句短描述，细节在下面的「细节」里）：
   - `/clear` — 清空对话（上一轮自动存档）
   - `/compact [N|N%]` — 压缩上下文，默认留 10 轮
+  - `/model [id]` — 列出或切换模型
   - `/copy [n|all]` — 复制上一条回复的 Markdown
   - `/update` — 检查更新并重编译安装
   - `/restart` — 原地重启，不断 tmux / SSH
@@ -19,6 +20,7 @@
   - `/help`（`/?`）— 显示本速览
 - **细节**（不进候选，`/help` 里看）：
   - 清空与压缩都不删旧历史：原文件先存档到 `~/.rumi/history/archive/`；`/compact 20%` 可改保留比例，压缩前的历史同样先存档，同一会话接着聊
+  - 切模型：`/model` 不带参数列网关给的清单（`/model <id|唯一后缀>` 切换，如 `/model deepseek-v4-pro`）；只换路由、不重建会话，历史原样接着聊、下一轮模型调用就生效；同时写回 `~/.rumi/llm.json` 的 `model`，下次启动直接用它。正在生成时会先拦一句
   - 落到别的机器：`/land` 与 `rumi land` 同一套参数（端口不写就走 `~/.ssh/config`），不带参数列出可用 host（`~/.ssh/config` 的 Host 别名＋`RUMI_ATTACH`），正在生成时会先拦一句
   - 会话 ID：`/session` 打印的就是 `rumi send --session <ID>` 要的那个；同工作区可并排多个会话（各 tmux 会话各一个，或 `RUMI_SESSION=<名>` 指定），新会话会带出工作区旧历史
 - **退出 / 停止**：`Ctrl+C` 运行中停本轮，空闲时 2 秒内连按两次退出；输入为空且空闲时 `Ctrl+D` 退出
@@ -46,7 +48,7 @@ rumi send --session <会话ID> -- '继续跟进当前任务，只读核查并汇
 
 由 cron 调用时请使用 `rumi` 的绝对路径；需要 UI 关闭后仍能执行时，用 `run --headless`，不是 `send`。Rumi 不创建定时任务，也不自动重发确认不明的投递。
 
-环境变量 / `~/.rumi/llm.json`（地址默认走本机 magpie；模型不配就拉网关 `/models` 取第一个并回填 `llm.json`）：
+环境变量 / `~/.rumi/llm.json`（地址默认走本机 magpie；模型不配就拉网关 `/models` 取第一个并回填 `llm.json`；TUI 里 `/model` 换的就是这里的 `model`）：
 ```bash
 export MAGPIE_BASE_URL="http://127.0.0.1:3425/v1"   # 默认
 export MAGPIE_MODEL="..."                          # 不配就拉 {base_url}/models 取第一个 id 并回填 llm.json
