@@ -674,7 +674,8 @@ mod tests {
         let screen: String = (0..12).map(|y| row_of(terminal.backend().buffer(), y, 80)).collect();
         let flat = screen.replace(' ', ""); // 宽字符后的占位格也是空格，比对时去掉
         assert_eq!(flat.matches("通知").count(), 1, "标题只出现一次：{screen}");
-        assert_eq!(flat.matches("共1条").count(), 1, "条数只出现一次：{screen}");
+        assert!(flat.contains("通知1"), "条数挂在顶栏徽章上（通知 1）：{screen}");
+        assert!(!flat.contains("共1条"), "不再另起一行「共 N 条」：{screen}");
         assert!(!flat.contains("行尾") && !flat.contains("当前"), "不再有两遍计数/操作提示：{screen}");
         assert!(flat.contains("dws：许倩：就1.4"), "来源沿用 from，正文就是人名：内容：{screen}");
         assert!(!screen.contains("latest.md"), "内部路径不进屏幕：{screen}");

@@ -108,7 +108,7 @@ pub(super) fn panel_width(total: u16) -> u16 {
         .min(total.saturating_sub(MIN_TRANSCRIPT + PANEL_GAP))
 }
 
-struct DetailView { kind_tag: &'static str, title: String, summary: Option<Line<'static>>, body: Vec<RenderLine>, toc: Vec<TocEntry> }
+struct DetailView { kind_tag: String, title: String, summary: Option<Line<'static>>, body: Vec<RenderLine>, toc: Vec<TocEntry> }
 
 fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     let sidebar = has_toc && text_width >= TOC_SIDEBAR_MIN_TEXT;
@@ -146,7 +146,7 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
     let (view, has_toc) = match ui.panel.target.clone() {
-        Target::Closed => (DetailView { kind_tag: "", title: String::new(), summary: None, body: Vec::new(), toc: Vec::new() }, false),
+        Target::Closed => (DetailView { kind_tag: String::new(), title: String::new(), summary: None, body: Vec::new(), toc: Vec::new() }, false),
         Target::Doc(path) => {
             let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc").to_string();
             let content = fs::read_to_string(&path).unwrap_or_else(|e| format!("打不开这个文件：{e}"));
@@ -156,13 +156,13 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
             let doc = markdown::render_doc(ui, &name, &content, body_w, path.parent());
             let has_toc = doc.toc.len() >= TOC_MIN;
             let summary = doc.frontmatter.summary_text().map(|t| Line::styled(t, dim));
-            (DetailView { kind_tag: " MD ", title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
+            (DetailView { kind_tag: " MD ".to_string(), title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
         }
         Target::Notices => {
             let (_, _, _, body_w) = toc_layout(false, text_width);
-            // 标题只在顶栏徽章处出现一次；条数只在这行摘要里出现一次（正文不复述）。
-            let summary = (!ui.notices.is_empty()).then(|| Line::styled(format!("共 {} 条", ui.notices.len()), dim));
-            (DetailView { kind_tag: " 通知 ", title: String::new(), summary, body: notices_body(ui, body_w), toc: Vec::new() }, false)
+            // 类别与条数合成一枚顶栏徽章（`通知 4`，空清单只写 `通知`）：不另起摘要行，正文也不复述。
+            let kind_tag = if ui.notices.is_empty() { " 通知 ".to_string() } else { format!(" 通知 {} ", ui.notices.len()) };
+            (DetailView { kind_tag, title: String::new(), summary: None, body: notices_body(ui, body_w), toc: Vec::new() }, false)
         }
     };
     let (sidebar, toc_w, toc_take, body_w) = toc_layout(has_toc, text_width);
@@ -208,7 +208,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let body_x = inner.x.saturating_add(toc_take as u16);
 
     let (mut top_y, mut remain_h) = (inner.y, inner.height);
-    let (top_line, btn_hits) = build_top_bar(&palette, cached.view.kind_tag, &cached.view.title, text_width, ui.panel.can_back(), ui.panel.can_forward());
+    let (top_line, btn_hits) = build_top_bar(&palette, &cached.view.kind_tag, &cached.view.title, text_width, ui.panel.can_back(), ui.panel.can_forward());
     frame.render_widget(Paragraph::new(vec![top_line]), Rect::new(inner.x, top_y, text_w, 1));
     for (lo, hi, btn) in btn_hits { ui.panel_hits.push((top_y, inner.x.saturating_add(lo), inner.x.saturating_add(hi), btn)); }
     top_y = top_y.saturating_add(1); remain_h = remain_h.saturating_sub(1);
