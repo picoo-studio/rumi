@@ -17,6 +17,7 @@ mod view;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, MouseButton, MouseEventKind};
@@ -81,6 +82,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
     let mut dirty = true;
 
     loop {
+        // 让会话锁知道本窗口在不在执行：空闲时后来者可以顶替，执行中不让（它的追问从 inbox.rs 那条路走）。
+        inbox.busy.store(ui.running || ui.compact_running || ui.update_running, Ordering::Relaxed);
         if dirty && last_draw.elapsed() >= frame_gap {
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             let draw_res = (|| -> io::Result<()> {
@@ -129,6 +132,11 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
             }
             Some(prompt) = inbox.rx.recv(), if !ui.running => {
                 agent::start_turn(prompt, Vec::new(), &mut ui, &agent, &tx);
+                dirty = true;
+            }
+            Some(()) = inbox.evict.recv() => {
+                // 后来的窗口要接这个会话：真的闲着才让位（刚好起了新的一轮就不让，那边会报正在执行）。
+                if !ui.running && !ui.compact_running && !ui.update_running { ui.should_quit = true; }
                 dirty = true;
             }
             maybe_msg = rx.recv() => {
