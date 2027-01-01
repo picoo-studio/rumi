@@ -115,10 +115,12 @@ pub(super) struct UiState {
     pub(super) want_update: bool, pub(super) update_running: bool, pub(super) want_restart: bool, pub(super) should_quit: bool, pub(super) want_compact: Option<String>, pub(super) compact_running: bool,
     /// `/land <host>` 的参数：退出 TUI 后交给 `session::land`（只退界面，不另开机制）。
     pub(super) want_land: Option<Vec<String>>,
-    /// 下一帧整屏重画（先清屏、全量写，不走增量 diff）：滚轮／翻页键之后用。
-    /// 终端有时不把滚轮交给本程序、而是把自己的滚动视图往回滚（露出进 rumi 前的主屏内容），
-    /// 这时只写增量的话屏幕就一直错位；整屏重写能把终端视图拉回底部、把画面重新对齐。
+    /// 下一帧全量重写（不发 `ESC[2J`，只把两个缓冲区清空让 diff 变全量）：滚轮已经滚到头、
+    /// 轮子没处去时用——终端可能不把那个滚轮交给本程序而是把自己的滚动视图往回滚
+    /// （露出进 rumi 前的主屏内容，画面整体错位），只有整屏重写能把视图拉回底部。
     pub(super) want_repaint: bool,
+    /// 上一帧算出的对话流可滚动上限（`max_scroll`）：滚轮在边界时用它判断“滚不动了”。
+    pub(super) scroll_max: usize,
     /// 输入框浮着的候选（一个机制两种来源：斜杠命令 / `/land` 后的 host）与高亮下标。
     pub(super) candidates: Vec<Candidate>, pub(super) cand_idx: usize,
     /// 名字列固定宽度（按整份来源清单里最长的标签算，打字过滤时列不跳）。
@@ -160,7 +162,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }
@@ -332,8 +334,8 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Esc => { ui.select.clear(); if !ui.dismiss_candidates() { if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } } }
         KeyCode::Tab => { ui.complete_candidate(); }
         KeyCode::BackTab => ui.cand_step(-1),
-        KeyCode::PageUp => { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10); ui.want_repaint = true; },
-        KeyCode::PageDown => { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10); ui.want_repaint = true; },
+        KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
+        KeyCode::PageDown => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10),
         KeyCode::Enter if shift || alt => ui.insert_char('\n'),
         KeyCode::Char('j') if ctrl => ui.insert_char('\n'),
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
@@ -354,7 +356,7 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Left => ui.move_left(),
         KeyCode::Right => ui.move_right(),
         KeyCode::Home => ui.cursor = 0,
-        KeyCode::End if ctrl || ui.input.is_empty() => { ui.scroll_from_bottom = 0; ui.want_repaint = true; },
+        KeyCode::End if ctrl || ui.input.is_empty() => ui.scroll_from_bottom = 0,
         KeyCode::End => ui.cursor = ui.input.len(),
         KeyCode::Up if !ui.candidates.is_empty() => ui.cand_step(-1),
         KeyCode::Down if !ui.candidates.is_empty() => ui.cand_step(1),

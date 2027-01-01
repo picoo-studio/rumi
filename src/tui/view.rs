@@ -298,6 +298,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         }
     }
     let max_scroll = total.saturating_sub(tail_blank).saturating_sub(view_h);
+    ui.scroll_max = max_scroll; // 滚轮在边界时拿它判“已经滚不动”（见 `handle_mouse`）
     ui.scroll_from_bottom = ui.scroll_from_bottom.min(max_scroll);
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
@@ -1504,28 +1505,36 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
-    fn wheel_asks_for_a_full_repaint() {
+    fn wheel_at_the_edge_asks_for_a_full_repaint() {
         use crossterm::event::MouseEventKind;
         let mut ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        assert!(!ui.want_repaint, "平时只写增量");
+        // 中段滚动：对话流自己滚得动 → 只写增量（每帧全量重写会闪）。
+        ui.scroll_max = 30;
+        ui.scroll_from_bottom = 9;
         super::super::handle_mouse(MouseEventKind::ScrollUp, 10, 5, &mut ui, &tx);
-        assert!(ui.want_repaint, "滚轮向上要整屏重写：终端可能把自己的滚动视图往回滚了");
-        assert_eq!(ui.scroll_from_bottom, super::super::WHEEL_STEP, "对话流自己也要滚");
-        // 滚轮向下同理（对话流已到底时也不做早退，否则终端滚回去就回不来）。
+        assert!(!ui.want_repaint, "滚得动就不重写");
+        assert_eq!(ui.scroll_from_bottom, 9 + super::super::WHEEL_STEP);
+        // 贴顶了还往上滚：对话流滚不动 → 全量重写，把可能被终端滚走的视图拉回来。
+        ui.want_repaint = false;
+        ui.scroll_from_bottom = 30;
+        super::super::handle_mouse(MouseEventKind::ScrollUp, 10, 5, &mut ui, &tx);
+        assert!(ui.want_repaint, "到顶还滚要全量重写");
+        // 贴底了还往下滚：同样要重写（到底了不做早退，否则终端滚回去就回不来）。
         ui.want_repaint = false;
         ui.scroll_from_bottom = 0;
         super::super::handle_mouse(MouseEventKind::ScrollDown, 10, 5, &mut ui, &tx);
-        assert!(ui.want_repaint, "到底了照样要重写：这样终端视图被滚走也能拉回来");
+        assert!(ui.want_repaint, "到底还滚要全量重写");
         assert_eq!(ui.scroll_from_bottom, 0, "到底就不往下滚了");
-        // 面板里滚也一样：视图被终端滚走跟谁在接收滚轮无关。
+        // 中段往下滚（还有余量）：不重写。
         ui.want_repaint = false;
-        ui.panel.switch(super::super::detail::Target::Notices);
-        super::super::handle_mouse(MouseEventKind::ScrollUp, 10, 5, &mut ui, &tx);
-        assert!(ui.want_repaint, "面板里滚轮也整屏重写");
-        // 普通的左键点击不触发整屏重写（不要变成每帧清屏）。
+        ui.scroll_from_bottom = 15;
+        super::super::handle_mouse(MouseEventKind::ScrollDown, 10, 5, &mut ui, &tx);
+        assert!(!ui.want_repaint, "往下有余量时不重写");
+        assert_eq!(ui.scroll_from_bottom, 15 - super::super::WHEEL_STEP);
+        // 普通的左键点击不触发全量重写。
         ui.want_repaint = false;
         super::super::handle_mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left), 0, 0, &mut ui, &tx);
-        assert!(!ui.want_repaint, "点一下不必清屏重写");
+        assert!(!ui.want_repaint, "点一下不必重写");
     }
 }

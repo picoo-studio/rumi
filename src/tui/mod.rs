@@ -87,9 +87,10 @@ pub async fn run(agent: Agent, steer: SteerQueue, model_name: String, cwd: PathB
         if dirty && last_draw.elapsed() >= frame_gap {
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             let draw_res = (|| -> io::Result<()> {
-                // 滚轮／翻页之后整屏重写（先清屏）：终端把自己的滚动视图往回滚了的话，
-                // 只写增量救不回来，清屏＋全量写把画面重新对齐（`0.24.3`，用户 01-01 提）。
-                if std::mem::take(&mut ui.want_repaint) { terminal.clear()?; }
+                // 滚到头还在滚：整屏重写把终端视图拉回底部。
+                // 只把两个缓冲区清空（diff 就成全部单元），**不发 `ESC[2J`**：清屏那一下在终端上是黑一帧再画，
+                // 滚起来就是闪（`0.24.3` 用 `terminal.clear()` 就这么闪，用户 01-01 报）。
+                if std::mem::take(&mut ui.want_repaint) { terminal.swap_buffers(); terminal.swap_buffers(); }
                 terminal.draw(|frame| view::draw(frame, &mut ui))?;
                 // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
                 if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; }
@@ -249,16 +250,20 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
         MouseEventKind::Up(MouseButton::Left) => { if select::up(col, row, ui) { open_link(col, row, ui, tx); } true }
         MouseEventKind::ScrollUp => {
             ui.select.clear();
-            ui.want_repaint = true;
             if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP); }
-            else { ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(WHEEL_STEP); }
+            else {
+                // 已经贴顶了还往上滚：对话流没得滚，终端可能把这一下吞成自己的滚动视图（露出进 rumi 前的主屏），
+                // 记一次全量重写把视图拉回来；还在中段滚动时不动它（每帧全量重写会闪）。
+                if ui.scroll_from_bottom >= ui.scroll_max { ui.want_repaint = true; }
+                ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(WHEEL_STEP);
+            }
             true
         }
         MouseEventKind::ScrollDown => {
-            ui.want_repaint = true;
             if ui.panel.is_open() { ui.select.clear(); ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
             else if ui.scroll_from_bottom > 0 { ui.select.clear(); ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); true }
-            else { ui.select.clear() }
+            // 已经贴底了还往下滚：同上，整屏重写把被终端滚走的视图拉回来。
+            else { ui.select.clear(); ui.want_repaint = true; true }
         }
         _ => false,
     }
