@@ -12,7 +12,7 @@
   对端机器按 **Cmd+V**（`rumi land` 进程自己盯 `Cmd+V` 并给对端 tmux 发 `C-v`，一次性 ssh）或 **Ctrl+V** 都行。
 - **链接远端打开（`src/tui/links.rs`）**：点网页链接时若最活跃 tmux client 来自 SSH，就一次性 ssh 过去 `open <URL>`；
   否则回退本机浏览器。
-- 回连目标默认 `sm0397@100.112.144.127`，换机器用 `RUMI_REMOTE_TARGET=user@host`。
+- 回连目标不配置：取活跃 client 的 `SSH_CLIENT` 来源地址，在 `~/.ssh/config` 里找同 `HostName` 的 `Host` 别名照它回连（与 `rumi land` 同一份候选）；找不到别名就退回本机做法。
 
 > 之所以搬进二进制：wrapper 放在 `~/.local/bin/rumi`，`rumi update` 一装 launcher 就把它覆盖掉，多端立刻连不上。
 

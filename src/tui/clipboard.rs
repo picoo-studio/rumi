@@ -51,9 +51,7 @@ pub(crate) fn has_text() -> bool { Clipboard::new().ok().and_then(|mut c| c.get_
 
 /// 写文字到剪贴板：正在看会话的是远端（SMC）就一次性 ssh 过去 `pbcopy`（文字走 stdin），否则写本机 arboard。
 pub(super) fn write(text: &str) -> Result<(), String> {
-    if client_is_remote()
-        && let Some(target) = crate::config::remote_target()
-    {
+    if let Some(target) = remote_target() {
         let mut child = std::process::Command::new("ssh")
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
             .arg(target)
@@ -71,23 +69,35 @@ pub(super) fn write(text: &str) -> Result<(), String> {
     clipboard.set_text(text.to_string()).map_err(|e| format!("复制失败：{e}"))
 }
 
-/// 当前最活跃的 tmux client 来自 SSH（SMC 这类另一台机器）→ 剪贴板/链接得去那台机器上读。
+/// 当前最活跃 tmux client 的 SSH 来源地址（`SSH_CLIENT=` 的第一段）：来自 SSH（SMC 这类另一台机器）才有。
 /// 只看“正在看这个会话”的 client（activity 最新那个），不看 rumi 自己是怎么启动的。
-pub(crate) fn client_is_remote() -> bool {
+pub(crate) fn ssh_client_addr() -> Option<String> {
     let session = std::env::var("RUMI_SESSION").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| crate::session::DEFAULT_SESSION.to_string());
-    let Some(tmux) = crate::session::tmux_bin() else { return false };
+    let tmux = crate::session::tmux_bin()?;
     let mut cmd = std::process::Command::new(tmux);
     if let Some(dir) = crate::session::socket_dir() { cmd.env("TMUX_TMPDIR", dir); }
-    let Ok(out) = cmd.args(["list-clients", "-t", &session, "-F", "#{client_activity} #{client_pid}"]).output() else { return false };
+    let out = cmd.args(["list-clients", "-t", &session, "-F", "#{client_activity} #{client_pid}"]).output().ok()?;
     let mut best: Option<(u64, u32)> = None;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut it = line.split_whitespace();
         let (Some(act), Some(pid)) = (it.next().and_then(|s| s.parse::<u64>().ok()), it.next().and_then(|s| s.parse::<u32>().ok())) else { continue };
         if best.is_none_or(|(a, _)| act >= a) { best = Some((act, pid)); }
     }
-    let Some((_, pid)) = best else { return false };
-    let Ok(ps) = std::process::Command::new("ps").args(["eww", "-p", &pid.to_string(), "-o", "command="]).output() else { return false };
-    String::from_utf8_lossy(&ps.stdout).split_whitespace().any(|tok| tok.starts_with("SSH_CLIENT=") && tok.len() > "SSH_CLIENT=".len())
+    let (_, pid) = best?;
+    let ps = std::process::Command::new("ps").args(["eww", "-p", &pid.to_string(), "-o", "command="]).output().ok()?;
+    ssh_client_ip(&String::from_utf8_lossy(&ps.stdout))
+}
+
+/// `ps eww -o command=` 输出里 `SSH_CLIENT=` 的第一段（来源地址）；不是 SSH 进来的就没有。
+fn ssh_client_ip(ps_out: &str) -> Option<String> {
+    ps_out.split_whitespace().find_map(|tok| tok.strip_prefix("SSH_CLIENT=").filter(|v| !v.is_empty())).map(str::to_string)
+}
+
+/// 回连目标（正在看着会话的那台设备）：取它的 SSH 来源地址，在 `~/.ssh/config` 里找同 `HostName` 的 `Host` 别名
+/// 按别名 ssh 过去（用户/端口/密钥全听 ssh 配置，与 `rumi land` 同一份候选）；没有别名 → None（退回本机行为）。
+pub(crate) fn remote_target() -> Option<String> {
+    let ip = ssh_client_addr()?;
+    crate::session::land_hosts().into_iter().find(|h| h.hostname.as_deref() == Some(ip.as_str())).map(|h| h.alias)
 }
 
 /// 远端剪贴板：一次性 ssh 过去用 JXA 读 NSPasteboard，`P<base64>`（PNG）或 `T<base64>`（文本）走 stdout 回来。
@@ -96,10 +106,10 @@ pub(crate) fn client_is_remote() -> bool {
 const REMOTE_CLIP_JS: &str = r#"ObjC.import("AppKit");var pb=$.NSPasteboard.generalPasteboard;var d=pb.dataForType("public.png");var out;if(!d.isNil()){out="P"+ObjC.unwrap(d.base64EncodedStringWithOptions(0))}else{var s=pb.stringForType("public.utf8-plain-text");if(s.isNil()){throw new Error("empty")}out="T"+ObjC.unwrap(s.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0))}out"#;
 
 fn read_remote() -> Option<Content> {
-    if !client_is_remote() { return None; }
+    let target = remote_target()?;
     let out = std::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
-        .arg(crate::config::remote_target()?)
+        .arg(target)
         .arg(format!("osascript -l JavaScript -e '{REMOTE_CLIP_JS}'"))
         .output().ok()?;
     if !out.status.success() { return None; }
@@ -167,6 +177,13 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 mod tests {
     use std::borrow::Cow;
     use super::*;
+
+    #[test]
+    fn ssh_client_ip_reads_the_first_ssh_client_field() {
+        assert_eq!(ssh_client_ip("zsh SSH_CLIENT=100.112.144.127 52344 22 LANG=zh").as_deref(), Some("100.112.144.127"));
+        assert_eq!(ssh_client_ip("zsh LANG=zh"), None, "本机终端没有 SSH_CLIENT");
+        assert_eq!(ssh_client_ip("zsh SSH_CLIENT="), None);
+    }
 
     #[test]
     fn parses_remote_payload_kind_prefix() {

@@ -135,10 +135,10 @@ pub(super) async fn open_web(url: Arc<str>) -> Result<(), String> {
 }
 
 /// 在“正在看这个会话的设备”上打开链接：当前活跃 tmux client 来自 SSH（SMC 这类）就 ssh 过去 `open`
-/// （URL 走 stdin 不拼串）；返回 true = 远端已接走，不必再由本机浏览器打开。
+/// （URL 走 stdin 不拼串）；回连目标按该 client 的 SSH 来源地址在 `~/.ssh/config` 里取同地址的 `Host` 别名。
+/// 返回 true = 远端已接走，不必再由本机浏览器打开。
 async fn remote_open(url: &str) -> bool {
-    if !super::clipboard::client_is_remote() { return false; }
-    let Some(target) = crate::config::remote_target() else { return false };
+    let Some(target) = super::clipboard::remote_target() else { return false };
     let mut child = match tokio::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"])
         .arg(target)

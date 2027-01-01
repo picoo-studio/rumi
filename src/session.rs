@@ -237,7 +237,8 @@ fn ssh_cmd(host: &str, port: Option<&str>) -> Command {
 }
 
 /// land 时键盘在这台机器（SMC 这类客户端）：照 TUI 本机那套 CGEvent 读法盯 Cmd+V，
-/// 剪贴板只有图时给对端 tmux 发一个 C-v（一次性 ssh，按一次发一次；没有常驻进程、不装外部脚本）。
+/// 剪贴板只有图时给对端 tmux 发一个 C-v（一次性 ssh，按一次发一次；没有常驻进程、不装外部脚本）；
+/// 对端 tmux 由远端自己取（`command -v tmux`，其次 homebrew 常见安装位置），不读本机 `config.json`。
 #[cfg(target_os = "macos")]
 fn watch_cmd_v(dest: String, port: Option<String>) {
     let session = session_name_of(std::env::var("RUMI_SESSION").ok().as_deref());
@@ -249,7 +250,7 @@ fn watch_cmd_v(dest: String, port: Option<String>) {
                 let mut ssh = Command::new("ssh");
                 ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto", "-o", "ControlPath=%d/.ssh/cm-%r-%h-%p", "-o", "ControlPersist=300"]);
                 if let Some(p) = &port { ssh.args(["-p", p]); }
-                ssh.arg(&dest).arg(format!("TMUX_TMPDIR=$HOME/.rumi/tmux {} send-keys -t {session} C-v", crate::config::remote_tmux()));
+                ssh.arg(&dest).arg(format!(r#"p=$(command -v tmux || ls /opt/homebrew/bin/tmux /usr/local/bin/tmux 2>/dev/null | head -1); [ -n "$p" ] && TMUX_TMPDIR=$HOME/.rumi/tmux "$p" send-keys -t {session} C-v"#));
                 let _ = ssh.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
             }
             was_down = down;
