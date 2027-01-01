@@ -168,8 +168,13 @@ fn format_tokens(n: u64) -> String {
     else { format!("{:.1}M", n as f64 / 1_000_000.0) }
 }
 
+/// 对话流顶部固定留的行数：任何状态（欢迎态、清空后只剩一条提示、正常对话）正文都不贴着顶栏。
+/// 这是视口留白、不参与滚动（滚动时正文也不贴顶），滚动条与「↓」按钮跟着这块区域走。
+const TRANSCRIPT_TOP_PAD: u16 = 1;
+
 fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bool) {
     ui.link_hits.clear();
+    let area = Rect { y: area.y.saturating_add(TRANSCRIPT_TOP_PAD), height: area.height.saturating_sub(TRANSCRIPT_TOP_PAD), ..area };
     if area.is_empty() { return; }
     let width = (area.width.saturating_sub(SCROLLBAR_RESERVE) as usize).max(12);
     let view_h = area.height as usize;
@@ -180,7 +185,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let groups = reply_groups(&ui.entries, ui.running);
 
     if ui.entries.is_empty() && !ui.running {
-        let welcome = vec![Line::default(), Line::styled(format!("  {} · {}", crate::agent_name(), ui.model_name), Style::default().fg(ui.palette.dim))];
+        // 顶行空白由 TRANSCRIPT_TOP_PAD 统一给，这里不再自带空行（否则空会话空两行）。
+        let welcome = vec![Line::styled(format!("  {} · {}", crate::agent_name(), ui.model_name), Style::default().fg(ui.palette.dim))];
         total = welcome.len(); blocks.push(BlockRef::Owned(welcome.into_iter().map(RenderLine::from).collect()));
     } else {
         let p = ui.palette;
@@ -1099,6 +1105,31 @@ use crate::tui::app::TOKEN_HOLD_MS;
         for row in &rows[i_ans + 1..i_next] {
             assert!(row.is_empty(), "回复下方这几行必须是空白：{row:?}");
         }
+    }
+
+    #[test]
+    fn transcript_always_keeps_one_blank_row_on_top() {
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        // 空会话：顶行空，欢迎行落在第 2 行（不再自己再空一行）。
+        let rows = screen_rows(&mut ui, 60, 12);
+        assert!(rows[0].is_empty(), "欢迎态顶部要空一行：{rows:?}");
+        assert!(rows[1].contains(crate::agent_name().as_str()), "欢迎行贴第 2 行：{rows:?}");
+
+        // `/clear` 之后只剩一条提示（Hint）：同样不贴顶。
+        ui.entries = vec![Entry::Hint { text: "已清空对话，上一轮已存档".into() }];
+        ui.transcript_cache.clear();
+        let rows = screen_rows(&mut ui, 60, 12);
+        assert!(rows[0].is_empty(), "清空后顶部仍留一行：{rows:?}");
+        assert!(rows[1].contains("已清空对话"), "提示落在第 2 行：{rows:?}");
+
+        // 正常对话（含滚到中途）也不贴顶。
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), ".".into());
+        ui.entries = (0..40).flat_map(|i| [Entry::User { text: format!("问{i}") }, Entry::Assistant { text: format!("答{i}") }]).collect();
+        let rows = screen_rows(&mut ui, 60, 12);
+        assert!(rows[0].is_empty(), "有正文时顶部也留一行：{rows:?}");
+        ui.scroll_from_bottom = 30;
+        let rows = screen_rows(&mut ui, 60, 12);
+        assert!(rows[0].is_empty(), "滚动时顶部那行是固定留白、不跟着滚走：{rows:?}");
     }
 
     #[test]
