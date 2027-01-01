@@ -226,10 +226,10 @@ fn format_err_chain<E: std::error::Error + std::fmt::Debug>(err: &E) -> String {
 }
 
 fn log_agent_err<E: std::error::Error + std::fmt::Debug>(err: &E) -> Option<PathBuf> {
-    log_err_in(&crate::data_dir()?.join("logs"), err)
+    log_err_in(&crate::config::dir("logs", "logs")?, err)
 }
 
-/// 落盘到给定目录（运行期由 `data_dir()` 给 `~/.rumi/logs`；单测给临时目录，不碰真 HOME）。
+/// 落盘到给定目录（运行期由 `config::dir("logs", "logs")` 给 `~/.rumi/logs`，可用 `paths.logs` 改；单测给临时目录，不碰真 HOME）。
 fn log_err_in<E: std::error::Error + std::fmt::Debug>(dir: &std::path::Path, err: &E) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     let path = dir.join("error.log");

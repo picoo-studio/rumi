@@ -13,8 +13,8 @@ pub(super) enum Content {
     Png(Vec<u8>),
 }
 
-/// 粘贴截图的临时文件目录：数据目录下的 `cache/clipboard`（默认 `~/.rumi/cache/clipboard`）。
-pub(super) fn dir(data: &Path) -> PathBuf { data.join("cache/clipboard") }
+/// 贴图缓存目录：`paths.cache` → `<数据目录>/cache` 下的 `clipboard/`（默认 `~/.rumi/cache/clipboard`）。
+pub(super) fn dir() -> Option<PathBuf> { crate::config::dir("cache", "cache").map(|d| d.join("clipboard")) }
 
 /// 把一张 PNG 写成递增编号的临时文件，永不复盖已有文件；同一内容（重复贴图）直接复用已有文件名。
 pub(super) fn save(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {

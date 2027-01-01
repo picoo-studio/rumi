@@ -381,10 +381,10 @@ pub(super) fn insert_text(ui: &mut UiState, text: &str) {
 }
 
 pub(super) fn paste_from_clipboard(ui: &mut UiState) {
-    let data_dir = crate::data_dir().unwrap_or_else(|| ui.cwd.clone());
+    let dir = clipboard::dir().unwrap_or_else(|| ui.cwd.join("cache/clipboard"));
     match clipboard::read() {
         Ok(clipboard::Content::Text(text)) => insert_text(ui, &text),
-        Ok(clipboard::Content::Png(png)) => match clipboard::save(&clipboard::dir(&data_dir), &png) {
+        Ok(clipboard::Content::Png(png)) => match clipboard::save(&dir, &png) {
             Ok(path) => {
                 // 占位写磁盘上的真文件名：历史、/copy、重启后都指得回那张图。
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("clipboard.png").to_string();

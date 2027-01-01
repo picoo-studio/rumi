@@ -283,10 +283,9 @@ fn stamp_utc(now: SystemTime) -> String {
     format!("{y:04}-{mon:02}-{d:02} {h:02}:{m:02}Z")
 }
 
-/// 追一行到 `~/.rumi/logs/shell.log`（失败静默：留痕不该影响命令本身）。
+/// 追一行到 `~/.rumi/logs/shell.log`（`paths.logs` 可改；失败静默：留痕不该影响命令本身）。
 fn log_shell(command: &str, cwd: &Path, took: Duration, outcome: &str, code: Option<i32>) {
-    let Some(dir) = crate::data_dir() else { return };
-    let logs = dir.join("logs");
+    let Some(logs) = crate::config::dir("logs", "logs") else { return };
     if std::fs::create_dir_all(&logs).is_err() { return; }
     let first = command.replace('\n', " / ");
     let head: String = first.chars().take(160).collect();

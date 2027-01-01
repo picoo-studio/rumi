@@ -38,8 +38,8 @@ pub(crate) fn tmux_bin() -> Option<PathBuf> {
         .map(|d| d.join("tmux")).find(|p| p.is_file())
 }
 
-/// socket 目录：`~/.rumi/tmux`——放 `/tmp` 会被系统清理摘掉 socket，留下连不上的空壳。
-pub(crate) fn socket_dir() -> Option<PathBuf> { crate::data_dir().map(|d| d.join("tmux")) }
+/// socket 目录：`~/.rumi/tmux`（`paths.tmux` 可改）——放 `/tmp` 会被系统清理摘掉 socket，留下连不上的空壳。
+pub(crate) fn socket_dir() -> Option<PathBuf> { crate::config::dir("tmux", "tmux") }
 
 /// 陈旧 socket 自愈：socket 文件还在但 connect 被拒（server 已不在），删掉它，让 tmux 干净地新建 server。
 /// 只有明确 `ECONNREFUSED` 才删，连得上或连不上但原因不明（忙、权限）都保留；不是 socket 的残留文件直接清。

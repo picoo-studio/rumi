@@ -1,4 +1,4 @@
-//! 术语库：一词一篇 `<词>.md`（正文一句话）。目录：`RUMI_DICTS_DIR`，否则在 `~/.rumi` 下找
+//! 术语库：一词一篇 `<词>.md`（正文一句话）。目录：`RUMI_DICTS_DIR` → `paths.dicts`，否则在 `~/.rumi` 下找
 //! `**/dicts`（找不到就算没有词表）。
 //! 对话记录里命中词条就给该词加下划线（不改前景色）并链到词条文件（点开走右侧面板）；
 //! 按目录 mtime 惰性重载——渲染热路径只 stat 一次目录，不读文件。
@@ -52,10 +52,11 @@ fn match_len(text: &str, i: usize, term: &str) -> Option<usize> {
     Some(end)
 }
 
-/// 词典目录：`RUMI_DICTS_DIR` → 在 `~/.rumi` 下找 `dicts/`（`**/dicts`，含根）；找不到就是没有词表，不兜底。
+/// 词典目录：`RUMI_DICTS_DIR` → `paths.dicts` → 在 `~/.rumi` 下找 `dicts/`（`**/dicts`，含根）；找不到就是没有词表，不兜底。
 #[cfg(not(test))]
 fn dir() -> PathBuf {
     if let Some(explicit) = std::env::var_os("RUMI_DICTS_DIR") { return PathBuf::from(explicit) }
+    if let Some(explicit) = crate::config::paths("dicts") { return explicit }
     let root = crate::data_dir().unwrap_or_else(|| PathBuf::from(".rumi"));
     find_dicts(&root, MAX_SCAN_DEPTH).unwrap_or_else(|| root.join("dicts"))
 }

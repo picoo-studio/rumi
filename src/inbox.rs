@@ -23,27 +23,25 @@ const TAKEOVER_WAIT: Duration = Duration::from_secs(2);
 /// 控制帧靠 NUL 开头与用户消息区分（消息都是人话，不会以它开头）。
 const TAKEOVER: &str = "\u{0}takeover";
 
-fn endpoint(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
+fn endpoint(dir: &Path, id: &str) -> anyhow::Result<PathBuf> {
     if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         bail!("会话 ID 不对（在目标窗口输入 /session 可查看）");
     }
-    let dir = root.join("inbox");
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err.into()),
     }
-    let meta = fs::symlink_metadata(&dir)?;
+    let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
         bail!("本地消息目录权限不安全，无法启动：{}", dir.display());
     }
     Ok(dir.join(format!("{id}.sock")))
 }
 
-fn root() -> anyhow::Result<PathBuf> {
-    let dir = crate::data_dir().context("找不到用户主目录")?;
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+/// 本地消息目录：`paths.inbox` → `<数据目录>/inbox`（权限 `0o700`，不符就不启动）。
+fn dir() -> anyhow::Result<PathBuf> {
+    crate::config::dir("inbox", "inbox").context("找不到用户主目录")
 }
 
 pub(crate) struct Inbox {
@@ -59,11 +57,11 @@ pub(crate) struct Inbox {
 
 impl Inbox {
     pub(crate) fn open(id: &str) -> anyhow::Result<Self> {
-        Self::open_at(&root()?, id)
+        Self::open_at(&dir()?, id)
     }
 
-    fn open_at(root: &Path, id: &str) -> anyhow::Result<Self> {
-        let path = endpoint(root, id)?;
+    fn open_at(dir: &Path, id: &str) -> anyhow::Result<Self> {
+        let path = endpoint(dir, id)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
         if lock.try_lock().is_err() {
             match ask_takeover(&path) {
@@ -142,14 +140,14 @@ fn wait_for_lock(lock: &File) -> anyhow::Result<()> {
 }
 
 pub(crate) fn send(id: &str, text: &str) -> anyhow::Result<()> {
-    send_at(&root()?, id, text)
+    send_at(&dir()?, id, text)
 }
 
-fn send_at(root: &Path, id: &str, text: &str) -> anyhow::Result<()> {
+fn send_at(dir: &Path, id: &str, text: &str) -> anyhow::Result<()> {
     if text.trim().is_empty() || text.len() > MAX_BYTES {
         bail!("消息不能为空，也不能超过 {} KB", MAX_BYTES / 1024);
     }
-    let mut stream = BlockingStream::connect(endpoint(root, id)?).context("目标窗口没打开，消息未发送")?;
+    let mut stream = BlockingStream::connect(endpoint(dir, id)?).context("目标窗口没打开，消息未发送")?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let reply = (|| -> io::Result<String> {

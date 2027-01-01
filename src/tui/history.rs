@@ -65,7 +65,7 @@ fn session_key_with(cwd: &Path, rumi_session: Option<&str>, tmux: Option<&str>) 
 }
 
 fn history_path(cwd: &Path, key: &str) -> PathBuf {
-    crate::data_dir().map(|d| d.join("history").join(format!("{key}.json"))).unwrap_or_else(|| cwd.join(".rumi/history.json"))
+    crate::config::dir("history", "history").map(|d| d.join(format!("{key}.json"))).unwrap_or_else(|| cwd.join(".rumi/history.json"))
 }
 
 pub(super) fn path_for(cwd: &Path) -> PathBuf { history_path(cwd, &session_key(cwd)) }

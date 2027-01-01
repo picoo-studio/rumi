@@ -464,8 +464,8 @@ fn wrapped_lines(lines: Vec<Line<'static>>) -> Vec<RenderLine> {
 /// 贴图占位的写法：与 `app::paste_from_clipboard` 写进输入框的同一个形（`[图片 <文件名>]`）。
 const IMAGE_TAG_PREFIX: &str = "[图片 ";
 
-/// 贴图缓存目录：与 `clipboard::dir` 同一处。
-fn clipboard_dir() -> Option<std::path::PathBuf> { crate::data_dir().map(|d| d.join("cache/clipboard")) }
+/// 贴图缓存目录：与 `clipboard::dir` 同一处（`paths.cache` 可改）。
+fn clipboard_dir() -> Option<std::path::PathBuf> { super::clipboard::dir() }
 
 /// 用户文本里的图片占位 → `(起, 止, 图片绝对路径)`；只收真在缓存目录里的图片文件（死路径不染链接、不可点）。
 fn image_tags(text: &str, dir: Option<&std::path::Path>) -> Vec<(usize, usize, std::path::PathBuf)> {

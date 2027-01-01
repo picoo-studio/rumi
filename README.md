@@ -55,6 +55,8 @@ export MAGPIE_API_KEY="..."
 
 预算旋钮同走 `llm.json` 或环境变量：`max_turns` / `RUMI_MAX_TURNS`（最多轮次，默认 128）、`max_tokens` / `RUMI_MAX_TOKENS`（单次回复输出上限）、`params`（对象，原样透传网关，如 `{"reasoning_effort":"low"}`）。
 
+`~/.rumi/config.json`（本机细节，改完重启生效）：`agent_name`（会话里自称的名字）、`mentions_file`（`@` 候选名单）、`paths`（运行目录覆盖，键 `logs`／`cache`／`history`／`inbox`／`notify`／`dicts`／`tmux`，`~/…` 按 HOME 展开；没配就 `~/.rumi/<同名目录>`；环境变量 `RUMI_NOTIFY_DIR`／`RUMI_DICTS_DIR` 仍优先）。
+
 - **MCP 懒加载**：在 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）配置外部执行器；网关每次调用重读配置，改完无需重启。
 - **双机无缝会话**：Mac / SMC 的 `tmux` 与跨机 `Cmd+V` 贴图桥接脚本见 [`scripts/README.md`](scripts/README.md)。
 - **架构与约束**：见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`AGENTS.md`](AGENTS.md)。

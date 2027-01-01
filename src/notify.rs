@@ -28,9 +28,10 @@ pub(crate) fn badge(notices: &[Notice]) -> String {
     if rest > 0 { format!("{shown} +{rest}") } else { shown }
 }
 
-/// 清单目录：`RUMI_NOTIFY_DIR` → `~/.rumi/notify`。
+/// 清单目录：`RUMI_NOTIFY_DIR` → `paths.notify` → `~/.rumi/notify`。
 pub(crate) fn dir() -> PathBuf {
     std::env::var_os("RUMI_NOTIFY_DIR").map(PathBuf::from)
+        .or_else(|| crate::config::paths("notify"))
         .or_else(|| crate::data_dir().map(|d| d.join("notify")))
         .unwrap_or_else(|| PathBuf::from(".rumi/notify"))
 }
