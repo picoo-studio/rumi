@@ -73,13 +73,10 @@ fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, pal
 /// 底栏状态带相邻两项之间的空列数（右端另留 1 格边距）。
 const FOOTER_GAP: u16 = 2;
 
-/// 底栏：左端工作目录（家目录缩成 `~`，放不下保留尾部）；右端是一条会话状态带，从左到右为
-/// 会话累计 token（`120.0K`）、通知徽标（按来源分档数挂着的条数，如 `dws 1 · goal 2`；有点击命中区，
-/// 点开右侧通知面板）、版本号
-/// （sha 由 `build.rs` 编进二进制）——三项同为 `dim` 右对齐成组，相邻两项隔 `FOOTER_GAP` 列
-/// （文案本身不带尾空格，间距只在这里给），放不下的项整项不画。
-/// 后台查到主线有新提交时，版本号整段（含 `↑` 记号）染主题色 + 粗体、整段可点（命中区记在
-/// `UiState.update_hit`），点下去直接 update + restart。
+/// 底栏：右下角只放版本号（有更新时带 `↑` 染主题色 + 粗体，整段可点 `UiState.update_hit`）；
+/// 其余全贴左成组，从左到右为：工作目录（家目录缩成 `~`，放不下保留尾部）、会话累计 token（`93.2K`）、
+/// 后台作业徽标（`后台 N`，在跑才画）、通知徽标（按来源分档数挂着的条数，如 `dws 1 · goal 2`，可点 `notice_hit`）——
+/// 相邻两项隔 `FOOTER_GAP` 列（文案本身不带尾空格，间距只在这里给），放不下时先裁目录，再整项略过。
 /// 输入区与对话流不放仪表，那里只留内容与两线框。
 fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let palette = ui.palette;
@@ -89,49 +86,72 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     ui.notice_hit = None;
     ui.update_hit = None;
     if area.width <= vw { return; }
-    // 右端留 1 格边距：版本号不贴屏边。
+    // 右端留 1 格边距：版本号独占右下角，不贴屏边。
     let right = Rect { x: area.x + area.width - vw - 1, y: area.y, width: vw, height: area.height };
     let vstyle = if ui.update_available { Style::default().fg(palette.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(palette.dim) };
     frame.render_widget(Paragraph::new(Line::from(Span::styled(version, vstyle))), right);
     if ui.update_available { ui.update_hit = Some((right.y, right.x, right.x + vw)); }
-    // 通知徽标画在版本号左侧：按来源分档数挂着的条数（`dws 1 · goal 2`）；清单空就不画。
-    let badge = crate::notify::badge(&ui.notices);
-    let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
-    let mut right_used = vw + 1;
-    if bw > 0 && area.width > right_used + FOOTER_GAP + bw {
-        let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
-        let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - bw, y: area.y, width: bw, height: area.height };
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
-        ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
-        right_used += FOOTER_GAP + bw;
-    }
-    // 后台作业徽标：还有几个在跑才画（底栏左→右：token、后台、通知、版本）。
-    let jbadge = if ui.jobs_running > 0 { format!("后台 {}", ui.jobs_running) } else { String::new() };
-    let jw = UnicodeWidthStr::width(jbadge.as_str()) as u16;
-    if jw > 0 && area.width > right_used + FOOTER_GAP + jw {
-        let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
-        let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - jw, y: area.y, width: jw, height: area.height };
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(jbadge, style))), rect);
-        right_used += FOOTER_GAP + jw;
-    }
-    // 会话累计 token 也在状态带上（徽标左侧）；还没调过模型（0）不画。
-    // 这一轮在跑／数字在缓动／停下后的保持期内用主题色，其余时间落回 `dim`；粗体是常驻的。
+
+    // 左侧可用总宽：左留 1 格、右端版本号占 vw + 1、与版本号之间至少留 1 格。
+    let left_budget = area.width.saturating_sub(vw + 1).saturating_sub(2);
+    if left_budget == 0 { return; }
+
+    // 先算左侧非目录状态项（按优先级保住）：token、后台、通知。
     let token = footer_tokens(ui);
     let tw = UnicodeWidthStr::width(token.as_str()) as u16;
-    if tw > 0 && area.width > right_used + FOOTER_GAP + tw {
+    let jbadge = if ui.jobs_running > 0 { format!("后台 {}", ui.jobs_running) } else { String::new() };
+    let jw = UnicodeWidthStr::width(jbadge.as_str()) as u16;
+    let badge = crate::notify::badge(&ui.notices);
+    let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
+
+    let mut status_w = 0u16;
+    let show_token = tw > 0 && status_w + tw <= left_budget;
+    if show_token { status_w += tw; }
+    let show_jobs = jw > 0 && status_w + if status_w > 0 { FOOTER_GAP } else { 0 } + jw <= left_budget;
+    if show_jobs { status_w += if status_w > 0 { FOOTER_GAP } else { 0 } + jw; }
+    let show_badge = bw > 0 && status_w + if status_w > 0 { FOOTER_GAP } else { 0 } + bw <= left_budget;
+    if show_badge { status_w += if status_w > 0 { FOOTER_GAP } else { 0 } + bw; }
+
+    // 剩余宽度给工作目录（若后面还有状态项，要留出一段 FOOTER_GAP）。
+    let cwd_room = if status_w == 0 {
+        left_budget as usize
+    } else {
+        left_budget.saturating_sub(status_w + FOOTER_GAP) as usize
+    };
+    let label = cwd_fit(&ui.cwd_label, cwd_room);
+    let mut x = area.x + 1;
+    let mut need_gap = false;
+    if !label.is_empty() {
+        let lw = UnicodeWidthStr::width(label.as_str()) as u16;
+        let rect = Rect { x, y: area.y, width: lw, height: area.height };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(palette.dim)))), rect);
+        x += lw;
+        need_gap = true;
+    }
+    if show_token {
+        if need_gap { x += FOOTER_GAP; }
         let fg = if token_hot(ui) { palette.accent } else { palette.dim };
         let style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
-        let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - tw, y: area.y, width: tw, height: area.height };
+        let rect = Rect { x, y: area.y, width: tw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(token, style))), rect);
-        right_used += FOOTER_GAP + tw;
+        x += tw;
+        need_gap = true;
     }
-    // 左端留 1 格边距，目录与右侧内容之间至少隔 1 格。
-    let room = area.width.saturating_sub(right_used).saturating_sub(2) as usize;
-    let label = cwd_fit(&ui.cwd_label, room);
-    if label.is_empty() { return; }
-    let lw = UnicodeWidthStr::width(label.as_str()) as u16;
-    let left = Rect { x: area.x + 1, y: area.y, width: lw, height: area.height };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(label, Style::default().fg(palette.dim)))), left);
+    if show_jobs {
+        if need_gap { x += FOOTER_GAP; }
+        let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
+        let rect = Rect { x, y: area.y, width: jw, height: area.height };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(jbadge, style))), rect);
+        x += jw;
+        need_gap = true;
+    }
+    if show_badge {
+        if need_gap { x += FOOTER_GAP; }
+        let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
+        let rect = Rect { x, y: area.y, width: bw, height: area.height };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
+        ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
+    }
 }
 
 /// 底栏状态带上的会话上下文 token 文案：`93.2K`（不带尾空格，间隔由 `FOOTER_GAP` 统一给）；还没调过模型时为空串。
@@ -779,6 +799,7 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
         ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "待顶".into(), md: None });
+        ui.jobs_running = 2;
         { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = 93_200; }
         ui.token_anim = Some(TokenAnim { from: 93_200, to: 93_200, started: Instant::now() });
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
@@ -793,8 +814,18 @@ mod tests {
             band.push_str(s);
             x += UnicodeWidthStr::width(s).max(1) as u16;
         }
-        assert!(band.starts_with(&format!("93.2K  goal 1  v{}", env!("CARGO_PKG_VERSION"))), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
-        assert!(row.ends_with(' ') && row.trim_end().ends_with(footer_version().as_str()), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
+        let mut full = String::new();
+        let mut x0 = 0u16;
+        while x0 < 60 {
+            let s = buffer[(x0, 0)].symbol();
+            full.push_str(s);
+            x0 += UnicodeWidthStr::width(s).max(1) as u16;
+        }
+        assert!(full.trim_start().starts_with("/tmp  93.2K  后台 2  goal 1"), "左侧依次贴左、隔 {FOOTER_GAP} 列：{full:?}");
+        assert!(band.starts_with("93.2K  后台 2  goal 1"), "状态项隔 {FOOTER_GAP} 列：{band:?}");
+        assert!(row.ends_with(' ') && row.trim_end().ends_with(footer_version().as_str()), "右端只放版本号并留 1 格边距：{row:?}");
+        let between = row.split("goal 1").nth(1).unwrap_or_default().split(footer_version().as_str()).next().unwrap_or_default();
+        assert!(between.trim().is_empty() && between.len() > FOOTER_GAP as usize, "版本号单独靠右，与左侧内容拉开距离：{row:?}");
     }
 
     #[test]
