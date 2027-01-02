@@ -473,10 +473,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     continue;
                 }
                 if saw_skeleton_bar && !drew_skeleton_divider {
-                    visible.push(skeleton_divider_line(body_area.width as usize, &ui.palette));
-                    visible.push(Line::default());
-                    wrapped.push(false);
-                    wrapped.push(false);
+                    push_skeleton_divider(&mut visible, &mut wrapped, body_area.width as usize, &ui.palette);
                     drew_skeleton_divider = true;
                 }
                 prev_skeleton_bar = false;
@@ -489,10 +486,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         cursor = end;
     }
     if saw_skeleton_bar && !drew_skeleton_divider {
-        visible.push(skeleton_divider_line(body_area.width as usize, &ui.palette));
-        visible.push(Line::default());
-        wrapped.push(false);
-        wrapped.push(false);
+        push_skeleton_divider(&mut visible, &mut wrapped, body_area.width as usize, &ui.palette);
     }
     // 骨架屏多插的空行如果超出视口高度，从头部裁掉，保证底部新发消息与新回复永远完整可见。
     if visible.len() > view_h {
@@ -542,6 +536,29 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
     lines.push(blank());
     frame.render_widget(Paragraph::new(lines), Rect { x, y, width: bw, height: JUMP_H });
     ui.jump_hit = Some((y, y + JUMP_H, x, x + bw));
+}
+
+/// 历史分隔线的上下留白：上方严格 2 行、下方严格 10 行。
+const SKELETON_DIVIDER_TOP: usize = 2;
+const SKELETON_DIVIDER_BOTTOM: usize = 10;
+
+/// 写入历史分隔线：先把末尾空行补齐到 `SKELETON_DIVIDER_TOP` 行，再画居中分隔线，下方留 `SKELETON_DIVIDER_BOTTOM` 行。
+fn push_skeleton_divider(visible: &mut Vec<Line<'static>>, wrapped: &mut Vec<bool>, width: usize, palette: &Palette) {
+    let trailing = visible
+        .iter()
+        .rev()
+        .take_while(|l| l.spans.is_empty() || l.spans.iter().all(|s| s.content.trim().is_empty()))
+        .count();
+    for _ in trailing..SKELETON_DIVIDER_TOP {
+        visible.push(Line::default());
+        wrapped.push(false);
+    }
+    visible.push(skeleton_divider_line(width, palette));
+    wrapped.push(false);
+    for _ in 0..SKELETON_DIVIDER_BOTTOM {
+        visible.push(Line::default());
+        wrapped.push(false);
+    }
 }
 
 /// 骨架屏与新对话之间的克制分隔线：明确告诉用户「以上是历史、下面随时可继续输入或 Esc 展开」。
@@ -1260,10 +1277,10 @@ use crate::tui::app::TOKEN_HOLD_MS;
             Entry::User { text: "q".into() },
             Entry::Assistant { text: "见 [MD](docs/ARCHITECTURE.md) 与 正文".into() },
         ];
-        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buffer = terminal.backend().buffer();
-        let cells: Vec<_> = (0..12u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer[(x, y)].clone()).collect();
+        let cells: Vec<_> = (0..24u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer[(x, y)].clone()).collect();
         let plain = cells.iter().find(|c| c.bg == p.code_bg).expect("历史行应画成深灰骨架条");
         assert_eq!(plain.fg, p.code_bg, "骨架屏：统一用比 dim 更弱化的 code_bg");
         assert_eq!(plain.bg, p.code_bg, "骨架屏：fg == bg == code_bg");
@@ -1273,7 +1290,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.entries.push(Entry::Assistant { text: "新回复内容".into() });
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buffer2 = terminal.backend().buffer();
-        let cells2: Vec<_> = (0..12u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer2[(x, y)].clone()).collect();
+        let cells2: Vec<_> = (0..24u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer2[(x, y)].clone()).collect();
         let new_ch = cells2.iter().find(|c| c.symbol() == "新").expect("新回复要画出来");
         assert_eq!(new_ch.fg, p.body, "新对话不受骨架屏影响：前景正常");
         assert_ne!(new_ch.bg, p.body, "新对话不受骨架屏影响：不填同色块背景");
@@ -1973,11 +1990,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let mut ui = UiState::new(p, "t".into(), ".".into());
         ui.entries = vec![Entry::Assistant { text: "第一行\n第二行\n\n新段第一行".into() }];
-        let mut terminal = Terminal::new(TestBackend::new(40, 18)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 36)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buf = terminal.backend().buffer();
         let is_bar = |y: u16| (0..40u16).any(|x| buf[(x, y)].bg == p.code_bg);
-        let bar_rows: Vec<u16> = (0..18u16).filter(|&y| is_bar(y)).collect();
+        let bar_rows: Vec<u16> = (0..36u16).filter(|&y| is_bar(y)).collect();
         // 预期：[发言人名, 空1, 第一行, 空1, 第二行, 空2, 新段第一行]
         assert!(bar_rows.len() >= 4, "至少画出 4 条骨架条：{bar_rows:?}");
         assert_eq!(bar_rows[1] - bar_rows[0], 2, "行与行之间隔 1 行空白：{bar_rows:?}");
@@ -1989,13 +2006,18 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.entries.push(Entry::Assistant { text: "新回复".into() });
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buf2 = terminal.backend().buffer();
-        let rows2: String = (0..18u16)
+        let rows2: String = (0..36u16)
             .map(|y| (0..40u16).map(|x| buf2[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rows2.contains("新发消息") || rows2.contains("新 发 消 息"), "新发消息必须可见：{rows2}");
         assert!(rows2.contains("新回复") || rows2.contains("新 回 复"), "新回复必须可见：{rows2}");
         assert!(rows2.contains("以上为打开前历史") || rows2.contains("以 上 为 打 开 前 历 史"), "骨架屏与新消息之间要有分隔线：{rows2}");
+        let lines2: Vec<&str> = rows2.lines().collect();
+        let div_y = lines2.iter().position(|r| r.contains("以上为打开前历史") || r.contains("以 上 为 打 开 前 历 史")).unwrap();
+        let is_blank = |s: &str| s.trim_matches([' ', '│', '┃', '▏']).is_empty();
+        assert!(div_y >= 2 && is_blank(lines2[div_y - 1]) && is_blank(lines2[div_y - 2]), "分隔线上方留 2 行空白：{lines2:?}");
+        assert!(lines2[div_y + 1..div_y + 11].iter().all(|r| is_blank(r)), "分隔线下方留 10 行空白：{lines2:?}");
     }
 
 }
