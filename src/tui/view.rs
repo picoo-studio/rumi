@@ -427,6 +427,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     };
     let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
     let mut prev_skeleton_bar = false;
+    let mut saw_skeleton_bar = false;
+    let mut drew_skeleton_divider = false;
     let mut turns_below = 0usize; // 视口下方还藏着多少轮（Entry::User 开头的块）
     for block in blocks {
         let slice: &[RenderLine] = match &block {
@@ -456,6 +458,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         visible.push(row);
                         wrapped.push(line.wrapped);
                         prev_skeleton_bar = true;
+                        saw_skeleton_bar = true;
                     } else if prev_skeleton_bar {
                         // 段落空行：隔开 2 行空白。
                         visible.push(Line::default());
@@ -469,6 +472,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     }
                     continue;
                 }
+                if saw_skeleton_bar && !drew_skeleton_divider {
+                    visible.push(skeleton_divider_line(body_area.width as usize, &ui.palette));
+                    visible.push(Line::default());
+                    wrapped.push(false);
+                    wrapped.push(false);
+                    drew_skeleton_divider = true;
+                }
                 prev_skeleton_bar = false;
                 let row = line.line.clone();
                 line_hits(line, &ui.palette, body_area, visible.len(), None, &ui.cwd, &mut ui.link_hits);
@@ -477,6 +487,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             }
         }
         cursor = end;
+    }
+    if saw_skeleton_bar && !drew_skeleton_divider {
+        visible.push(skeleton_divider_line(body_area.width as usize, &ui.palette));
+        visible.push(Line::default());
+        wrapped.push(false);
+        wrapped.push(false);
     }
     // 骨架屏多插的空行如果超出视口高度，从头部裁掉，保证底部新发消息与新回复永远完整可见。
     if visible.len() > view_h {
@@ -526,6 +542,21 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
     lines.push(blank());
     frame.render_widget(Paragraph::new(lines), Rect { x, y, width: bw, height: JUMP_H });
     ui.jump_hit = Some((y, y + JUMP_H, x, x + bw));
+}
+
+/// 骨架屏与新对话之间的克制分隔线：明确告诉用户「以上是历史、下面随时可继续输入或 Esc 展开」。
+fn skeleton_divider_line(width: usize, palette: &Palette) -> Line<'static> {
+    let label = " 以上为打开前历史 · 继续输入或 Esc 展开 ";
+    let lw = UnicodeWidthStr::width(label);
+    let side_pad = width.saturating_sub(lw).saturating_sub(2);
+    let left_len = (side_pad / 2).min(12);
+    let right_len = (side_pad.saturating_sub(side_pad / 2)).min(12);
+    let text = if left_len >= 2 && right_len >= 2 {
+        format!("{}{label}{}", "─".repeat(left_len), "─".repeat(right_len))
+    } else {
+        super::paint::fit(label.trim(), width.saturating_sub(2))
+    };
+    Line::from(Span::styled(text, Style::default().fg(palette.dim))).centered()
 }
 
 /// 右侧面板展开时左侧骨架屏色块：统一用比 `dim` 更弱化的柔和深灰 `code_bg`（`fg == bg`），退到背景里不抢焦点。
@@ -1942,11 +1973,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let mut ui = UiState::new(p, "t".into(), ".".into());
         ui.entries = vec![Entry::Assistant { text: "第一行\n第二行\n\n新段第一行".into() }];
-        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 18)).unwrap();
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buf = terminal.backend().buffer();
         let is_bar = |y: u16| (0..40u16).any(|x| buf[(x, y)].bg == p.code_bg);
-        let bar_rows: Vec<u16> = (0..14u16).filter(|&y| is_bar(y)).collect();
+        let bar_rows: Vec<u16> = (0..18u16).filter(|&y| is_bar(y)).collect();
         // 预期：[发言人名, 空1, 第一行, 空1, 第二行, 空2, 新段第一行]
         assert!(bar_rows.len() >= 4, "至少画出 4 条骨架条：{bar_rows:?}");
         assert_eq!(bar_rows[1] - bar_rows[0], 2, "行与行之间隔 1 行空白：{bar_rows:?}");
@@ -1958,12 +1989,13 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.entries.push(Entry::Assistant { text: "新回复".into() });
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buf2 = terminal.backend().buffer();
-        let rows2: String = (0..14u16)
+        let rows2: String = (0..18u16)
             .map(|y| (0..40u16).map(|x| buf2[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rows2.contains("新发消息") || rows2.contains("新 发 消 息"), "新发消息必须可见：{rows2}");
         assert!(rows2.contains("新回复") || rows2.contains("新 回 复"), "新回复必须可见：{rows2}");
+        assert!(rows2.contains("以上为打开前历史") || rows2.contains("以 上 为 打 开 前 历 史"), "骨架屏与新消息之间要有分隔线：{rows2}");
     }
 
 }
