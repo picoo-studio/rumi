@@ -217,9 +217,9 @@ fn jobs_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
         let st = if j.running { format!("running · {}s", j.elapsed_secs) } else { j.status.clone() };
         let head_style = if j.running { accent } else { bold };
         let head = format!("• {}  {}  {}", j.id, st, j.command);
-        out.extend(markdown::wrap_lines(vec![Span::styled(head, head_style)], width, 2).into_iter().map(RenderLine::from));
+        out.extend(markdown::wrap_link_lines(markdown::inline(ui, &head, head_style), width, 2));
         if !j.tail.is_empty() {
-            out.extend(markdown::wrap_lines(vec![Span::styled(format!("  {}", j.tail), dim)], width, 2).into_iter().map(RenderLine::from));
+            out.extend(markdown::wrap_link_lines(markdown::inline(ui, &format!("  {}", j.tail), dim), width, 2));
         }
     }
     out

@@ -322,7 +322,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         let mut b: Vec<RenderLine> = Vec::new();
                         // 一轮对话的第一句（用户提问）也用二档正文色：不再抢一档白粗的位置。
                         // 贴图占位 `[图片 <文件名>]` 染成链接（点开 = 预览.app）；图已不在就还是普通文字。
-                        let spans = user_bubble_spans(text, &p, clipboard_dir().as_deref());
+                        let spans = user_bubble_spans(ui, text, &p, clipboard_dir().as_deref());
                         b.extend(markdown::wrap_link_lines(spans, bubble_cap, 0).into_iter()
                             .map(|mut line| { line.line = line.line.right_aligned(); line }));
                         b.push(RenderLine::default());
@@ -346,18 +346,16 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         b
                     }
                     Entry::System { text } | Entry::Hint { text } => {
-                        let mut spans = vec![Span::raw(BODY_INDENT)];
-                        spans.extend(crate::notify::spans(text, &p));
-                        let mut b = wrapped_lines(wrap_lines(spans, width, BODY_INDENT.len()));
+                        let mut row = vec![LinkSpan::raw(BODY_INDENT)];
+                        row.extend(markdown::inline(ui, text, Style::default().fg(p.dim)));
+                        let mut b = markdown::wrap_link_lines(row, width, BODY_INDENT.len());
                         b.push(RenderLine::default());
                         b
                     }
                     Entry::Error { text } => {
-                        let mut b = wrapped_lines(wrap_lines(vec![
-                            Span::raw(BODY_INDENT),
-                            Span::styled("✗ ", Style::default().fg(p.err)),
-                            Span::styled(text.clone(), Style::default().fg(p.err)),
-                        ], width, BODY_INDENT.len() + 2));
+                        let mut row = vec![LinkSpan::raw(BODY_INDENT), LinkSpan::styled("✗ ", Style::default().fg(p.err))];
+                        row.extend(markdown::inline(ui, text, Style::default().fg(p.err)));
+                        let mut b = markdown::wrap_link_lines(row, width, BODY_INDENT.len() + 2);
                         b.push(RenderLine::default());
                         b
                     }
@@ -870,17 +868,17 @@ fn image_tags(text: &str, dir: Option<&std::path::Path>) -> Vec<(usize, usize, s
 }
 
 /// 用户气泡的片段：占位那一段染成链接（目标 = 图片绝对路径），其余仍是二档正文色。
-fn user_bubble_spans(text: &str, p: &Palette, dir: Option<&std::path::Path>) -> Vec<LinkSpan> {
+fn user_bubble_spans(ui: &UiState, text: &str, p: &Palette, dir: Option<&std::path::Path>) -> Vec<LinkSpan> {
     let body = Style::default().fg(p.body);
     let link = Style::default().fg(p.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let mut spans = Vec::new();
     let mut at = 0;
     for (start, end, path) in image_tags(text, dir) {
-        if start > at { spans.push(LinkSpan::styled(text[at..start].to_string(), body)); }
+        if start > at { spans.extend(markdown::inline(ui, &text[at..start], body)); }
         spans.push(LinkSpan::styled(text[start..end].to_string(), link).web(Some(std::sync::Arc::from(path.display().to_string()))));
         at = end;
     }
-    if at < text.len() { spans.push(LinkSpan::styled(text[at..].to_string(), body)); }
+    if at < text.len() { spans.extend(markdown::inline(ui, &text[at..], body)); }
     spans
 }
 
@@ -1898,6 +1896,16 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
+    fn user_bubble_runs_the_same_inline_pipeline_as_markdown() {
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let ui = UiState::new(p, "tester".into(), ".".into());
+        let spans = user_bubble_spans(&ui, "看 #7EC4E8 和 {{已卡住}} 这两个", &p, None);
+        assert!(spans.iter().any(|s| s.content.as_ref() == "██" && s.style.fg == Some(ratatui::style::Color::Rgb(126, 196, 232))),
+                "用户气泡里的颜色字面量也要出色块");
+        assert!(spans.iter().any(|s| s.content.as_ref() == " 已卡住 " && s.style.bg.is_some()), "模板记号也要生效");
+    }
+
+    #[test]
     fn a_pasted_image_tag_in_the_user_bubble_links_to_the_clipboard_file() {
         let dir = std::env::temp_dir().join(format!("rumi-imgtag-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1905,8 +1913,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
         std::fs::write(&png, b"x").unwrap();
         std::fs::write(dir.join("note.md"), b"# not an image").unwrap();
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let ui = UiState::new(p, "tester".into(), ".".into());
         let text = "看这个 [图片 clipboard-51.png] 和 [图片 gone.png] 还有 [图片 note.md]";
-        let lines = markdown::wrap_link_lines(user_bubble_spans(text, &p, Some(&dir)), 200, 0);
+        let lines = markdown::wrap_link_lines(user_bubble_spans(&ui, text, &p, Some(&dir)), 200, 0);
         let webs: Vec<_> = lines.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
         assert_eq!(webs, vec![png.display().to_string()], "只有真在缓存目录里的图才成链接，且指向那个文件");
         let shown: String = lines.iter().flat_map(|l| l.line.spans.iter().map(|s| s.content.to_string())).collect();

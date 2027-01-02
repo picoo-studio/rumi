@@ -4,10 +4,6 @@
 
 use std::path::{Path, PathBuf};
 
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
-
-use crate::theme::Palette;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notice { pub from: String, pub text: String, pub md: Option<String> }
@@ -62,17 +58,6 @@ fn read_notice(path: &Path, now_ms: u64) -> Option<(u64, Notice)> {
     Some((at, Notice { from: s("from").unwrap_or_else(|| "执行器".into()), text, md: s("md") }))
 }
 
-/// 系统消息的 spans：`.md` 目标用链接样式（与 markdown 渲染同色同下划线，点开走右侧栏），其余 dim。
-pub(crate) fn spans(text: &str, palette: &Palette) -> Vec<Span<'static>> {
-    let link = Style::default().fg(palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    let dim = Style::default().fg(palette.dim);
-    text.split_inclusive(' ').map(|chunk| {
-        let word = chunk.trim_end();
-        let md = word.len() > 3 && word.to_ascii_lowercase().ends_with(".md");
-        Span::styled(chunk.to_string(), if md { link } else { dim })
-    }).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,15 +97,5 @@ mod tests {
         assert_eq!(badge(&[n("goal")]), "goal 1");
         assert_eq!(badge(&[n("goal"), n("dws"), n("goal")]), "dws 1 · goal 2", "按来源名排序、同一来源合并计数");
         assert_eq!(badge(&[n("c"), n("b"), n("a"), n("d")]), "a 1 · b 1 · c 1 +1", "最多三档，多的收成 +N");
-    }
-
-    #[test]
-    fn spans_style_md_link_and_dim_the_rest() {
-        let line = "通知｜dws｜许倩 在群里 @你　详情 ~/.rumi/inbox/dingtalk/latest.md";
-        let p = crate::theme::load();
-        let spans = spans(line, &p);
-        let link = spans.iter().find(|s| s.content.trim_end() == "~/.rumi/inbox/dingtalk/latest.md").expect("md span");
-        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED) && link.style.fg == Some(p.mention));
-        assert!(spans.iter().filter(|s| s.content != link.content).all(|s| s.style.fg == Some(p.dim)));
     }
 }
