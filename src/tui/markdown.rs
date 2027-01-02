@@ -267,6 +267,14 @@ impl<'a> MdBuilder<'a> {
             self.lines.clear();
             if let Some(cur) = cur_line { self.lines.push(cur); }
         }
+        // 选项之间一律紧排：md 把「正文要点列表＋空行＋选项列表」当成一个松列表，
+        // 会在每一项之间插空行；选项是交互控件，不跟着松（上方第一个选项的 CHOICE_TOP_GAP 不变）。
+        if idx > 0 && self.lines.len() >= 2 {
+            let end = self.lines.len() - 1;
+            let mut start = end;
+            while start > 0 && self.lines[start - 1].spans.is_empty() { start -= 1; }
+            if start < end { self.lines.drain(start..end); }
+        }
         let prefix = super::candidates::choice_prefix(idx);
         let prefix_w = UnicodeWidthStr::width(prefix.as_str());
         let is_selected = self.choices_live && self.choice_selected == Some(idx);
@@ -1046,6 +1054,20 @@ mod tests {
 
     fn ui() -> UiState { UiState::new(crate::theme::load(), "tester".into(), ".".into()) }
     fn truecolor_ui() -> UiState { UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "tester".into(), ".".into()) }
+
+    #[test]
+    fn choice_options_stay_tight_even_inside_a_loose_list() {
+        // md 把「正文要点列表＋空行＋选项列表」当成一个松列表，会在每项之间插空行；
+        // 选项是交互控件，不跟着松（正文那些 `•` 仍按 md 松排，不改 md 语义）。
+        let ui = truecolor_ui();
+        let md = "先看：\n\n- 甲\n- 乙\n\n- [就是甲](rumi-choice)\n- [就是乙](rumi-choice)\n- [就是丙](rumi-choice)\n";
+        let lines: Vec<String> = render(&ui, md, 88, true, None, Some(0))
+            .iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        let a = lines.iter().position(|l| l.starts_with("A. ")).unwrap_or_else(|| panic!("没有 A. 选项：{lines:?}"));
+        assert!(lines[a + 1].starts_with("B. "), "选项之间不该有空白行：{lines:?}");
+        assert!(lines[a + 2].starts_with("C. "), "选项之间不该有空白行：{lines:?}");
+        assert!(lines[a - 1].is_empty() && lines[a - 2].is_empty(), "第一个选项上方仍留 CHOICE_TOP_GAP 两行：{lines:?}");
+    }
     fn join(lines: &[RenderLine]) -> String {
         lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
     }
