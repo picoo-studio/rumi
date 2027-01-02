@@ -368,9 +368,12 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
     ui.jump_hit = Some((y, y + JUMP_H, x, x + bw));
 }
 
-/// 右侧面板展开时左侧降一档：正文与装饰压 `dim`，可点链接（链接蓝+下划线）只降到正文白+下划线，保留可点提示。
+/// 右侧面板展开时左侧降一档：正文与装饰压 `dim`，可点链接（链接蓝+下划线）只降到正文白+下划线；
+/// 选项关键词（正文色+主题色下划线）保持正文色与主题色下划线，保留可点提示。
 fn backdrop_style(style: Style, palette: &Palette) -> Style {
-    if is_link_style(&style, palette) { Style::default().fg(palette.body).add_modifier(Modifier::UNDERLINED) }
+    if is_choice_key_style(&style, palette) {
+        Style::default().fg(palette.body).underline_color(palette.accent).add_modifier(Modifier::UNDERLINED)
+    } else if is_link_style(&style, palette) { Style::default().fg(palette.body).add_modifier(Modifier::UNDERLINED) }
     else { Style::default().fg(palette.dim) }
 }
 
@@ -627,6 +630,11 @@ pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: u
 
 pub(super) fn is_link_style(style: &Style, palette: &Palette) -> bool {
     style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.mention)
+}
+
+/// 对话选项关键词：正文色文字 + 主题色下划线（只有这几个字可点，整句其余是普通正文）。
+pub(super) fn is_choice_key_style(style: &Style, palette: &Palette) -> bool {
+    style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.body) && style.underline_color == Some(palette.accent)
 }
 
 /// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按标准 `.md` 路径 token 扫。
@@ -1585,27 +1593,40 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
-    fn choice_clicks_send_the_label_only_while_the_reply_is_latest() {
+    fn choice_clicks_send_the_whole_sentence_only_while_the_reply_is_latest() {
         use crossterm::event::{MouseButton, MouseEventKind};
         use ratatui::{Terminal, backend::TestBackend};
-        let md = "要现在升级吗？\n\n- [现在升级](rumi-choice)\n- [先不升级](rumi-choice)";
+        let md = "要现在升级吗？\n\n- [**升级**：装好新版本并重启当前会话](rumi-choice)\n- [**暂不**：保持现状，之后再说](rumi-choice)";
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "tester".into(), ".".into());
         ui.entries = vec![Entry::User { text: "问".into() }, Entry::Assistant { text: md.into() }];
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        let choice = ui.link_hits.iter().find(|h| h.path.as_ref() == "rumi-choice:现在升级").map(|h| (h.row, h.col)).expect("最新回复里的选项要可点");
-        assert!(ui.link_hits.iter().any(|h| h.path.as_ref() == "rumi-choice:先不升级"));
-        // 左键按下再在同一格松开（没拖动）＝一次点击：待发的就是链接文字本身。
-        super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), choice.1, choice.0, &mut ui, &tx);
-        super::super::handle_mouse(MouseEventKind::Up(MouseButton::Left), choice.1, choice.0, &mut ui, &tx);
-        assert_eq!(ui.pending_choice.as_deref(), Some("现在升级"), "点一下就把选项文字当作下一句话");
-        // 下一句已经进来（点击发送／手打回复都一样）：旧这组立即失活，压灰且不再有命中、不再排队。
+        let full = "rumi-choice:升级：装好新版本并重启当前会话";
+        let hit = ui.link_hits.iter().find(|h| h.path.as_ref() == full).map(|h| (h.row, h.col, h.end)).expect("最新回复里的关键词要可点");
+        assert_eq!(hit.2 - hit.1, 4, "命中区只覆盖关键词（4 列），不是整句");
+        assert!(ui.link_hits.iter().any(|h| h.path.as_ref() == "rumi-choice:暂不：保持现状，之后再说"), "其他选项带自己的整句");
+        let cell = &terminal.backend().buffer()[(hit.1, hit.0)];
+        assert_eq!(cell.fg, ui.palette.body, "关键词文字用正文色");
+        assert_eq!(cell.underline_color, ui.palette.accent, "下划线用主题色");
+        assert!(cell.modifier.contains(Modifier::UNDERLINED), "关键词带下划线");
+        let rest = &terminal.backend().buffer()[(hit.1 + 4, hit.0)];
+        assert_eq!(rest.fg, ui.palette.body, "其余正文也是正文色");
+        assert!(!rest.modifier.contains(Modifier::UNDERLINED), "其余正文不带下划线");
+        // 点在关键词后面的普通正文上不算选项。
+        super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), hit.1 + 4, hit.0, &mut ui, &tx);
+        super::super::handle_mouse(MouseEventKind::Up(MouseButton::Left), hit.1 + 4, hit.0, &mut ui, &tx);
+        assert!(ui.pending_choice.is_none(), "普通正文不触发选项");
+        // 点在关键词上：左键按下再在同一格松开（没拖动）＝一次点击；待发的是整句而不是关键词。
+        super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), hit.1, hit.0, &mut ui, &tx);
+        super::super::handle_mouse(MouseEventKind::Up(MouseButton::Left), hit.1, hit.0, &mut ui, &tx);
+        assert_eq!(ui.pending_choice.as_deref(), Some("升级：装好新版本并重启当前会话"), "点关键词发回整句");
+        // 下一句已经进来（点击发送／手打回复都一样）：旧这组立即失活，压灰且不再有命中。
         ui.pending_choice = None;
-        ui.entries.push(Entry::User { text: "现在升级".into() });
+        ui.entries.push(Entry::User { text: "升级：装好新版本并重启当前会话".into() });
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         assert!(ui.link_hits.iter().all(|h| !h.path.starts_with("rumi-choice:")), "选过就失活：{:?}", ui.link_hits.iter().map(|h| h.path.to_string()).collect::<Vec<_>>());
-        let cell = &terminal.backend().buffer()[(choice.1, choice.0)];
+        let cell = &terminal.backend().buffer()[(hit.1, hit.0)];
         assert_eq!(cell.fg, ui.palette.dim, "旧选项压灰");
         assert!(!cell.modifier.contains(Modifier::UNDERLINED), "旧选项不再带下划线");
         // 生成中（流式输出）同样不可点、不进待发。
@@ -1615,4 +1636,16 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let groups = reply_groups(&ui.entries, true);
         assert!(groups.iter().all(|g| !g.choices_live), "生成中一律不可点");
     }
+
+    #[test]
+    fn backdrop_keeps_choice_keyword_underline_color() {
+        let palette = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let key = Style::default().fg(palette.body).underline_color(palette.accent).add_modifier(Modifier::UNDERLINED);
+        let dimmed = backdrop_style(key, &palette);
+        assert_eq!(dimmed.fg, Some(palette.body));
+        assert_eq!(dimmed.underline_color, Some(palette.accent));
+        assert!(dimmed.add_modifier.contains(Modifier::UNDERLINED), "面板开着时关键词仍带主题色下划线");
+        assert_eq!(backdrop_style(Style::default().fg(palette.body), &palette).fg, Some(palette.dim), "普通正文照旧压 dim");
+    }
+
 }
