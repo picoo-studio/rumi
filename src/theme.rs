@@ -35,7 +35,7 @@ const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = PEER;
 const MENTION: (u8, u8, u8) = ACCENT;
 const REPLY: (u8, u8, u8) = (168, 168, 168);
-const CODE_BG: (u8, u8, u8) = (48, 48, 58);
+const CODE_BG: (u8, u8, u8) = (34, 34, 42);
 
 pub fn load() -> Palette { Palette::resolve(detect_level()) }
 

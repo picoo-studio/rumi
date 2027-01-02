@@ -418,7 +418,7 @@ impl<'a> MdBuilder<'a> {
         }
         let p = self.ui.palette;
         // 只有三档：一档 `self_corner` 加粗（结论/标题/加粗）> 二档 `body`（论点/列表描述/行内代码）> 三档 `dim`（引用/补充说明/标记与边框）。
-        let fg = if self.quote_depth > 0 { p.dim } else { p.body };
+        let fg = p.dim;   // 行内代码文字用 `dim` 淡色（不抢正文白；底色 code_bg 已压得很暗）
         let plain = matches!(p.code_bg, Color::Reset);
         let style = if plain { self.style().fg(fg) } else { self.style().fg(fg).bg(p.code_bg) };
         // 有色底时左右各留一格同样底色的空（背景不贴着字）；无色（Reset）时不加。整块不拆：折行时放得下就整块移行。
@@ -1196,7 +1196,7 @@ mod tests {
         assert!(span("重点").style.add_modifier.contains(Modifier::BOLD), "但仍要加粗");
         assert_eq!(span("正文").style.fg, Some(p.body), "正文不变");
         assert_eq!(span("docs/ARCHITECTURE.md").style.fg, Some(p.mention), "本地 md 路径和网页链接一样是链接蓝");
-        assert_eq!(span("markdown.rs").style.fg, Some(p.body), "行内代码属二档正文，只靠背景块区分");
+        assert_eq!(span("markdown.rs").style.fg, Some(p.dim), "行内代码文字用 dim 淡色（不抢正文白），靠 code_bg 暗底区分");
         let inline = span("markdown.rs");
         assert_eq!(inline.content, " markdown.rs ", "行内代码左右各留一格背景色作间距");
         assert_eq!(inline.style.bg, Some(p.code_bg), "留白也带代码底色，背景不贴着字");
