@@ -22,7 +22,6 @@ pub(super) const PANEL_GAP: u16 = 2;
 pub(super) const PANEL_MIN: u16 = 30;
 // 开面板的最小总宽：对话区保底 + 空隙 + 面板最小宽，三者之和（64 时面板会被挤到 22 列）。
 pub(super) const MIN_TOTAL_WIDTH: u16 = MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN;
-const CHAT_PERCENT: u16 = 25;
 const PAD_X: u16 = 2;
 const PAD_TOP: u16 = 1;
 const TEXT_RESERVE: u16 = PAD_X + 1;
@@ -108,8 +107,10 @@ impl PanelState {
     pub(super) fn invalidate(&mut self) { self.cache = None; }
 }
 
-pub(super) fn panel_width(total: u16) -> u16 {
-    (total.saturating_mul(100 - CHAT_PERCENT) / 100)
+/// 面板宽度：屏宽 × `panel_percent`%（默认 75，来自 `~/.rumi/config.json`，热加载），
+/// 夹在「面板 ≥ `PANEL_MIN`」与「对话区保底 `MIN_TRANSCRIPT`」之间。
+pub(super) fn panel_width(total: u16, panel_percent: u16) -> u16 {
+    (total.saturating_mul(panel_percent.clamp(crate::config::PANEL_PERCENT_MIN, crate::config::PANEL_PERCENT_MAX)) / 100)
         .max(PANEL_MIN)
         .min(total.saturating_sub(MIN_TRANSCRIPT + PANEL_GAP))
 }
@@ -417,16 +418,19 @@ mod tests {
     #[test]
     fn panel_keeps_chat_width_and_leaves_two_column_gap() {
         for total in [MIN_TOTAL_WIDTH, 80, 100, 160, 220] {
-            let pw = panel_width(total);
+            let pw = panel_width(total, crate::config::PANEL_PERCENT_DEFAULT);
             let chat = total - pw - PANEL_GAP;
             assert!(pw >= PANEL_MIN, "面板不小于 {PANEL_MIN} 列：total={total} panel={pw}");
             assert!(chat >= MIN_TRANSCRIPT, "对话区保底 {MIN_TRANSCRIPT} 列：total={total} panel={pw} chat={chat}");
             assert_eq!(chat + PANEL_GAP + pw, total, "对话 + 空隙 + 面板 占满整宽");
         }
         assert_eq!(PANEL_GAP, 2, "面板与对话区之间空 2 列");
-        assert_eq!(panel_width(160), 118, "屏宽 160 时面板想要 75%（=120），被对话保底 40 列压到 118（左侧 40）");
-        assert_eq!(panel_width(180), 135, "180 列时面板 75%＝135，左侧 43 列");
-        assert_eq!(panel_width(100), 58, "够窄时先让对话区保底 40 列，面板收缩");
+        assert_eq!(panel_width(160, 75), 118, "屏宽 160 时面板想要 75%（=120），被对话保底 40 列压到 118（左侧 40）");
+        assert_eq!(panel_width(180, 75), 135, "180 列时面板 75%＝135，左侧 43 列");
+        assert_eq!(panel_width(180, 60), 108, "`panel_percent: 60` 时面板 108、左侧 70");
+        assert_eq!(panel_width(180, 10), 36, "配得太小钳到 20%（=36）");
+        assert_eq!(panel_width(180, 99), 138, "配得太大钳到 90%（=162），再被对话保底 40 列压到 138");
+        assert_eq!(panel_width(100, 75), 58, "够窄时先让对话区保底 40 列，面板收缩");
         assert_eq!(MIN_TOTAL_WIDTH, MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN, "最小总宽＝三块之和");
     }
 

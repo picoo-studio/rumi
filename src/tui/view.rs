@@ -52,7 +52,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(box_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let (left_w, gap_area, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
-        let pw = detail::panel_width(chunks[0].width);
+        // `panel_percent` 热加载（`~/.rumi/config.json`；1s 轮询里更新到 `ui.panel_percent`）
+        let pw = detail::panel_width(chunks[0].width, ui.panel_percent);
         let gap = detail::PANEL_GAP.min(chunks[0].width.saturating_sub(pw));
         let lw = chunks[0].width.saturating_sub(pw + gap);
         let ga = (gap > 0).then(|| Rect { x: chunks[0].x.saturating_add(lw), y: chunks[0].y, width: gap, height: chunks[0].height });

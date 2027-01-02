@@ -118,6 +118,9 @@ pub(super) struct UiState {
     pub(super) running: bool,
     pub(super) active_task: Option<JoinHandle<()>>,
     pub(super) panel: PanelState,
+    /// 右侧面板占屏宽的百分比（`~/.rumi/config.json` 的 `panel_percent`，默认 75）；
+    /// 1s 轮询里发现 config 改了就更新并重画（热加载，不用重启）。
+    pub(super) panel_percent: u16,
     pub(super) select: super::select::State,
     pub(super) panel_select: super::select::State,
     pub(super) transcript_cache: TranscriptCache,
@@ -210,7 +213,7 @@ impl UiState {
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
-            panel: PanelState::default(), select: Default::default(), panel_select: Default::default(),
+            panel: PanelState::default(), panel_percent: crate::config::panel_percent(), select: Default::default(), panel_select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, live_choices: Vec::new(), choice_idx: 0, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,

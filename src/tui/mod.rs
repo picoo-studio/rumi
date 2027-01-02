@@ -216,6 +216,9 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
             }
             _ = notice_poll.tick() => {
                 let mut changed = ui.set_notices(crate::notify::items());   // 现状：事情有结论、源端撤了文件就消失
+                // `panel_percent` 热加载：config.json 改了就把宽度重算并重画（1 秒内跟上，不用重启）
+                let pct = crate::config::panel_percent();
+                if pct != ui.panel_percent { ui.panel_percent = pct; changed = true; }
                 let running = jobs.running();
                 if ui.jobs_running != running { ui.jobs_running = running; changed = true; }
                 let finished = jobs.take_finished();
