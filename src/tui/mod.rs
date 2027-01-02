@@ -400,7 +400,9 @@ fn maybe_summarize_reasoning(ui: &mut UiState, client: &rig::providers::openai::
     let model = crate::models::think_model().to_string();
     tokio::spawn(async move {
         let prompt = format!("把下面这段思考片段概括成一句 6–14 字的中文进行中状态（如：核对流式事件字段）。只输出这一句短语，不加「正在」，不加引号、句号或解释。\n\n{snippet}");
-        let req = rig_core::completion::CompletionRequest::new(prompt.as_str()).max_tokens(Some(32));
+        let req = rig_core::completion::CompletionRequest::new(prompt.as_str())
+            .max_tokens(Some(32))
+            .additional_params(serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}));
         let text = match tokio::time::timeout(Duration::from_secs(5), client.completion(&model).call(req)).await {
             Ok(Ok(resp)) => clean_think_summary(&resp.text()),
             _ => String::new(),
