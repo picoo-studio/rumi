@@ -215,8 +215,20 @@ const MIN_DETAIL_COLS: usize = 18;
 /// 命令候选的名字列宽：按**整份命令清单**里最长的标签算，不随过滤变（打字时列不跳）。
 fn cmd_label_col() -> usize { slash_commands().iter().map(SlashCmd::label_width).max().unwrap_or(0) }
 
+/// 权限弹窗与 `rumi-choice` 选项区上方统一的留白行数。
+pub(super) const CHOICE_TOP_GAP: usize = 2;
+
+/// 统一的选项前缀：`0 -> "A. "`、`1 -> "B. "`、`2 -> "C. "`…（超过 Z 退回编号）。
+pub(super) fn choice_prefix(idx: usize) -> String {
+    if idx < 26 {
+        format!("{}. ", (b'A' + idx as u8) as char)
+    } else {
+        format!("{}. ", idx + 1)
+    }
+}
+
 /// 一条候选行：名字补到 `col` 列、隔 `CAND_GAP` 列后接说明（高亮那行整行 accent 底，不放下的就截断）。
-fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, width: usize, p: &crate::theme::Palette) -> Line<'static> {
+pub(super) fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, width: usize, p: &crate::theme::Palette) -> Line<'static> {
     let bg = |s: Style| if sel { s.bg(p.accent) } else { s };
     let (label_fg, detail_fg) = if sel { (p.ink, p.ink) } else { (p.body, p.dim) };
     let label = fit(&c.label, col);

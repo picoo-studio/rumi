@@ -155,8 +155,10 @@ pub(super) struct UiState {
     /// 执行器通知（不进对话流）：当前挂着的清单（每秒照磁盘重读）、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
     pub(super) notice_hit: Option<(u16, u16, u16)>,
-    /// 变更类工具正在等用户按 y/a/n 的确认；以及用户刚按下的决定（事件循环拿去回给工具）。
+    /// 变更类工具正在等用户用 ↑/↓ + Enter 选择的确认（A. 允许一次 / B. 本会话都允许 / C. 拒绝）；
+    /// 以及当前选中项索引、用户刚按下的决定（事件循环拿去回给工具）。
     pub(super) pending_approval: Option<crate::approval::Prompt>,
+    pub(super) approval_idx: usize,
     pub(super) approval_reply: Option<crate::approval::Decision>,
     /// 后台作业数（底栏徽标读它，事件循环每秒按 Jobs::running() 刷新）。
     pub(super) jobs_running: usize,
@@ -193,7 +195,7 @@ impl UiState {
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
-            pending_approval: None, approval_reply: None, jobs_running: 0, want_undo: false, approval: None, undo: None,
+            pending_approval: None, approval_idx: 0, approval_reply: None, jobs_running: 0, want_undo: false, approval: None, undo: None,
         }
     }
 
@@ -349,18 +351,32 @@ fn panel_key(code: KeyCode, ui: &mut UiState) -> bool {
     true
 }
 
-pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
-    if ui.pending_approval.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) {
-        if let KeyCode::Char(c) = key.code {
-            match c.to_ascii_lowercase() {
-                'y' => { ui.approval_reply = Some(crate::approval::Decision::AllowOnce); return; }
-                'a' => { ui.approval_reply = Some(crate::approval::Decision::AllowSession); return; }
-                'n' => { ui.approval_reply = Some(crate::approval::Decision::Deny); return; }
-                _ => return,
-            }
-        }
-        if matches!(key.code, KeyCode::Esc) { ui.approval_reply = Some(crate::approval::Decision::Deny); return; }
+pub(super) fn handle_approval_key(key: KeyEvent, ui: &mut UiState) -> bool {
+    if ui.pending_approval.is_none() || key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
     }
+    match key.code {
+        KeyCode::Up | KeyCode::BackTab => ui.approval_idx = (ui.approval_idx + 2) % 3,
+        KeyCode::Down | KeyCode::Tab => ui.approval_idx = (ui.approval_idx + 1) % 3,
+        KeyCode::Enter => {
+            ui.approval_reply = Some(match ui.approval_idx {
+                0 => crate::approval::Decision::AllowOnce,
+                1 => crate::approval::Decision::AllowSession,
+                _ => crate::approval::Decision::Deny,
+            });
+            ui.approval_idx = 0;
+        }
+        KeyCode::Esc => {
+            ui.approval_reply = Some(crate::approval::Decision::Deny);
+            ui.approval_idx = 0;
+        }
+        _ => {}
+    }
+    true
+}
+
+pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
+    if handle_approval_key(key, ui) { return; }
     handle_key_inner(key, ui, agent, tx);
     ui.refresh_candidates(); // 每次按键后重算候选（纯内存过滤，只读一回 ssh 配置）
 }

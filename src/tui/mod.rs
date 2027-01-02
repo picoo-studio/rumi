@@ -216,7 +216,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
             _ = tick.tick(), if ui.running || ui.token_anim_running() => {
                 if ui.running && let Some(a) = &ui.approval {
                     let cur = a.current();
-                    if ui.pending_approval != cur { ui.pending_approval = cur; }
+                    if ui.pending_approval != cur { ui.pending_approval = cur; ui.approval_idx = 0; }
                 }
                 dirty = true;
             }

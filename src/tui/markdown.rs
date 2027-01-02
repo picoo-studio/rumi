@@ -161,6 +161,8 @@ struct MdBuilder<'a> {
     choice_parts: Option<Vec<ChoicePart>>,
     /// 选项链接里正在强调中的嵌套深度（>0 表示当前文字是关键词）。
     choice_strong: u32,
+    /// 当前消息里已渲染的 `rumi-choice` 条数（用于统一加上 A. / B. / C. 前缀，与权限弹窗一致）。
+    choice_index: usize,
 }
 
 impl<'a> MdBuilder<'a> {
@@ -176,7 +178,7 @@ impl<'a> MdBuilder<'a> {
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
-            h2_count: 0, item_kw: false, dicts: Some(dict), choices_live, chosen, choice_parts: None, choice_strong: 0,
+            h2_count: 0, item_kw: false, dicts: Some(dict), choices_live, chosen, choice_parts: None, choice_strong: 0, choice_index: 0,
         }
     }
     fn style(&self) -> Style { *self.styles.last().unwrap_or(&Style::default()) }
@@ -190,7 +192,8 @@ impl<'a> MdBuilder<'a> {
     }
 
     /// 一个 `rumi-choice` 链接收尾：整句是点击后发回的回答；描述统一用 `dim` 暗色；
-    /// 结论词（强调段）在可点态与已选中态用正文色加粗 + 主题色下划线高亮（只有可点态挂命中目标）；
+    /// 统一在行首加上 `A. `、`B. `、`C. ` 前缀，首条选项上方保证 `CHOICE_TOP_GAP`（2）行留白，与权限弹窗一致；
+    /// 结论词（强调段）在可点态与已选中态用纯白高亮加粗 + 下划线（只有可点态挂命中目标）；
     /// 未选中态整项灰色无下划线（结论词保留加粗区分层次）。
     fn finish_choice(&mut self) {
         let Some(parts) = self.choice_parts.take() else { return };
@@ -200,31 +203,55 @@ impl<'a> MdBuilder<'a> {
         let p = self.ui.palette;
         let has_key = parts.iter().any(|part| part.key && !part.text.trim().is_empty());
         let plain_style = Style::default().fg(p.dim);
-        if self.choices_live {
-            let key_style = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
-                if part.key || !has_key {
-                    LinkSpan::styled(part.text, key_style).web(Some(choice_url(&payload)))
-                } else {
-                    LinkSpan::styled(part.text, plain_style)
+        let idx = self.choice_index;
+        self.choice_index += 1;
+        // 第一条选项上方统一留够 CHOICE_TOP_GAP（2）行空白（直接写进 self.out，避免被 flush 折成 1 行）。
+        if !self.reader && idx == 0 {
+            let cur_line = self.lines.pop();
+            let has_prev = self.lines.iter().any(|l| !l.spans.is_empty()) || self.out.iter().any(|l| !l.line.spans.is_empty());
+            if has_prev {
+                self.flush();
+                let trailing = self.out.iter().rev().take_while(|l| l.line.spans.is_empty()).count();
+                for _ in trailing..super::candidates::CHOICE_TOP_GAP {
+                    self.out.push(RenderLine::default());
                 }
-            }).collect::<Vec<_>>();
-            self.push_spans(spans);
-        } else if self.chosen.is_some_and(|c| c == payload) {
-            let key_style = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
-                let st = if part.key || !has_key { key_style } else { plain_style };
-                LinkSpan::styled(part.text, st)
-            }).collect::<Vec<_>>();
-            self.push_spans(spans);
-        } else {
-            let key_style = Style::default().fg(p.dim).add_modifier(Modifier::BOLD);
-            let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
-                let st = if part.key || !has_key { key_style } else { plain_style };
-                LinkSpan::styled(part.text, st)
-            }).collect::<Vec<_>>();
-            self.push_spans(spans);
+            }
+            self.lines.clear();
+            if let Some(cur) = cur_line { self.lines.push(cur); }
         }
+        let prefix = super::candidates::choice_prefix(idx);
+        let prefix_w = UnicodeWidthStr::width(prefix.as_str());
+        let (key_style, web_opt) = if self.choices_live {
+            (Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED), Some(choice_url(&payload)))
+        } else if self.chosen.is_some_and(|c| c == payload) {
+            (Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED), None)
+        } else {
+            (Style::default().fg(p.dim).add_modifier(Modifier::BOLD), None)
+        };
+        let prefix_style = if self.choices_live || self.chosen.is_some_and(|c| c == payload) {
+            Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.dim).add_modifier(Modifier::BOLD)
+        };
+        // 若当前在无序列表项开头，把 `• ` 替换为 `A. `、`B. `、`C. ` 并让续行与文字对齐。
+        if let Some(line) = self.lines.last_mut()
+            && line.spans.len() == 1
+            && line.spans[0].content.trim() == "•"
+        {
+            line.spans.clear();
+            line.hang = prefix_w;
+        }
+        if let Some(line) = self.lines.last_mut() {
+            line.spans.push(LinkSpan::styled(prefix, prefix_style));
+        }
+        let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
+            if part.key || !has_key {
+                LinkSpan::styled(part.text, key_style).web(web_opt.clone())
+            } else {
+                LinkSpan::styled(part.text, plain_style)
+            }
+        }).collect::<Vec<_>>();
+        self.push_spans(spans);
         self.seen_body = true;
     }
 
@@ -1073,6 +1100,11 @@ mod tests {
         let webs: Vec<_> = live.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
         assert!(webs.contains(&"rumi-choice:升级：装好新版本并重启当前会话".to_string()), "{webs:?}");
         assert!(webs.iter().all(|u| u != "rumi-choice:升级"), "点关键词发回的是整句，不是关键词本身：{webs:?}");
+        let texts: Vec<String> = live.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert!(texts.iter().any(|t| t.starts_with("A. 升级")), "首项带 A. 前缀且替换圆点：{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("B. 风险很低")), "次项带 B. 前缀：{texts:?}");
+        let first_idx = texts.iter().position(|t| t.starts_with("A. 升级")).unwrap();
+        assert!(first_idx >= 2 && texts[first_idx - 1].is_empty() && texts[first_idx - 2].is_empty(), "首条选项上方空 2 行：{texts:?}");
         // 句中关键动词：同一句里只有加粗动词带加粗、下划线和目标，前后都是暗色描述。
         let verb = spans.iter().find(|s| s.content == "直接合入").expect("句中关键动词独立成 span");
         assert_eq!(verb.style.fg, Some(p.self_corner));

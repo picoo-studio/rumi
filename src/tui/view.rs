@@ -27,12 +27,21 @@ enum BlockRef { Cached(usize), Owned(Vec<RenderLine>) }
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width; ui.panel_hits.clear();
-    let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
-    // 候选区比列表多一行：顶上那行留空，不让候选直接贴在对话流上。
-    let (approval_h, cand_h) = if ui.pending_approval.is_some() { (3, 0) } else if ui.candidates.is_empty() { (0, 0) } else {
-        (0, (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16)
+    let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize);
+    let has_approval = ui.pending_approval.is_some();
+    let input_h = if has_approval {
+        APPROVAL_BOX_H
+    } else {
+        composer.len().clamp(1, INPUT_MAX_ROWS) as u16
     };
-    let box_h = approval_h.max(cand_h);
+    // 候选区比列表多一行：顶上那行留空，不让候选直接贴在对话流上；权限弹窗上方统一空 CHOICE_TOP_GAP（2）行。
+    let box_h = if has_approval {
+        super::candidates::CHOICE_TOP_GAP as u16
+    } else if ui.candidates.is_empty() {
+        0
+    } else {
+        (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16
+    };
 
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(box_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
@@ -46,27 +55,58 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
-    if let Some(p) = &ui.pending_approval { draw_approval(frame, chunks[1], p, ui.palette); }
-    else { super::candidates::draw(frame, chunks[1], ui); }
-    draw_rule(frame, chunks[2], ui.palette); draw_composer(frame, chunks[3], &composer);
-    ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
+    if let Some(p) = &ui.pending_approval {
+        draw_rule(frame, chunks[2], ui.palette);
+        draw_approval(frame, chunks[3], p, ui.approval_idx, ui.palette);
+        ui.input_cursor = None;
+    } else {
+        super::candidates::draw(frame, chunks[1], ui);
+        draw_rule(frame, chunks[2], ui.palette);
+        draw_composer(frame, chunks[3], &composer);
+        ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
+    }
     draw_rule(frame, chunks[4], ui.palette);
     draw_footer_hint(frame, chunks[5], ui);
 }
 
-/// 变更类工具的确认提示：标题一行、命令/路径一行、按键一行（就贴在输入框上方、候选区的位置）。
-fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, palette: Palette) {
+/// 权限弹窗融入两线框后的固定高度：标题 + 命令/路径 + 空 1 行 + 3 个选项（A/B/C）。
+const APPROVAL_BOX_H: u16 = 6;
+
+const APPROVAL_OPTIONS: [(&str, &str); 3] = [
+    ("允许一次", "仅本次放行"),
+    ("本会话都允许", "本会话不再询问同类操作"),
+    ("拒绝", "取消这次执行"),
+];
+
+/// 变更类工具的确认弹窗（融入两线框内，上方空 `CHOICE_TOP_GAP` 行，选项与 `@`/`#` 列表共用 `row_line`）：
+/// 无快捷键提示，用 `↑`/`↓` 选择、`Enter` 确认（`Esc` 拒绝）。
+fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, selected: usize, palette: Palette) {
     if area.height == 0 { return; }
-    let w = area.width.saturating_sub(2) as usize;
-    let title = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
-    let detail = Style::default().fg(palette.body);
-    let keys = Style::default().fg(palette.dim);
+    let width = area.width as usize;
+    let indent = UnicodeWidthStr::width(PROMPT).min(width);
+    let inner_w = width.saturating_sub(indent);
+    let title = Style::default().fg(palette.self_corner).add_modifier(Modifier::BOLD);
+    let detail = Style::default().fg(palette.dim);
     let flat = p.detail.lines().collect::<Vec<_>>().join(" ");
-    let lines = vec![
-        Line::from(Span::styled(super::paint::fit(&p.title, w), title)),
-        Line::from(Span::styled(super::paint::fit(&flat, w), detail)),
-        Line::from(Span::styled("[y] 允许一次   [a] 本会话都允许   [n] 拒绝", keys)),
+    let cands: Vec<super::candidates::Candidate> = APPROVAL_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, (label, desc))| super::candidates::Candidate {
+            label: format!("{}{label}", super::candidates::choice_prefix(i)),
+            detail: (*desc).to_string(),
+            insert: String::new(),
+        })
+        .collect();
+    let col = cands.iter().map(|c| UnicodeWidthStr::width(c.label.as_str())).max().unwrap_or(0);
+    let pad = " ".repeat(indent);
+    let mut lines = vec![
+        Line::from(vec![Span::raw(pad.clone()), Span::styled(super::paint::fit(&p.title, inner_w), title)]),
+        Line::from(vec![Span::raw(pad), Span::styled(super::paint::fit(&flat, inner_w), detail)]),
+        Line::default(),
     ];
+    for (i, c) in cands.iter().enumerate() {
+        lines.push(super::candidates::row_line(c, i == selected, col, indent, width, &palette));
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1740,6 +1780,46 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert!(ui.link_hits.iter().all(|h| !h.path.starts_with("rumi-choice:")));
         let groups = reply_groups(&ui.entries, true);
         assert!(groups.iter().all(|g| !g.choices_live), "生成中一律不可点");
+    }
+
+    #[test]
+    fn approval_is_inside_input_box_with_top_gap_and_arrow_selection() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), "/tmp".into());
+        ui.pending_approval = Some(crate::approval::Prompt {
+            id: 1,
+            title: "允许执行 shell？".into(),
+            detail: "git status".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(ui.input_cursor.is_none(), "弹窗期间不显示输入光标");
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..16).map(|y| {
+            let mut s = String::new();
+            let mut x = 0u16;
+            while x < 60 {
+                let sym = buf[(x, y)].symbol();
+                s.push_str(sym);
+                x += UnicodeWidthStr::width(sym).max(1) as u16;
+            }
+            s
+        }).collect();
+        let top_rule = rows.iter().position(|r| r.starts_with("───")).expect("有顶线");
+        let bot_rule = rows.iter().rposition(|r| r.starts_with("───")).expect("有底线");
+        assert!(top_rule >= 2 && rows[top_rule - 1].trim().is_empty() && rows[top_rule - 2].trim().is_empty(), "顶线上方统一空 2 行：{rows:?}");
+        let inside = rows[top_rule + 1..bot_rule].join("\n");
+        assert!(inside.contains("允许执行 shell？") && inside.contains("git status"), "标题和命令融入两线框内：{inside}");
+        assert!(inside.contains("A. 允许一次") && inside.contains("B. 本会话都允许") && inside.contains("C. 拒绝"), "统一 A/B/C 前缀：{inside}");
+        assert!(!inside.contains("[y]") && !inside.contains("[a]") && !inside.contains("[n]"), "不再显示快捷键：{inside}");
+        // 按键：y 不再生效，↑/↓ 切换，Enter 确认。
+        super::super::app::handle_approval_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &mut ui);
+        assert!(ui.approval_reply.is_none(), "不再支持 y 快捷键");
+        super::super::app::handle_approval_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut ui);
+        assert_eq!(ui.approval_idx, 1);
+        super::super::app::handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut ui);
+        assert_eq!(ui.approval_reply, Some(crate::approval::Decision::AllowSession));
     }
 
     #[test]
