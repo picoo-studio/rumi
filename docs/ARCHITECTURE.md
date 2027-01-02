@@ -21,6 +21,12 @@
 
 - `src/guard.rs`：**工具层扫描范围与 shell 治理**（内置机制，不靠提示词）：① `search` / `list` 的有效路径是 `$HOME` 本身或它的祖先（`/`、`/Users`）或命中 `~/.searchignore`「别全量搜」清单时拒——避免 cwd=家目录时扫进 `~/Library` 其它 App 数据触发 macOS TCC 授权弹窗；② 三者都吃 `~/.searchignore` 的「别全量搜」清单（每次调用现读、`RUMI_SEARCHIGNORE` 可覆盖；只取 `## 别全量搜…` 段的 `~`/绝对路径前缀与 `**/target`、`**/node_modules` 这类模式）：`search` / `list` 看它的 path，`shell` 则对 `grep/egrep/fgrep/rg/ag/find/du`（含 `git grep`）解析扫描对象（命令按 `;`／`&&`／`|` 切段、跟踪 `cd`，没写路径按 cwd；`grep` 无 `-r` 读 stdin 不拦，非扫描族不管），命中就拒并给理由；子目录/家目录外照常放行；③ `shell` 省略 `timeout_secs` 时默认 **600 秒**兜底（`RUMI_SHELL_TIMEOUT_SECS` 可改）而非无限等；④ 每次 `shell`（含被拒的）追一行到 `~/.rumi/logs/shell.log`（`paths.logs` 可改）：UTC 时间、耗时、退出码、outcome、≥20s 标 `slow`、cwd、命令首行，供“卡的都是 shell”这类判断拿数据说话。
 - `src/sandbox.rs`：**headless 的 macOS 沙箱**（`run --headless` 解析完参数就 `exec /usr/bin/sandbox-exec -p <profile> <当前 exe> <原参数>`；`RUMI_SANDBOXED=1` 防递归，`RUMI_NO_SANDBOX=1` 逃生）：profile `(allow default)` + `(deny file-read* file-write* (subpath ~/Desktop|Documents|Downloads|Pictures|Music|Movies|Library))`，受 TCC 保护目录在内核层直接 EPERM、不再向 TCC 申请（不依赖谁启动，也不借 Terminal 的授权身份）；再在 deny 之后补一条 `(allow file-read* file-write* (subpath ~/Library/Application Support/dws-cli))`（SBPL 后写覆盖前写）：dws 的 macOS 凭据就在那，无头轮要调 dws 读写 AI 表格，整棵拒会把轮内写卡全打死（01-01 实测：四轮写不进去→被当无进展自动挂起）；口子只这一处（`ALLOW_WITHIN`），其余 Library 照旧拒；`cwd` 落在这些目录里时跳过（那轮本就在那里干活）、非 macOS 跳过。`guard.rs` 的路径护栏仍保留，两者互补。
+- `src/recipe.rs`：**Agent 装配配方**（主会话与 `subagent` 共用本地工具、护栏、确认、撤销与 MCP 网关；`subagent` 工具起独立上下文、独立 `Seen`、同一工作目录的子代理，且不挂自身防止递归，说明见 `src/preamble_subagent.md`）。
+- `src/jobs.rs`：**后台作业**（`shell` 传 `background: true` 起独立进程组，最多留 64KB 末尾输出；注册 `job_output` / `job_kill` 两个动态工具，底栏只显示 `后台 N` 徽标）。
+- `src/approval.rs`：**变更类工具确认**（写／改／删／shell 执行前挂确认槽，TUI 在输入框上方画提示并接 `y`/`a`/`n`；`headless` 或 `approval: "full"` / `RUMI_APPROVAL=full` 全权放行）。
+- `src/undo.rs`：**文件改动回滚**（每轮首次碰某个文件前在 `backups/undo/` 拍快照，轮末落 manifest，`/undo` 恢复最近一批并删掉本轮新建的文件）。
+- `src/safety.rs`：`write` / `edit` / `delete` 的守卫包装（先问确认，再记撤销快照，再交 `rig-tools` 原实现）。
+- `src/webfetch.rs`：内置只读 `web_fetch` 工具（抓 http/https、HTML 转正文、解码常见实体，超 12000 字整份落 `cache/web/` 回路径）。
 
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |
@@ -42,7 +48,7 @@
 | `platform.rs` | 平台小工具（剪贴板快捷键轮询、前台窗口等） |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 6,673` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,507 / 1,000 行**，已超软上限，待抽瘦）、28 个 Rust 源文件、155 个单测（与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 840、`view.rs` 678）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 7,753` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,573 / 1,000 行**，已超软上限，待抽瘦）、34 个 Rust 源文件、166 个单测（与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 840、`view.rs` 707、`app.rs` 544）继续加功能前先评估抽重复或拆分。
 - **版本号**：semver，唯一事实源 `Cargo.toml` 的 `version`（经 `version_tag()` 进 `--version`、preamble 与底栏，`Cargo.lock` 随之更新）；bump 口径与打 tag 规矩见 `AGENTS.md` §6。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）与 `README.md`（双机部署说明）；不再有 `~/.rumi/bin` 下的钩子脚本。

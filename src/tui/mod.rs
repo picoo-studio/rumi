@@ -68,7 +68,14 @@ impl Drop for TermGuard {
     }
 }
 
-pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, cwd: PathBuf, stats: crate::turn::StatsHandle, client: rig::providers::openai::OpenAI) -> anyhow::Result<()> {
+pub(crate) struct Services {
+    pub(crate) jobs: crate::jobs::Jobs,
+    pub(crate) approval: crate::approval::Approval,
+    pub(crate) undo: crate::undo::Undo,
+}
+
+pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, cwd: PathBuf, stats: crate::turn::StatsHandle, client: rig::providers::openai::OpenAI, svc: Services) -> anyhow::Result<()> {
+    let Services { jobs, approval, undo } = svc;
     let mut inbox = crate::inbox::Inbox::open(&history::session_key(&cwd))?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -84,6 +91,8 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
     ui.current = ctl.current;
     ui.steer = steer;
     ui.stats = stats;
+    ui.approval = Some(approval.clone());
+    ui.undo = Some(undo.clone());
     ui.load_history();
     let mut events = EventStream::new();
     // 被 `kill`（SIGTERM／SIGHUP／SIGINT）不能就地死：终端还留在 raw mode ＋ 备屏，那个窗口就废了。
@@ -139,6 +148,18 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                 match ev {
                     Event::Key(key) => {
                         handle_key(key, &mut ui, &agent, &tx);
+                        if let Some(decision) = ui.approval_reply.take()
+                            && let Some(a) = &ui.approval
+                        {
+                            a.answer(decision);
+                        }
+                        if ui.want_undo {
+                            ui.want_undo = false;
+                            match undo.undo_last() {
+                                Ok(lines) => ui.push_hint(format!("已撤销上一轮改动：{}", lines.join("；"))),
+                                Err(e) => ui.push_hint(e),
+                            }
+                        }
                         if ui.want_update { ui.want_update = false; spawn_update(&mut ui, &tx); }
                         if let Some(arg) = ui.want_compact.take() { spawn_compact(&mut ui, &tx, &client, &arg); }
                         frame_gap = FRAME_MIN;
@@ -192,9 +213,18 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                     tokio::time::sleep_until(at.into()).await;
                 }
             }, if flush_deadline.is_some() => {}
-            _ = tick.tick(), if ui.running || ui.token_anim_running() => dirty = true,
+            _ = tick.tick(), if ui.running || ui.token_anim_running() => {
+                if ui.running && let Some(a) = &ui.approval {
+                    let cur = a.current();
+                    if ui.pending_approval != cur { ui.pending_approval = cur; }
+                }
+                dirty = true;
+            }
             _ = notice_poll.tick() => {
-                if ui.set_notices(crate::notify::items()) { dirty = true; }   // 现状：事情有结论、源端撤了文件就消失
+                let mut changed = ui.set_notices(crate::notify::items());   // 现状：事情有结论、源端撤了文件就消失
+                let running = jobs.running();
+                if ui.jobs_running != running { ui.jobs_running = running; changed = true; }
+                if changed { dirty = true; }
             }
             _ = paste_poll.tick(), if poll_macos_paste => {
                 let down = macos_cmd_down() && macos_v_key_down();

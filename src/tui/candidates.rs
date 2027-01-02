@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn label_column_comes_from_the_whole_list_not_the_filtered_one() {
-        assert_eq!(slash_commands().len(), 9, "只认「斜杠命令」列表里的 9 条；下面「细节」小节不进候选");
+        assert_eq!(slash_commands().len(), 10, "只认「斜杠命令」列表里的 10 条；下面「细节」小节不进候选");
         assert!(slash_commands().iter().all(|c| !c.desc.is_empty()), "每条命令都得有一句描述");
         assert_eq!(cmd_label_col(), slash_commands().iter().map(SlashCmd::label_width).max().unwrap());
         assert!(cmd_label_col() >= UnicodeWidthStr::width("/land <host> [--port <端口>]"), "最长的就是 /land 那条");

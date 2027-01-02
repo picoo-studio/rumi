@@ -34,6 +34,9 @@ pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiStat
 fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>, push_user: bool) {
     if push_user { ui.entries.push(Entry::User { text: prompt.clone() }); }
     ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; ui.scroll_from_bottom = 0; ui.running = true;
+    if let Some(a) = &ui.approval { a.cancel(); }
+    ui.pending_approval = None; ui.approval_reply = None;
+    if let Some(u) = &ui.undo { u.begin_turn(); }
 
     let history = turn::seed(&ui.history);
     let (agent, tx) = (agent.clone(), tx.clone());
@@ -79,11 +82,17 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; }
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
+            if let Some(a) = &ui.approval { a.cancel(); }
+            if let Some(u) = &ui.undo { u.commit_turn(); }
+            ui.pending_approval = None;
             if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output }); }
             ui.history.extend(messages); ui.save_history();
         }
         AgentMsg::Failed(err) => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming();
+            if let Some(a) = &ui.approval { a.cancel(); }
+            if let Some(u) = &ui.undo { u.commit_turn(); }
+            ui.pending_approval = None;
             ui.entries.push(Entry::Error { text: err }); ui.save_history();
         }
         AgentMsg::BrowserOpenFailed(err) => ui.push_hint(format!("无法打开浏览器：{err}")),

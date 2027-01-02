@@ -29,9 +29,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width; ui.panel_hits.clear();
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize); let input_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
     // 候选区比列表多一行：顶上那行留空，不让候选直接贴在对话流上。
-    let cand_h = if ui.candidates.is_empty() { 0 } else { (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16 };
+    let (approval_h, cand_h) = if ui.pending_approval.is_some() { (3, 0) } else if ui.candidates.is_empty() { (0, 0) } else {
+        (0, (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16)
+    };
+    let box_h = approval_h.max(cand_h);
 
-    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(cand_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
+    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(box_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
         let pw = detail::panel_width(chunks[0].width);
@@ -43,11 +46,28 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
-    super::candidates::draw(frame, chunks[1], ui);
+    if let Some(p) = &ui.pending_approval { draw_approval(frame, chunks[1], p, ui.palette); }
+    else { super::candidates::draw(frame, chunks[1], ui); }
     draw_rule(frame, chunks[2], ui.palette); draw_composer(frame, chunks[3], &composer);
     ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
     draw_rule(frame, chunks[4], ui.palette);
     draw_footer_hint(frame, chunks[5], ui);
+}
+
+/// 变更类工具的确认提示：标题一行、命令/路径一行、按键一行（就贴在输入框上方、候选区的位置）。
+fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, palette: Palette) {
+    if area.height == 0 { return; }
+    let w = area.width.saturating_sub(2) as usize;
+    let title = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
+    let detail = Style::default().fg(palette.body);
+    let keys = Style::default().fg(palette.dim);
+    let flat = p.detail.lines().collect::<Vec<_>>().join(" ");
+    let lines = vec![
+        Line::from(Span::styled(super::paint::fit(&p.title, w), title)),
+        Line::from(Span::styled(super::paint::fit(&flat, w), detail)),
+        Line::from(Span::styled("[y] 允许一次   [a] 本会话都允许   [n] 拒绝", keys)),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// 底栏状态带相邻两项之间的空列数（右端另留 1 格边距）。
@@ -84,6 +104,15 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         frame.render_widget(Paragraph::new(Line::from(Span::styled(badge, style))), rect);
         ui.notice_hit = Some((area.y, rect.x, rect.x + bw));
         right_used += FOOTER_GAP + bw;
+    }
+    // 后台作业徽标：还有几个在跑才画（底栏左→右：token、后台、通知、版本）。
+    let jbadge = if ui.jobs_running > 0 { format!("后台 {}", ui.jobs_running) } else { String::new() };
+    let jw = UnicodeWidthStr::width(jbadge.as_str()) as u16;
+    if jw > 0 && area.width > right_used + FOOTER_GAP + jw {
+        let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
+        let rect = Rect { x: area.x + area.width - right_used - FOOTER_GAP - jw, y: area.y, width: jw, height: area.height };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(jbadge, style))), rect);
+        right_used += FOOTER_GAP + jw;
     }
     // 会话累计 token 也在状态带上（徽标左侧）；还没调过模型（0）不画。
     // 这一轮在跑／数字在缓动／停下后的保持期内用主题色，其余时间落回 `dim`；粗体是常驻的。

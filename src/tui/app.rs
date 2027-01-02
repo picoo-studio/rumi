@@ -153,6 +153,16 @@ pub(super) struct UiState {
     /// 执行器通知（不进对话流）：当前挂着的清单（每秒照磁盘重读）、底栏徽标命中区（每帧重画时重建）。
     pub(super) notices: Vec<crate::notify::Notice>,
     pub(super) notice_hit: Option<(u16, u16, u16)>,
+    /// 变更类工具正在等用户按 y/a/n 的确认；以及用户刚按下的决定（事件循环拿去回给工具）。
+    pub(super) pending_approval: Option<crate::approval::Prompt>,
+    pub(super) approval_reply: Option<crate::approval::Decision>,
+    /// 后台作业数（底栏徽标读它，事件循环每秒按 Jobs::running() 刷新）。
+    pub(super) jobs_running: usize,
+    /// `/undo` 的请求标记（事件循环拿去调 undo_last）。
+    pub(super) want_undo: bool,
+    /// 运行时注入的确认与撤销句柄（UiState::new 里为空，tui::run 启动时装上）。
+    pub(super) approval: Option<crate::approval::Approval>,
+    pub(super) undo: Option<crate::undo::Undo>,
     /// 详情面板顶栏按钮（‹ › ×）的命中区（行, 列左, 列右, 按钮）；每帧重画时重建。
     pub(super) panel_hits: Vec<(u16, u16, u16, super::detail::PanelBtn)>,
 }
@@ -181,6 +191,7 @@ impl UiState {
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
+            pending_approval: None, approval_reply: None, jobs_running: 0, want_undo: false, approval: None, undo: None,
         }
     }
 
@@ -240,6 +251,10 @@ impl UiState {
 
     pub(super) fn cancel_active(&mut self) {
         if let Some(handle) = self.active_task.take() { handle.abort(); }
+        if let Some(a) = &self.approval { a.cancel(); }
+        if let Some(u) = &self.undo { u.commit_turn(); }
+        self.pending_approval = None;
+        self.approval_reply = None;
         self.steer.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !self.running { return; }
         self.running = false;
@@ -333,6 +348,17 @@ fn panel_key(code: KeyCode, ui: &mut UiState) -> bool {
 }
 
 pub(super) fn handle_key(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>) {
+    if ui.pending_approval.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        if let KeyCode::Char(c) = key.code {
+            match c.to_ascii_lowercase() {
+                'y' => { ui.approval_reply = Some(crate::approval::Decision::AllowOnce); return; }
+                'a' => { ui.approval_reply = Some(crate::approval::Decision::AllowSession); return; }
+                'n' => { ui.approval_reply = Some(crate::approval::Decision::Deny); return; }
+                _ => return,
+            }
+        }
+        if matches!(key.code, KeyCode::Esc) { ui.approval_reply = Some(crate::approval::Decision::Deny); return; }
+    }
     handle_key_inner(key, ui, agent, tx);
     ui.refresh_candidates(); // 每次按键后重算候选（纯内存过滤，只读一回 ssh 配置）
 }
@@ -434,6 +460,10 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
         "/session" => ui.push_hint(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
+        "/undo" => {
+            if ui.running { ui.push_hint("正在生成中，等这轮结束再 /undo"); }
+            else { ui.want_undo = true; }
+        }
         "/model" => model_command(text, ui),
         "/update" => ui.want_update = true,
         "/restart" => { ui.want_restart = true; ui.should_quit = true; }

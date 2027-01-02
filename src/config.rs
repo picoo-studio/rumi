@@ -33,6 +33,14 @@ fn expand(s: &str) -> PathBuf {
 /// 会话里自称的名字：`~/.rumi/config.json` 的 `agent_name`（由装进来的那层声明，如 manas）；没声明就用 `rumi`。
 pub(crate) fn agent_name() -> String { value("agent_name").unwrap_or_else(|| "rumi".to_string()) }
 
+/// 变更类工具（写／改／删／shell）执行前要不要先问用户：默认问；
+/// `RUMI_APPROVAL=full` 或 `~/.rumi/config.json` 的 `approval: "full"` 切回全权（本会话按 `a` 也可放行）。
+pub(crate) fn approval_ask() -> bool {
+    let off = |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "full" | "off" | "never" | "0" | "false");
+    if let Ok(v) = std::env::var("RUMI_APPROVAL") && !v.trim().is_empty() { return !off(&v); }
+    !value("approval").is_some_and(|v| off(&v))
+}
+
 /// `@` 候选名单文件（JSON，`{"agents":[{"agent_id":"…","host_type":"…","effective_status":"online",…}]}`）：
 /// `RUMI_MENTIONS_FILE` 环境变量 > `~/.rumi/config.json` 的 `mentions_file`；都没配 →
 /// `<数据目录>/executors/collab/agents.json`（文件不存在就只是没有候选，不报错）。

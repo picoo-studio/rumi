@@ -1,25 +1,29 @@
+mod approval;
 mod cli;
 mod compact;
 mod config;
 mod guard;
 mod inbox;
+mod jobs;
 mod models;
 mod notify;
+mod recipe;
 mod sandbox;
+mod safety;
 mod session;
 mod theme;
 mod tui;
 mod turn;
+mod undo;
 mod update;
+mod webfetch;
 
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::{Mutex, OnceLock}, time::Duration};
 
-use rig::prelude::*;
 use rig::providers::openai::{OpenAIConfig, Route};
 use rig::tool::rmcp::{McpConnection, client_config};
 use rig_agent::tool::server::{ToolServer, ToolServerHandle};
 use rig_core::{message::{AssistantContent, Message, ToolName}, tool::{DynamicTool, ToolExecutionError, ToolOutput}};
-use rig_tools::{Delete, Edit, List, Read, Search, Seen, Shell, Write, workspace};
 use rmcp::{ServiceExt, transport::{StreamableHttpClientTransport, TokioChildProcess}};
 use tokio::process::Command;
 
@@ -105,7 +109,7 @@ fn mcp_preamble(servers: &serde_json::Map<String, serde_json::Value>) -> String 
 }
 
 /// MCP 懒加载网关：启动不握手任何 server；模型点名 `server` 才连接一次，按 `tools` 白名单把该 server 的工具注册进注册表（`<server>__<tool>`），已加载时只回注册表里的名字（内存查表，不重连）。每次调用重读 `mcp.json`，改配置无需重启；省略 `server` 列出当前可用。
-fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
+pub(crate) fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
     DynamicTool::new(ToolName::new("mcp").expect("合法工具名"), "按需加载 MCP server 的工具。", serde_json::json!({
         "type": "object", "properties": { "server": { "type": "string" } }, "additionalProperties": false,
     }), move |args| {
@@ -285,11 +289,6 @@ async fn main() -> anyhow::Result<()> {
     };
     // headless 轮进 macOS 沙箱：不靠授权身份也不靠提示词，受保护目录（~/Documents 等）在内核层就拒
     if headless.is_some() { sandbox::enter(&cwd)?; }
-    let root = workspace::Root { base: Some(cwd.clone()), ..Default::default() };
-    let seen = Seen::default();
-    let mut shell = Shell::default();
-    shell.launcher.cwd = Some(cwd.clone());
-
     let handle = ToolServer::new().owner("rumi").run();
     if headless.is_none() { spawn_mcp_restore(handle.clone(), cwd.clone()); }
     let steer = tui::SteerQueue::default();
@@ -308,22 +307,20 @@ async fn main() -> anyhow::Result<()> {
         preamble.push_str("\n\n");
         preamble.push_str(include_str!("preamble_choice.md").trim());
     }
-    let mut builder = AgentBuilder::new(client.completion(&model_name))
-        .preamble(&preamble)
-        .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()).with_model(current_model.clone()))
-        .tool_server_handle(handle.clone())
-        .tool(Read { root: root.clone(), seen: seen.clone() }).tool(Write { root: root.clone(), seen: seen.clone() })
-        .tool(Edit { root: root.clone(), seen }).tool(guard::GuardedSearch(Search { root: root.clone() }))
-        .tool(guard::GuardedList(List { root: root.clone() })).tool(Delete { root }).tool(guard::GuardedShell(shell))
-        .dynamic_tool(mcp_gateway(handle))
-        .default_max_turns(knobs.max_turns);
-    for m in &model_options { builder = builder.model_route(m.id.clone(), client.completion(&m.id)); }
-    if let Some(n) = knobs.max_tokens { builder = builder.max_tokens(n); }
-    if let Some(p) = knobs.params { builder = builder.additional_params(p); }
-    let agent = builder.build();
+    let approval = if headless.is_some() { approval::Approval::allow_all() } else { approval::Approval::new(config::approval_ask()) };
+    let undo = if headless.is_some() { undo::Undo::disabled() } else { undo::Undo::new(true, config::dir("backups", "backups").unwrap_or_else(|| PathBuf::from(".rumi-backups")).join("undo")) };
+    let jobs = jobs::Jobs::new();
+    let recipe = recipe::Recipe {
+        client: client.clone(), default_model: model_name.clone(), current_model: current_model.clone(),
+        model_ids: model_options.iter().map(|m| m.id.clone()).collect(),
+        preamble: preamble.clone(), root: rig_tools::workspace::Root { base: Some(cwd.clone()), ..Default::default() }, cwd: cwd.clone(),
+        handle: handle.clone(), max_turns: knobs.max_turns, max_tokens: knobs.max_tokens, params: knobs.params,
+        approval: approval.clone(), undo: undo.clone(), jobs: jobs.clone(),
+    };
+    let agent = recipe.build(false);
     match headless {
         Some((_, trace, prompt)) => cli::headless(&agent, prompt, &model_name, trace.as_deref(), &stats).await,
-        None => tui::run(agent, steer, models::ModelCtl { options: model_options, current: current_model }, cwd, stats, client).await,
+        None => tui::run(agent, steer, models::ModelCtl { options: model_options, current: current_model }, cwd, stats, client, tui::Services { jobs, approval, undo }).await,
     }
 }
 

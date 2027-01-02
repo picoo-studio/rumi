@@ -14,7 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rig_core::completion::ToolAnnotations;
-use rig_core::tool::{Tool, ToolContext, ToolExecutionError, Touches};
+use rig_core::message::ToolName;
+use rig_core::tool::{DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput, Touches};
 use rig_tools::workspace::Root;
 use rig_tools::{List, ListArgs, Search, SearchArgs, Shell, ShellArgs};
 
@@ -343,44 +344,68 @@ impl Tool for GuardedList {
     }
 }
 
-/// `shell` 的护栏版：命令扫禁区就拒（给个明说的理由，让模型换聚焦写法）；`timeout_secs` 省略时
-/// 兜底 [`SHELL_TIMEOUT_SECS`]；每次调用（含被拒的）追一行到 `shell.log`。
-#[derive(Clone, Debug)]
-pub struct GuardedShell(pub Shell);
-
-impl Tool for GuardedShell {
-    const NAME: &'static str = "shell";
-    type Args = ShellArgs;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        format!("{} 工具层治理：`timeout_secs` 省略时默认 {} 秒兜底（要长跑就显式给更大的值）；\
-                 对家目录根或 ~/.searchignore「别全量搜」清单内目录做 grep/rg/find/du 扫查会被拒（给具体目录）。",
-                self.0.description(), shell_timeout_secs())
-    }
-    fn parameters(&self) -> serde_json::Value { self.0.parameters() }
-    fn annotations(&self) -> ToolAnnotations { self.0.annotations() }
-
-    async fn call(&self, context: &mut ToolContext, mut args: ShellArgs) -> Result<String, ToolExecutionError> {
-        let started = Instant::now();
-        let base = match (&self.0.launcher.cwd, args.cwd.as_deref()) {
-            (Some(cwd), Some(dir)) => resolve_path(cwd, dir, home().as_deref()),
-            (Some(cwd), None) => normalize(cwd),
-            (None, Some(dir)) => resolve_path(Path::new("."), dir, home().as_deref()),
-            (None, None) => normalize(Path::new(".")),
-        };
-        if let Err(msg) = shell_scan_offenders(&args.command, &base, home().as_deref(), &load_ignores()) {
-            log_shell(&args.command, &base, started.elapsed(), "denied", None);
-            return Err(ToolExecutionError::invalid_args(msg));
-        }
-        if args.timeout_secs.is_none() { args.timeout_secs = Some(shell_timeout_secs()); }
-        let command = args.command.clone();
-        let out = self.0.call(context, args).await;
-        let code = out.as_ref().ok().and_then(|s| exit_code_of(s));
-        log_shell(&command, &base, started.elapsed(), if out.is_ok() { "ok" } else { "err" }, code);
-        out
-    }
+/// `shell` 的护栏版（动态工具）：命令扫禁区就拒、`timeout_secs` 省略兜底 600 秒、逐次留痕；
+/// 支持 `background: true` 起后台作业（返回作业号，由 `job_output`/`job_kill` 管）；执行前走确认。
+pub(crate) fn shell_tool(shell: Shell, jobs: crate::jobs::Jobs, approval: Option<crate::approval::Approval>) -> DynamicTool {
+    let ann = shell.annotations();
+    let desc = format!(
+        "{} 工具层治理：`timeout_secs` 省略时默认 {} 秒兜底（要长跑就显式给更大的值）；\
+         对家目录根或 ~/.searchignore「别全量搜」清单内目录做 grep/rg/find/du 扫查会被拒（给具体目录）。\
+         `background: true` 时立即返回作业号（如 p1），不等待、不受 timeout_secs 限制；\
+         之后用 `job_output` 查输出/状态、`job_kill` 停掉，前台命令照旧同步返回。",
+        shell.description(), shell_timeout_secs());
+    DynamicTool::new(
+        ToolName::new("shell").expect("合法工具名"),
+        desc,
+        serde_json::json!({"type":"object","properties":{
+            "command":{"type":"string","description":"要执行的命令行（sh -c）"},
+            "timeout_secs":{"type":"integer","minimum":1,"description":"前台命令超时秒数；省略默认 600"},
+            "cwd":{"type":"string","description":"相对工作目录的运行目录"},
+            "background":{"type":"boolean","description":"true＝转到后台跑，立刻返回作业号"}
+        },"required":["command"],"additionalProperties":false}),
+        move |args| {
+            let shell = shell.clone();
+            let jobs = jobs.clone();
+            let approval = approval.clone();
+            Box::pin(async move {
+                let command = args.get("command").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                if command.trim().is_empty() { return Err(ToolExecutionError::invalid_args("缺 command")); }
+                let cwd_arg = args.get("cwd").and_then(serde_json::Value::as_str).map(str::to_string);
+                let timeout = args.get("timeout_secs").and_then(serde_json::Value::as_u64);
+                if timeout == Some(0) { return Err(ToolExecutionError::invalid_args("timeout_secs 至少 1；要后台长跑就设 background: true")); }
+                let background = args.get("background").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let started = Instant::now();
+                let base = match (&shell.launcher.cwd, cwd_arg.as_deref()) {
+                    (Some(cwd), Some(dir)) => resolve_path(cwd, dir, home().as_deref()),
+                    (Some(cwd), None) => normalize(cwd),
+                    (None, Some(dir)) => resolve_path(Path::new("."), dir, home().as_deref()),
+                    (None, None) => normalize(Path::new(".")),
+                };
+                if let Err(msg) = shell_scan_offenders(&command, &base, home().as_deref(), &load_ignores()) {
+                    log_shell(&command, &base, started.elapsed(), "denied", None);
+                    return Err(ToolExecutionError::invalid_args(msg));
+                }
+                if let Some(a) = &approval
+                    && let Err(e) = a.ask("允许执行 shell？", &command).await
+                {
+                    log_shell(&command, &base, started.elapsed(), "denied", None);
+                    return Err(e);
+                }
+                if background {
+                    let id = jobs.start(&command, &base);
+                    log_shell(&command, &base, started.elapsed(), "bg", None);
+                    return Ok(ToolOutput::text(format!("{id} 已在后台启动：{command}\n用 job_output（id={id}）查输出与状态，job_kill 停掉。")));
+                }
+                let mut shell_args = ShellArgs { command: command.clone(), timeout_secs: timeout, cwd: cwd_arg };
+                if shell_args.timeout_secs.is_none() { shell_args.timeout_secs = Some(shell_timeout_secs()); }
+                let mut ctx = ToolContext::new();
+                let out = shell.call(&mut ctx, shell_args).await;
+                let code = out.as_ref().ok().and_then(|s| exit_code_of(s));
+                log_shell(&command, &base, started.elapsed(), if out.is_ok() { "ok" } else { "err" }, code);
+                out.map(ToolOutput::text)
+            })
+        },
+    ).with_annotations(ann)
 }
 
 #[cfg(test)]
