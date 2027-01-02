@@ -704,8 +704,11 @@ fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Du
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
                 if s >= 15 { format!("（{s}s · 等待外部响应）") } else { format!("（{s}s）") }
             }).unwrap_or_default();
-            let label = human_action(name).unwrap_or(name);
-            if hint.is_empty() { format!("正在 {label}{secs}") } else { format!("正在 {label}：{hint}{secs}") }
+            let prefix = match human_action(name) {
+                Some(label) => format!("正在{label}"),
+                None => format!("正在 {name}"),
+            };
+            if hint.is_empty() { format!("{prefix}{secs}") } else { format!("{prefix}：{hint}{secs}") }
         }
         None if streaming => "正在回复…".into(),
         None => {
@@ -1210,7 +1213,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(reasoning_snippet("第一步：\n短\n"), None);
         assert_eq!(status_text(Some(("read", "")), false, None, ""), "正在 read");
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None, ""), "正在 read：src/main.rs");
-        assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在 联网搜索：rust");
+        assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在联网搜索：rust");
         assert_eq!(status_text(Some(("read", "")), true, None, ""), "正在 read");
         assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9)), ""), "正在执行shell 9s");
         assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2)), ""), "正在执行shell：cd /tmp && python3 -B a.py 2s");
