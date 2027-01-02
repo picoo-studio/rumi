@@ -33,7 +33,7 @@ const DIM: (u8, u8, u8) = (148, 150, 162);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = PEER;
-const MENTION: (u8, u8, u8) = (90, 170, 255);
+const MENTION: (u8, u8, u8) = ACCENT;
 const REPLY: (u8, u8, u8) = (168, 168, 168);
 const CODE_BG: (u8, u8, u8) = (48, 48, 58);
 
