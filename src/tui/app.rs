@@ -9,6 +9,7 @@ use rig_core::message::{CallId, Message};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Palette;
 use crate::turn::AgentMsg;
@@ -313,6 +314,32 @@ impl UiState {
         if let Some((_, ch)) = self.input[self.cursor..].char_indices().next() { self.cursor += ch.len_utf8(); }
     }
 
+    /// 多行输入时向上移一行（按显示列宽对齐）；已在首行则回到文首。
+    pub(super) fn move_up(&mut self) {
+        let line_start = self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        if line_start == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let target_col = UnicodeWidthStr::width(&self.input[line_start..self.cursor]);
+        let prev_end = line_start - 1;
+        let prev_start = self.input[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        self.cursor = prev_start + byte_at_col(&self.input[prev_start..prev_end], target_col);
+    }
+
+    /// 多行输入时向下移一行（按显示列宽对齐）；已在末行则去到文末。
+    pub(super) fn move_down(&mut self) {
+        let line_start = self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let target_col = UnicodeWidthStr::width(&self.input[line_start..self.cursor]);
+        let Some(rel_end) = self.input[self.cursor..].find('\n') else {
+            self.cursor = self.input.len();
+            return;
+        };
+        let next_start = self.cursor + rel_end + 1;
+        let next_end = self.input[next_start..].find('\n').map_or(self.input.len(), |i| next_start + i);
+        self.cursor = next_start + byte_at_col(&self.input[next_start..next_end], target_col);
+    }
+
     pub(super) fn take_input(&mut self) -> String {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
@@ -455,8 +482,10 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
             let n = ui.live_choices.len();
             ui.choice_idx = (ui.choice_idx + 1) % n;
         }
-        KeyCode::Up if !ui.input.contains('\n') => ui.hist_prev(),
-        KeyCode::Down if !ui.input.contains('\n') => ui.hist_next(),
+        KeyCode::Up if ui.input.contains('\n') => ui.move_up(),
+        KeyCode::Down if ui.input.contains('\n') => ui.move_down(),
+        KeyCode::Up => ui.hist_prev(),
+        KeyCode::Down => ui.hist_next(),
         KeyCode::Char(c) if !ctrl && !alt => {
             ui.insert_char(c);
             if matches!(c, 'M' | 'm') { strip_sgr_mouse_tail(&mut ui.input, &mut ui.cursor); }
@@ -598,6 +627,19 @@ fn strip_sgr_mouse_tail(input: &mut String, cursor: &mut usize) {
         input.drain(start..*cursor);
         *cursor = start;
     }
+}
+
+/// 在单行切片内找到显示列宽最接近 `target_col`（不超过）的字符字节偏移。
+fn byte_at_col(line: &str, target_col: usize) -> usize {
+    let mut col = 0usize;
+    for (idx, ch) in line.char_indices() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + w > target_col {
+            return idx;
+        }
+        col += w;
+    }
+    line.len()
 }
 
 #[cfg(test)]
@@ -805,4 +847,28 @@ mod tests {
         strip_sgr_mouse_tail(&mut normal, &mut nc);
         assert_eq!(normal, "hello [world]m");
     }
+    #[test]
+    fn multiline_up_and_down_move_by_display_width_and_clamp_at_ends() {
+        let mut ui = UiState::new(crate::theme::load(), "m".into(), "/tmp".into());
+        ui.input = "你好ab\n123456\nx".into();
+        // 第二行 '4' 前面（显示列 3：123），往上应落到第一行显示列 3 附近（"你" 占 2 列、"好" 会超 3 列，停在 "好" 前）
+        ui.cursor = "你好ab\n123".len();
+        ui.move_up();
+        assert_eq!(&ui.input[..ui.cursor], "你", "按显示列宽对齐到第一行");
+        // 首行再按 ↑：到行首（文首），不翻历史
+        ui.move_up();
+        assert_eq!(ui.cursor, 0, "首行按 ↑ 停在行首");
+        // 移到第一行末尾（显示列 6）往下：第二行刚好 6 列，落到第二行末
+        ui.cursor = "你好ab".len();
+        ui.move_down();
+        assert_eq!(&ui.input[..ui.cursor], "你好ab\n123456");
+        // 再往下到短第三行 "x"：停在第三行末
+        ui.move_down();
+        assert_eq!(ui.cursor, ui.input.len(), "短行落到行尾");
+        // 末行再按 ↓：停在文末
+        ui.cursor = "你好ab\n123456\n".len();
+        ui.move_down();
+        assert_eq!(ui.cursor, ui.input.len(), "末行按 ↓ 停在行尾");
+    }
+
 }
