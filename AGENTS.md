@@ -35,7 +35,7 @@
 - 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支；`git push origin main`，确认 `origin/main` 已含该提交（`git rev-list --count origin/main..main` 为 0）才算做完；同一轮按 §6 打 tag 并推上去。
 
 ## 6. 版本号（semver，每轮自动演进）
-- **唯一事实源**：`Cargo.toml` 的 `version`（`rumi --version`、preamble、TUI 底栏 `vX.Y.Z (短sha)` 都读 `env!("CARGO_PKG_VERSION")`）；文档与源码里不写死当前版本号（例示可以），**测试里的版本断言一律用 `env!CARGO_PKG_VERSION` 拼**，不许写 `v0.4.0` 这种硬字。
+- **唯一事实源**：`Cargo.toml` 的 `version`（`rumi --version`、preamble、TUI 底栏 `vX.Y.Z` 都读 `env!("CARGO_PKG_VERSION")`；短 sha 只编给 `update.rs` 比更新，不外显）；文档与源码里不写死当前版本号（例示可以），**测试里的版本断言一律用 `env!CARGO_PKG_VERSION` 拼**，不许写 `v0.4.0` 这种硬字。
 - **不用等用户提，每轮自动 bump 一位**（本轮多条改动取**最高**级别）：
   - `patch`（Z+1）：修缺陷（`fix(...)`）、纯文档/文案/间距/颜色微调、内部重构与性能优化、纪律/流程/注释本身——对外行为不变。
   - `minor`（Y+1、Z 归零）：新增或改变用户可见能力（`feat(...)`：新命令、新交互、底栏/面板新项、执行器新能力），以及 **0.y.z 阶段的口径/格式不兼容变更**（历史文件字段、`--trace` 契约、CLI 参数语义）。

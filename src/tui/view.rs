@@ -740,7 +740,7 @@ mod tests {
             x += UnicodeWidthStr::width(s).max(1) as u16;
         }
         assert!(band.starts_with(&format!("93.2K  goal 1  v{}", env!("CARGO_PKG_VERSION"))), "相邻两项隔 {FOOTER_GAP} 列，不再糊在一起：{band:?}");
-        assert!(row.ends_with(") "), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
+        assert!(row.ends_with(' ') && row.trim_end().ends_with(footer_version().as_str()), "右端仍留 1 格边距，版本号不贴屏边：{row:?}");
     }
 
     #[test]
@@ -1249,14 +1249,15 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
-    fn version_and_sha_sit_at_bottom_right() {
+    fn version_sits_at_bottom_right_without_sha() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "m".into(), ".".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
         terminal.draw(|frame| draw_footer_hint(frame, frame.area(), &mut ui)).unwrap();
         let row = row_of(terminal.backend().buffer(), 0, 60);
-        assert!(row.trim_end().ends_with(footer_version().as_str()), "右下角应是版本号带 sha：{row:?}");
-        assert!(row.contains(env!("CARGO_PKG_VERSION")) && row.contains(env!("RUMI_GIT_SHA")), "版本号与构建 sha 都在：{row:?}");
+        assert!(row.trim_end().ends_with(footer_version().as_str()), "右下角应是版本号：{row:?}");
+        assert!(row.contains(env!("CARGO_PKG_VERSION")), "版本号要在：{row:?}");
+        assert!(!row.contains(env!("RUMI_GIT_SHA")), "不再外显构建 sha：{row:?}");
     }
 
     #[test]

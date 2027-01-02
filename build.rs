@@ -1,4 +1,4 @@
-//! 把当前 git 短 sha 编进二进制（`rumi --version` 与 TUI 右下角显示）：`/restart` 后一眼看出换没换构建。
+//! 把当前 git 短 sha 编进二进制：只给自更新比较（`update.rs` 判断主线有没有新提交），不外显（版本号只显示 semver）。
 fn main() {
     let sha = std::process::Command::new("git")
         .args(["rev-parse", "--short=7", "HEAD"])

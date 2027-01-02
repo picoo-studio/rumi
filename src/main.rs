@@ -46,8 +46,8 @@ fn preamble_with_name(base: &str, name: &str) -> String {
 }
 
 
-/// `0.4.0 (短sha)`：`--version`、preamble、TUI 右下角共用（sha 由 `build.rs` 编进二进制）。
-pub(crate) fn version_tag() -> String { format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("RUMI_GIT_SHA")) }
+/// `0.4.0`：`--version`、preamble、TUI 右下角共用（只显示版本号；`build.rs` 的 `RUMI_GIT_SHA` 只留给自更新比较，不外显）。
+pub(crate) fn version_tag() -> String { env!("CARGO_PKG_VERSION").to_string() }
 
 /// MCP server 握手 `instructions` 的寄存处：server 名 → 说明正文（去空白、超长截断）。
 /// 懒加载网关在 [`expand_server`] 连上时写入；[`mcp_instructions_block`] 每轮拼到 preamble 后面，
@@ -332,9 +332,9 @@ mod tests {
     }
 
     #[test]
-    fn version_tag_carries_package_version_and_git_sha() {
-        assert!(version_tag().starts_with(env!("CARGO_PKG_VERSION")), "版本号在前");
-        assert!(version_tag().contains(env!("RUMI_GIT_SHA")), "必须带 build.rs 编进来的短 sha");
+    fn version_tag_is_bare_package_version() {
+        assert_eq!(version_tag(), env!("CARGO_PKG_VERSION"), "只显示版本号");
+        assert!(!version_tag().contains(env!("RUMI_GIT_SHA")), "外显不带短 sha（sha 只留给自更新比较）");
     }
 
     #[test]
