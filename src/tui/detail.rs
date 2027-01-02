@@ -124,40 +124,13 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     (sidebar, toc_w, toc_take, body_w)
 }
 
-/// 状态徽章的固定列宽（列）：三字词正好 8 列，两字词两边各补一格对齐。
-const STATUS_TAG_WIDTH: usize = 8;
-
-/// 轮次段长什么样：`184/256`（可带 ` 轮`）——旧文案里夹在状态与标题中间的那段。
-fn looks_like_rounds(s: &str) -> bool {
-    let core = s.trim().strip_suffix(" 轮").unwrap_or(s.trim()).trim();
-    let Some((a, b)) = core.split_once('/') else { return false };
-    !a.is_empty() && !b.is_empty()
-        && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit())
-}
-
-/// 要点拆三段：`#1 卡住 · 对齐线重构` →（编号、状态、标题）；旧文案 `#1 卡住 · 184/256 轮 · 对齐线重构`
-/// 中间那段轮次跳过（轮次现在只在详情 md 头部）。格式对不上（别家文案）就 None → 整句按原样排，不丢字。
-fn split_head_parts(head: &str) -> Option<(String, String, String)> {
-    let segs: Vec<&str> = head.split(" · ").collect();
-    if segs.len() < 2 { return None; }
-    let mut words = segs[0].split(' ');
-    let id = words.next()?.trim();
-    let status = words.next()?.trim();
-    if !id.starts_with('#') || status.is_empty() { return None; }
-    let rest = if segs.len() > 2 && looks_like_rounds(segs[1]) { &segs[2..] } else { &segs[1..] };
-    let title = rest.join(" · ");
-    if title.is_empty() { return None; }
-    Some((id.to_string(), status.to_string(), title))
-}
-
-/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**主行＝`#N`（固定 4 列）＋状态徽章（固定 8 列）
-/// ＋标题（白粗，主层级）**（徽章底＝同色系压到明度 20% 的暗底，字＝同色系原色，色系取 `online`／`accent`／`err`／`dim`，
-/// 无色模式退化成加粗纯文字；徽章占位固定所以标题起点对齐）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行——
-/// 后两者都缩到标题列（`title_col` = 15），跟标题对齐而不是跟 `#N` 对齐；
-/// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。格式对不上的整句依旧当要点（body 粗体，缩进 2）。
-/// 轮次不进列表（它在详情 md 头部），所以列表每条的元信息只剩一枚徽章。
-/// 其余按四条审：对齐（主行／说明／详情都从标题列起排）、重复（每条同一结构）、
-/// 对比（编号＋标题白粗／徽章底色／说明 dim／详情带下划线）。
+/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块。**排布由通知自己的文本决定**——
+/// 文本按 md 行内渲染（`**白粗**`、`{{状态词}}` 徽章、`%%灰%%`），所以「状态在前还是编号在前」这类改动
+/// 只需改发出方（manas `notify.GOAL_LINE`）的模板，TUI 不再解析列；全角冒号后的说明另起一行压灰。
+/// 缩进：条目 2 格；折行、说明、`详情 →` 都对齐到「最后一个白粗段（通常是标题）的起点列」，算不出就退 2 格。
+/// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。
+/// 其余按四条审：对齐（说明／详情跟标题列对齐）、重复（每条同一结构）、
+/// 对比（编号／标题白粗、徽章底色、说明 dim、详情带下划线）。
 /// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
 fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
     let p = ui.palette;
@@ -189,33 +162,17 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
             let w = width.max(1);
-            // 标题列 = 2（条目缩进）＋4（`#N` 占位）＋8（徽章占位）＋1（隔一格）；说明与「详情」都对齐到这一列。
-            let title_col = 2 + 4 + STATUS_TAG_WIDTH + 1;
-            let mut content_col = 2;                  // 拆不出状态词（别家文案）就还是跟着要点缩进 2
-            let parts = split_head_parts(&head).and_then(|(id, status, title)| {
-                let tone = p.status_tone(&status)?;       // 认得出的状态词才拆列
-                Some((id, status, title, tone))
-            });
-            match parts {
-                Some((id, status, title, tone)) => {
-                    // 单行：`#N`（固定 4 列）＋状态徽章（固定 8 列，同色系 20% 暗底＋同色系文本）＋标题（白粗，主层级）；
-                    // 徽章占位固定，所以三个状态的标题起点都在同一列（折行也缩到标题列）。状态词一律三字（已卡住／已暂停）。
-                    let title_st = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD);
-                    let gap = STATUS_TAG_WIDTH.saturating_sub(status.width());
-                    let tag = format!("{}{}{}", " ".repeat(gap / 2), status, " ".repeat(gap - gap / 2));
-                    let chip = Style::default().fg(p.literal(tone)).bg(p.literal(crate::theme::shade20(tone)))
-                        .add_modifier(Modifier::BOLD);
-                    out.extend(markdown::wrap_link_lines(vec![
-                        LinkSpan::raw("  "),
-                        LinkSpan::styled(format!("{id:<4}"), title_st),
-                        LinkSpan::styled(tag, chip),
-                        LinkSpan::raw(" "),
-                        LinkSpan::styled(title, title_st),
-                    ], w, title_col));
-                    content_col = title_col;
-                }
-                None => out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(head, strong)], w, 2)),
+            let head_spans = markdown::inline(ui, &head, Style::default().fg(p.body));
+            // 对齐列＝最后一个「白粗」段（模板里通常就是标题）的起点列；没有白粗段就退回 2 格。
+            let (mut col, mut title_at) = (0usize, None);
+            for sp in &head_spans {
+                if sp.style.fg == Some(p.self_corner) && sp.style.add_modifier.contains(Modifier::BOLD) { title_at = Some(col); }
+                col += sp.content.width();
             }
+            let content_col = 2 + title_at.unwrap_or(0);
+            let mut row = vec![LinkSpan::raw("  ")];
+            row.extend(head_spans);
+            out.extend(markdown::wrap_link_lines(row, w, content_col));
             if !tail.is_empty() {
                 out.extend(markdown::wrap_link_lines(vec![
                     LinkSpan::raw(" ".repeat(content_col)), LinkSpan::styled(tail, dim)], w, content_col));
@@ -504,58 +461,50 @@ mod tests {
     }
 
     #[test]
-    fn notice_status_words_become_colored_tags_and_eat_the_separator() {
+    fn notice_line_is_rendered_from_the_sender_template() {
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), "/tmp".into());
         ui.notices = vec![
-            // 新文案（轮次只在详情 md 头部）
-            crate::notify::Notice { from: "goal".into(), text: "#1 卡住 · 对齐线重构：自动收敛：无待办候选".into(), md: None },
-            // 旧文案（中间夹着轮次）：跳过那段，排出来跟新文案一样
-            crate::notify::Notice { from: "goal".into(), text: "#7 已完成 · 16/256 轮 · 知识内化".into(), md: None },
+            // 发出方模板：`**%(id)-4s**{{%(badge)s}} **%(title)s**` ＋ 全角冒号后的说明
+            crate::notify::Notice { from: "goal".into(), text: "**#1  **{{已卡住}} **对齐线重构**：自动收敛：无待办候选".into(), md: None },
+            crate::notify::Notice { from: "goal".into(), text: "**#7  **{{已完成}} **知识内化**".into(), md: None },
+            // 换一个顺序（状态在前）也只是换模板，TUI 照样排
+            crate::notify::Notice { from: "goal".into(), text: "{{进行中}} **#10 ** **工具出口每日体检与优化**".into(), md: None },
         ];
         let lines = notices_body(&ui, 60);
         let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert_eq!(texts, vec![
-            "▍ goal 2",
-            "  #1    卡住   对齐线重构",
+            "▍ goal 3",
+            "  #1   已卡住  对齐线重构",
             "               自动收敛：无待办候选",
             "",
             "  #7   已完成  知识内化",
-        ], "单行：`#N` ＋固定 8 列状态徽章 ＋ 标题；说明行缩到标题列（15 格）对齐标题；旧文案也认：{texts:?}");
-        assert!(texts.iter().all(|t| !t.contains("轮")), "列表里不再有轮次：{texts:?}");
+            "",
+            "   进行中  #10  工具出口每日体检与优化",
+        ], "模板记号 `{{词}}`＝8 列徽章、`**文字**`＝白粗、冒号后说明另起一行并缩到标题列：{texts:?}");
         let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
-        for word in ["#1  ", "对齐线重构"] {
-            let sp = flat.iter().find(|s| s.content.as_ref() == word).unwrap_or_else(|| panic!("缺 span：{word}"));
+        let span = |word: &str| flat.iter().find(|s| s.content.as_ref() == word).cloned()
+            .unwrap_or_else(|| panic!("缺 span：{word}"));
+        for word in ["#1  ", "对齐线重构", "知识内化"] {
+            let sp = span(word);
             assert!(sp.style.fg == Some(ui.palette.self_corner) && sp.style.add_modifier.contains(Modifier::BOLD), "{word} 该是白+粗");
         }
-        let tag = |word: &str| flat.iter().find(|s| s.content.as_ref() == word).cloned();
-        let red = tag("  卡住  ").expect("卡住徽章");
-        assert_eq!(red.style.fg, Some(Color::Rgb(232, 112, 112)), "徽章文本＝同色系原色（err 红）");
+        let red = span(" 已卡住 ");
+        assert_eq!(red.style.fg, Some(Color::Rgb(232, 112, 112)), "徽章字＝同色系原色（err 红）");
         assert_eq!(red.style.bg, Some(Color::Rgb(51, 25, 25)), "徽章底＝同色系明度 20% 暗底");
-        assert!(red.style.add_modifier.contains(Modifier::BOLD));
-        let green = tag(" 已完成 ").expect("已完成徽章");
-        assert_eq!(green.style.fg, Some(Color::Rgb(72, 199, 116)), "已完成＝online 绿系文本");
-        assert_eq!(green.style.bg, Some(Color::Rgb(18, 51, 30)), "已完成＝同色系 20% 暗底");
+        let green = span(" 已完成 ");
+        assert_eq!(green.style.fg, Some(Color::Rgb(72, 199, 116)));
+        assert_eq!(green.style.bg, Some(Color::Rgb(18, 51, 30)));
+        // 换顺序的模板：徽章在行首，折叠缩进跟着「最后一个白粗段（标题）」走
+        assert_eq!(span(" 进行中 ").style.bg, Some(Color::Rgb(28, 43, 51)), "进行中＝accent 蓝系 20% 暗底");
     }
 
     #[test]
-    fn blocked_and_paused_use_three_char_words_with_the_same_tone() {
+    fn unknown_badge_word_falls_back_to_plain_text() {
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), "/tmp".into());
-        ui.notices = vec![
-            crate::notify::Notice { from: "goal".into(), text: "#9 已卡住 · 2.16.2实践分享".into(), md: None },
-            crate::notify::Notice { from: "goal".into(), text: "#12 已暂停 · 挂起的那个".into(), md: None },
-        ];
+        ui.notices = vec![crate::notify::Notice { from: "goal".into(), text: "**#3  **{{进行中中}} **某个目标**".into(), md: None }];
         let lines = notices_body(&ui, 60);
         let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert_eq!(texts, vec!["▍ goal 2", "  #9   已卡住  2.16.2实践分享", "", "  #12  已暂停  挂起的那个"],
-                   "状态词一律三字（已卡住／已暂停），徽章都占满 8 列：{texts:?}");
-        let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
-        let tag = |word: &str| flat.iter().find(|s| s.content.as_ref() == word).cloned();
-        let blocked = tag(" 已卡住 ").expect("已卡住徽章（三字正好 8 列）");
-        assert_eq!(blocked.style.fg, Some(Color::Rgb(232, 112, 112)), "已卡住＝err 红系文本");
-        assert_eq!(blocked.style.bg, Some(Color::Rgb(51, 25, 25)), "已卡住＝同色系 20% 暗底");
-        let paused = tag(" 已暂停 ").expect("已暂停徽章");
-        assert_eq!(paused.style.fg, Some(Color::Rgb(148, 150, 162)), "已暂停＝dim 灰系文本");
-        assert_eq!(paused.style.bg, Some(Color::Rgb(47, 47, 51)), "已暂停＝同色系 20% 暗底");
+        assert_eq!(texts[1], "  #3  {{进行中中}} 某个目标", "认不出的词不当徽章，整段原样显示（不丢字）：{texts:?}");
     }
 
     #[test]

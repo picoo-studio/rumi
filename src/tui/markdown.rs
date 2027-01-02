@@ -722,12 +722,34 @@ fn color_lit_at(text: &str, at: usize) -> Option<(usize, (u8, u8, u8))> {
     Some((at + close + 1, (vals[0], vals[1], vals[2])))
 }
 
+/// 模板记号 `{{词}}` 的状态徽章定宽（列）：三个汉字正好 8 列，两字词两边各补空格。
+const BADGE_WIDTH: usize = 8;
+
+/// 一段行内 md 渲成 spans（给通知／面板用）：`**粗**`（白粗）、`{{词}}`（状态徽章）、`%%文字%%`（压灰）、
+/// `` `code` ``、链接等都可用；模板里怎么排、什么顺序，由写文本的一方定。
+pub(super) fn inline(ui: &UiState, text: &str, base: Style) -> Vec<LinkSpan> {
+    paint_inline(ui, text, &ui.cwd, base, true, None)
+}
+
+/// 状态徽章：`{{已卡住}}` → 固定 8 列的色块（底＝同色系明度 20% 的暗底，字＝同色系原色，加粗）；
+/// 认不出的词不当徽章（调用方按普通文字排）。
+fn badge(word: &str, ui: &UiState, base: Style) -> Option<LinkSpan> {
+    let tone = ui.palette.status_tone(word)?;
+    let gap = BADGE_WIDTH.saturating_sub(word.width());
+    let txt = format!("{}{}{}", " ".repeat(gap / 2), word, " ".repeat(gap - gap / 2));
+    let st = base.fg(ui.palette.literal(tone)).bg(ui.palette.literal(crate::theme::shade20(tone)))
+        .add_modifier(Modifier::BOLD);
+    Some(LinkSpan::styled(txt, st))
+}
+
 fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink: bool, dict: Option<&dicts::Table>) -> Vec<LinkSpan> {
     let dict = dict.filter(|t| !t.is_empty());
     let may_md = autolink && (text.contains(".md") || text.contains(".MD"));
     let may_col = text.contains('#') || text.contains("rgb(") || text.contains("rgba(")
         || text.contains("RGB(") || text.contains("RGBA(");
-    if dict.is_none() && !text.contains('【') && !may_md && !may_col && (!autolink || (!text.contains('-') && !text.contains("://"))) {
+    let may_tpl = text.contains("{{") || text.contains("%%") || text.contains("**");
+    if dict.is_none() && !text.contains('【') && !may_md && !may_col && !may_tpl
+        && (!autolink || (!text.contains('-') && !text.contains("://"))) {
         return vec![LinkSpan::styled(text.to_string(), base)];
     }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
@@ -735,6 +757,32 @@ fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink:
     let url_st = base.fg(ui.palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap();
+        if ch == '{' && text[i..].starts_with("{{") && let Some(rel) = text[i + 2..].find("}}") {
+            let word = &text[i + 2..i + 2 + rel];
+            if !word.is_empty() && !word.contains(['{', '}', '\n']) && let Some(sp) = badge(word, ui, base) {
+                if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+                spans.push(sp);
+                i += 2 + rel + 2; plain = i; continue;
+            }
+        }
+        if ch == '%' && text[i..].starts_with("%%") && let Some(rel) = text[i + 2..].find("%%") {
+            let body = &text[i + 2..i + 2 + rel];
+            if !body.is_empty() && !body.contains('\n') {
+                if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+                spans.push(LinkSpan::styled(body.to_string(), base.fg(ui.palette.dim)));
+                i += 2 + rel + 2; plain = i; continue;
+            }
+        }
+        if ch == '*' && text[i..].starts_with("**") && let Some(rel) = text[i + 2..].find("**") {
+            let body = &text[i + 2..i + 2 + rel];
+            if !body.is_empty() && !body.contains('\n') {
+                if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+                let st = base.add_modifier(Modifier::BOLD);
+                let st = if st.fg == Some(ui.palette.body) { st.fg(ui.palette.self_corner) } else { st };
+                spans.push(LinkSpan::styled(body.to_string(), st));
+                i += 2 + rel + 2; plain = i; continue;
+            }
+        }
         if (ch == '#' || ch == 'r' || ch == 'R') && let Some((end, c)) = color_lit_at(text, i) {
             if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
             let lit = ui.palette.literal(c);
@@ -1273,6 +1321,30 @@ mod tests {
         assert_eq!(span.style.fg, Some(p.self_corner), "旧写法也不再整句蓝字");
         assert_eq!(span.style.underline_color, None);
         assert!(span.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn template_tokens_badge_and_dim_and_bold_work_inline() {
+        let ui = truecolor_ui();
+        let lines = render(&ui, "**#1  **{{已卡住}} **对齐线重构**%%，说明%%", 80, false, None, None);
+        let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
+        let txt: String = flat.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(txt, "#1   已卡住  对齐线重构，说明", "模板记号只是换样式，不吞字：{txt}");
+        let badge = flat.iter().find(|s| s.content.as_ref() == " 已卡住 ").expect("`{{词}}` 该成 8 列徽章");
+        assert_eq!(badge.style.bg, Some(Color::Rgb(51, 25, 25)), "徽章底＝同色系明度 20%");
+        assert_eq!(badge.style.fg, Some(Color::Rgb(232, 112, 112)), "徽章字＝同色系原色");
+        let dim = flat.iter().find(|s| s.content.as_ref() == "，说明").expect("`%%…%%` 该压灰");
+        assert_eq!(dim.style.fg, Some(ui.palette.dim));
+        let bold = flat.iter().find(|s| s.content.as_ref() == "对齐线重构").expect("`**…**` 该白粗");
+        assert!(bold.style.fg == Some(ui.palette.self_corner) && bold.style.add_modifier.contains(Modifier::BOLD));
+        // 认不出的词不当徽章，原样留在文字里（不丢字）
+        let unk = render(&ui, "{{不是状态}}", 80, false, None, None);
+        let u: String = unk.iter().flat_map(|l| l.line.spans.iter().map(|s| s.content.as_ref())).collect();
+        assert_eq!(u, "{{不是状态}}");
+        // 行内代码里的记号不平（代码块保持原文）
+        let code = render(&ui, "看 `{{已卡住}}` 原样", 80, false, None, None);
+        let c: String = code.iter().flat_map(|l| l.line.spans.iter().map(|s| s.content.as_ref())).collect();
+        assert!(c.contains("{{已卡住}}"), "行内代码不解释模板记号：{c}");
     }
 
     #[test]
