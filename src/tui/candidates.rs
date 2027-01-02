@@ -156,7 +156,7 @@ fn goal_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
         // 与右侧通知面板同一套写法：`{{状态}}` 出徽章、`%%…%%` 压灰（行里由 markdown::inline 解释）
         let badge = format!("{{{{{}}}}}", phase_label(&g.phase));
         let rounds = if g.phase == "active" && g.max_rounds > 0 {
-            format!("  %%(· {}/{} 轮)%%", g.rounds, g.max_rounds)
+            format!("  %%({}/{} 轮)%%", g.rounds, g.max_rounds)
         } else { String::new() };
         let detail = if g.title.is_empty() { format!("{badge}{rounds}") } else { format!("{badge} {}{rounds}", g.title) };
         Candidate { label: format!("#{}", g.id), detail, insert: format!("{}#{} ", prefix, g.id) }
@@ -378,7 +378,7 @@ mod tests {
         use ratatui::style::Color;
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let ui = UiState::new(p, "m".into(), ".".into());
-        let c = Candidate { label: "#1".into(), detail: "{{已卡住}} 对齐线重构  %%(· 184/256 轮)%%".into(), insert: "#1 ".into() };
+        let c = Candidate { label: "#1".into(), detail: "{{已卡住}} 对齐线重构  %%(184/256 轮)%%".into(), insert: "#1 ".into() };
         let line = row_line(&c, false, 4, 2, 80, &ui);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("已卡住") && text.contains("对齐线重构") && text.contains("184/256 轮"), "{text}");
@@ -542,7 +542,7 @@ mod goal_tests {
         let all = goal_candidates_from("#", &p);
         let labels: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, vec!["#1", "#7", "#10"], "按编号升序");
-        assert_eq!(all[0].detail, "{{进行中}} 自助餐 2.16.2 交付  %%(· 184/256 轮)%%",
+        assert_eq!(all[0].detail, "{{进行中}} 自助餐 2.16.2 交付  %%(184/256 轮)%%",
                    "说明走模板记号（徽章＋压灰轮次），与右侧通知面板同一套写法");
         assert!(all[2].detail.starts_with("{{已卡住}} 工具出口每日体检"), "卡住的也列、状态用三字词：{}", all[2].detail);
         assert_eq!(all[0].insert, "#1 ", "补成 #编号 加尾空格");
