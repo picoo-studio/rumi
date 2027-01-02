@@ -428,7 +428,7 @@ impl<'a> MdBuilder<'a> {
                     Event::End(TagEnd::Link) => self.url = None,
                     Event::Text(t) | Event::Code(t) => {
                         if let Some(url) = self.url.clone() {
-                            let st = style.fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
+                            let st = style.fg(self.ui.palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                             buf.push(LinkSpan::styled(t.into_string(), st).web(Some(url)));
                         } else {
                             buf.push(LinkSpan::styled(t.into_string(), style));
@@ -533,7 +533,7 @@ impl<'a> MdBuilder<'a> {
                     }
                 }
                 // 只有真能跳的链接（网页 url 或本地 .md）才染链接色；其余本地路径按正文排，不冒充可点。
-                let st = if self.url.is_some() || self.md_dest.is_some() { self.style().fg(p.mention).add_modifier(Modifier::UNDERLINED) } else { self.style() };
+                let st = if self.url.is_some() || self.md_dest.is_some() { self.style().fg(p.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { self.style() };
                 self.styles.push(st);
             }
             Tag::Heading { level, .. } => {
@@ -615,7 +615,7 @@ impl<'a> MdBuilder<'a> {
                 if matches!(tag, TagEnd::Link) {
                     self.finish_choice();
                     if let Some(dest) = self.md_dest.take() {
-                        let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
+                        let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                         // 目标跟文本一起走（同网页链接）：折行后每段都能点回完整路径。
                         let url: Arc<str> = Arc::from(dest.as_str());
                         self.push_spans(vec![LinkSpan::styled(dest, st).web(Some(url))]);
@@ -694,7 +694,7 @@ fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink:
     }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
     let term_st = base.add_modifier(Modifier::UNDERLINED);
-    let url_st = base.fg(ui.palette.mention).add_modifier(Modifier::UNDERLINED);
+    let url_st = base.fg(ui.palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap();
         if ch == '【' {

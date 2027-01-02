@@ -618,7 +618,7 @@ fn image_tags(text: &str, dir: Option<&std::path::Path>) -> Vec<(usize, usize, s
 /// 用户气泡的片段：占位那一段染成链接（目标 = 图片绝对路径），其余仍是二档正文色。
 fn user_bubble_spans(text: &str, p: &Palette, dir: Option<&std::path::Path>) -> Vec<LinkSpan> {
     let body = Style::default().fg(p.body);
-    let link = Style::default().fg(p.mention).add_modifier(Modifier::UNDERLINED);
+    let link = Style::default().fg(p.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let mut spans = Vec::new();
     let mut at = 0;
     for (start, end, path) in image_tags(text, dir) {

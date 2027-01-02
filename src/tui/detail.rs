@@ -126,7 +126,7 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
     if ui.notices.is_empty() { return vec![RenderLine::from(Line::styled("暂无。", dim))]; }
-    let link = Style::default().fg(p.mention).add_modifier(Modifier::UNDERLINED);
+    let link = Style::default().fg(p.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let strong = Style::default().fg(p.body).add_modifier(Modifier::BOLD);
     let mut groups: Vec<(String, Vec<&crate::notify::Notice>)> = Vec::new();
     for n in &ui.notices {

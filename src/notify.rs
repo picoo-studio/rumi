@@ -64,7 +64,7 @@ fn read_notice(path: &Path, now_ms: u64) -> Option<(u64, Notice)> {
 
 /// 系统消息的 spans：`.md` 目标用链接样式（与 markdown 渲染同色同下划线，点开走右侧栏），其余 dim。
 pub(crate) fn spans(text: &str, palette: &Palette) -> Vec<Span<'static>> {
-    let link = Style::default().fg(palette.mention).add_modifier(Modifier::UNDERLINED);
+    let link = Style::default().fg(palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let dim = Style::default().fg(palette.dim);
     text.split_inclusive(' ').map(|chunk| {
         let word = chunk.trim_end();
