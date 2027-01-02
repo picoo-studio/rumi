@@ -61,7 +61,7 @@ export MAGPIE_MODEL="..."                          # 不配就拉 {base_url}/mod
 export MAGPIE_API_KEY="..."
 ```
 
-预算与思考转写旋钮同走 `llm.json` 或环境变量：`max_turns` / `RUMI_MAX_TURNS`（最多轮次，默认 128）、`max_tokens` / `RUMI_MAX_TOKENS`（单次回复输出上限）、`think_model` / `RUMI_THINK_MODEL`（思考状态转写用模型，默认 `llm/sh-Qwen3.8-Flash-Next-FP8`）、`params`（对象，原样透传网关，如 `{"reasoning_effort":"low"}`）。
+预算与思考转写旋钮同走 `llm.json` 或环境变量：`max_turns` / `RUMI_MAX_TURNS`（最多轮次，默认 128）、`max_tokens` / `RUMI_MAX_TOKENS`（单次回复输出上限）、`models.think` / `RUMI_THINK_MODEL`（思考状态转写用模型，默认 `llm/sh-Qwen3.8-Flash-Next-FP8`）、`params`（对象，原样透传网关，如 `{"reasoning_effort":"low"}`）。
 
 `~/.rumi/config.json`（本机细节，改完重启生效）：`agent_name`（会话里自称的名字）、`mentions_file`（`@` 候选名单）、`goals_file`（`#` 目标候选名册）、`paths`（运行目录覆盖，键 `logs`／`cache`／`history`／`inbox`／`notify`／`dicts`／`tmux`，`~/…` 按 HOME 展开；没配就 `~/.rumi/<同名目录>`；环境变量 `RUMI_NOTIFY_DIR`／`RUMI_DICTS_DIR` 仍优先）。
 

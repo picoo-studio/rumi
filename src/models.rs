@@ -76,12 +76,12 @@ fn write_llm(model: &str, base_url: Option<&str>) -> Result<std::path::PathBuf, 
 }
 
 /// 把解析到的模型名（以及缺的 url）回填进 `~/.rumi/llm.json`，下次直接命中、不再拉 `/models`。
-/// 思考状态转写用模型（`RUMI_THINK_MODEL` > `llm.json` 的 `think_model` > 默认 `llm/sh-Qwen3.8-Flash-Next-FP8`）。
+/// 思考状态转写用模型（`RUMI_THINK_MODEL` > `llm.json` 的 `models.think` > 默认 `llm/sh-Qwen3.8-Flash-Next-FP8`）。
 const DEFAULT_THINK_MODEL: &str = "llm/sh-Qwen3.8-Flash-Next-FP8";
 
 pub(crate) fn think_model_in(llm: &serde_json::Value) -> String {
     if let Ok(v) = std::env::var("RUMI_THINK_MODEL") && !v.trim().is_empty() { return v.trim().to_string(); }
-    llm.get("think_model").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_THINK_MODEL).to_string()
+    llm.get("models").and_then(|m| m.get("think")).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_THINK_MODEL).to_string()
 }
 
 pub(crate) fn think_model() -> &'static str {
@@ -155,8 +155,8 @@ mod tests {
 
     #[test]
     fn think_model_reads_llm_json_with_default_fallback() {
-        assert_eq!(think_model_in(&serde_json::json!({"think_model": "custom/flash"})), "custom/flash");
-        assert_eq!(think_model_in(&serde_json::json!({"think_model": "  "})), DEFAULT_THINK_MODEL);
+        assert_eq!(think_model_in(&serde_json::json!({"models": {"think": "custom/flash"}})), "custom/flash");
+        assert_eq!(think_model_in(&serde_json::json!({"models": {"think": "  "}})), DEFAULT_THINK_MODEL);
         assert_eq!(think_model_in(&serde_json::Value::Null), DEFAULT_THINK_MODEL);
     }
 }
