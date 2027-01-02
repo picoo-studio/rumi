@@ -626,10 +626,38 @@ fn stream_split_at(text: &str) -> usize {
     last
 }
 
+/// 从 shell 命令行里抽出核心命令名：跳过 `cd ... &&` / `VAR=val` 前置，取真正命令词的 basename。
+fn shell_cmd_label(cmd: &str) -> String {
+    for seg in cmd.split("&&").flat_map(|s| s.split(';')) {
+        let mut tokens = seg.split_whitespace().peekable();
+        while let Some(tok) = tokens.peek().copied() {
+            if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+                tokens.next();
+            } else {
+                break;
+            }
+        }
+        let Some(first) = tokens.next() else { continue };
+        let base = first.rsplit('/').next().unwrap_or(first);
+        if matches!(base, "cd" | "export" | "source" | ".") {
+            continue;
+        }
+        return base.to_string();
+    }
+    String::new()
+}
+
 /// 末尾那一行状态：正在跑的工具有名字与参数（跑完就消失，不落行），否则是思考/回复中。
 /// 长命令（如构建）期间把已跑秒数写出来，等的人至少知道在等什么、等多久。
 fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>) -> String {
     match active {
+        Some(("shell", hint)) => {
+            let cmd = shell_cmd_label(hint);
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
+                if s >= 15 { format!(" {s}s · 等待外部响应") } else { format!(" {s}s") }
+            }).unwrap_or_default();
+            if cmd.is_empty() { format!("正在执行shell{secs}") } else { format!("正在执行shell：{cmd}{secs}") }
+        }
         Some((name, hint)) => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
                 if s >= 15 { format!("（{s}s · 等待外部响应）") } else { format!("（{s}s）") }
@@ -1129,7 +1157,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status_text(Some(("read", "")), false, None), "正在 read");
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("read", "")), true, None), "正在 read");
-        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9))), "正在 shell（9s）");
+        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9))), "正在执行shell 9s");
+        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2))), "正在执行shell：python3 2s");
+        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None), "正在执行shell：git");
         assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18))), "正在 aide__await_sessions（18s · 等待外部响应）");
     }
 
