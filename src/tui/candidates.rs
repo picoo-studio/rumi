@@ -145,7 +145,19 @@ fn phase_label(phase: &str) -> &str {
     }
 }
 
-/// `#` 目标候选：按编号前缀过滤（`#` 空＝全列，卡住／暂停的照列）；按编号升序；说明行写「状态 · 轮次 · 标题」。
+/// `#` 目标候选的说明模板（和 manas `notify.GOAL_LINE` 同款写法：`{{状态}}`＝徽章、`%%…%%`＝压灰，
+/// 行里由 `markdown::inline` 解释）。**改样式／顺序只动这一行**；缺的段（没标题、非 active 没轮次）连空白一起去掉。
+const GOAL_CAND_LINE: &str = "{{%(badge)s}} %(title)s  %%(%(rounds)s)%%";
+
+/// 按 `GOAL_CAND_LINE` 填一条候选的说明：徽章、标题、轮次三样，缺的段连同前后空白去掉。
+fn goal_cand_detail(badge: &str, title: &str, rounds: &str) -> String {
+    let mut s = GOAL_CAND_LINE.replace("%(badge)s", badge);   // 模板里已写好 `{{…}}`，别包两层
+    s = if title.is_empty() { s.replace(" %(title)s", "") } else { s.replace("%(title)s", title) };
+    s = if rounds.is_empty() { s.replace("  %%(%(rounds)s)%%", "") } else { s.replace("%(rounds)s", rounds) };
+    s.trim().to_string()
+}
+
+/// `#` 目标候选：按编号前缀过滤（`#` 空＝全列，卡住／暂停的照列）；按编号升序；说明按 `GOAL_CAND_LINE` 排。
 fn goal_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
     let Some((prefix, typed)) = hash_stage(input) else { return Vec::new() };
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
@@ -153,12 +165,10 @@ fn goal_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
     let mut items: Vec<GoalItem> = file.goals.into_iter().filter(|g| g.id.to_string().starts_with(&typed)).collect();
     items.sort_by_key(|g| g.id);
     items.into_iter().map(|g| {
-        // 与右侧通知面板同一套写法：`{{状态}}` 出徽章、`%%…%%` 压灰（行里由 markdown::inline 解释）
-        let badge = format!("{{{{{}}}}}", phase_label(&g.phase));
         let rounds = if g.phase == "active" && g.max_rounds > 0 {
-            format!("  %%({}/{} 轮)%%", g.rounds, g.max_rounds)
+            format!("{}/{} 轮", g.rounds, g.max_rounds)   // 括号写在模板里
         } else { String::new() };
-        let detail = if g.title.is_empty() { format!("{badge}{rounds}") } else { format!("{badge} {}{rounds}", g.title) };
+        let detail = goal_cand_detail(phase_label(&g.phase), &g.title, &rounds);
         Candidate { label: format!("#{}", g.id), detail, insert: format!("{}#{} ", prefix, g.id) }
     }).collect()
 }
