@@ -34,7 +34,7 @@ const TOC_COL_MAX: usize = 22;
 const READ_WIDTH_MAX: usize = 96;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) enum Target { #[default] Closed, Doc(PathBuf), Notices }
+pub(super) enum Target { #[default] Closed, Doc(PathBuf), Notices, Jobs }
 
 /// 顶栏右侧三个可点控件（命中区 `UiState.panel_hits`）：`‹` 后退、`›` 前进、`×` 关闭。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ fn file_stamp(target: &Target) -> Option<FileStamp> {
             let md = fs::metadata(path).ok()?;
             Some((md.modified().ok()?, md.len()))
         }
-        Target::Closed | Target::Notices => None,
+        Target::Closed | Target::Notices | Target::Jobs => None,
     }
 }
 
@@ -185,6 +185,28 @@ fn first_number(s: &str) -> u32 {
 }
 
 
+fn jobs_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
+    let p = ui.palette;
+    let bold = Style::default().fg(p.body).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(p.dim);
+    let accent = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
+    if ui.job_items.is_empty() {
+        return vec![RenderLine::from(Line::styled("暂无后台作业。", dim))];
+    }
+    let mut out = Vec::new();
+    for (i, j) in ui.job_items.iter().enumerate() {
+        if i > 0 { out.push(RenderLine::default()); }
+        let st = if j.running { format!("running · {}s", j.elapsed_secs) } else { j.status.clone() };
+        let head_style = if j.running { accent } else { bold };
+        let head = format!("• {}  {}  {}", j.id, st, j.command);
+        out.extend(markdown::wrap_lines(vec![Span::styled(head, head_style)], width, 2).into_iter().map(RenderLine::from));
+        if !j.tail.is_empty() {
+            out.extend(markdown::wrap_lines(vec![Span::styled(format!("  {}", j.tail), dim)], width, 2).into_iter().map(RenderLine::from));
+        }
+    }
+    out
+}
+
 fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, usize, usize) {
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
@@ -207,6 +229,11 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
             // 类别与条数合成一枚顶栏徽章（`通知 4`，空清单只写 `通知`）：不另起摘要行，正文也不复述。
             let kind_tag = if ui.notices.is_empty() { " 通知 ".to_string() } else { format!(" 通知 {} ", ui.notices.len()) };
             (DetailView { kind_tag, title: String::new(), summary: None, body: notices_body(ui, body_w), toc: Vec::new() }, false)
+        }
+        Target::Jobs => {
+            let (_, _, _, body_w) = toc_layout(false, text_width);
+            let kind_tag = if ui.jobs_running == 0 { " 后台 ".to_string() } else { format!(" 后台 {} ", ui.jobs_running) };
+            (DetailView { kind_tag, title: String::new(), summary: None, body: jobs_body(ui, body_w), toc: Vec::new() }, false)
         }
     };
     let (sidebar, toc_w, toc_take, body_w) = toc_layout(has_toc, text_width);
@@ -285,7 +312,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     if !body_area.is_empty() {
         let doc_dir = match &cached.target {
             Target::Doc(path) => path.parent(),
-            Target::Closed | Target::Notices => None,
+            Target::Closed | Target::Notices | Target::Jobs => None,
         };
         let visible: Vec<_> = cached.view.body.iter().skip(start).take(height).enumerate().map(|(i, line)| {
             super::view::line_hits(line, &palette, body_area, i, doc_dir, &ui.cwd, &mut ui.link_hits);
@@ -404,5 +431,20 @@ mod tests {
         let joined: String = wrapped.iter().map(|l| l.trim_start()).collect::<String>();
         assert_eq!(joined, long_text.split_once('：').unwrap().1, "折行不丢字：{wrapped:?}");
         assert!(wrapped.iter().all(|l| l.starts_with("  ") && l.width() <= 20), "续行同缩进 2 格且不超宽：{wrapped:?}");
+    }
+
+    #[test]
+    fn jobs_panel_renders_running_and_done() {
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
+        assert_eq!(jobs_body(&ui, 40).len(), 1);
+        ui.job_items = vec![
+            crate::jobs::JobInfo { id: "p1".into(), command: "cargo test".into(), status: "running".into(), running: true, elapsed_secs: 12, tail: "running 10 tests".into() },
+            crate::jobs::JobInfo { id: "p2".into(), command: "echo ok".into(), status: "exited: 0".into(), running: false, elapsed_secs: 1, tail: String::new() },
+        ];
+        let lines: Vec<String> = jobs_body(&ui, 60).into_iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        let joined = lines.join("\n");
+        assert!(joined.contains("p1  running · 12s  cargo test"));
+        assert!(joined.contains("running 10 tests"));
+        assert!(joined.contains("p2  exited: 0  echo ok"));
     }
 }

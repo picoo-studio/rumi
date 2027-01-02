@@ -92,6 +92,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
     ui.stats = stats;
     ui.approval = Some(approval.clone());
     ui.undo = Some(undo.clone());
+    ui.jobs = Some(jobs.clone());
     ui.load_history();
     let mut events = EventStream::new();
     // 被 `kill`（SIGTERM／SIGHUP／SIGINT）不能就地死：终端还留在 raw mode ＋ 备屏，那个窗口就废了。
@@ -216,6 +217,15 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                 let mut changed = ui.set_notices(crate::notify::items());   // 现状：事情有结论、源端撤了文件就消失
                 let running = jobs.running();
                 if ui.jobs_running != running { ui.jobs_running = running; changed = true; }
+                for done in jobs.take_finished() {
+                    ui.push_hint(format!("后台 {} 已完成（{}）：{}", done.id, done.status, done.command));
+                    changed = true;
+                }
+                if ui.panel.is_open() && ui.panel.target == detail::Target::Jobs && (running > 0 || changed) {
+                    ui.job_items = jobs.snapshot();
+                    ui.panel.invalidate();
+                    changed = true;
+                }
                 if changed { dirty = true; }
             }
             _ = paste_poll.tick(), if poll_macos_paste => {
@@ -293,6 +303,9 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
             if ui.notice_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
                 ui.select.clear(); open_notices(ui); return true;
             }
+            if ui.jobs_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
+                ui.select.clear(); open_jobs(ui); return true;
+            }
             if ui.update_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
                 ui.select.clear(); ui.restart_after_update = true; spawn_update(ui, tx); return true;
             }
@@ -342,6 +355,17 @@ fn open_notices(ui: &mut UiState) {
     }
     ui.set_notices(crate::notify::items());
     ui.panel.switch(detail::Target::Notices);
+}
+
+/// 底栏「后台 N」徽标点击：展开/收起右侧后台作业面板。
+fn open_jobs(ui: &mut UiState) {
+    if ui.panel.is_open() && ui.panel.target == detail::Target::Jobs { ui.panel.close(); return; }
+    if ui.screen_width < detail::MIN_TOTAL_WIDTH {
+        ui.push_hint("窗口太窄，拉宽后才能打开侧边栏");
+        return;
+    }
+    if let Some(svc) = ui.jobs.as_ref() { ui.job_items = svc.snapshot(); }
+    ui.panel.switch(detail::Target::Jobs);
 }
 
 /// 网页交给系统浏览器；本地文档优先相对于来源目录解析。

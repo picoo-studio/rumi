@@ -20,13 +20,24 @@ const MAX_OUTPUT: usize = 64 * 1024;
 pub(crate) struct Jobs { inner: Arc<Mutex<State>> }
 
 #[derive(Default)]
-struct State { next: u64, jobs: HashMap<String, Job> }
+struct State { next: u64, jobs: HashMap<String, Job>, finished: Vec<JobInfo> }
 
 struct Job {
     command: String,
     status: String,
+    started: Instant,
     output: Arc<Mutex<Vec<u8>>>,
     kill: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JobInfo {
+    pub(crate) id: String,
+    pub(crate) command: String,
+    pub(crate) status: String,
+    pub(crate) running: bool,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) tail: String,
 }
 
 impl Job {
@@ -51,6 +62,7 @@ impl Jobs {
             let (kill_tx, kill_rx) = oneshot::channel();
             st.jobs.insert(id.clone(), Job {
                 command: command.to_string(), status: "running".to_string(),
+                started: Instant::now(),
                 output: output.clone(), kill: Some(kill_tx),
             });
             // 超过 100 个时丢掉最早结束的，别让表无限长。
@@ -97,7 +109,41 @@ impl Jobs {
 
     fn finish(&self, id: &str, status: String) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(job) = st.jobs.get_mut(id) { job.status = status; job.kill = None; }
+        let info = if let Some(job) = st.jobs.get_mut(id) {
+            job.status = status;
+            job.kill = None;
+            let cmd = job.command.lines().next().unwrap_or("").chars().take(60).collect();
+            Some(JobInfo {
+                id: id.to_string(), command: cmd, status: job.status.clone(),
+                running: false, elapsed_secs: job.started.elapsed().as_secs(), tail: String::new(),
+            })
+        } else { None };
+        if let Some(info) = info { st.finished.push(info); }
+    }
+
+    /// 取出上次查询之后刚结束的后台作业（给 TUI 落一行轻量提示，不进对话历史）。
+    pub(crate) fn take_finished(&self) -> Vec<JobInfo> {
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).finished)
+    }
+
+    /// 当前全部后台作业快照（按编号升序），给右侧「后台」面板画。
+    pub(crate) fn snapshot(&self) -> Vec<JobInfo> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<JobInfo> = st.jobs.iter().map(|(id, j)| {
+            let bytes = j.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let text = String::from_utf8_lossy(&bytes);
+            let tail = text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().chars().take(100).collect()).unwrap_or_default();
+            JobInfo {
+                id: id.clone(),
+                command: j.command.lines().next().unwrap_or("").chars().take(80).collect(),
+                status: j.status.clone(),
+                running: j.running(),
+                elapsed_secs: j.started.elapsed().as_secs(),
+                tail,
+            }
+        }).collect();
+        rows.sort_by_key(|r| r.id.trim_start_matches('p').parse::<u64>().unwrap_or(0));
+        rows
     }
 
     pub(crate) fn kill(&self, id: &str) -> Result<String, String> {
@@ -207,5 +253,29 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(r: Option<R>, buf: Arc<Mutex<Vec<
                 if b.len() > MAX_OUTPUT { let cut = b.len() - MAX_OUTPUT; b.drain(..cut); }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_and_take_finished_track_job_lifecycle() {
+        let jobs = Jobs::new();
+        let id = jobs.start("echo hello-bg", std::path::Path::new("/tmp"));
+        assert_eq!(id, "p1");
+        for _ in 0..50 {
+            if jobs.running() == 0 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let done = jobs.take_finished();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, "p1");
+        assert!(done[0].status.contains("0"));
+        assert!(jobs.take_finished().is_empty(), "取过一次就清空");
+        let snap = jobs.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].tail, "hello-bg");
     }
 }

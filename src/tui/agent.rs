@@ -42,6 +42,9 @@ fn attach_panel_context(prompt: String, ui: &UiState) -> String {
         super::detail::Target::Notices => {
             format!("[TUI 状态] 右侧详情面板正在打开：通知列表（{} 条）", ui.notices.len())
         }
+        super::detail::Target::Jobs => {
+            format!("[TUI 状态] 右侧详情面板正在打开：后台作业列表（{} 个运行中）", ui.jobs_running)
+        }
     };
     if prompt.is_empty() { note } else { format!("{prompt}\n\n{note}") }
 }
@@ -87,13 +90,21 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         }
         AgentMsg::ToolDone(result) => {
             let name = result.name.to_string();
+            let open_subs_before = ui.entries.iter().filter(|e| matches!(e, Entry::Tool { name: n, done: false, .. } if n == "subagent")).count();
             let matched = ui.entries.iter()
                 .rposition(|e| matches!(e, Entry::Tool { call_id: Some(id), done: false, .. } if id == &result.call))
                 .or_else(|| ui.entries.iter().rposition(|e| matches!(e, Entry::Tool { name: n, done: false, .. } if n == &name)));
             if let Some(Entry::Tool { done, is_err, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) { *done = true; *is_err = result.is_error; }
-            else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error }); }
+            else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name: name.clone(), hint: String::new(), done: true, is_err: result.is_error }); }
             ui.active_tool = ui.entries.iter().rev().find_map(|e| match e { Entry::Tool { name, done: false, .. } => Some(name.clone()), _ => None });
             ui.active_since = Some(Instant::now());
+            if name == "subagent" && open_subs_before > 0 {
+                let open_subs_after = ui.entries.iter().filter(|e| matches!(e, Entry::Tool { name: n, done: false, .. } if n == "subagent")).count();
+                if open_subs_after == 0 {
+                    let total_subs = ui.entries.iter().rev().take_while(|e| !matches!(e, Entry::User { .. })).filter(|e| matches!(e, Entry::Tool { name: n, .. } if n == "subagent")).count();
+                    if total_subs >= 2 { ui.push_hint(format!("已完成 {total_subs} 个子代理")); }
+                }
+            }
         }
         AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
@@ -172,6 +183,7 @@ fn tool_arg_hint(name: &str, value: &rig_core::serde_json::Map<String, rig_core:
             else { truncate_chars(&format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]), 48) }
         }).unwrap_or_default(),
         "search" => get("pattern").map(|p| truncate_chars(p, 48)).unwrap_or_default(),
+        "subagent" => get("task").map(|t| truncate_chars(t, 42)).unwrap_or_default(),
         "shell" => get("command").map(|c| {
             let t = c.trim_start();
             truncate_chars(t.strip_prefix("set -euo pipefail;").or_else(|| t.strip_prefix("set -e;")).or_else(|| t.strip_prefix("set -e\n")).unwrap_or(t), 72)

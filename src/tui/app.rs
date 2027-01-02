@@ -167,6 +167,9 @@ pub(super) struct UiState {
     pub(super) approval_reply: Option<crate::approval::Decision>,
     /// 后台作业数（底栏徽标读它，事件循环每秒按 Jobs::running() 刷新）。
     pub(super) jobs_running: usize,
+    pub(super) jobs_hit: Option<(u16, u16, u16)>,
+    pub(super) job_items: Vec<crate::jobs::JobInfo>,
+    pub(super) jobs: Option<crate::jobs::Jobs>,
     /// `/undo` 的请求标记（事件循环拿去调 undo_last）。
     pub(super) want_undo: bool,
     /// 运行时注入的确认与撤销句柄（UiState::new 里为空，tui::run 启动时装上）。
@@ -203,6 +206,7 @@ impl UiState {
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
             pending_approval: None, approval_idx: 0, approval_reply: None, jobs_running: 0, want_undo: false, approval: None, undo: None,
+            jobs_hit: None, job_items: Vec::new(), jobs: None,
             compact_warned: false,
         }
     }

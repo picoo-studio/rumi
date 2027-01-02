@@ -133,6 +133,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     let version = if ui.update_available { format!("↑ {}", footer_version()) } else { footer_version() };
     let vw = UnicodeWidthStr::width(version.as_str()) as u16;
     ui.notice_hit = None;
+    ui.jobs_hit = None;
     ui.update_hit = None;
     if area.width <= vw { return; }
     // 右端留 1 格边距：版本号独占右下角，不贴屏边。
@@ -192,6 +193,7 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
         let style = Style::default().fg(palette.accent).add_modifier(Modifier::BOLD);
         let rect = Rect { x, y: area.y, width: jw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(jbadge, style))), rect);
+        ui.jobs_hit = Some((area.y, rect.x, rect.x + jw));
         x += jw;
         need_gap = true;
     }
@@ -387,14 +389,32 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             cache.clear_stream();
         }
         if ui.running {
-            total += 1;
-            let active = ui.entries.iter().rev().find_map(|e| match e {
-                Entry::Tool { name, hint, done: false, .. } => Some((name.as_str(), hint.as_str())),
+            let open_subs: Vec<&str> = ui.entries.iter().filter_map(|e| match e {
+                Entry::Tool { name, hint, done: false, .. } if name == "subagent" => Some(hint.as_str()),
                 _ => None,
-            });
-            let mut spans = vec![Span::raw(BODY_INDENT)];
-            spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
-            blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
+            }).collect();
+            if open_subs.len() >= 2 {
+                let secs = ui.active_since.map(|t| t.elapsed().as_secs()).filter(|s| *s >= 2).map(|s| format!("（{s}s）")).unwrap_or_default();
+                let mut lines = Vec::with_capacity(1 + open_subs.len());
+                let mut spans = vec![Span::raw(BODY_INDENT)];
+                spans.extend(spotlight_spans(&p, &format!("正在并行 {} 个子代理{secs}", open_subs.len())));
+                lines.push(Line::from(spans).into());
+                for hint in open_subs {
+                    let label = if hint.is_empty() { "    · 子代理执行中".to_string() } else { format!("    · {hint}") };
+                    lines.push(RenderLine::from(Line::styled(super::paint::fit(&label, width), Style::default().fg(p.dim))));
+                }
+                total += lines.len();
+                blocks.push(BlockRef::Owned(lines));
+            } else {
+                total += 1;
+                let active = ui.entries.iter().rev().find_map(|e| match e {
+                    Entry::Tool { name, hint, done: false, .. } => Some((name.as_str(), hint.as_str())),
+                    _ => None,
+                });
+                let mut spans = vec![Span::raw(BODY_INDENT)];
+                spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
+                blocks.push(BlockRef::Owned(vec![Line::from(spans).into()]));
+            }
         }
     }
 
