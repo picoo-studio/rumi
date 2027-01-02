@@ -31,8 +31,24 @@ pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiStat
     begin_turn(prompt, attached, ui, agent, tx, true);
 }
 
+/// 右侧面板开着时，把正在看的对象（文档路径 / 通知列表）拼到发给模型的消息尾注里；
+/// 对话流 `ui.entries` 仍只保留用户原始输入，不污染屏幕显示。
+fn attach_panel_context(prompt: String, ui: &UiState) -> String {
+    let note = match &ui.panel.target {
+        super::detail::Target::Closed => return prompt,
+        super::detail::Target::Doc(path) => {
+            format!("[TUI 状态] 右侧详情面板正在打开文档：{}", path.display())
+        }
+        super::detail::Target::Notices => {
+            format!("[TUI 状态] 右侧详情面板正在打开：通知列表（{} 条）", ui.notices.len())
+        }
+    };
+    if prompt.is_empty() { note } else { format!("{prompt}\n\n{note}") }
+}
+
 fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>, push_user: bool) {
     if push_user { ui.entries.push(Entry::User { text: prompt.clone() }); }
+    let model_prompt = attach_panel_context(prompt, ui);
     ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); ui.scroll_from_bottom = 0; ui.running = true;
     if let Some(a) = &ui.approval { a.cancel(); }
     ui.pending_approval = None; ui.approval_reply = None;
@@ -42,9 +58,9 @@ fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &
     let (agent, tx) = (agent.clone(), tx.clone());
     ui.active_task = Some(tokio::spawn(async move {
         let user_msg: Message = if attached.is_empty() {
-            prompt.into()
+            model_prompt.into()
         } else {
-            let mut parts = vec![UserContent::Text(Text::new(prompt))];
+            let mut parts = vec![UserContent::Text(Text::new(model_prompt))];
             for path in attached {
                 if let Ok(bytes) = std::fs::read(&path) {
                     parts.push(UserContent::Image(Image {
@@ -190,5 +206,20 @@ mod tests {
         assert_eq!(ui.active_tool.as_deref(), Some("read"));
         apply_agent_msg(AgentMsg::ToolDone(res("c2", false)), &mut ui);
         assert!(ui.active_tool.is_none());
+    }
+
+    #[test]
+    fn attach_panel_context_includes_open_doc_or_notices_only_when_open() {
+        use super::super::detail::Target;
+        let mut ui = UiState::new(crate::theme::load(), "m".into(), "/tmp".into());
+        assert_eq!(attach_panel_context("你好".into(), &ui), "你好", "面板关闭时原样返回");
+        ui.panel.switch(Target::Doc("/tmp/demo.md".into()));
+        let with_doc = attach_panel_context("改一下这篇".into(), &ui);
+        assert!(with_doc.starts_with("改一下这篇\n\n"));
+        assert!(with_doc.contains("[TUI 状态] 右侧详情面板正在打开文档：/tmp/demo.md"), "{with_doc}");
+        ui.panel.switch(Target::Notices);
+        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "卡住".into(), md: None });
+        let with_notices = attach_panel_context("看下通知".into(), &ui);
+        assert!(with_notices.contains("[TUI 状态] 右侧详情面板正在打开：通知列表（1 条）"), "{with_notices}");
     }
 }
