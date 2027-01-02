@@ -18,20 +18,13 @@ pub(super) fn scrollbar_always(frame: &mut Frame, area: Rect, content_length: us
     if area.is_empty() || area.width <= 1 { return; }
     let max_scroll = content_length.max(viewport).saturating_sub(viewport);
     let mut state = ScrollbarState::new(max_scroll + 1).position(position.min(max_scroll)).viewport_content_length(viewport);
-    // 线条用整列**底色**画：终端行距拉大后字形 `│` 会在行间断开（盖不到行距那格），
-    // 底色铺满整格高度所以能连续；无色模式（底色不可用）退回字符 `│`。
-    let bg = palette.rule_bg();
-    let (track_sym, track_st, thumb_sym, thumb_st) = if matches!(bg, ratatui::style::Color::Reset) {
-        let thumb = if content_length > viewport { palette.accent } else { palette.dim };
-        ("│", Style::default().fg(palette.dim), "│", Style::default().fg(thumb))
-    } else {
-        let thumb = if content_length > viewport { palette.accent } else { bg };
-        (" ", Style::default().bg(bg), " ", Style::default().bg(thumb))
-    };
+    // 竖线用 `▏`（左 1/8 方块）＋前景色：墨迹只占 1/8 格（约 1pt，和原来的 `│` 一样细），
+    // 而块字符按整格高度画，行距拉大也不会在行间断开（`│` 会，整列底色又太粗）。
+    let thumb = if content_length > viewport { palette.accent } else { palette.dim };
     frame.render_stateful_widget(
         Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None)
-            .track_symbol(Some(track_sym)).track_style(track_st)
-            .thumb_symbol(thumb_sym).thumb_style(thumb_st),
+            .track_symbol(Some("▏")).track_style(Style::default().fg(palette.dim))
+            .thumb_symbol("▏").thumb_style(Style::default().fg(thumb)),
         area, &mut state,
     );
 }
@@ -207,8 +200,9 @@ mod tests {
     }
 
     #[test]
-    fn scrollbar_is_a_background_strip_not_a_glyph() {
-        // 终端行距拉大后字符 `│` 盖不到行距那格→线断开；改用整列底色（铺满整格高度）画。
+    fn scrollbar_is_a_thin_block_glyph_so_line_spacing_cant_break_it() {
+        // `│` 盖不到行距那格⇒断成虚线；整列底色又太粗（1 格≈9pt）；用 `▏`（左 1/8 方块）：
+        // 墨迹约 1pt，而块字符按整格高度画，行距拉大也连续。
         use ratatui::{Terminal, backend::TestBackend};
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let mut term = Terminal::new(TestBackend::new(4, 6)).unwrap();
@@ -216,11 +210,12 @@ mod tests {
         let buf = term.backend().buffer();
         for y in 0..6 {
             let c = buf[(3, y)].clone();
-            assert_eq!(c.symbol(), " ", "滚动条是底色列，不是字形：y={y}");
-            assert!(c.bg == p.rule_bg() || c.bg == p.accent, "轨道 rule_bg、滑块 accent：y={y} bg={:?}", c.bg);
+            assert_eq!(c.symbol(), "▏", "滚动条用 `▏` 细线：y={y}");
+            assert!(c.bg == ratatui::style::Color::Reset, "不用底色（太粗）：y={y} bg={:?}", c.bg);
+            assert!(c.fg == p.dim || c.fg == p.accent, "轨道 dim、滑块 accent：y={y} fg={:?}", c.fg);
         }
-        assert!((0..6).any(|y| buf[(3, y)].bg == p.accent), "内容超过一屏时要有滑块");
-        assert!((0..6).any(|y| buf[(3, y)].bg == p.rule_bg()), "滑块下面要有轨道");
+        assert!((0..6).any(|y| buf[(3, y)].fg == p.accent), "内容超过一屏时要有滑块");
+        assert!((0..6).any(|y| buf[(3, y)].fg == p.dim), "滑块下面要有轨道");
     }
 
     #[test]

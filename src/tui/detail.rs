@@ -323,14 +323,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
 
     if toc_sidebar {
         draw_toc_sidebar(frame, &palette, inner.x, top_y, toc_w, height, &cached.view.toc, start);
-        // 分隔线同样用整列底色画（字符 `│` 在行距拉大时会在行间断开），无色模式退回 `│`
-        let bg = palette.rule_bg();
-        let (glyph, sep_style) = if matches!(bg, ratatui::style::Color::Reset) {
-            ("│", Style::default().fg(palette.dim).add_modifier(Modifier::DIM))
-        } else {
-            (" ", Style::default().bg(bg))
-        };
-        let sep_col: Vec<Line<'static>> = (0..remain_h).map(|_| Line::styled(glyph, sep_style)).collect();
+        // 细竖线：`▏`（左 1/8 方块）＋ `dim`——墨迹约 1pt（整列底色太粗），行距拉大也不会断开
+        let sep_col: Vec<Line<'static>> = (0..remain_h)
+            .map(|_| Line::styled("▏", Style::default().fg(palette.dim).add_modifier(Modifier::DIM))).collect();
         frame.render_widget(Paragraph::new(sep_col), Rect::new(inner.x.saturating_add(toc_w as u16 + 1), top_y, 1, remain_h));
     }
     let body_area = Rect::new(body_x, top_y, body_w as u16, remain_h);
