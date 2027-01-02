@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
@@ -124,6 +124,34 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     (sidebar, toc_w, toc_take, body_w)
 }
 
+/// 通知要点里的状态词（执行器写的中文 phase）→ 标签底色：绿=已完成、蓝=进行中、红=卡住、灰=暂停。
+/// 底色全用主题既有角色（`online`／`accent`／`err`／`dim`），不新开颜色。
+fn status_color(word: &str, p: &crate::theme::Palette) -> Option<Color> {
+    match word {
+        "已完成" => Some(p.online),
+        "进行中" => Some(p.accent),
+        "卡住" => Some(p.err),
+        "暂停" => Some(p.dim),
+        _ => None,
+    }
+}
+
+/// 要点行：把状态词换成底色标签（`卡住` → 红底黑字 ` 卡住 `，与顶栏徐章同一视觉语言），
+/// 标签后面紧跟的 `·` 一并吃掉（标签自带分隔感）；认不出状态词就整句按原样排。
+fn head_spans(head: &str, strong: Style, p: &crate::theme::Palette) -> Vec<LinkSpan> {
+    let words: Vec<&str> = head.split(' ').filter(|w| !w.is_empty()).collect();
+    let Some(pos) = words.iter().position(|w| status_color(w, p).is_some()) else {
+        return vec![LinkSpan::styled(head.to_string(), strong)];
+    };
+    let mut out = Vec::new();
+    if pos > 0 { out.push(LinkSpan::styled(words[..pos].join(" "), strong)); }
+    let bg = status_color(words[pos], p).unwrap_or(p.dim);
+    out.push(LinkSpan::styled(format!(" {} ", words[pos]), Style::default().fg(p.ink).bg(bg).add_modifier(Modifier::BOLD)));
+    let tail: Vec<&str> = words[pos + 1..].iter().copied().skip_while(|w| *w == "·").collect();
+    if !tail.is_empty() { out.push(LinkSpan::styled(tail.join(" "), strong)); }
+    out
+}
+
 /// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——粗体要点一行、说明（dim，折行全展示，不裁剪）、
 /// `详情 →` 单起一行；组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。
 /// 其余按四条审：对齐（要点／说明／详情同一缩进 2 格）、重复（每条同一结构）、对比（要点粗体／说明 dim／详情带下划线）。
@@ -158,7 +186,7 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
             let w = width.max(1);
-            out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(head, strong)], w, 2));
+            out.extend(markdown::wrap_link_lines({ let mut v = vec![LinkSpan::raw("  ")]; v.extend(head_spans(&head, strong, &p)); v }, w, 2));
             if !tail.is_empty() {
                 out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(tail, dim)], w, 2));
             }
@@ -427,9 +455,12 @@ mod tests {
             .collect();
         assert_eq!(texts, vec![
             "▍ dws 1", "  提问未答 1/7 条（10:43，群）", "  <@x>", "  详情 →",
-            "", "", "▍ goal 2", "  goal 7 进行中", "  已完成 12/256 轮，上轮成功",
-            "", "  goal 10 进行中", "  已完成 3/256 轮",
-        ], "按来源分组、组头只一次、组内按编号排、要点与说明分行；组间空 2 行、组内空 1 行");
+            "", "", "▍ goal 2", "  goal 7 进行中 ", "  已完成 12/256 轮，上轮成功",
+            "", "  goal 10 进行中 ", "  已完成 3/256 轮",
+        ], "按来源分组、组头只一次、组内按编号排、状态词换底色标签、要点与说明分行；组间空 2 行、组内空 1 行");
+        let tag = lines.iter().flat_map(|l| l.line.spans.iter()).find(|s| s.content.as_ref() == " 进行中 ").expect("状态词该成标签");
+        assert_eq!(tag.style.bg, Some(ui.palette.accent), "进行中 = 主题蓝底");
+        assert_eq!(tag.style.fg, Some(ui.palette.ink), "标签字用 ink（黑）");
         assert!(lines[3].web.iter().any(|(_, _, u)| u.ends_with("a.md")), "详情仍要点得开");
         let mut small = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
         let long_text = "提问未答：".to_string() + &"很长".repeat(12);
@@ -442,6 +473,24 @@ mod tests {
         let joined: String = wrapped.iter().map(|l| l.trim_start()).collect::<String>();
         assert_eq!(joined, long_text.split_once('：').unwrap().1, "折行不丢字：{wrapped:?}");
         assert!(wrapped.iter().all(|l| l.starts_with("  ") && l.width() <= 20), "续行同缩进 2 格且不超宽：{wrapped:?}");
+    }
+
+    #[test]
+    fn notice_status_words_become_colored_tags_and_eat_the_separator() {
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), "/tmp".into());
+        ui.notices = vec![
+            crate::notify::Notice { from: "goal".into(), text: "#1 卡住 · 184/256 轮 · 对齐线重构：自动收敛：无待办候选".into(), md: None },
+            crate::notify::Notice { from: "goal".into(), text: "#7 已完成 · 16/256 轮 · 知识内化".into(), md: None },
+        ];
+        let lines = notices_body(&ui, 60);
+        let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert!(texts.contains(&"  #1 卡住 184/256 轮 · 对齐线重构".to_string()), "标签替掉状态词、紧跟的 · 也不留：{texts:?}");
+        assert!(texts.contains(&"  #7 已完成 16/256 轮 · 知识内化".to_string()), "{texts:?}");
+        let tag = |word: &str| lines.iter().flat_map(|l| l.line.spans.iter()).find(|s| s.content.as_ref() == word).cloned();
+        assert_eq!(tag(" 卡住 ").and_then(|s| s.style.bg), Some(ui.palette.err), "卡住 = 错误红底");
+        assert_eq!(tag(" 已完成 ").and_then(|s| s.style.bg), Some(ui.palette.online), "已完成 = online 绿底");
+        assert!(tag(" 卡住 ").is_some_and(|s| s.style.fg == Some(ui.palette.ink) && s.style.add_modifier.contains(Modifier::BOLD)), "标签字用 ink 且加粗");
+        assert!(texts.iter().all(|t| !t.contains("卡住 ·") && !t.contains("已完成 ·")), "状态词不再以纯文本留在要点里");
     }
 
     #[test]
