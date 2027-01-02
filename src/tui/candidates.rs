@@ -96,6 +96,62 @@ pub(super) fn at_stage(input: &str) -> Option<(String, String)> {
     Some((input[..tok_start].to_string(), rest.to_string()))
 }
 
+/// 当前正在打的是不是一段 `#编号`（末尾 token 以 `#` 开头、后面只打了数字、还没空格）：返回（前缀文本, 数字）。
+pub(super) fn hash_stage(input: &str) -> Option<(String, String)> {
+    if input.contains('\n') { return None; }
+    let tok_start = input.rfind(char::is_whitespace).map_or(0, |i| i + input[i..].chars().next().map_or(1, |c| c.len_utf8()));
+    let rest = input[tok_start..].strip_prefix('#')?;
+    if rest.contains(char::is_whitespace) || !rest.chars().all(|c| c.is_ascii_digit()) { return None; }
+    Some((input[..tok_start].to_string(), rest.to_string()))
+}
+
+/// `#` 目标名册（`config::goals_file()` 指的那份；manas 的 `goals_board.py` 写）。
+#[derive(serde::Deserialize)]
+struct GoalFile { #[serde(default)] goals: Vec<GoalItem> }
+
+#[derive(serde::Deserialize)]
+struct GoalItem {
+    id: i64,
+    #[serde(default)] phase: String,
+    #[serde(default)] title: String,
+    #[serde(default)] rounds: i64,
+    #[serde(default)] max_rounds: i64,
+}
+
+/// 阶段的中文说法（给用户看的词，不搬内部枚举名）。
+fn phase_label(phase: &str) -> &str {
+    match phase {
+        "active" => "进行中",
+        "blocked" => "卡住",
+        "paused" => "暂停",
+        "completed" => "已完成",
+        "cleared" => "已清理",
+        other => other,
+    }
+}
+
+/// `#` 目标候选：按编号前缀过滤（`#` 空＝全列，卡住／暂停的照列）；按编号升序；说明行写「状态 · 轮次 · 标题」。
+fn goal_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
+    let Some((prefix, typed)) = hash_stage(input) else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let Ok(file) = serde_json::from_slice::<GoalFile>(&bytes) else { return Vec::new() };
+    let mut items: Vec<GoalItem> = file.goals.into_iter().filter(|g| g.id.to_string().starts_with(&typed)).collect();
+    items.sort_by_key(|g| g.id);
+    items.into_iter().map(|g| {
+        let state = if g.phase == "active" && g.max_rounds > 0 {
+            format!("{} · {}/{} 轮", phase_label(&g.phase), g.rounds, g.max_rounds)
+        } else {
+            phase_label(&g.phase).to_string()
+        };
+        let detail = if g.title.is_empty() { state.clone() } else { format!("{state} · {}", g.title) };
+        Candidate { label: format!("#{}", g.id), detail, insert: format!("{}#{} ", prefix, g.id) }
+    }).collect()
+}
+
+fn goal_candidates(input: &str) -> Vec<Candidate> {
+    crate::config::goals_file().map(|p| goal_candidates_from(input, &p)).unwrap_or_default()
+}
+
 /// `@` 名单文件（`config::mentions_file()` 指的那份；collab 的 `heartbeat` 写）。
 #[derive(serde::Deserialize)]
 struct MentionFile { #[serde(default)] agents: Vec<MentionAgent> }
@@ -193,6 +249,10 @@ impl UiState {
             (Vec::new(), self.cand_col)
         } else if at_stage(&self.input).is_some() {
             let cands = mention_candidates(&self.input);
+            let col = cands.iter().map(|c| UnicodeWidthStr::width(c.label.as_str())).max().unwrap_or(0);
+            (cands, col)
+        } else if hash_stage(&self.input).is_some() {
+            let cands = goal_candidates(&self.input);
             let col = cands.iter().map(|c| UnicodeWidthStr::width(c.label.as_str())).max().unwrap_or(0);
             (cands, col)
         } else if host_stage(&self.input) {
@@ -369,6 +429,58 @@ mod mention_tests {
         let p = std::env::temp_dir().join(format!("rumi-mentions-bad-{}.json", std::process::id()));
         std::fs::write(&p, "{not json").unwrap();
         assert!(mention_candidates_from("@x", &p).is_empty(), "坏文件不该炸");
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::*;
+
+    fn write_goals(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("rumi-goals-{tag}-{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"updated_at":"2027-01-02T12:00:00+08:00","goals":[
+            {"id":10,"phase":"blocked","title":"工具出口每日体检","rounds":5,"max_rounds":256},
+            {"id":1,"phase":"active","title":"自助餐 2.16.2 交付","rounds":184,"max_rounds":256},
+            {"id":7,"phase":"active","title":"笔记、执行器文档与术语库的持续锤炼","rounds":12,"max_rounds":256}
+        ]}"#).unwrap();
+        p
+    }
+
+    #[test]
+    fn hash_stage_only_when_a_token_starts_with_hash_and_digits() {
+        assert_eq!(hash_stage("#"), Some((String::new(), String::new())));
+        assert_eq!(hash_stage("#9"), Some((String::new(), "9".into())));
+        assert_eq!(hash_stage("看看 #1"), Some(("看看 ".into(), "1".into())), "前面有字也行");
+        assert!(hash_stage("#9 那个").is_none(), "打完有空格的就不浮");
+        assert!(hash_stage("#1a").is_none(), "# 后面只认数字");
+        assert!(hash_stage("hello").is_none());
+    }
+
+    #[test]
+    fn goal_candidates_list_id_state_and_title_sorted_by_id() {
+        let p = write_goals("main");
+        let all = goal_candidates_from("#", &p);
+        let labels: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["#1", "#7", "#10"], "按编号升序");
+        assert_eq!(all[0].detail, "进行中 · 184/256 轮 · 自助餐 2.16.2 交付");
+        assert!(all[2].detail.starts_with("卡住 · 工具出口每日体检"), "卡住的也列、状态写清楚：{}", all[2].detail);
+        assert_eq!(all[0].insert, "#1 ", "补成 #编号 加尾空格");
+        let one = goal_candidates_from("看看 #1", &p);
+        assert_eq!(one.len(), 2, "#1 前缀命中 1、10：{one:?}");
+        let typed = goal_candidates_from("#9", &p);
+        assert!(typed.is_empty(), "没这个编号就没有候选");
+        let with_prefix = goal_candidates_from("问下 #7", &p);
+        assert_eq!(with_prefix[0].insert, "问下 #7 ", "前缀原样保留");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn goal_candidates_are_empty_when_file_is_missing_or_broken() {
+        assert!(goal_candidates_from("#", std::path::Path::new("/nonexistent/goals.json")).is_empty());
+        let p = std::env::temp_dir().join(format!("rumi-goals-bad-{}.json", std::process::id()));
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(goal_candidates_from("#", &p).is_empty(), "坏文件不该炸");
         let _ = std::fs::remove_file(&p);
     }
 }

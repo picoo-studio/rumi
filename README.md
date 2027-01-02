@@ -7,6 +7,7 @@
 - **对话**：`Enter` 发送，`Shift/Alt+Enter` 或 `Ctrl+J` 换行，`↑`/`↓` 翻输入历史，`PgUp`/`PgDn` 或滚轮翻阅。同一回合的多段回复并成一组，只在首段显示 `rumi  时间`
 - **生成中插话**：直接按 `Enter`，下一轮请求生效（不中断当前工具）
 - **复制**：左键拖选对话（松开即复制），双击选词、三击选整行，`Esc` 或滚动清选区；`Ctrl+Y` 或 `/copy` 复制上一条回复的原始 Markdown
+- **@ 执行器 / # 目标**：输入 `@` 浮出执行器名单（`~/.rumi/config.json` 的 `mentions_file`），输入 `#` 浮出目标清单（`goals_file`：`#1` ＋ `进行中 · 184/256 轮 · 标题`，卡住的也列、归档的不列）；`↑`/`↓` 选、`Tab`/`Enter` 补成 `@名字 ` / `#9 `。补进去只是插进输入框，不会直接发给对方
 - **贴图与链接**：`Ctrl/Alt/Super+V` 贴文字或截图；单击网页链接在本机浏览器打开，单击 `.md` / `[[笔记名]]` 在右侧开面板（顶栏 `‹` `›` `×` 或键盘 `[` `]` `Esc`）
 - **斜杠命令**（输入 `/` 浮出候选：`↑`/`↓` 选、`Tab`/`Enter` 补全、`Esc` 收起；候选浮着时 `↑`/`↓` 走候选，收起后才翻输入历史。每条就一句短描述，细节在下面的「细节」里）：
   - `/clear` — 清空对话（上一轮自动存档）
@@ -57,7 +58,7 @@ export MAGPIE_API_KEY="..."
 
 预算旋钮同走 `llm.json` 或环境变量：`max_turns` / `RUMI_MAX_TURNS`（最多轮次，默认 128）、`max_tokens` / `RUMI_MAX_TOKENS`（单次回复输出上限）、`params`（对象，原样透传网关，如 `{"reasoning_effort":"low"}`）。
 
-`~/.rumi/config.json`（本机细节，改完重启生效）：`agent_name`（会话里自称的名字）、`mentions_file`（`@` 候选名单）、`paths`（运行目录覆盖，键 `logs`／`cache`／`history`／`inbox`／`notify`／`dicts`／`tmux`，`~/…` 按 HOME 展开；没配就 `~/.rumi/<同名目录>`；环境变量 `RUMI_NOTIFY_DIR`／`RUMI_DICTS_DIR` 仍优先）。
+`~/.rumi/config.json`（本机细节，改完重启生效）：`agent_name`（会话里自称的名字）、`mentions_file`（`@` 候选名单）、`goals_file`（`#` 目标候选名册）、`paths`（运行目录覆盖，键 `logs`／`cache`／`history`／`inbox`／`notify`／`dicts`／`tmux`，`~/…` 按 HOME 展开；没配就 `~/.rumi/<同名目录>`；环境变量 `RUMI_NOTIFY_DIR`／`RUMI_DICTS_DIR` 仍优先）。
 
 - **MCP 懒加载**：在 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）配置外部执行器；网关每次调用重读配置，改完无需重启。
 - **双机无缝会话**：Mac / SMC 的 `tmux` 与跨机 `Cmd+V` 贴图桥接脚本见 [`scripts/README.md`](scripts/README.md)。

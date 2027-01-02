@@ -1,6 +1,7 @@
 //! 本机平台细节配置：`~/.rumi/config.json`（不进源码，改完重启生效）。
 //! 认三样：`agent_name`（会话里自称的名字；由装进来的那层声明，没声明就用 `rumi`）、
 //! `mentions_file`（`@` 候选名单：每行一个可 @ 的名字的 JSON 文件；默认 `~/.rumi/executors/collab/agents.json`）、
+//! `goals_file`（`#` 目标候选名册：非归档目标的 JSON 文件；默认 `~/.rumi/executors/manas/data/board/goals.json`）、
 //! `paths`（运行目录覆盖：键 `logs`／`cache`／`history`／`inbox`／`notify`／`dicts`／`tmux`，`~/…` 按 HOME 展开；
 //! 没配就落在 `<数据目录>/<同名目录>`）。
 
@@ -39,6 +40,15 @@ pub(crate) fn mentions_file() -> Option<PathBuf> {
     if let Some(v) = std::env::var("RUMI_MENTIONS_FILE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) { return Some(expand(&v)); }
     if let Some(v) = value("mentions_file") { return Some(expand(&v)); }
     crate::data_dir().map(|d| d.join("executors").join("collab").join("agents.json"))
+}
+
+/// `#` 目标候选名册（JSON，`{"goals":[{"id":1,"phase":"active","title":"…","rounds":184,"max_rounds":256}]}`）：
+/// `RUMI_GOALS_FILE` 环境变量 > `~/.rumi/config.json` 的 `goals_file`；都没配 →
+/// `<数据目录>/executors/manas/data/board/goals.json`（manas 的 goals_board.py 写；文件不存在就只是没有候选）。
+pub(crate) fn goals_file() -> Option<PathBuf> {
+    if let Some(v) = std::env::var("RUMI_GOALS_FILE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) { return Some(expand(&v)); }
+    if let Some(v) = value("goals_file") { return Some(expand(&v)); }
+    crate::data_dir().map(|d| d.join("executors").join("manas").join("data").join("board").join("goals.json"))
 }
 
 /// 从已解析的配置里取 `paths.<key>`（纯函数，单测直接喂 JSON）。
