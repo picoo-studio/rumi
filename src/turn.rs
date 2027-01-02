@@ -19,6 +19,8 @@ pub(crate) enum AgentMsg {
     ToolStart(ToolCall),
     ToolDone(ToolResult),
     Retried,
+    /// 中途断流续跑前把已吐出的半截流式正文落行，不清空本轮已完成的工具与文字。
+    SegmentFlush,
     Finished { output: String, messages: Vec<Message> },
     Failed(String),
     UpdateDone(Result<String, String>),
@@ -28,7 +30,7 @@ pub(crate) enum AgentMsg {
     BrowserOpenFailed(String),
 }
 
-const MAX_PROVIDER_RETRIES: usize = 2;
+const MAX_PROVIDER_RETRIES: usize = 3;
 
 /// 一轮生成中间插的话，由 [`ContextHook`] 在下一次模型调用前追到历史尾部。
 pub(crate) type SteerQueue = Arc<Mutex<Vec<String>>>;
@@ -243,24 +245,34 @@ pub(crate) fn seed(history: &[Message]) -> Vec<Arc<Message>> {
 }
 
 pub(crate) async fn run(agent: &Agent, user_msg: Message, history: Vec<Arc<Message>>, tx: &mpsc::UnboundedSender<AgentMsg>) {
+    let mut accumulated: Vec<Message> = Vec::new();
+    let mut cur_user = user_msg;
+    let mut cur_history = history.clone();
+
     for attempt in 0..=MAX_PROVIDER_RETRIES {
-        let mut stream = agent.prompt(user_msg.clone()).history(history.clone()).stream();
+        let mut stream = agent.prompt(cur_user.clone()).history(cur_history.clone()).stream();
         let mut saw_output = false;
         let mut saw_tool = false;
+        let mut step_text = String::new();
+        let mut step_calls: Vec<ToolCall> = Vec::new();
+        let mut step_results: Vec<ToolResult> = Vec::new();
         let mut retry_reason: Option<String> = None;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text { text, .. }))) => {
                     if !text.is_empty() {
                         saw_output = true;
+                        step_text.push_str(&text);
                     }
                     let _ = tx.send(AgentMsg::TextDelta(text));
                 }
                 Ok(MultiTurnStreamItem::ToolExecutionStarted { tool_call }) => {
                     saw_tool = true;
+                    step_calls.push(tool_call.clone());
                     let _ = tx.send(AgentMsg::ToolStart(tool_call));
                 }
                 Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
+                    step_results.push(tool_result.clone());
                     let _ = tx.send(AgentMsg::ToolDone(tool_result));
                 }
                 Ok(MultiTurnStreamItem::ModelTurnRetried { .. }) => {
@@ -268,13 +280,21 @@ pub(crate) async fn run(agent: &Agent, user_msg: Message, history: Vec<Arc<Messa
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
                     let output = resp.output();
-                    let _ = tx.send(AgentMsg::Finished { output, messages: resp.messages });
+                    let messages = if accumulated.is_empty() {
+                        resp.messages
+                    } else {
+                        let mut all = accumulated;
+                        all.push(cur_user);
+                        all.extend(resp.messages);
+                        all
+                    };
+                    let _ = tx.send(AgentMsg::Finished { output, messages });
                     return;
                 }
                 Ok(_) => {}
                 Err(err) => {
                     let err_str = err.to_string();
-                    if attempt < MAX_PROVIDER_RETRIES && !saw_output && !saw_tool && is_retryable_provider_error(&err_str) {
+                    if attempt < MAX_PROVIDER_RETRIES && is_retryable_provider_error(&err_str) {
                         retry_reason = Some(err_str);
                         break;
                     }
@@ -285,7 +305,7 @@ pub(crate) async fn run(agent: &Agent, user_msg: Message, history: Vec<Arc<Messa
         }
         if retry_reason.is_none() {
             let msg = "stream ended without final response";
-            if attempt < MAX_PROVIDER_RETRIES && !saw_output && !saw_tool {
+            if attempt < MAX_PROVIDER_RETRIES {
                 retry_reason = Some(msg.to_string());
             } else {
                 let _ = tx.send(AgentMsg::Failed(msg.into()));
@@ -293,15 +313,74 @@ pub(crate) async fn run(agent: &Agent, user_msg: Message, history: Vec<Arc<Messa
             }
         }
         if retry_reason.is_some() {
-            let _ = tx.send(AgentMsg::Retried);
+            if !saw_output && !saw_tool {
+                let _ = tx.send(AgentMsg::Retried);
+            } else {
+                push_partial_progress(&mut accumulated, &cur_user, &step_text, &step_calls, &step_results);
+                cur_history = history.iter().cloned().chain(accumulated.iter().cloned().map(Arc::new)).collect();
+                cur_user = Message::user("[系统提示] 上一次模型响应在传输中意外中断，请紧接着上面的进度继续完成本轮，不要重复已经成功执行过的工具调用。");
+                let _ = tx.send(AgentMsg::SegmentFlush);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1))).await;
         }
     }
 }
 
+/// 把中断前这一跳已经落地的进度收进 `accumulated`（只保留已配对 ToolDone 的调用，防止悬空 tool_call_id 触发 400）。
+fn push_partial_progress(
+    accumulated: &mut Vec<Message>,
+    user_msg: &Message,
+    step_text: &str,
+    step_calls: &[ToolCall],
+    step_results: &[ToolResult],
+) {
+    use rig_core::message::{AssistantContent, AssistantMessage};
+    accumulated.push(user_msg.clone());
+    let paired_calls: Vec<ToolCall> = step_calls
+        .iter()
+        .filter(|tc| step_results.iter().any(|r| r.call == tc.id))
+        .cloned()
+        .collect();
+    let mut asst_parts = Vec::new();
+    if !step_text.trim().is_empty() {
+        asst_parts.push(AssistantContent::text(step_text));
+    }
+    for tc in paired_calls {
+        asst_parts.push(AssistantContent::ToolCall(tc));
+    }
+    if !asst_parts.is_empty() {
+        accumulated.push(Message::Assistant(AssistantMessage::new(asst_parts)));
+    }
+    if !step_results.is_empty() {
+        let user_parts = step_results.iter().cloned().map(UserContent::ToolResult).collect();
+        accumulated.push(Message::User { content: user_parts });
+    }
+}
+
 fn is_retryable_provider_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("provider finish_reason: error") || lower.contains("stream ended without final response")
+    [
+        "provider finish_reason: error",
+        "stream ended without final response",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "502",
+        "503",
+        "504",
+        "429",
+        "too many requests",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "error sending request",
+        "incomplete message",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 /// 失败定稿：错误链展开＋落盘一条（落盘路径写进文本，供用户查日志）。
@@ -453,7 +532,41 @@ mod tests {
             "ResponseError: the provider failed the turn without an answer: Provider finish_reason: error"
         ));
         assert!(is_retryable_provider_error("stream ended without final response"));
+        assert!(is_retryable_provider_error("HTTP 502 Bad Gateway"));
+        assert!(is_retryable_provider_error("connection reset by peer"));
+        assert!(is_retryable_provider_error("request timed out"));
         assert!(!is_retryable_provider_error("401 Unauthorized"));
+    }
+
+    #[test]
+    fn push_partial_progress_keeps_paired_tools_and_drops_dangling_calls() {
+        use rig_core::message::{AssistantContent, CallId, ToolFunction, ToolName};
+        let mut acc = Vec::new();
+        let done_id = CallId::from_wire("c1");
+        let dangling_id = CallId::from_wire("c2");
+        let calls = vec![
+            ToolCall {
+                id: done_id.clone(),
+                function: ToolFunction { name: ToolName::new("read").unwrap(), arguments: Default::default(), invalid_arguments: None },
+                native: None,
+            },
+            ToolCall {
+                id: dangling_id,
+                function: ToolFunction { name: ToolName::new("shell").unwrap(), arguments: Default::default(), invalid_arguments: None },
+                native: None,
+            },
+        ];
+        let results = vec![ToolResult {
+            call: done_id.clone(),
+            name: ToolName::new("read").unwrap(),
+            content: vec![rig_core::message::ToolResultContent::Text(Text::new("ok"))],
+            is_error: false,
+        }];
+        push_partial_progress(&mut acc, &Message::user("查一下"), "我先看下", &calls, &results);
+        assert_eq!(acc.len(), 3, "user + assistant(text + c1) + user(r1)");
+        let Message::Assistant(a) = &acc[1] else { panic!("expected assistant") };
+        assert_eq!(a.content.len(), 2, "只保留文本和已配对的 c1，丢掉悬空的 c2");
+        assert!(matches!(&a.content[1], AssistantContent::ToolCall(tc) if tc.id == done_id));
     }
 
     #[test]

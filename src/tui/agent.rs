@@ -80,6 +80,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.active_since = Some(Instant::now());
         }
         AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
+        AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
             if let Some(a) = &ui.approval { a.cancel(); }
