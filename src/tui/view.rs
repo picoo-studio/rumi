@@ -547,7 +547,7 @@ fn push_skeleton_divider(visible: &mut Vec<Line<'static>>, wrapped: &mut Vec<boo
     let trailing = visible
         .iter()
         .rev()
-        .take_while(|l| l.spans.is_empty() || l.spans.iter().all(|s| s.content.trim().is_empty()))
+        .take_while(|l| l.spans.is_empty() || l.spans.iter().all(|s| s.style.bg.is_none() && s.content.trim().is_empty()))
         .count();
     for _ in trailing..SKELETON_DIVIDER_TOP {
         visible.push(Line::default());
@@ -2023,6 +2023,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let div_y = lines2.iter().position(|r| r.contains("以上为打开前历史") || r.contains("以 上 为 打 开 前 历 史")).unwrap();
         let is_blank = |s: &str| s.trim_matches([' ', '│', '┃', '▏']).is_empty();
         assert!(div_y >= 2 && is_blank(lines2[div_y - 1]) && is_blank(lines2[div_y - 2]), "分隔线上方留 2 行空白：{lines2:?}");
+        assert!((0..40u16).all(|x| buf2[(x, div_y as u16 - 1)].bg != p.code_bg), "分隔线上方第 1 行不能是骨架条");
+        assert!((0..40u16).all(|x| buf2[(x, div_y as u16 - 2)].bg != p.code_bg), "分隔线上方第 2 行不能是骨架条");
         assert!(lines2[div_y + 1..div_y + 11].iter().all(|r| is_blank(r)), "分隔线下方留 10 行空白：{lines2:?}");
     }
 

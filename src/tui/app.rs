@@ -477,7 +477,6 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
                 if ui.input.contains(&tag) { ui.push_hint("这张图片已经在输入框里了"); return; }
                 insert_text(ui, &format!("{tag} "));
                 ui.pending_images.push((tag, path));
-                ui.push_hint("已粘贴图片");
             }
             Err(err) => ui.push_error(err),
         },
