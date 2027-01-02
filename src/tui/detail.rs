@@ -152,10 +152,11 @@ fn split_head_parts(head: &str) -> Option<(String, String, String)> {
 
 /// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**主行＝`#N`（固定 4 列）＋状态徽章（固定 8 列）
 /// ＋标题（白粗，主层级）**（徽章底＝同色系压到明度 20% 的暗底，字＝同色系原色，色系取 `online`／`accent`／`err`／`dim`，
-/// 无色模式退化成加粗纯文字；徽章占位固定所以标题起点对齐）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行；
-/// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。格式对不上的整句依旧当要点（body 粗体）。
+/// 无色模式退化成加粗纯文字；徽章占位固定所以标题起点对齐）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行——
+/// 后两者都缩到标题列（`title_col` = 15），跟标题对齐而不是跟 `#N` 对齐；
+/// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。格式对不上的整句依旧当要点（body 粗体，缩进 2）。
 /// 轮次不进列表（它在详情 md 头部），所以列表每条的元信息只剩一枚徽章。
-/// 其余按四条审：对齐（主行／说明／详情同一缩进 2 格）、重复（每条同一结构）、
+/// 其余按四条审：对齐（主行／说明／详情都从标题列起排）、重复（每条同一结构）、
 /// 对比（编号＋标题白粗／徽章底色／说明 dim／详情带下划线）。
 /// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
 fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
@@ -188,6 +189,9 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
             let w = width.max(1);
+            // 标题列 = 2（条目缩进）＋4（`#N` 占位）＋8（徽章占位）＋1（隔一格）；说明与「详情」都对齐到这一列。
+            let title_col = 2 + 4 + STATUS_TAG_WIDTH + 1;
+            let mut content_col = 2;                  // 拆不出状态词（别家文案）就还是跟着要点缩进 2
             let parts = split_head_parts(&head).and_then(|(id, status, title)| {
                 let tone = p.status_tone(&status)?;       // 认得出的状态词才拆列
                 Some((id, status, title, tone))
@@ -207,16 +211,18 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
                         LinkSpan::styled(tag, chip),
                         LinkSpan::raw(" "),
                         LinkSpan::styled(title, title_st),
-                    ], w, 14));
+                    ], w, title_col));
+                    content_col = title_col;
                 }
                 None => out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(head, strong)], w, 2)),
             }
             if !tail.is_empty() {
-                out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(tail, dim)], w, 2));
+                out.extend(markdown::wrap_link_lines(vec![
+                    LinkSpan::raw(" ".repeat(content_col)), LinkSpan::styled(tail, dim)], w, content_col));
             }
             if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) {
                 out.push(RenderLine::linked(vec![
-                    LinkSpan::raw("  "),
+                    LinkSpan::raw(" ".repeat(content_col)),
                     LinkSpan::styled("详情 →", link).web(Some(std::sync::Arc::from(md))),
                 ]));
             }
@@ -511,10 +517,10 @@ mod tests {
         assert_eq!(texts, vec![
             "▍ goal 2",
             "  #1    卡住   对齐线重构",
-            "  自动收敛：无待办候选",
+            "               自动收敛：无待办候选",
             "",
             "  #7   已完成  知识内化",
-        ], "单行：`#N` ＋固定 8 列状态徽章 ＋ 标题（徽章占位固定，标题起点对齐）；旧文案也认：{texts:?}");
+        ], "单行：`#N` ＋固定 8 列状态徽章 ＋ 标题；说明行缩到标题列（15 格）对齐标题；旧文案也认：{texts:?}");
         assert!(texts.iter().all(|t| !t.contains("轮")), "列表里不再有轮次：{texts:?}");
         let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
         for word in ["#1  ", "对齐线重构"] {
