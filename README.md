@@ -23,8 +23,8 @@
   - `/help`（`/?`）— 显示本速览
 - **细节**（不进候选，`/help` 里看）：
   - 变更确认与撤销：写／改／删／shell 执行前默认询问（`y` 允许一次、`a` 本会话放行、`n` 拒绝）；设 `RUMI_APPROVAL=full` 或在 `~/.rumi/config.json` 写 `"approval": "full"` 切回全权；每次写／改／删前自动快照原文件，`/undo` 撤销上一轮改动（新建的删掉、删掉的恢复）
-  - 并行与后台：`subagent` 可起独立上下文子代理（同轮可并发）；`shell` 传 `background: true` 转后台，`job_output`/`job_kill` 查看与停止，底栏显示 `后台 N` 徽标
-  - 联网：内置只读 `web_fetch` 抓网页转正文（超 12000 字落 `cache/web/` 回路径）
+  - 并行与后台：`subagent` 可起独立上下文子代理（同轮可并发，传 `background: true` 转后台）；`shell` 传 `background: true` 转后台，`job_output`/`job_kill` 查看与停止，底栏点 `后台 N` 展开右侧面板，跑完自动落提示并续跑汇报
+  - 联网：内置只读 `web_search`（零密钥网页搜索，可配 `RUMI_SEARCH_URL`）与 `web_fetch`（抓网页转正文或用 `pdftotext` 抽 PDF 正文，超 12000 字落 `cache/web/` 回路径）
   - 清空与压缩都不删旧历史：原文件先存档到 `~/.rumi/history/archive/`；`/compact 20%` 可改保留比例，压缩前的历史同样先存档，同一会话接着聊
   - 切模型：`/model` 不带参数列网关给的清单（`/model <id|唯一后缀>` 切换，如 `/model deepseek-v4-pro`）；只换路由、不重建会话，历史原样接着聊、下一轮模型调用就生效；同时写回 `~/.rumi/llm.json` 的 `model`，下次启动直接用它。正在生成时会先拦一句
   - 落到别的机器：`/land` 与 `rumi land` 同一套参数（端口不写就走 `~/.ssh/config`），不带参数列出可用 host（`~/.ssh/config` 的 Host 别名＋`RUMI_ATTACH`），正在生成时会先拦一句

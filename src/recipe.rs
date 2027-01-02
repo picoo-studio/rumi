@@ -70,6 +70,7 @@ impl Recipe {
             .dynamic_tool(crate::guard::shell_tool(shell, self.jobs.clone(), Some(self.approval.clone())))
             .dynamic_tool(crate::mcp_gateway(self.handle.clone()))
             .dynamic_tool(crate::webfetch::web_fetch_tool())
+            .dynamic_tool(crate::webfetch::web_search_tool())
             .default_max_turns(self.max_turns);
         for tool in self.jobs.tools() { builder = builder.dynamic_tool(tool); }
         if !subagent { builder = builder.dynamic_tool(subagent_tool(self.clone())); }
@@ -83,30 +84,47 @@ impl Recipe {
 fn subagent_tool(recipe: Recipe) -> DynamicTool {
     DynamicTool::new(
         ToolName::new("subagent").expect("合法工具名"),
-        "起一个独立上下文的子代理做一整块活：它有自己的思考和工具调用过程，只把最终结论交回主对话。要并行查几路时，在同一条回复里发多个 subagent 调用即可。task 写清目标、范围与怎么算完成；它会用本地工具、后台作业与 MCP（不能再起子代理），若遇到只能由用户拍板的事就在结论里写明。",
+        "起一个独立上下文的子代理做一整块活：它有自己的思考和工具调用过程，只把最终结论交回主对话。要并行查几路时，在同一条回复里发多个 subagent 调用；传 background: true 可转后台运行并立即返回作业号，跑完自动汇报。",
         serde_json::json!({"type":"object","properties":{
-            "task":{"type":"string","description":"交给子代理的完整任务：目标、范围、验收与需要回报什么"}
+            "task":{"type":"string","description":"交给子代理的完整任务：目标、范围、验收与需要回报什么"},
+            "background":{"type":"boolean","description":"true＝转到后台运行，立即返回作业号，跑完自动续跑汇报"}
         },"required":["task"],"additionalProperties":false}),
         move |args| {
             let recipe = recipe.clone();
             Box::pin(async move {
                 let task = args.get("task").and_then(serde_json::Value::as_str).map(str::trim).unwrap_or("").to_string();
                 if task.is_empty() { return Err(ToolExecutionError::invalid_args("缺 task")); }
-                let agent = recipe.build(true);
-                let mut stream = agent.prompt(task).stream();
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
-                            let out = resp.output();
-                            let out = if out.trim().is_empty() { "子代理结束，但没有给出文字结论".to_string() } else { out };
-                            return Ok(ToolOutput::text(out));
-                        }
-                        Ok(_) => {}
-                        Err(e) => return Ok(ToolOutput::text(format!("子代理失败：{e}"))),
-                    }
+                let background = args.get("background").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                if background {
+                    let short: String = task.lines().next().unwrap_or("").chars().take(48).collect();
+                    let jobs = recipe.jobs.clone();
+                    let id = jobs.spawn_task(&format!("subagent: {short}"), move |buf| async move {
+                        let (status, out) = run_subagent(recipe, task).await;
+                        *buf.lock().unwrap_or_else(|e| e.into_inner()) = out.into_bytes();
+                        status
+                    });
+                    return Ok(ToolOutput::text(format!("{id} 已在后台启动子代理：{short}\n跑完会自动续跑汇报，也可用 job_output（id={id}）查结果或 job_kill 停止。")));
                 }
-                Ok(ToolOutput::text("子代理失败：流结束但没有最终结论"))
+                let (_, out) = run_subagent(recipe, task).await;
+                Ok(ToolOutput::text(out))
             })
         },
     ).with_annotations(ToolAnnotations::default().with_title("Subagent").with_read_only(true))
+}
+
+async fn run_subagent(recipe: Recipe, task: String) -> (String, String) {
+    let agent = recipe.build(true);
+    let mut stream = agent.prompt(task).stream();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
+                let out = resp.output();
+                let out = if out.trim().is_empty() { "子代理结束，但没有给出文字结论".to_string() } else { out };
+                return ("exited: 0".to_string(), out);
+            }
+            Ok(_) => {}
+            Err(e) => return ("failed".to_string(), format!("子代理失败：{e}")),
+        }
+    }
+    ("failed".to_string(), "子代理失败：流结束但没有最终结论".to_string())
 }

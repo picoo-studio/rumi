@@ -26,7 +26,7 @@
 - `src/approval.rs`：**变更类工具确认**（写／改／删／shell 执行前挂确认槽，TUI 在输入框上方画提示并接 `y`/`a`/`n`；`headless` 或 `approval: "full"` / `RUMI_APPROVAL=full` 全权放行）。
 - `src/undo.rs`：**文件改动回滚**（每轮首次碰某个文件前在 `backups/undo/` 拍快照，轮末落 manifest，`/undo` 恢复最近一批并删掉本轮新建的文件）。
 - `src/safety.rs`：`write` / `edit` / `delete` 的守卫包装（先问确认，再记撤销快照，再交 `rig-tools` 原实现）。
-- `src/webfetch.rs`：内置只读 `web_fetch` 工具（抓 http/https、HTML 转正文、解码常见实体，超 12000 字整份落 `cache/web/` 回路径）。
+- `src/webfetch.rs`：内置只读 `web_search`（零密钥搜索，支持 `RUMI_SEARCH_URL` 覆盖）与 `web_fetch` 工具（抓 http/https、HTML 转正文、PDF 落盘并调 `pdftotext` 抽正文，超 12000 字整份落 `cache/web/` 回路径）。
 
 ## TUI 模块（`src/tui/`）
 | 模块 | 职责 |

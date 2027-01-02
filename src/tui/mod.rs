@@ -217,8 +217,24 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                 let mut changed = ui.set_notices(crate::notify::items());   // 现状：事情有结论、源端撤了文件就消失
                 let running = jobs.running();
                 if ui.jobs_running != running { ui.jobs_running = running; changed = true; }
-                for done in jobs.take_finished() {
+                let finished = jobs.take_finished();
+                for done in &finished {
                     ui.push_hint(format!("后台 {} 已完成（{}）：{}", done.id, done.status, done.command));
+                    changed = true;
+                }
+                let wakeup: Vec<_> = finished.into_iter().filter(|j| j.status != "killed").collect();
+                if !wakeup.is_empty() {
+                    let mut msg = String::from("[后台作业完成]\n");
+                    for j in wakeup {
+                        msg.push_str(&format!("- {}（{}）：{}\n", j.id, j.status, j.command));
+                        if !j.tail.is_empty() { msg.push_str(&format!("  结果摘要：{}\n", j.tail)); }
+                    }
+                    msg.push_str("请根据以上后台结果继续处理或简短向用户汇报。");
+                    if !ui.running && !ui.compact_running && !ui.update_running && ui.pending_approval.is_none() {
+                        agent::continue_turn(msg, &mut ui, &agent, &tx);
+                    } else {
+                        ui.steer.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+                    }
                     changed = true;
                 }
                 if ui.panel.is_open() && ui.panel.target == detail::Target::Jobs && (running > 0 || changed) {

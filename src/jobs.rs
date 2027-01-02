@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,15 +108,54 @@ impl Jobs {
         id
     }
 
+    /// 起一个异步后台任务（如后台 subagent）：与 shell 后台作业共用编号、面板和结束提醒。
+    pub(crate) fn spawn_task<F, Fut>(&self, label: &str, f: F) -> String
+    where
+        F: FnOnce(Arc<Mutex<Vec<u8>>>) -> Fut + Send + 'static,
+        Fut: Future<Output = String> + Send + 'static,
+    {
+        let (id, output, kill_rx) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.next += 1;
+            let id = format!("p{}", st.next);
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let (kill_tx, kill_rx) = oneshot::channel();
+            st.jobs.insert(id.clone(), Job {
+                command: label.to_string(), status: "running".to_string(),
+                started: Instant::now(), output: output.clone(), kill: Some(kill_tx),
+            });
+            if st.jobs.len() > 100
+                && let Some(old) = st.jobs.iter().find(|(_, j)| !j.running()).map(|(k, _)| k.clone())
+            {
+                st.jobs.remove(&old);
+            }
+            (id, output, kill_rx)
+        };
+        let jobs = self.clone();
+        let id2 = id.clone();
+        tokio::spawn(async move {
+            let mut kill_rx = kill_rx;
+            let status = tokio::select! {
+                st = f(output) => st,
+                _ = &mut kill_rx => "killed".to_string(),
+            };
+            jobs.finish(&id2, status);
+        });
+        id
+    }
+
     fn finish(&self, id: &str, status: String) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let info = if let Some(job) = st.jobs.get_mut(id) {
             job.status = status;
             job.kill = None;
             let cmd = job.command.lines().next().unwrap_or("").chars().take(60).collect();
+            let bytes = job.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let text = String::from_utf8_lossy(&bytes);
+            let tail = tail_text(text.trim(), 800);
             Some(JobInfo {
                 id: id.to_string(), command: cmd, status: job.status.clone(),
-                running: false, elapsed_secs: job.started.elapsed().as_secs(), tail: String::new(),
+                running: false, elapsed_secs: job.started.elapsed().as_secs(), tail,
             })
         } else { None };
         if let Some(info) = info { st.finished.push(info); }
