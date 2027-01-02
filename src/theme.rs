@@ -36,6 +36,9 @@ const RULE: (u8, u8, u8) = PEER;
 const MENTION: (u8, u8, u8) = ACCENT;
 const REPLY: (u8, u8, u8) = (168, 168, 168);
 const CODE_BG: (u8, u8, u8) = (34, 34, 42);
+/// 竖线／滚动条轨道的**底色**：终端行距拉大时字符 `│` 在行间会断开（字形盖不到行距那格），
+/// 改用整列底色画——底色铺满整格高度，线就连绢了。
+const RULE_BG: (u8, u8, u8) = (58, 60, 70);
 
 pub fn load() -> Palette { Palette::resolve(detect_level()) }
 
@@ -95,6 +98,9 @@ impl Palette {
             _ => None,
         }
     }
+
+    /// 竖线／滚动条轨道的底色（随色深落成 Rgb／Indexed／Reset；无色模式下面调用方退回字符 `│`）。
+    pub fn rule_bg(&self) -> Color { self.literal(RULE_BG) }
 
     fn mapped(f: fn((u8, u8, u8)) -> Color, body: Color, code_bg: Color, reply: Color) -> Self {
         Self {

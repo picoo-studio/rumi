@@ -16,13 +16,22 @@ pub(super) const SCROLLBAR_RESERVE: u16 = 2;
 pub(super) fn scrollbar_always(frame: &mut Frame, area: Rect, content_length: usize, position: usize, palette: &crate::theme::Palette) {
     let viewport = area.height as usize;
     if area.is_empty() || area.width <= 1 { return; }
-    let thumb = if content_length > viewport { palette.accent } else { palette.dim };
     let max_scroll = content_length.max(viewport).saturating_sub(viewport);
     let mut state = ScrollbarState::new(max_scroll + 1).position(position.min(max_scroll)).viewport_content_length(viewport);
+    // 线条用整列**底色**画：终端行距拉大后字形 `│` 会在行间断开（盖不到行距那格），
+    // 底色铺满整格高度所以能连续；无色模式（底色不可用）退回字符 `│`。
+    let bg = palette.rule_bg();
+    let (track_sym, track_st, thumb_sym, thumb_st) = if matches!(bg, ratatui::style::Color::Reset) {
+        let thumb = if content_length > viewport { palette.accent } else { palette.dim };
+        ("│", Style::default().fg(palette.dim), "│", Style::default().fg(thumb))
+    } else {
+        let thumb = if content_length > viewport { palette.accent } else { bg };
+        (" ", Style::default().bg(bg), " ", Style::default().bg(thumb))
+    };
     frame.render_stateful_widget(
         Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None)
-            .track_symbol(Some("│")).track_style(Style::default().fg(palette.dim))
-            .thumb_symbol("│").thumb_style(Style::default().fg(thumb)),
+            .track_symbol(Some(track_sym)).track_style(track_st)
+            .thumb_symbol(thumb_sym).thumb_style(thumb_st),
         area, &mut state,
     );
 }
@@ -195,6 +204,23 @@ mod tests {
     fn wrap_rows(text: &str, width: usize) -> Vec<String> {
         wrap_spans_hanging(vec![Span::raw(text.to_string())], width, 0)
             .iter().map(|row| row.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn scrollbar_is_a_background_strip_not_a_glyph() {
+        // 终端行距拉大后字符 `│` 盖不到行距那格→线断开；改用整列底色（铺满整格高度）画。
+        use ratatui::{Terminal, backend::TestBackend};
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let mut term = Terminal::new(TestBackend::new(4, 6)).unwrap();
+        term.draw(|f| scrollbar_always(f, f.area(), 20, 0, &p)).unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..6 {
+            let c = buf[(3, y)].clone();
+            assert_eq!(c.symbol(), " ", "滚动条是底色列，不是字形：y={y}");
+            assert!(c.bg == p.rule_bg() || c.bg == p.accent, "轨道 rule_bg、滑块 accent：y={y} bg={:?}", c.bg);
+        }
+        assert!((0..6).any(|y| buf[(3, y)].bg == p.accent), "内容超过一屏时要有滑块");
+        assert!((0..6).any(|y| buf[(3, y)].bg == p.rule_bg()), "滑块下面要有轨道");
     }
 
     #[test]
