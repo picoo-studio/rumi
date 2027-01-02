@@ -489,38 +489,33 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
     ui.jump_hit = Some((y, y + JUMP_H, x, x + bw));
 }
 
-/// 右侧面板展开时左侧降级为骨架屏色块：非空白文字的前景与背景都用原文字色填充（`fg == bg`），
-/// 空白与缩进保持透明，保留真实的文字长度与段落节奏。
-fn backdrop_style(style: Style, palette: &Palette) -> Style {
-    let color = style.fg.unwrap_or(palette.dim);
-    Style::default().fg(color).bg(color)
+/// 右侧面板展开时左侧骨架屏色块：统一用比 `dim` 更弱化的柔和深灰 `code_bg`（`fg == bg`），退到背景里不抢焦点。
+fn backdrop_style(_style: Style, palette: &Palette) -> Style {
+    Style::default().fg(palette.code_bg).bg(palette.code_bg)
 }
 
-/// 把一行里的每个 span 按「非空白／空白」切段：非空白段用同色块填充，空白段保持无背景色。
+/// 把一行转成一条连贯的骨架屏色条：只保留行首缩进与行尾留白为透明，
+/// 从第一个非空白字符到最后一个非空白字符连续填充同一深灰（中间空格不断开）。
 fn skeleton_spans(spans: Vec<Span<'static>>, palette: &Palette) -> Vec<Span<'static>> {
-    let mut out = Vec::with_capacity(spans.len());
-    for span in spans {
-        let block = backdrop_style(span.style, palette);
-        let text = span.content.as_ref();
-        if text.is_empty() { continue; }
-        let mut start = 0usize;
-        let mut chars = text.char_indices().peekable();
-        while let Some((i, ch)) = chars.next() {
-            let ws = ch.is_whitespace();
-            while let Some(&(_, next_ch)) = chars.peek() {
-                if next_ch.is_whitespace() != ws { break; }
-                chars.next();
-            }
-            let end = chars.peek().map_or(text.len(), |&(ni, _)| ni);
-            let seg = text[start..end].to_string();
-            let _ = i;
-            if ws {
-                out.push(Span::raw(seg));
-            } else {
-                out.push(Span::styled(seg, block));
-            }
-            start = end;
-        }
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let Some(first) = text.char_indices().find(|(_, c)| !c.is_whitespace()).map(|(i, _)| i) else {
+        return spans;
+    };
+    let last_end = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(text.len());
+    let block = backdrop_style(Style::default(), palette);
+    let mut out = Vec::with_capacity(3);
+    if first > 0 {
+        out.push(Span::raw(text[..first].to_string()));
+    }
+    let bar_w = UnicodeWidthStr::width(&text[first..last_end]);
+    out.push(Span::styled(" ".repeat(bar_w), block));
+    if last_end < text.len() {
+        out.push(Span::raw(text[last_end..].to_string()));
     }
     out
 }
@@ -1196,13 +1191,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
         let buffer = terminal.backend().buffer();
         let cells: Vec<_> = (0..12u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer[(x, y)].clone()).collect();
-        let plain = cells.iter().find(|c| c.symbol() == "见").expect("正文没画出来");
-        assert_eq!(plain.fg, p.body, "骨架屏：正文色块前景用原文字色");
-        assert_eq!(plain.bg, p.body, "骨架屏：正文色块背景用原文字色填充");
+        let plain = cells.iter().find(|c| c.bg == p.code_bg).expect("历史行应画成深灰骨架条");
+        assert_eq!(plain.fg, p.code_bg, "骨架屏：统一用比 dim 更弱化的 code_bg");
+        assert_eq!(plain.bg, p.code_bg, "骨架屏：fg == bg == code_bg");
         assert!(!plain.modifier.contains(Modifier::UNDERLINED));
-        let link = cells.iter().find(|c| c.symbol() == "d").expect("链接位置还在");
-        assert_eq!(link.fg, p.mention, "骨架屏：链接色块前景保留原主题色");
-        assert_eq!(link.bg, p.mention, "骨架屏：链接色块背景保留原主题色");
+        assert!(cells.iter().all(|c| c.symbol() != "见"), "骨架屏不透出原文字符");
         // 面板开着期间新来的对话不受影响：正常显示清晰文字（fg != bg）。
         ui.entries.push(Entry::Assistant { text: "新回复内容".into() });
         terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
@@ -1891,15 +1884,14 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
         let body = Style::default().fg(palette.body);
         let peer = Style::default().fg(palette.peer).add_modifier(Modifier::BOLD);
-        assert_eq!(backdrop_style(body, &palette), Style::default().fg(palette.body).bg(palette.body), "文字色块：fg == bg");
-        assert_eq!(backdrop_style(peer, &palette), Style::default().fg(palette.peer).bg(palette.peer), "发言人标题保留自身颜色做色块");
-        let sk = skeleton_spans(vec![Span::styled("  你好 world", body)], &palette);
-        assert_eq!(sk.len(), 4, "拆成 [缩进, 你好, 空格, world]：{sk:?}");
-        assert_eq!(sk[0].style.bg, None, "缩进不填色");
-        assert_eq!(sk[1].style.fg, Some(palette.body));
-        assert_eq!(sk[1].style.bg, Some(palette.body), "非空白用同色块填充");
-        assert_eq!(sk[2].style.bg, None, "词间空格不填色");
-        assert_eq!(sk[3].style.bg, Some(palette.body));
+        assert_eq!(backdrop_style(body, &palette), Style::default().fg(palette.code_bg).bg(palette.code_bg), "骨架条统一用 code_bg");
+        assert_eq!(backdrop_style(peer, &palette), Style::default().fg(palette.code_bg).bg(palette.code_bg), "标题也不再抢镜");
+        let sk = skeleton_spans(vec![Span::styled("  你好 world  ", body)], &palette);
+        assert_eq!(sk.len(), 3, "只保留 [行首缩进, 整条骨架, 行尾留白]：{sk:?}");
+        assert_eq!(sk[0].style.bg, None, "行首缩进不填色");
+        assert_eq!(sk[1].style.bg, Some(palette.code_bg), "中间空格不断开，画成一整条");
+        assert_eq!(UnicodeWidthStr::width(sk[1].content.as_ref()), 10, "宽度等于「你好 world」显示宽");
+        assert_eq!(sk[2].style.bg, None, "行尾留白不填色");
     }
 
 }
