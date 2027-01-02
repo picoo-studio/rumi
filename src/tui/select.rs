@@ -29,9 +29,8 @@ pub(super) fn up(col: u16, row: u16, ui: &mut UiState) -> bool {
 fn write(ui: &mut UiState, text: &str) {
     let text = text.trim_end();
     if text.is_empty() { return; }
-    match clipboard::write(text) {
-        Ok(()) => ui.push_hint(format!("已复制 {} 字", text.chars().count())),
-        Err(err) => ui.push_error(err),
+    if let Err(err) = clipboard::write(text) {
+        ui.push_error(err);
     }
 }
 

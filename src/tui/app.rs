@@ -414,7 +414,7 @@ pub(super) fn paste_from_clipboard(ui: &mut UiState) {
 fn copy_to_clipboard(arg: &str, ui: &mut UiState) {
     let text = history::copy_text(arg, &ui.entries);
     if text.trim().is_empty() { ui.push_hint("没有可复制的内容"); return; }
-    match clipboard::write(&text) { Ok(()) => ui.push_hint(format!("已复制 {} 字", text.chars().count())), Err(err) => ui.push_error(err) }
+    if let Err(err) = clipboard::write(&text) { ui.push_error(err); }
 }
 
 fn handle_command(text: &str, ui: &mut UiState) -> bool {
