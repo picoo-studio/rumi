@@ -434,7 +434,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                 let mut row = line.line.clone();
                 line_hits(line, &ui.palette, body_area, visible.len(), None, &ui.cwd, &mut ui.link_hits);
                 if backdrop {
-                    for span in &mut row.spans { span.style = backdrop_style(span.style, &ui.palette); }
+                    row.spans = skeleton_spans(row.spans, &ui.palette);
                 }
                 visible.push(row);
                 wrapped.push(line.wrapped);
@@ -481,13 +481,40 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
     ui.jump_hit = Some((y, y + JUMP_H, x, x + bw));
 }
 
-/// 右侧面板展开时左侧降一档：正文与装饰压 `dim`，可点链接（链接蓝+下划线）只降到正文白+下划线；
-/// 选项关键词（正文色+主题色下划线）保持正文色与主题色下划线，保留可点提示。
+/// 右侧面板展开时左侧降级为骨架屏色块：非空白文字的前景与背景都用原文字色填充（`fg == bg`），
+/// 空白与缩进保持透明，保留真实的文字长度与段落节奏。
 fn backdrop_style(style: Style, palette: &Palette) -> Style {
-    if is_choice_key_style(&style, palette) {
-        Style::default().fg(palette.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else if is_link_style(&style, palette) { Style::default().fg(palette.body).add_modifier(Modifier::UNDERLINED) }
-    else { Style::default().fg(palette.dim) }
+    let color = style.fg.unwrap_or(palette.dim);
+    Style::default().fg(color).bg(color)
+}
+
+/// 把一行里的每个 span 按「非空白／空白」切段：非空白段用同色块填充，空白段保持无背景色。
+fn skeleton_spans(spans: Vec<Span<'static>>, palette: &Palette) -> Vec<Span<'static>> {
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let block = backdrop_style(span.style, palette);
+        let text = span.content.as_ref();
+        if text.is_empty() { continue; }
+        let mut start = 0usize;
+        let mut chars = text.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            let ws = ch.is_whitespace();
+            while let Some(&(_, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace() != ws { break; }
+                chars.next();
+            }
+            let end = chars.peek().map_or(text.len(), |&(ni, _)| ni);
+            let seg = text[start..end].to_string();
+            let _ = i;
+            if ws {
+                out.push(Span::raw(seg));
+            } else {
+                out.push(Span::styled(seg, block));
+            }
+            start = end;
+        }
+    }
+    out
 }
 
 fn stream_split_at(text: &str) -> usize {
@@ -750,11 +777,6 @@ pub(super) fn line_hits(line: &RenderLine, palette: &Palette, area: Rect, row: u
 
 pub(super) fn is_link_style(style: &Style, palette: &Palette) -> bool {
     style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.mention)
-}
-
-/// 对话选项关键词：纯白高亮加粗 + 下划线（不发 SGR 58 underline_color，防止不支持的终端吞成 SGR 2 Dim）。
-pub(super) fn is_choice_key_style(style: &Style, palette: &Palette) -> bool {
-    style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED) && style.fg == Some(palette.self_corner)
 }
 
 /// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按标准 `.md` 路径 token 扫。
@@ -1167,11 +1189,12 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let buffer = terminal.backend().buffer();
         let cells: Vec<_> = (0..12u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer[(x, y)].clone()).collect();
         let plain = cells.iter().find(|c| c.symbol() == "见").expect("正文没画出来");
-        assert_eq!(plain.fg, p.dim, "面板展开时正文压到三档");
+        assert_eq!(plain.fg, p.body, "骨架屏：正文色块前景用原文字色");
+        assert_eq!(plain.bg, p.body, "骨架屏：正文色块背景用原文字色填充");
         assert!(!plain.modifier.contains(Modifier::UNDERLINED));
-        let links: Vec<_> = cells.iter().filter(|c| c.modifier.contains(Modifier::UNDERLINED)).collect();
-        assert!(!links.is_empty(), "可点链接丢了，仍要看得出可点");
-        assert!(links.iter().all(|c| c.fg == p.body), "面板展开时可点链接只降成正文白：{:?}", links[0].fg);
+        let link = cells.iter().find(|c| c.symbol() == "d").expect("链接位置还在");
+        assert_eq!(link.fg, p.mention, "骨架屏：链接色块前景保留原主题色");
+        assert_eq!(link.bg, p.mention, "骨架屏：链接色块背景保留原主题色");
     }
 
     #[test]
@@ -1848,14 +1871,19 @@ use crate::tui::app::TOKEN_HOLD_MS;
     }
 
     #[test]
-    fn backdrop_keeps_choice_keyword_underline_color() {
+    fn backdrop_renders_text_as_same_color_skeleton_blocks_keeping_spaces_clear() {
         let palette = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
-        let key = Style::default().fg(palette.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-        let dimmed = backdrop_style(key, &palette);
-        assert_eq!(dimmed.fg, Some(palette.self_corner));
-        assert_eq!(dimmed.underline_color, None);
-        assert!(dimmed.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "面板开着时关键词仍纯白加粗并带下划线");
-        assert_eq!(backdrop_style(Style::default().fg(palette.body), &palette).fg, Some(palette.dim), "普通正文照旧压 dim");
+        let body = Style::default().fg(palette.body);
+        let peer = Style::default().fg(palette.peer).add_modifier(Modifier::BOLD);
+        assert_eq!(backdrop_style(body, &palette), Style::default().fg(palette.body).bg(palette.body), "文字色块：fg == bg");
+        assert_eq!(backdrop_style(peer, &palette), Style::default().fg(palette.peer).bg(palette.peer), "发言人标题保留自身颜色做色块");
+        let sk = skeleton_spans(vec![Span::styled("  你好 world", body)], &palette);
+        assert_eq!(sk.len(), 4, "拆成 [缩进, 你好, 空格, world]：{sk:?}");
+        assert_eq!(sk[0].style.bg, None, "缩进不填色");
+        assert_eq!(sk[1].style.fg, Some(palette.body));
+        assert_eq!(sk[1].style.bg, Some(palette.body), "非空白用同色块填充");
+        assert_eq!(sk[2].style.bg, None, "词间空格不填色");
+        assert_eq!(sk[3].style.bg, Some(palette.body));
     }
 
 }
