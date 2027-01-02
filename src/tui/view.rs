@@ -443,34 +443,29 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let lo = top.saturating_sub(cursor);
             let hi = (bottom - cursor).min(slice.len());
             for line in &slice[lo..hi] {
-                if visible.len() >= view_h { break; }
                 if is_skeleton {
                     let is_bar = line.line.spans.iter().any(|s| !s.content.trim().is_empty());
                     if is_bar {
                         // 骨架屏行与行之间多隔 1 行空白。
-                        if prev_skeleton_bar && visible.len() < view_h {
+                        if prev_skeleton_bar {
                             visible.push(Line::default());
                             wrapped.push(false);
                         }
-                        if visible.len() >= view_h { break; }
                         let mut row = line.line.clone();
                         row.spans = skeleton_spans(row.spans, &ui.palette);
                         visible.push(row);
                         wrapped.push(line.wrapped);
                         prev_skeleton_bar = true;
-                    } else {
+                    } else if prev_skeleton_bar {
                         // 段落空行：隔开 2 行空白。
-                        if prev_skeleton_bar {
-                            for _ in 0..2 {
-                                if visible.len() >= view_h { break; }
-                                visible.push(Line::default());
-                                wrapped.push(false);
-                            }
-                            prev_skeleton_bar = false;
-                        } else {
-                            visible.push(Line::default());
-                            wrapped.push(false);
-                        }
+                        visible.push(Line::default());
+                        visible.push(Line::default());
+                        wrapped.push(false);
+                        wrapped.push(false);
+                        prev_skeleton_bar = false;
+                    } else {
+                        visible.push(Line::default());
+                        wrapped.push(false);
                     }
                     continue;
                 }
@@ -482,6 +477,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             }
         }
         cursor = end;
+    }
+    // 骨架屏多插的空行如果超出视口高度，从头部裁掉，保证底部新发消息与新回复永远完整可见。
+    if visible.len() > view_h {
+        let drop_head = visible.len() - view_h;
+        visible.drain(..drop_head);
+        wrapped.drain(..drop_head);
+        ui.link_hits.retain_mut(|h| {
+            if (h.row as usize) < drop_head { return false; }
+            h.row -= drop_head as u16;
+            true
+        });
     }
     ui.transcript_cache = cache;
 
@@ -1946,6 +1952,18 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(bar_rows[1] - bar_rows[0], 2, "行与行之间隔 1 行空白：{bar_rows:?}");
         assert_eq!(bar_rows[2] - bar_rows[1], 2, "行与行之间隔 1 行空白：{bar_rows:?}");
         assert_eq!(bar_rows[3] - bar_rows[2], 3, "段落之间隔 2 行空白：{bar_rows:?}");
+        // 即使骨架屏空行撑满视口，面板打开后新发的消息也必须完整显示在底部。
+        ui.panel.opened_at_entry = Some(ui.entries.len());
+        ui.entries.push(Entry::User { text: "新发消息".into() });
+        ui.entries.push(Entry::Assistant { text: "新回复".into() });
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
+        let buf2 = terminal.backend().buffer();
+        let rows2: String = (0..14u16)
+            .map(|y| (0..40u16).map(|x| buf2[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows2.contains("新发消息") || rows2.contains("新 发 消 息"), "新发消息必须可见：{rows2}");
+        assert!(rows2.contains("新回复") || rows2.contains("新 回 复"), "新回复必须可见：{rows2}");
     }
 
 }
