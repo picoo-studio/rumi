@@ -425,7 +425,7 @@ fn draw_jump_latest(frame: &mut Frame, area: Rect, ui: &mut UiState, turns_below
 /// 选项关键词（正文色+主题色下划线）保持正文色与主题色下划线，保留可点提示。
 fn backdrop_style(style: Style, palette: &Palette) -> Style {
     if is_choice_key_style(&style, palette) {
-        Style::default().fg(palette.body).underline_color(palette.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        Style::default().fg(palette.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else if is_link_style(&style, palette) { Style::default().fg(palette.body).add_modifier(Modifier::UNDERLINED) }
     else { Style::default().fg(palette.dim) }
 }
@@ -692,9 +692,9 @@ pub(super) fn is_link_style(style: &Style, palette: &Palette) -> bool {
     style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.mention)
 }
 
-/// 对话选项关键词：正文色文字 + 主题色下划线（只有这几个字可点，整句其余是普通正文）。
+/// 对话选项关键词：纯白高亮加粗 + 下划线（不发 SGR 58 underline_color，防止不支持的终端吞成 SGR 2 Dim）。
 pub(super) fn is_choice_key_style(style: &Style, palette: &Palette) -> bool {
-    style.add_modifier.contains(Modifier::UNDERLINED) && style.fg == Some(palette.body) && style.underline_color == Some(palette.accent)
+    style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED) && style.fg == Some(palette.self_corner)
 }
 
 /// 扫已渲染的可见行，返回 `(起始列, 结束列, 目标)`；链接样式整段优先（可含空格），其余按标准 `.md` 路径 token 扫。
@@ -1678,8 +1678,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(hit.2 - hit.1, 4, "命中区只覆盖关键词（4 列），不是整句");
         assert!(ui.link_hits.iter().any(|h| h.path.as_ref() == "rumi-choice:暂不：保持现状，之后再说"), "其他选项带自己的整句");
         let cell = &terminal.backend().buffer()[(hit.1, hit.0)];
-        assert_eq!(cell.fg, ui.palette.body, "关键词文字用正文色");
-        assert_eq!(cell.underline_color, ui.palette.accent, "下划线用主题色");
+        assert_eq!(cell.fg, ui.palette.self_corner, "关键词文字用纯白高亮");
+        assert_eq!(cell.underline_color, Color::Reset, "不发 SGR 58 underline_color");
         assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "关键词加粗高亮并带下划线");
         let rest = &terminal.backend().buffer()[(hit.1 + 4, hit.0)];
         assert_eq!(rest.fg, ui.palette.dim, "描述用 dim，不抢结论词焦点");
@@ -1711,8 +1711,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
             })
             .expect("能定位到已选第一项的「升」字");
         let cell = &buf[(col_x, row_y)];
-        assert_eq!(cell.fg, ui.palette.body, "已选结论词保留正文色高亮");
-        assert_eq!(cell.underline_color, ui.palette.accent, "已选结论词下划线用主题色");
+        assert_eq!(cell.fg, ui.palette.self_corner, "已选结论词保留纯白高亮");
+        assert_eq!(cell.underline_color, Color::Reset, "不发 SGR 58 underline_color");
         assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "已选结论词高亮且下划线");
         assert!(!cell.modifier.contains(Modifier::CROSSED_OUT), "不再使用删除线");
         let rest_after = &buf[(col_x + 4, row_y)];
@@ -1745,11 +1745,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
     #[test]
     fn backdrop_keeps_choice_keyword_underline_color() {
         let palette = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
-        let key = Style::default().fg(palette.body).underline_color(palette.accent).add_modifier(Modifier::UNDERLINED);
+        let key = Style::default().fg(palette.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         let dimmed = backdrop_style(key, &palette);
-        assert_eq!(dimmed.fg, Some(palette.body));
-        assert_eq!(dimmed.underline_color, Some(palette.accent));
-        assert!(dimmed.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "面板开着时关键词仍加粗并带主题色下划线");
+        assert_eq!(dimmed.fg, Some(palette.self_corner));
+        assert_eq!(dimmed.underline_color, None);
+        assert!(dimmed.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "面板开着时关键词仍纯白加粗并带下划线");
         assert_eq!(backdrop_style(Style::default().fg(palette.body), &palette).fg, Some(palette.dim), "普通正文照旧压 dim");
     }
 

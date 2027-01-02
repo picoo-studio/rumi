@@ -201,7 +201,7 @@ impl<'a> MdBuilder<'a> {
         let has_key = parts.iter().any(|part| part.key && !part.text.trim().is_empty());
         let plain_style = Style::default().fg(p.dim);
         if self.choices_live {
-            let key_style = Style::default().fg(p.body).underline_color(p.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            let key_style = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
                 if part.key || !has_key {
                     LinkSpan::styled(part.text, key_style).web(Some(choice_url(&payload)))
@@ -211,7 +211,7 @@ impl<'a> MdBuilder<'a> {
             }).collect::<Vec<_>>();
             self.push_spans(spans);
         } else if self.chosen.is_some_and(|c| c == payload) {
-            let key_style = Style::default().fg(p.body).underline_color(p.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            let key_style = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
                 let st = if part.key || !has_key { key_style } else { plain_style };
                 LinkSpan::styled(part.text, st)
@@ -1063,8 +1063,7 @@ mod tests {
         let live = render(&ui, md, 80, true, None);
         let spans: Vec<_> = live.iter().flat_map(|l| l.line.spans.iter()).collect();
         let key = spans.iter().find(|s| s.content == "升级").expect("句首结论词独立成 span");
-        assert_eq!(key.style.fg, Some(p.body), "关键词文字是正文色，不是链接蓝");
-        assert_eq!(key.style.underline_color, Some(p.accent), "下划线用主题色");
+        assert_eq!(key.style.fg, Some(p.self_corner), "关键词文字用纯白高亮，不用 underline_color 以免终端误判 SGR 2 Dim");
         assert!(key.style.add_modifier.contains(Modifier::BOLD), "关键词加粗高亮");
         assert!(key.style.add_modifier.contains(Modifier::UNDERLINED), "关键词带下划线");
         let rest = spans.iter().find(|s| s.content.contains("装好新版本")).expect("整句其余是暗色描述");
@@ -1076,8 +1075,8 @@ mod tests {
         assert!(webs.iter().all(|u| u != "rumi-choice:升级"), "点关键词发回的是整句，不是关键词本身：{webs:?}");
         // 句中关键动词：同一句里只有加粗动词带加粗、下划线和目标，前后都是暗色描述。
         let verb = spans.iter().find(|s| s.content == "直接合入").expect("句中关键动词独立成 span");
-        assert_eq!(verb.style.fg, Some(p.body));
-        assert_eq!(verb.style.underline_color, Some(p.accent));
+        assert_eq!(verb.style.fg, Some(p.self_corner));
+        assert_eq!(verb.style.underline_color, None);
         assert!(verb.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
         let before = spans.iter().find(|s| s.content.contains("风险很低，可以")).expect("动词前是暗色描述");
         assert_eq!(before.style.fg, Some(p.dim));
@@ -1090,8 +1089,8 @@ mod tests {
         let chosen = render(&ui, md, 80, false, Some("升级：装好新版本并重启当前会话"));
         let cs: Vec<_> = chosen.iter().flat_map(|l| l.line.spans.iter()).collect();
         let c_key = cs.iter().find(|s| s.content == "升级").expect("已选结论词独立成 span");
-        assert_eq!(c_key.style.fg, Some(p.body), "已选结论词保持正文高亮");
-        assert_eq!(c_key.style.underline_color, Some(p.accent), "已选下划线用主题色");
+        assert_eq!(c_key.style.fg, Some(p.self_corner), "已选结论词保持纯白高亮");
+        assert_eq!(c_key.style.underline_color, None);
         assert!(c_key.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "已选结论词高亮且下划线");
         assert!(!c_key.style.add_modifier.contains(Modifier::CROSSED_OUT), "不再使用删除线");
         let c_rest = cs.iter().find(|s| s.content.contains("装好新版本")).expect("已选描述仍在");
@@ -1117,8 +1116,8 @@ mod tests {
         let legacy = render(&ui, "[先不升级](rumi-choice)", 60, true, None);
         let legacy_spans: Vec<_> = legacy.iter().flat_map(|l| l.line.spans.iter()).collect();
         let span = legacy_spans.iter().find(|s| s.content.contains("先不升级")).expect("旧写法仍在");
-        assert_eq!(span.style.fg, Some(p.body), "旧写法也不再整句蓝字");
-        assert_eq!(span.style.underline_color, Some(p.accent));
+        assert_eq!(span.style.fg, Some(p.self_corner), "旧写法也不再整句蓝字");
+        assert_eq!(span.style.underline_color, None);
         assert!(span.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
     }
 
