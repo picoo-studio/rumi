@@ -773,10 +773,11 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
-/// 把 `~/…`、绝对路径或相对 `base_dir` 的标准 `.md` 路径解成真实文件。
-pub(super) fn resolve_md_target(text: &str, base_dir: &Path) -> Option<PathBuf> {
+/// 把 `~/…`、绝对路径或相对 `base_dir` 的本地文档路径解成真实文件（`.md` 笔记／`.txt` 快照，如 dws 通知详情）。
+pub(super) fn resolve_doc_target(text: &str, base_dir: &Path) -> Option<PathBuf> {
     let base = base_path(text);
-    if base.is_empty() || base.contains("//") || !base.to_ascii_lowercase().ends_with(".md") { return None; }
+    let lower = base.to_ascii_lowercase();
+    if base.is_empty() || base.contains("//") || !(lower.ends_with(".md") || lower.ends_with(".txt")) { return None; }
     let path = if let Some(rest) = base.strip_prefix("~/") {
         lexical_clean(&home_dir()?.join(rest))
     } else if Path::new(base).is_absolute() {
@@ -785,6 +786,12 @@ pub(super) fn resolve_md_target(text: &str, base_dir: &Path) -> Option<PathBuf> 
         lexical_clean(&base_dir.join(base))
     };
     path.is_file().then_some(path)
+}
+
+/// 把 `~/…`、绝对路径或相对 `base_dir` 的标准 `.md` 路径解成真实文件（对话里的 md 链接仍只认 .md）。
+pub(super) fn resolve_md_target(text: &str, base_dir: &Path) -> Option<PathBuf> {
+    if !base_path(text).to_ascii_lowercase().ends_with(".md") { return None; }
+    resolve_doc_target(text, base_dir)
 }
 
 /// 渲染时把本地 `.md` 链接写成标准路径：仓库内相对 cwd、家目录用 `~/`、其余绝对路径。
@@ -819,6 +826,21 @@ mod tests {
         assert_eq!(md_display("docs/a.md", &root).as_deref(), Some("docs/a.md"));
         assert_eq!(md_display("no-such.md", &root), None, "死路径不当链接");
         assert_eq!(md_display("https://x/y.md", &root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc_targets_accept_md_and_txt_for_notice_details() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rumi-doc-{n}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("latest.txt"), "# 收信摘要").unwrap();
+        std::fs::write(root.join("a.md"), "x").unwrap();
+        assert_eq!(resolve_doc_target("latest.txt", &root), Some(root.join("latest.txt")), "dws 通知详情是 .txt 快照");
+        assert_eq!(resolve_doc_target("./a.md#sec", &root), Some(root.join("a.md")));
+        assert_eq!(resolve_md_target("latest.txt", &root), None, "对话里的 md 链接仍只认 .md");
+        assert_eq!(resolve_doc_target("nope.txt", &root), None, "死路径不开");
+        assert_eq!(resolve_doc_target("a.log", &root), None, "其他后缀不开");
         let _ = std::fs::remove_dir_all(&root);
     }
 

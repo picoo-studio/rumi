@@ -342,8 +342,8 @@ fn open_link(col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<Ag
         return;
     }
     let path = base_dir.as_deref()
-        .and_then(|dir| markdown::resolve_md_target(&raw, dir))
-        .or_else(|| markdown::resolve_md_target(&raw, &ui.cwd));
+        .and_then(|dir| markdown::resolve_doc_target(&raw, dir))
+        .or_else(|| markdown::resolve_doc_target(&raw, &ui.cwd));
     // 死路径（不存在或解析不到）不弹提示也不报错：渲染时本来就不该把它算成可点链接，
     // 兜这一道只是应付渲染后文件被删/移走的极端情形。
     let Some(path) = path else { return; };

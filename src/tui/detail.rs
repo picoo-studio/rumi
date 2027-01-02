@@ -156,7 +156,8 @@ fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, 
             let doc = markdown::render_doc(ui, &name, &content, body_w, path.parent());
             let has_toc = doc.toc.len() >= TOC_MIN;
             let summary = doc.frontmatter.summary_text().map(|t| Line::styled(t, dim));
-            (DetailView { kind_tag: " MD ".to_string(), title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
+            let tag = if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("txt")) { " TXT " } else { " MD " };
+            (DetailView { kind_tag: tag.to_string(), title: name, summary, body: doc.lines, toc: doc.toc }, has_toc)
         }
         Target::Notices => {
             let (_, _, _, body_w) = toc_layout(false, text_width);
