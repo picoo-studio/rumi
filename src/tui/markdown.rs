@@ -686,10 +686,48 @@ fn split_item_keyword(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// 正文里的颜色字面量：`#RGB`／`#RRGGBB`（大小写皆可）与 `rgb(...)`／`rgba(...)`。
+/// 只在词边界上认（前一字符不是字母数字或 `#`／`&`，后一字符不是字母数字或 `#`），
+/// 免得把 `C#123456`、`#7EC4E8F` 当成颜色。`at` 必须落在字符边界上。
+fn color_lit_at(text: &str, at: usize) -> Option<(usize, (u8, u8, u8))> {
+    let start = text[at..].chars().next()?;
+    if start != '#' && !text[at..].starts_with("rgb") && !text[at..].starts_with("RGB") { return None; }
+    if text[..at].chars().next_back().is_some_and(|p| p.is_alphanumeric() || matches!(p, '#' | '&' | '_')) { return None; }
+    if start == '#' {
+        let hex = &text[at + 1..];
+        let n = hex.bytes().take_while(|b| (*b as char).is_ascii_hexdigit()).count();
+        if n != 3 && n != 6 { return None; }
+        if matches!(text[at + 1 + n..].chars().next(), Some(c) if c.is_alphanumeric() || c == '#' || c == '_') { return None; }
+        let byte = |i: usize, w: usize| u8::from_str_radix(&hex[i..i + w], 16).unwrap_or(0);
+        let c = if n == 3 {
+            (byte(0, 1) * 17, byte(1, 1) * 17, byte(2, 1) * 17)
+        } else {
+            (byte(0, 2), byte(2, 2), byte(4, 2))
+        };
+        return Some((at + 1 + n, c));
+    }
+    let tail = &text[at..];
+    let open = if tail.len() >= 5 && tail[..5].eq_ignore_ascii_case("rgba(") { 5 }
+        else if tail.len() >= 4 && tail[..4].eq_ignore_ascii_case("rgb(") { 4 }
+        else { return None };
+    let close = tail.find(')')?;
+    if close < open || close > 40 { return None; }          // 括得忒远（≥ 40 字节）就不当颜色
+    let inner = &tail[open..close];
+    if inner.contains('\n') { return None; }
+    let mut it = inner.split(',');
+    let mut vals = [0u8; 3];
+    for v in vals.iter_mut() { *v = it.next()?.trim().parse::<u8>().ok()?; }
+    if it.next().is_some_and(|a| a.trim().parse::<f32>().is_err()) { return None; }   // alpha 只认不校验
+    if it.next().is_some() { return None; }
+    Some((at + close + 1, (vals[0], vals[1], vals[2])))
+}
+
 fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink: bool, dict: Option<&dicts::Table>) -> Vec<LinkSpan> {
     let dict = dict.filter(|t| !t.is_empty());
     let may_md = autolink && (text.contains(".md") || text.contains(".MD"));
-    if dict.is_none() && !text.contains('【') && !may_md && (!autolink || (!text.contains('-') && !text.contains("://"))) {
+    let may_col = text.contains('#') || text.contains("rgb(") || text.contains("rgba(")
+        || text.contains("RGB(") || text.contains("RGBA(");
+    if dict.is_none() && !text.contains('【') && !may_md && !may_col && (!autolink || (!text.contains('-') && !text.contains("://"))) {
         return vec![LinkSpan::styled(text.to_string(), base)];
     }
     let (mut spans, mut i, mut plain) = (Vec::new(), 0, 0);
@@ -697,6 +735,18 @@ fn paint_inline(ui: &UiState, text: &str, md_base: &Path, base: Style, autolink:
     let url_st = base.fg(ui.palette.mention).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap();
+        if (ch == '#' || ch == 'r' || ch == 'R') && let Some((end, c)) = color_lit_at(text, i) {
+            if plain < i { spans.push(LinkSpan::styled(text[plain..i].to_string(), base)); }
+            let lit = ui.palette.literal(c);
+            if matches!(lit, Color::Reset) {          // 无色模式：不换，保住原文
+                spans.push(LinkSpan::styled(text[i..end].to_string(), base));
+            } else {
+                // 色块（前景＝那个颜色）＋ dim 原文尾巴：既不丢值也看得见颜色
+                spans.push(LinkSpan::styled("██".to_string(), base.fg(lit)));
+                spans.push(LinkSpan::styled(format!(" {}", &text[i..end]), base.fg(ui.palette.dim)));
+            }
+            i = end; plain = end; continue;
+        }
         if ch == '【' {
             let body = i + '【'.len_utf8();
             if let Some(close) = text[body..].find('】') {
@@ -1223,6 +1273,32 @@ mod tests {
         assert_eq!(span.style.fg, Some(p.self_corner), "旧写法也不再整句蓝字");
         assert_eq!(span.style.underline_color, None);
         assert!(span.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn color_literals_show_as_swatch_with_dim_original() {
+        let ui = truecolor_ui();
+        let lines = render(&ui, "即 #7EC4E8；沙金 rgb(217, 180, 74) 与 #f0d，C#123456 不算", 80, false, None, None);
+        let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
+        let sw: Vec<_> = flat.iter().filter(|s| s.content.as_ref() == "██").collect();
+        assert_eq!(sw.len(), 3, "hex6／rgb()／hex3 三个都该换：{}", join(&lines));
+        assert_eq!(sw[0].style.fg, Some(Color::Rgb(126, 196, 232)));
+        assert_eq!(sw[1].style.fg, Some(Color::Rgb(217, 180, 74)));
+        assert_eq!(sw[2].style.fg, Some(Color::Rgb(255, 0, 221)), "#f0d 按每位 ×17 展开");
+        let tail = flat.iter().find(|s| s.content.as_ref() == " #7EC4E8").expect("原文尾巴仍在");
+        assert_eq!(tail.style.fg, Some(ui.palette.dim), "尾巴是 dim 色");
+        assert!(flat.iter().any(|s| s.content.as_ref() == " rgb(217, 180, 74)"), "rgb 原文也留尾巴");
+        let all: String = flat.iter().map(|s| s.content.as_ref()).collect();
+        assert!(all.contains("C#123456"), "C#123456 不是颜色：{all}");
+        // 行内代码保持原文（可复制辨认）
+        let code = render(&ui, "看 `#7EC4E8` 这个", 80, false, None, None);
+        let code_all: String = code.iter().flat_map(|l| l.line.spans.iter().map(|s| s.content.as_ref())).collect();
+        assert!(code_all.contains("#7EC4E8") && !code_all.contains('█'), "行内代码不换：{code_all}");
+        // 无色模式（NO_COLOR）不换，保住原文
+        let plain = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::None), "tester".into(), ".".into());
+        let none = render(&plain, "即 #7EC4E8", 80, false, None, None);
+        let none_all: String = none.iter().flat_map(|l| l.line.spans.iter().map(|s| s.content.as_ref())).collect();
+        assert!(none_all.contains("#7EC4E8") && !none_all.contains('█'), "无色模式保住原文：{none_all}");
     }
 
 }

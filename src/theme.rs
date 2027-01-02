@@ -75,6 +75,15 @@ impl Palette {
         }
     }
 
+    /// 正文里认出的颜色字面量（`#RRGGBB`／`rgb()`）：跟着当前色深落成 `Rgb`／`Indexed`／`Reset`（无色）。
+    pub fn literal(&self, c: (u8, u8, u8)) -> Color {
+        match self.accent {
+            Color::Rgb(..) => rgb(c),
+            Color::Indexed(_) => idx(c),
+            _ => Color::Reset,
+        }
+    }
+
     fn mapped(f: fn((u8, u8, u8)) -> Color, body: Color, code_bg: Color, reply: Color) -> Self {
         Self {
             accent: f(ACCENT), you: f(YOU), peer: f(PEER), self_corner: f(SELF_CORNER),
