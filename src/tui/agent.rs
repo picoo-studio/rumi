@@ -40,7 +40,17 @@ fn attach_panel_context(prompt: String, ui: &UiState) -> String {
             format!("[TUI 状态] 右侧详情面板正在打开文档：{}", path.display())
         }
         super::detail::Target::Notices => {
-            format!("[TUI 状态] 右侧详情面板正在打开：通知列表（{} 条）", ui.notices.len())
+            let mut text = format!("[TUI 状态] 右侧详情面板正在打开：通知列表（{} 条）", ui.notices.len());
+            if !ui.notices.is_empty() {
+                text.push('\n');
+                for n in &ui.notices {
+                    // 只附要点行（第一条全角冒号前那段），说明文字留在面板里，避免把上下文撑大。
+                    let head = n.text.split_once('：').map_or(n.text.as_str(), |(h, _)| h);
+                    text.push_str(&format!("- {head}\n"));
+                }
+                text.truncate(text.trim_end().len());
+            }
+            text
         }
         super::detail::Target::Jobs => {
             format!("[TUI 状态] 右侧详情面板正在打开：后台作业列表（{} 个运行中）", ui.jobs_running)
@@ -231,9 +241,10 @@ mod tests {
         assert!(with_doc.starts_with("改一下这篇\n\n"));
         assert!(with_doc.contains("[TUI 状态] 右侧详情面板正在打开文档：/tmp/demo.md"), "{with_doc}");
         ui.panel.switch(Target::Notices);
-        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "卡住".into(), md: None });
+        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "#7 进行中 · 13/256 轮 · 知识内化：已交回（无高优候选）".into(), md: None });
         let with_notices = attach_panel_context("看下通知".into(), &ui);
         assert!(with_notices.contains("[TUI 状态] 右侧详情面板正在打开：通知列表（1 条）"), "{with_notices}");
+        assert!(with_notices.trim_end().ends_with("- #7 进行中 · 13/256 轮 · 知识内化"), "通知要点行只附冒号前那段：{with_notices}");
         assert!(ui.panel.dirty_repaint, "切换右侧面板目标要触发无闪全量重画");
         ui.panel.dirty_repaint = false;
         ui.panel.close();
