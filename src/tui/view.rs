@@ -19,6 +19,8 @@ use super::paint::{PROMPT, SCROLLBAR_RESERVE, scrollbar_always};
 
 const INPUT_MAX_ROWS: usize = 6;
 const BODY_INDENT: &str = "  ";
+/// 上下文超过此值后底栏数字改用告警色并提示 `/compact`。
+pub(super) const CONTEXT_WARN_TOKENS: u64 = 150_000;
 /// 单段回复（一段带发言名）下方的空行数：用户 01-01 先要 +1、再要 +2，定 4 行；
 /// 折叠成一回合的多段回复不照这个数，段间与结束仍只空 1 行。
 const REPLY_TAIL_BLANKS: usize = 4;
@@ -177,7 +179,8 @@ fn draw_footer_hint(frame: &mut Frame, area: Rect, ui: &mut UiState) {
     }
     if show_token {
         if need_gap { x += FOOTER_GAP; }
-        let fg = if token_hot(ui) { palette.accent } else { palette.dim };
+        let ctx = ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens;
+        let fg = if ctx >= CONTEXT_WARN_TOKENS { palette.err } else if token_hot(ui) { palette.accent } else { palette.dim };
         let style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
         let rect = Rect { x, y: area.y, width: tw, height: area.height };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(token, style))), rect);
@@ -568,7 +571,9 @@ fn stream_split_at(text: &str) -> usize {
 fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>) -> String {
     match active {
         Some((name, hint)) => {
-            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| format!("（{s}s）")).unwrap_or_default();
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
+                if s >= 15 { format!("（{s}s · 等待外部响应）") } else { format!("（{s}s）") }
+            }).unwrap_or_default();
             if hint.is_empty() { format!("正在 {name}{secs}") } else { format!("正在 {name}：{hint}{secs}") }
         }
         None if streaming => "正在回复…".into(),
@@ -1065,6 +1070,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("read", "")), true, None), "正在 read");
         assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9))), "正在 shell（9s）");
+        assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18))), "正在 aide__await_sessions（18s · 等待外部响应）");
     }
 
     #[test]

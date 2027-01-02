@@ -31,7 +31,17 @@ fn expand(s: &str) -> PathBuf {
 }
 
 /// 会话里自称的名字：`~/.rumi/config.json` 的 `agent_name`（由装进来的那层声明，如 manas）；没声明就用 `rumi`。
-pub(crate) fn agent_name() -> String { value("agent_name").unwrap_or_else(|| "rumi".to_string()) }
+/// 若配了 `agent_version_file`（如 `~/.../VERSION`），自动拼成 `名字 (版本)`，免得每次发版都要改 config.json。
+pub(crate) fn agent_name() -> String {
+    let name = value("agent_name").unwrap_or_else(|| "rumi".to_string());
+    if let Some(vf) = value("agent_version_file")
+        && let Ok(ver) = std::fs::read_to_string(expand(&vf))
+        && let Some(ver) = Some(ver.trim()).filter(|s| !s.is_empty())
+    {
+        return format!("{name} ({ver})");
+    }
+    name
+}
 
 /// 变更类工具（写／改／删／shell）执行前要不要先问用户：默认问；
 /// `RUMI_APPROVAL=full` 或 `~/.rumi/config.json` 的 `approval: "full"` 切回全权（本会话按 `a` 也可放行）。

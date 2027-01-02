@@ -59,7 +59,7 @@ impl Recipe {
         let undo = self.undo.clone();
         let mut builder = AgentBuilder::new(self.client.completion(&model))
             .preamble(&preamble_text)
-            .add_hook(ContextHook::new(SteerQueue::default(), StatsHandle::default(), preamble_text.clone()).with_model(self.current_model.clone()))
+            .add_hook(ContextHook::new(SteerQueue::default(), StatsHandle::default(), preamble_text.clone()).with_model(self.current_model.clone()).with_tools(self.handle.clone()))
             .tool_server_handle(self.handle.clone())
             .tool(Read { root: root.clone(), seen: seen.clone() })
             .tool(crate::safety::GuardedWrite { inner: Write { root: root.clone(), seen: seen.clone() }, approval: approval.clone(), undo: undo.clone() })

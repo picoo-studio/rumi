@@ -48,7 +48,7 @@
 | `platform.rs` | 平台小工具（剪贴板快捷键轮询、前台窗口等） |
 
 ## 约束
-- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 7,753` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,573 / 1,000 行**，已超软上限，待抽瘦）、34 个 Rust 源文件、166 个单测（与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 840、`view.rs` 707、`app.rs` 544）继续加功能前先评估抽重复或拆分。
+- **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 8,225` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,688 / 1,000 行**，已超软上限，待抽瘦）、34 个 Rust 源文件、170 个单测（与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 840、`view.rs` 707、`app.rs` 544）继续加功能前先评估抽重复或拆分。
 - **版本号**：semver，唯一事实源 `Cargo.toml` 的 `version`（经 `version_tag()` 进 `--version`、preamble 与底栏，`Cargo.lock` 随之更新）；bump 口径与打 tag 规矩见 `AGENTS.md` §6。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
 - **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）与 `README.md`（双机部署说明）；不再有 `~/.rumi/bin` 下的钩子脚本。

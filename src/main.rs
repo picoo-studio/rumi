@@ -95,7 +95,7 @@ pub(crate) fn mcp_instructions_block() -> String {
 }
 
 /// 读 `~/.rumi/mcp.json`（或 `RUMI_MCP_CONFIG`）里启用的 server；网关每次调用都读一次（小文件，几微秒），故改配置无需重启。
-fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
+pub(crate) fn mcp_servers() -> serde_json::Map<String, serde_json::Value> {
     let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from).or_else(|| data_dir().map(|d| d.join("mcp.json"))) else { return Default::default() };
     let Ok(raw) = std::fs::read_to_string(&path) else { return Default::default() };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| eprintln!("[rumi] MCP 配置有误，已忽略：{e}")) else { return Default::default() };
@@ -138,7 +138,7 @@ pub(crate) fn mcp_gateway(handle: ToolServerHandle) -> DynamicTool {
 }
 
 /// 单个 server 的握手：连上后按 `tools` 白名单把它的工具注册进注册表，返回注册出的名字（`<server>__<tool>`）。
-async fn expand_server(server: &str, cfg: &serde_json::Value, handle: &ToolServerHandle) -> Result<Vec<String>, String> {
+pub(crate) async fn expand_server(server: &str, cfg: &serde_json::Value, handle: &ToolServerHandle) -> Result<Vec<String>, String> {
     let allow: Vec<String> = cfg.get("tools").and_then(serde_json::Value::as_array)
         .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     let info = client_config("rumi", env!("CARGO_PKG_VERSION"));

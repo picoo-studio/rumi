@@ -14,6 +14,7 @@
   - `/compact [N|N%]` — 压缩上下文，默认留 10 轮
   - `/model [id]` — 列出或切换模型
   - `/copy [n|all]` — 复制上一条回复的 Markdown
+  - `/history [关键词]` — 搜索历史与归档对话
   - `/undo` — 撤销上一轮文件改动
   - `/update` — 检查更新并重编译安装
   - `/restart` — 原地重启，不断 tmux / SSH

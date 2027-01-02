@@ -172,6 +172,8 @@ pub(super) struct UiState {
     /// 运行时注入的确认与撤销句柄（UiState::new 里为空，tui::run 启动时装上）。
     pub(super) approval: Option<crate::approval::Approval>,
     pub(super) undo: Option<crate::undo::Undo>,
+    /// 上下文越过 150K 软上限后是否已经提醒过（`/clear` 或 `/compact` 后重置）。
+    pub(super) compact_warned: bool,
     /// 详情面板顶栏按钮（‹ › ×）的命中区（行, 列左, 列右, 按钮）；每帧重画时重建。
     pub(super) panel_hits: Vec<(u16, u16, u16, super::detail::PanelBtn)>,
 }
@@ -201,6 +203,7 @@ impl UiState {
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
             pending_approval: None, approval_idx: 0, approval_reply: None, jobs_running: 0, want_undo: false, approval: None, undo: None,
+            compact_warned: false,
         }
     }
 
@@ -399,8 +402,14 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Esc => { ui.select.clear(); if !ui.dismiss_candidates() { if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } } }
         KeyCode::Tab => { ui.complete_candidate(); }
         KeyCode::BackTab => ui.cand_step(-1),
-        KeyCode::PageUp => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10),
-        KeyCode::PageDown => ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10),
+        KeyCode::PageUp => {
+            if ui.scroll_from_bottom + 10 >= ui.scroll_max { ui.want_repaint = true; }
+            ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(10);
+        }
+        KeyCode::PageDown => {
+            if ui.scroll_from_bottom <= 10 { ui.want_repaint = true; }
+            ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(10);
+        }
         KeyCode::Enter if shift || alt => ui.insert_char('\n'),
         KeyCode::Char('j') if ctrl => ui.insert_char('\n'),
         KeyCode::Char('v') if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => paste_from_clipboard(ui),
@@ -491,12 +500,18 @@ fn handle_command(text: &str, ui: &mut UiState) -> bool {
             // 对话清空，上下文长度也归零（下次模型调用后重新长上来）。
             ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens = 0;
             ui.token_anim = None;
+            ui.compact_warned = false;
             match history::archive(&ui.cwd) {
                 Some(_) => ui.push_hint("已清空对话，上一轮已存档"),
                 None => ui.push_hint("已清空对话"),
             }
         }
         "/copy" => copy_to_clipboard(text.trim().strip_prefix("/copy").unwrap_or("").trim(), ui),
+        "/history" => {
+            let q = text.trim().strip_prefix("/history").unwrap_or("").trim();
+            ui.entries.push(Entry::Assistant { text: history::search_markdown(q, &ui.cwd) });
+            ui.scroll_from_bottom = 0;
+        }
         "/session" => ui.push_hint(format!("会话 ID：{}（在别的窗口运行 rumi send --session 可发消息给它）", history::session_key(&ui.cwd))),
         "/compact" => ui.want_compact = Some(text.trim().trim_start_matches("/compact").trim().to_string()),
         "/undo" => {

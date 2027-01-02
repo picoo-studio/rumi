@@ -8,6 +8,8 @@ use rig_agent::agent::{
     Agent, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, ModelSelection, ModelSelectionAction, MultiTurnStreamItem, OutcomeAction,
     OutcomeEvent, RequestPatch,
 };
+use rig_agent::run::{InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason};
+use rig_agent::tool::server::ToolServerHandle;
 use rig_core::message::{Message, Text, ToolCall, ToolResult, UserContent};
 use rig_core::streaming::{Item, StreamEvent};
 use tokio::sync::mpsc;
@@ -58,6 +60,11 @@ pub(crate) fn redact_home(text: &str, home: Option<&str>) -> String {
     if text.contains(home) { text.replace(home, "~") } else { text.to_string() }
 }
 
+/// 单个工具返回进历史前的字符上限：超限整份落 `cache/tool-out/`，历史里只留头尾摘要 + 路径。
+const TOOL_OUTPUT_MAX_CHARS: usize = 16_000;
+const TOOL_OUTPUT_HEAD: usize = 4_000;
+const TOOL_OUTPUT_TAIL: usize = 2_000;
+
 /// 每次模型调用前把排队中的插话追到历史尾部，把已加载 MCP server 的 instructions 拼到 preamble 后面，并收集调用统计。
 pub(crate) struct ContextHook {
     steer: SteerQueue,
@@ -66,16 +73,24 @@ pub(crate) struct ContextHook {
     preamble: String,
     /// 当前模型标签（与 TUI 的 `/model` 共享）：每次模型调用前选它；`None` 就用 agent 自己的默认模型。
     model: Option<crate::models::CurrentModel>,
+    /// 动态工具注册表（懒加载 MCP 用）：模型叫了未展开的 `<server>__<tool>` 时可在 `on_invalid_tool_call` 里顺手展开。
+    tools: Option<ToolServerHandle>,
 }
 
 impl ContextHook {
     pub(crate) fn new(steer: SteerQueue, stats: StatsHandle, preamble: String) -> Self {
-        Self { steer, stats, preamble, model: None }
+        Self { steer, stats, preamble, model: None, tools: None }
     }
 
     /// 接上 `/model` 的共享槽（`main` 建 agent 时给；单测不给也能用，`on_model_select` 就回落 `Continue`）。
     pub(crate) fn with_model(mut self, model: crate::models::CurrentModel) -> Self {
         self.model = Some(model);
+        self
+    }
+
+    /// 接上动态工具注册表（`recipe` 建 agent 时给）。
+    pub(crate) fn with_tools(mut self, tools: ToolServerHandle) -> Self {
+        self.tools = Some(tools);
         self
     }
 
@@ -129,17 +144,81 @@ impl AgentHook for ContextHook {
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let Some(resp) = event.completion() else { return OutcomeAction::proceed() };
-        let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = s.pending_at.take() {
-            s.model_ms += at.elapsed().as_millis() as u64;
+        if let Some(resp) = event.completion() {
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = s.pending_at.take() {
+                s.model_ms += at.elapsed().as_millis() as u64;
+            }
+            s.input_tokens += resp.usage.input_tokens.unwrap_or(0);
+            s.output_tokens += resp.usage.output_tokens.unwrap_or(0);
+            // 上下文长度只看最近一次调用；没报就沿用上一个值（不归零）。
+            if let Some(n) = resp.usage.input_tokens { s.context_tokens = n; }
+            return OutcomeAction::proceed();
         }
-        s.input_tokens += resp.usage.input_tokens.unwrap_or(0);
-        s.output_tokens += resp.usage.output_tokens.unwrap_or(0);
-        // 上下文长度只看最近一次调用；没报就沿用上一个值（不归零）。
-        if let Some(n) = resp.usage.input_tokens { s.context_tokens = n; }
+        if let Some(res) = event.tool_result() && res.is_success() {
+            let text = res.output().render();
+            if let Some(capped) = cap_tool_output(&text, crate::config::dir("cache", "cache").as_deref()) {
+                return OutcomeAction::rewrite_tool_result(&event, capped);
+            }
+        }
         OutcomeAction::proceed()
     }
+
+    async fn on_invalid_tool_call(&self, _ctx: &HookContext, event: &InvalidToolCallContext) -> Option<InvalidToolCallAction> {
+        if !matches!(event.reason, InvalidToolCallReason::UnknownTool) { return None; }
+        let stripped = event.tool_name.strip_prefix("mcp__").unwrap_or(&event.tool_name);
+        if stripped != event.tool_name && event.available_tools.iter().any(|t| t == stripped) {
+            return Some(InvalidToolCallAction::repair(stripped));
+        }
+        if let Some((server, _)) = stripped.split_once("__")
+            && let Some(handle) = &self.tools
+        {
+            let servers = crate::mcp_servers();
+            if let Some(cfg) = servers.get(server)
+                && !handle.toolset().iter().any(|(n, _)| n.starts_with(&format!("{server}__")))
+                && let Ok(names) = crate::expand_server(server, cfg, handle).await
+                && !names.is_empty()
+            {
+                let has_target = names.iter().any(|n| n == stripped);
+                let hint = if has_target {
+                    format!("MCP server `{server}` 已自动加载，请直接调用 `{stripped}`（不带 `mcp__` 前缀）。")
+                } else {
+                    format!("MCP server `{server}` 已加载，但没有 `{stripped}`；可用工具：{}", names.join("、"))
+                };
+                return Some(InvalidToolCallAction::retry(hint));
+            }
+        }
+        let same_prefix: Vec<&str> = stripped.split_once("__")
+            .map(|(s, _)| event.available_tools.iter().filter(|t| t.starts_with(&format!("{s}__"))).map(String::as_str).collect())
+            .unwrap_or_default();
+        let list = if same_prefix.is_empty() {
+            event.available_tools.iter().take(24).map(String::as_str).collect::<Vec<_>>().join("、")
+        } else {
+            same_prefix.join("、")
+        };
+        Some(InvalidToolCallAction::retry(format!("没有工具 `{}`（MCP 工具不带 `mcp__` 前缀）。当前可用：{}", event.tool_name, list)))
+    }
+}
+
+/// 工具结果超过 [`TOOL_OUTPUT_MAX_CHARS`] 时整份落 `cache/tool-out/` 并只留头尾摘要 + 路径。
+fn cap_tool_output(text: &str, cache_dir: Option<&std::path::Path>) -> Option<String> {
+    let total = text.chars().count();
+    if total <= TOOL_OUTPUT_MAX_CHARS { return None; }
+    let head: String = text.chars().take(TOOL_OUTPUT_HEAD).collect();
+    let tail: String = text.chars().skip(total - TOOL_OUTPUT_TAIL).collect();
+    let saved = cache_dir.and_then(|dir| {
+        let out_dir = dir.join("tool-out");
+        std::fs::create_dir_all(&out_dir).ok()?;
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |a, b| (a ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let path = out_dir.join(format!("out-{hash:016x}.txt"));
+        std::fs::write(&path, text).ok()?;
+        Some(path)
+    });
+    let note = match saved {
+        Some(p) => format!("…（返回共 {total} 字，已截断；完整内容存 {}，需要细节用 read 按行看）", p.display()),
+        None => format!("…（返回共 {total} 字，已截断）"),
+    };
+    Some(format!("{head}\n\n{note}\n\n{tail}"))
 }
 
 /// 图片换成占位符的副本；没有图片的消息返回 `None`，调用方继续共享原来的 `Arc`。
@@ -397,6 +476,19 @@ mod tests {
         let body = std::fs::read_to_string(&path).expect("读到日志");
         assert_eq!(body.matches("\n---").count(), 2, "两次调用追加两条：{body}");
         assert!(body.contains("outer"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap_tool_output_saves_large_text_and_keeps_head_tail() {
+        assert!(cap_tool_output("short", None).is_none());
+        let dir = std::env::temp_dir().join(format!("rumi-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let big = format!("HEAD-{}-TAIL", "字".repeat(TOOL_OUTPUT_MAX_CHARS + 500));
+        let out = cap_tool_output(&big, Some(&dir)).expect("超限必须截断");
+        assert!(out.starts_with("HEAD-"));
+        assert!(out.ends_with("-TAIL"));
+        assert!(out.contains("tool-out/out-"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

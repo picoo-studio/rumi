@@ -87,6 +87,11 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.pending_approval = None;
             if !output.is_empty() { ui.entries.push(Entry::Assistant { text: output }); }
             ui.history.extend(messages); ui.save_history();
+            let ctx = ui.stats.lock().unwrap_or_else(|e| e.into_inner()).context_tokens;
+            if ctx >= super::view::CONTEXT_WARN_TOKENS && !ui.compact_warned {
+                ui.compact_warned = true;
+                ui.push_hint(format!("上下文已达 {}K，可用 /compact 压缩", ctx / 1000));
+            }
         }
         AgentMsg::Failed(err) => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming();
@@ -113,6 +118,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             ui.compact_running = false;
             match result {
                 Ok(c) => {
+                    ui.compact_warned = false;
                     // 底栏：压完一瞬间落到压缩后的大小（本地粗估 + 固定开销，不再缓动），落位后亮一拍再回 dim。
                     let now = Instant::now();
                     { let mut s = ui.stats.lock().unwrap_or_else(|e| e.into_inner()); s.context_tokens = c.context_tokens; }

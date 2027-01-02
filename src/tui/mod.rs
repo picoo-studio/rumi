@@ -39,7 +39,6 @@ use platform::{macos_cmd_down, macos_v_key_down, macos_window_is_frontmost};
 
 const WHEEL_STEP: usize = 3;
 const FRAME_MIN: Duration = Duration::from_millis(16);
-const SCROLL_FRAME_MIN: Duration = Duration::from_millis(33);
 /// 窗口改尺寸后多久开始补「清屏＋全量重画」。macOS「终端」改尺寸时会把缓冲区内容重新折行（reflow），
 /// 这一下有时晚于程序自己那一帧（ratatui 的 autoresize 已经清屏重画过一次）→ 刚画好的帧又被折成乱码，
 /// 屏幕上就是新旧两套文字叠着（用户 01-01 报）。折行的时刻拿不准，所以隔一会儿连补几次。
@@ -171,14 +170,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                         if let Some(prompt) = ui.pending_choice.take() {
                             agent::start_turn(prompt, Vec::new(), &mut ui, &agent, &tx);
                         }
-                        if changed {
-                            if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
-                                frame_gap = SCROLL_FRAME_MIN;
-                            } else {
-                                frame_gap = FRAME_MIN;
-                            }
-                            dirty = true;
-                        }
+                        if changed { frame_gap = FRAME_MIN; dirty = true; }
                     }
                     Event::Resize(_, _) => { frame_gap = FRAME_MIN; dirty = true; note_resize(&mut ui); }
                     Event::Paste(text) => {
@@ -314,18 +306,26 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
         MouseEventKind::Up(MouseButton::Left) => { if select::up(col, row, ui) { open_link(col, row, ui, tx); } true }
         MouseEventKind::ScrollUp => {
             ui.select.clear();
-            if ui.panel.is_open() { ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP); }
+            if ui.panel.is_open() {
+                if ui.panel.scroll == 0 { ui.want_repaint = true; }
+                ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP);
+            }
             else {
                 // 已经贴顶了还往上滚：对话流没得滚，终端可能把这一下吞成自己的滚动视图（露出进 rumi 前的主屏），
                 // 记一次全量重写把视图拉回来；还在中段滚动时不动它（每帧全量重写会闪）。
-                if ui.scroll_from_bottom >= ui.scroll_max { ui.want_repaint = true; }
+                if ui.scroll_from_bottom.saturating_add(WHEEL_STEP) >= ui.scroll_max { ui.want_repaint = true; }
                 ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_add(WHEEL_STEP);
             }
             true
         }
         MouseEventKind::ScrollDown => {
             if ui.panel.is_open() { ui.select.clear(); ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
-            else if ui.scroll_from_bottom > 0 { ui.select.clear(); ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP); true }
+            else if ui.scroll_from_bottom > 0 {
+                ui.select.clear();
+                if ui.scroll_from_bottom <= WHEEL_STEP { ui.want_repaint = true; }
+                ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP);
+                true
+            }
             // 已经贴底了还往下滚：同上，整屏重写把被终端滚走的视图拉回来。
             else { ui.select.clear(); ui.want_repaint = true; true }
         }

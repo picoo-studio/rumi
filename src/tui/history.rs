@@ -160,6 +160,61 @@ pub(super) fn copy_text(arg: &str, entries: &[Entry]) -> String {
     entries.iter().rev().filter_map(|e| match e { Entry::Assistant { text, .. } => Some(text.as_str()), _ => None }).nth(n - 1).unwrap_or("").to_string()
 }
 
+/// 列出或搜索本地历史与归档（不跑 shell 扫盘）：空参数列最近 12 份会话，带关键词按条搜 User/Assistant 原文。
+pub(super) fn search_markdown(query: &str, cwd: &Path) -> String {
+    let Some(dir) = path_for(cwd).parent().map(Path::to_path_buf) else { return "找不到历史目录".into(); };
+    search_in_dir(&dir, query)
+}
+
+fn search_in_dir(dir: &Path, query: &str) -> String {
+    let mut files: Vec<(SystemTime, bool, PathBuf)> = Vec::new();
+    for (sub, archived) in [(dir.to_path_buf(), false), (dir.join("archive"), true)] {
+        let Ok(rd) = fs::read_dir(&sub) else { continue };
+        for ent in rd.filter_map(Result::ok) {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+            let mtime = ent.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            files.push((mtime, archived, p));
+        }
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    if files.is_empty() { return "还没有任何历史记录。".into(); }
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        let mut lines = vec![format!("最近历史（共 {} 份，显示前 12 份；用 `/history <关键词>` 搜索）：", files.len())];
+        for (_, archived, p) in files.iter().take(12) {
+            let d = load_from(p);
+            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+            let tag = if *archived { "归档" } else { "活跃" };
+            let first = d.entries.iter().find_map(|e| match e { Entry::User { text } => Some(text.as_str()), _ => None }).unwrap_or("（空）");
+            let snip: String = first.replace('\n', " ").chars().take(48).collect();
+            lines.push(format!("- [{tag}] `{name}` · {} 条 · {}K tok · {snip}", d.entries.len(), d.context_tokens / 1000));
+        }
+        return lines.join("\n");
+    }
+    let mut hits = Vec::new();
+    for (_, archived, p) in &files {
+        let d = load_from(p);
+        let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+        let tag = if *archived { "归档" } else { "活跃" };
+        for e in &d.entries {
+            let (role, text) = match e {
+                Entry::User { text } => ("我", text.as_str()),
+                Entry::Assistant { text } => ("回复", text.as_str()),
+                _ => continue,
+            };
+            if text.to_lowercase().contains(&needle) {
+                let snip: String = text.replace('\n', " ").chars().take(90).collect();
+                hits.push(format!("- [{tag}] `{name}` · **{role}**：{snip}"));
+                if hits.len() >= 20 { break; }
+            }
+        }
+        if hits.len() >= 20 { break; }
+    }
+    if hits.is_empty() { return format!("历史与归档里没有找到 `{query}`。"); }
+    format!("搜到 {} 条匹配 `{query}`（最多列 20 条）：\n{}", hits.len(), hits.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +300,20 @@ mod tests {
         assert_eq!(session_key_with(Path::new("."), Some("x"), Some("a")), session_key_with(Path::new("."), Some("x"), None));
         assert_eq!(session_key_with(Path::new("."), Some("x"), None).len(), 16);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn search_in_dir_lists_and_matches_active_and_archived() {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rumi-hsearch-{n}"));
+        let arch = dir.join("archive");
+        fs::create_dir_all(&arch).unwrap();
+        save_to(&dir.join("active.json"), &[Entry::User { text: "修一下滚动条".into() }], &[], &[], 42_000).unwrap();
+        save_to(&arch.join("old-1.json"), &[Entry::Assistant { text: "已处理 滚动跳出 问题".into() }], &[], &[], 120_000).unwrap();
+        let list = search_in_dir(&dir, "");
+        assert!(list.contains("active") && list.contains("old-1"));
+        let hit = search_in_dir(&dir, "滚动");
+        assert!(hit.contains("修一下滚动条") && hit.contains("滚动跳出"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
