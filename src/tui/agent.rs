@@ -33,7 +33,7 @@ pub(super) fn start_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiStat
 
 fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>, push_user: bool) {
     if push_user { ui.entries.push(Entry::User { text: prompt.clone() }); }
-    ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; ui.scroll_from_bottom = 0; ui.running = true;
+    ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); ui.scroll_from_bottom = 0; ui.running = true;
     if let Some(a) = &ui.approval { a.cancel(); }
     ui.pending_approval = None; ui.approval_reply = None;
     if let Some(u) = &ui.undo { u.begin_turn(); }
@@ -77,9 +77,9 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             if let Some(Entry::Tool { done, is_err, .. }) = matched.and_then(|i| ui.entries.get_mut(i)) { *done = true; *is_err = result.is_error; }
             else { ui.entries.push(Entry::Tool { call_id: Some(result.call), name, hint: String::new(), done: true, is_err: result.is_error }); }
             ui.active_tool = ui.entries.iter().rev().find_map(|e| match e { Entry::Tool { name, done: false, .. } => Some(name.clone()), _ => None });
-            ui.active_since = ui.active_tool.is_some().then(Instant::now);
+            ui.active_since = Some(Instant::now());
         }
-        AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = None; }
+        AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::Finished { output, messages } => {
             ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
             if let Some(a) = &ui.approval { a.cancel(); }

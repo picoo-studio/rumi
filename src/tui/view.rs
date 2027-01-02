@@ -665,7 +665,10 @@ fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Du
             if hint.is_empty() { format!("正在 {name}{secs}") } else { format!("正在 {name}：{hint}{secs}") }
         }
         None if streaming => "正在回复…".into(),
-        None => "正在思考中".into(),
+        None => {
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 3).map(|s| format!("（{s}s）")).unwrap_or_default();
+            format!("正在思考中{secs}")
+        }
     }
 }
 
@@ -1154,6 +1157,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status, body + 2, "{rows:?}");
         assert!(rows[body + 1].trim().is_empty());
         assert_eq!(status_text(None, false, None), "正在思考中");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(2))), "正在思考中");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(6))), "正在思考中（6s）");
         assert_eq!(status_text(Some(("read", "")), false, None), "正在 read");
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("read", "")), true, None), "正在 read");
