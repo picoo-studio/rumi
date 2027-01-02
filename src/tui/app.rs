@@ -44,8 +44,10 @@ pub(super) struct Group {
     pub(super) named: bool,
     /// 这段是当前会话最新一条回复且不在生成中：里面的 `rumi-choice` 选项可点；其余情况选项失活。
     pub(super) choices_live: bool,
-    /// 紧随这段回复之后的第一条用户消息在 `entries` 里的下标（用于给已选中的 `rumi-choice` 选项画删除线）。
+    /// 紧随这段回复之后的第一条用户消息在 `entries` 里的下标（用于给已选中的 `rumi-choice` 选项高亮）。
     pub(super) chosen_reply: Option<usize>,
+    /// 活跃 `rumi-choice` 的当前高亮项下标（只有 `choices_live` 为 true 时有值，变化时缓存自动重绘）。
+    pub(super) choice_sel: Option<usize>,
 }
 
 #[derive(Default)]
@@ -148,6 +150,9 @@ pub(super) struct UiState {
     pub(super) restart_after_update: bool,
     /// 点了对话里 `rumi-choice` 选项后待发的下一句话，由事件循环取出开一轮。
     pub(super) pending_choice: Option<String>,
+    /// 当前活着的 `rumi-choice` 完整选项句列表（由 view::draw 每帧刷新），以及当前高亮下标（默认 0）。
+    pub(super) live_choices: Vec<String>,
+    pub(super) choice_idx: usize,
     /// 底栏版本号的命中区（行, 列左, 列右）；有更新时每帧重画时重建。
     pub(super) update_hit: Option<(u16, u16, u16)>,
     /// 底栏 token 的保持截止时间：压缩完成后一瞬间落位，不再缓动，但要亮着停一拍（到点落回 `dim`）。
@@ -192,7 +197,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, update_hit: None, token_glow_until: None,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, live_choices: Vec::new(), choice_idx: 0, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
             pending_approval: None, approval_idx: 0, approval_reply: None, jobs_running: 0, want_undo: false, approval: None, undo: None,
@@ -402,6 +407,14 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::Char('y') if ctrl => copy_to_clipboard("", ui),
         KeyCode::Enter => {
             if ui.accept_candidate() { return; }
+            if ui.input.is_empty() && !ui.running && ui.candidates.is_empty() && !ui.live_choices.is_empty() {
+                let idx = ui.choice_idx.min(ui.live_choices.len() - 1);
+                let choice = ui.live_choices[idx].clone();
+                ui.live_choices.clear();
+                ui.choice_idx = 0;
+                spawn_turn(choice, ui, agent, tx);
+                return;
+            }
             let text = ui.take_input();
             if text.is_empty() || (!ui.running && handle_command(&text, ui)) { return; }
             if ui.running {
@@ -421,6 +434,14 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::End => ui.cursor = ui.input.len(),
         KeyCode::Up if !ui.candidates.is_empty() => ui.cand_step(-1),
         KeyCode::Down if !ui.candidates.is_empty() => ui.cand_step(1),
+        KeyCode::Up if ui.input.is_empty() && !ui.running && !ui.live_choices.is_empty() => {
+            let n = ui.live_choices.len();
+            ui.choice_idx = (ui.choice_idx + n - 1) % n;
+        }
+        KeyCode::Down if ui.input.is_empty() && !ui.running && !ui.live_choices.is_empty() => {
+            let n = ui.live_choices.len();
+            ui.choice_idx = (ui.choice_idx + 1) % n;
+        }
         KeyCode::Up if !ui.input.contains('\n') => ui.hist_prev(),
         KeyCode::Down if !ui.input.contains('\n') => ui.hist_next(),
         KeyCode::Char(c) if !ctrl && !alt => {

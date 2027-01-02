@@ -280,7 +280,20 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     let mut blocks: Vec<BlockRef> = vec![BlockRef::Owned(vec![RenderLine::default(); TRANSCRIPT_TOP_BLANK])];
     let mut total = TRANSCRIPT_TOP_BLANK;
     // 同一回合的多段回复合成一组（只首段带名字），流式续段沿用同一套。
-    let groups = reply_groups(&ui.entries, ui.running);
+    let mut groups = reply_groups(&ui.entries, ui.running);
+    let live_idx = groups.iter().position(|g| g.choices_live);
+    let new_choices = live_idx
+        .and_then(|i| match &ui.entries[i] { Entry::Assistant { text } => Some(markdown::extract_choices(text)), _ => None })
+        .unwrap_or_default();
+    if new_choices != ui.live_choices {
+        ui.live_choices = new_choices;
+        ui.choice_idx = 0;
+    } else if !ui.live_choices.is_empty() {
+        ui.choice_idx = ui.choice_idx.min(ui.live_choices.len() - 1);
+    }
+    if let Some(i) = live_idx && !ui.live_choices.is_empty() {
+        groups[i].choice_sel = Some(ui.choice_idx);
+    }
 
     if ui.entries.is_empty() && !ui.running {
         // 顶行空白由开头那个空行块给，欢迎行不再自带空行（否则空会话空两行）。
@@ -317,7 +330,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                             Some(Entry::User { text }) => Some(text.trim()),
                             _ => None,
                         });
-                        b.extend(render_assistant_body(ui, text, width, mark.choices_live, chosen));
+                        b.extend(render_assistant_body(ui, text, width, mark.choices_live, chosen, mark.choice_sel));
                         // 回话下方空几行：只有单段回复（一段带发言名）才空 REPLY_TAIL_BLANKS 行；
                         // 折叠成一个回合的多段回复（grouped）之间仍只空 1 行（用户 01-01 定）。
                         let tail = if mark.grouped { 1 } else { REPLY_TAIL_BLANKS };
@@ -353,7 +366,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let stream_grouped = tail_group.grouped;
             if split < cache.stream_prefix_len || cache.stream_prefix_grouped != stream_grouped { cache.clear_stream(); }
             if split > cache.stream_prefix_len {
-                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width, false, None);
+                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width, false, None, None);
                 prefix.push(RenderLine::default());
                 cache.stream_prefix_len = split;
                 cache.stream_prefix_grouped = stream_grouped;
@@ -362,7 +375,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let mut stream = Vec::with_capacity(1 + cache.stream_prefix_lines.len() + 8);
             if !stream_grouped { stream.push(Line::from(Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into()); }
             stream.extend(cache.stream_prefix_lines.iter().cloned());
-            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width, false, None));
+            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width, false, None, None));
             // 与已完成的助手消息一样，在正文和状态提示之间保留一个空行。
             if ui.running { stream.push(RenderLine::default()); }
             total += stream.len();
@@ -617,10 +630,10 @@ fn user_bubble_spans(text: &str, p: &Palette, dir: Option<&std::path::Path>) -> 
     spans
 }
 
-fn render_assistant_body(ui: &UiState, text: &str, width: usize, choices_live: bool, chosen: Option<&str>) -> Vec<RenderLine> {
+fn render_assistant_body(ui: &UiState, text: &str, width: usize, choices_live: bool, chosen: Option<&str>, selected: Option<usize>) -> Vec<RenderLine> {
     let body_w = width.min(96).saturating_sub(BODY_INDENT.len()).max(12);
     let prefix = Span::raw(BODY_INDENT);
-    markdown::render(ui, text, body_w, choices_live, chosen).into_iter().map(|line| line.indent_span(prefix.clone())).collect()
+    markdown::render(ui, text, body_w, choices_live, chosen, selected).into_iter().map(|line| line.indent_span(prefix.clone())).collect()
 }
 
 /// 按光标位置分段构造 Span（每行 O(1) 次堆分配，而非逐字符分配）。
@@ -1004,7 +1017,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(palette, "tester".into(), ".".into());
         let url = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
-        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14, true, None);
+        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14, true, None, None);
         assert!(lines.len() > 1);
         for (i, line) in lines.iter().enumerate() {
             let mut hits = Vec::new();
@@ -1028,7 +1041,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let target = tmp_md("bare").as_str().to_string();
-        let lines = render_assistant_body(&ui, &format!("见 {target} 尾部"), 40, true, None);
+        let lines = render_assistant_body(&ui, &format!("见 {target} 尾部"), 40, true, None, None);
         assert!(lines.len() > 1, "用例需要折行");
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
@@ -1045,7 +1058,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let target = tmp_md("link").as_str().to_string();
-        let lines = render_assistant_body(&ui, &format!("细节在 [名字]({target}) 尾部"), 40, true, None);
+        let lines = render_assistant_body(&ui, &format!("细节在 [名字]({target}) 尾部"), 40, true, None, None);
         assert!(lines.len() > 1, "用例需要折行");
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
@@ -1063,7 +1076,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let target = tmp_md("cell").as_str().to_string();
         let md = format!("| 文件 | 改了什么 |\n|---|---|\n| [本机现场]({target}) | 目标跟文本一起走，折行后每段都能点 |");
-        let lines = render_assistant_body(&ui, &md, 60, true, None);
+        let lines = render_assistant_body(&ui, &md, 60, true, None, None);
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let mut hits = Vec::new();
@@ -1079,7 +1092,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let md = "见 archive/nope-does-not-exist.md 与 [名字](archive/nope.md) 以及 ./还缺.md";
-        let lines = render_assistant_body(&ui, md, 60, true, None);
+        let lines = render_assistant_body(&ui, md, 60, true, None, None);
         let mut hits = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             line_hits(l, &palette, Rect::new(0, 0, 60, 20), i, None, std::path::Path::new("."), &mut hits);
@@ -1729,11 +1742,12 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(hit.2 - hit.1, 4, "命中区只覆盖关键词（4 列），不是整句");
         assert!(ui.link_hits.iter().any(|h| h.path.as_ref() == "rumi-choice:暂不：保持现状，之后再说"), "其他选项带自己的整句");
         let cell = &terminal.backend().buffer()[(hit.1, hit.0)];
-        assert_eq!(cell.fg, ui.palette.self_corner, "关键词文字用纯白高亮");
-        assert_eq!(cell.underline_color, Color::Reset, "不发 SGR 58 underline_color");
-        assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "关键词加粗高亮并带下划线");
+        assert_eq!(cell.bg, ui.palette.accent, "默认高亮第 1 项：整项用 accent 底");
+        assert_eq!(cell.fg, ui.palette.ink, "默认高亮第 1 项：文字用 ink 深色");
+        assert!(cell.modifier.contains(Modifier::BOLD), "高亮结论词加粗");
         let rest = &terminal.backend().buffer()[(hit.1 + 4, hit.0)];
-        assert_eq!(rest.fg, ui.palette.dim, "描述用 dim，不抢结论词焦点");
+        assert_eq!(rest.bg, ui.palette.accent, "高亮项描述同底色");
+        assert_eq!(rest.fg, ui.palette.ink, "高亮项描述用 ink 深色");
         assert!(!rest.modifier.contains(Modifier::UNDERLINED), "描述不带下划线");
         // 点在关键词后面的普通正文上不算选项。
         super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), hit.1 + 4, hit.0, &mut ui, &tx);
