@@ -139,25 +139,35 @@ fn status_color(word: &str, p: &crate::theme::Palette) -> Option<Color> {
     }
 }
 
-/// 要点拆四段：`#1 卡住 · 184/256 轮 · 对齐线重构` →（编号、状态、轮次、标题）。
-/// 格式对不上（别家的文案或格式变了）就 None → 整句按原样排，不丢字。
-fn split_head_parts(head: &str) -> Option<(String, String, String, String)> {
+/// 轮次段长什么样：`184/256`（可带 ` 轮`）——旧文案里夹在状态与标题中间的那段。
+fn looks_like_rounds(s: &str) -> bool {
+    let core = s.trim().strip_suffix(" 轮").unwrap_or(s.trim()).trim();
+    let Some((a, b)) = core.split_once('/') else { return false };
+    !a.is_empty() && !b.is_empty()
+        && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 要点拆三段：`#1 卡住 · 对齐线重构` →（编号、状态、标题）；旧文案 `#1 卡住 · 184/256 轮 · 对齐线重构`
+/// 中间那段轮次跳过（轮次现在只在详情 md 头部）。格式对不上（别家文案）就 None → 整句按原样排，不丢字。
+fn split_head_parts(head: &str) -> Option<(String, String, String)> {
     let segs: Vec<&str> = head.split(" · ").collect();
-    if segs.len() < 3 { return None; }
+    if segs.len() < 2 { return None; }
     let mut words = segs[0].split(' ');
     let id = words.next()?.trim();
     let status = words.next()?.trim();
-    let rounds = segs[1].trim();
-    let title = segs[2..].join(" · ");
-    if !id.starts_with('#') || status.is_empty() || rounds.is_empty() || title.is_empty() { return None; }
-    Some((id.to_string(), status.to_string(), rounds.to_string(), title))
+    if !id.starts_with('#') || status.is_empty() { return None; }
+    let rest = if segs.len() > 2 && looks_like_rounds(segs[1]) { &segs[2..] } else { &segs[1..] };
+    let title = rest.join(" · ");
+    if title.is_empty() { return None; }
+    Some((id.to_string(), status.to_string(), title))
 }
 
-/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**编号＋标题独占一行**（白粗，主层级）、
-/// 元信息缩进一行（徽章＋轮次右对齐，均压灰）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行；
+/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**主行＝状态徽章（固定 8 列）＋`#N`（固定 4 列）
+/// ＋标题**（编号与标题同为白粗，主层级）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行；
 /// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。格式对不上的整句依旧当要点（body 粗体）。
-/// 其余按四条审：对齐（标题／说明／详情同一缩进 2 格，元信息缩 6 格）、重复（每条同一结构）、
-/// 对比（标题白粗／元信息 dim／说明 dim／详情带下划线）。
+/// 轮次不进列表（它在详情 md 头部），所以列表每条的元信息只剩一枚徽章。
+/// 其余按四条审：对齐（主行／说明／详情同一缩进 2 格）、重复（每条同一结构）、
+/// 对比（编号＋标题白粗／徽章底色／说明 dim／详情带下划线）。
 /// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
 fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
     let p = ui.palette;
@@ -189,26 +199,19 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
             let w = width.max(1);
-            let parts = split_head_parts(&head).filter(|(_, s, _, _)| status_color(s, &p).is_some());
+            let parts = split_head_parts(&head).filter(|(_, s, _)| status_color(s, &p).is_some());
             match parts {
-                Some((id, status, rounds, title)) => {
+                Some((id, status, title)) => {
+                    // 主行：徐章（固定 8 列）＋ `#N`（固定 4 列）＋ 标题；编号与标题同为白粗，折行缩到标题列（14）。
                     let title_st = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD);
-                    // 编号与标题同层：`#N` 占固定 4 列（`#1  `／`#10 `），标题起点对齐、折行也缩到标题列。
-                    out.extend(markdown::wrap_link_lines(vec![
-                        LinkSpan::raw("  "),
-                        LinkSpan::styled(format!("{id:<4}"), title_st),
-                        LinkSpan::styled(title, title_st),
-                    ], w, 6));
-                    let chip = Style::default().fg(p.ink).bg(status_color(&status, &p).unwrap_or(p.dim)).add_modifier(Modifier::BOLD);
-                    // 徐章固定 8 列（三字「 已完成 」／两字「  卡住  」），轮次右对齐 8 列。
                     let gap = STATUS_TAG_WIDTH.saturating_sub(status.width());
                     let tag = format!("{}{}{}", " ".repeat(gap / 2), status, " ".repeat(gap - gap / 2));
-                    let core = rounds.strip_suffix(" 轮").unwrap_or(&rounds);
+                    let chip = Style::default().fg(p.ink).bg(status_color(&status, &p).unwrap_or(p.dim)).add_modifier(Modifier::BOLD);
                     out.extend(markdown::wrap_link_lines(vec![
-                        LinkSpan::raw("      "),
+                        LinkSpan::raw("  "),
                         LinkSpan::styled(tag, chip),
-                        LinkSpan::styled(format!("{core:>8} 轮"), dim),
-                    ], w, 6));
+                        LinkSpan::styled(format!("{id:<4}{title}"), title_st),
+                    ], w, 14));
                 }
                 None => out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(head, strong)], w, 2)),
             }
@@ -501,14 +504,21 @@ mod tests {
     fn notice_status_words_become_colored_tags_and_eat_the_separator() {
         let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), "/tmp".into());
         ui.notices = vec![
-            crate::notify::Notice { from: "goal".into(), text: "#1 卡住 · 184/256 轮 · 对齐线重构：自动收敛：无待办候选".into(), md: None },
+            // 新文案（轮次只在详情 md 头部）
+            crate::notify::Notice { from: "goal".into(), text: "#1 卡住 · 对齐线重构：自动收敛：无待办候选".into(), md: None },
+            // 旧文案（中间夹着轮次）：跳过那段，排出来跟新文案一样
             crate::notify::Notice { from: "goal".into(), text: "#7 已完成 · 16/256 轮 · 知识内化".into(), md: None },
         ];
         let lines = notices_body(&ui, 60);
         let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert_eq!(texts[..6], ["▍ goal 2", "  #1  对齐线重构", "        卡住   184/256 轮", "  自动收敛：无待办候选", "", "  #7  知识内化"],
-                   "编号＋标题同一行（编号 4 列、标题起点对齐）、元信息缩进一行：{texts:?}");
-        assert_eq!(texts[6], "       已完成   16/256 轮", "两字／三字徐章同宽、轮次列对齐：{texts:?}");
+        assert_eq!(texts, vec![
+            "▍ goal 2",
+            "    卡住  #1  对齐线重构",
+            "  自动收敛：无待办候选",
+            "",
+            "   已完成 #7  知识内化",
+        ], "主行＝徐章（固定 8 列）＋#N（固定 4 列）＋标题；说明另起一行；旧文案也认：{texts:?}");
+        assert!(texts.iter().all(|t| !t.contains("轮")), "列表里不再有轮次：{texts:?}");
         let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
         let title = flat.iter().find(|s| s.content.as_ref() == "#1  对齐线重构").expect("编号＋标题同一条 span");
         assert!(title.style.fg == Some(ui.palette.self_corner) && title.style.add_modifier.contains(Modifier::BOLD), "编号与标题同层：白+粗");
@@ -516,9 +526,6 @@ mod tests {
         assert_eq!(tag("  卡住  ").and_then(|s| s.style.bg), Some(ui.palette.err), "卡住 = 错误红底");
         assert_eq!(tag(" 已完成 ").and_then(|s| s.style.bg), Some(ui.palette.online), "已完成 = online 绿底");
         assert!(tag("  卡住  ").is_some_and(|s| s.style.fg == Some(ui.palette.ink) && s.style.add_modifier.contains(Modifier::BOLD)), "徐章字用 ink 且加粗");
-        let rounds = flat.iter().find(|s| s.content.as_ref() == " 184/256 轮").expect("轮次单独一条 dim");
-        assert_eq!(rounds.style.fg, Some(ui.palette.dim), "元信息压灰");
-        assert!(texts.iter().all(|t| !t.contains("卡住 ·") && !t.contains("已完成 ·")), "状态词不再以纯文本留在要点里");
     }
 
     #[test]
