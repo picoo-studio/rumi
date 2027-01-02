@@ -564,7 +564,7 @@ fn push_skeleton_divider(visible: &mut Vec<Line<'static>>, wrapped: &mut Vec<boo
 /// 骨架屏与新对话之间的克制分隔线：明确告诉用户「以上是历史、下面随时可继续输入或 Esc 展开」。
 /// 横线用比 `dim` 更弱的 `code_bg`，避免连续实线视觉上压过文字。
 fn skeleton_divider_line(width: usize, palette: &Palette) -> Line<'static> {
-    let label = " 以上为打开前历史 · 继续输入或 Esc 展开 ";
+    let label = " 以上为历史对话 · Esc 返回 ";
     let lw = UnicodeWidthStr::width(label);
     let side_pad = width.saturating_sub(lw).saturating_sub(2);
     let left_len = (side_pad / 2).min(12);
@@ -2018,9 +2018,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
             .join("\n");
         assert!(rows2.contains("新发消息") || rows2.contains("新 发 消 息"), "新发消息必须可见：{rows2}");
         assert!(rows2.contains("新回复") || rows2.contains("新 回 复"), "新回复必须可见：{rows2}");
-        assert!(rows2.contains("以上为打开前历史") || rows2.contains("以 上 为 打 开 前 历 史"), "骨架屏与新消息之间要有分隔线：{rows2}");
+        assert!(rows2.contains("以上为历史对话") || rows2.contains("以 上 为 历 史 对 话"), "骨架屏与新消息之间要有分隔线：{rows2}");
         let lines2: Vec<&str> = rows2.lines().collect();
-        let div_y = lines2.iter().position(|r| r.contains("以上为打开前历史") || r.contains("以 上 为 打 开 前 历 史")).unwrap();
+        let div_y = lines2.iter().position(|r| r.contains("以上为历史对话") || r.contains("以 上 为 历 史 对 话")).unwrap();
         let is_blank = |s: &str| s.trim_matches([' ', '│', '┃', '▏']).is_empty();
         assert!(div_y >= 2 && is_blank(lines2[div_y - 1]) && is_blank(lines2[div_y - 2]), "分隔线上方留 2 行空白：{lines2:?}");
         assert!((0..40u16).all(|x| buf2[(x, div_y as u16 - 1)].bg != p.code_bg), "分隔线上方第 1 行不能是骨架条");
