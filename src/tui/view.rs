@@ -29,18 +29,22 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let area = frame.area(); ui.screen_width = area.width; ui.panel_hits.clear();
     let (composer, caret) = composer_lines(ui, area.width.saturating_sub(2) as usize);
     let has_approval = ui.pending_approval.is_some();
+    let cand_lines = if has_approval || ui.candidates.is_empty() {
+        0u16
+    } else {
+        (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16
+    };
+    let composer_h = composer.len().clamp(1, INPUT_MAX_ROWS) as u16;
     let input_h = if has_approval {
         APPROVAL_BOX_H
     } else {
-        composer.len().clamp(1, INPUT_MAX_ROWS) as u16
+        composer_h + cand_lines
     };
-    // 候选区比列表多一行：顶上那行留空，不让候选直接贴在对话流上；权限弹窗上方统一空 CHOICE_TOP_GAP（2）行。
-    let box_h = if has_approval {
+    // 权限弹窗与 / # @ 候选列表统一：顶线上方空 CHOICE_TOP_GAP（2）行，内容全部融入两线框内。
+    let box_h = if has_approval || cand_lines > 0 {
         super::candidates::CHOICE_TOP_GAP as u16
-    } else if ui.candidates.is_empty() {
-        0
     } else {
-        (super::candidates::CAND_MAX.min(ui.candidates.len()) + 1) as u16
+        0
     };
 
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(box_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
@@ -55,13 +59,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
+    draw_rule(frame, chunks[2], ui.palette);
     if let Some(p) = &ui.pending_approval {
-        draw_rule(frame, chunks[2], ui.palette);
         draw_approval(frame, chunks[3], p, ui.approval_idx, ui.palette);
         ui.input_cursor = None;
+    } else if cand_lines > 0 {
+        let parts = Layout::vertical([Constraint::Length(composer_h), Constraint::Length(cand_lines)]).split(chunks[3]);
+        draw_composer(frame, parts[0], &composer);
+        super::candidates::draw(frame, parts[1], ui);
+        ui.input_cursor = Some((parts[0].x.saturating_add(caret.0), parts[0].y.saturating_add(caret.1)));
     } else {
-        super::candidates::draw(frame, chunks[1], ui);
-        draw_rule(frame, chunks[2], ui.palette);
         draw_composer(frame, chunks[3], &composer);
         ui.input_cursor = Some((chunks[3].x.saturating_add(caret.0), chunks[3].y.saturating_add(caret.1)));
     }
@@ -1433,9 +1440,13 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.refresh_candidates();
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let shown = rows(&terminal);
-        assert!(shown.iter().any(|r| r.contains("/clear")), "输入 / 后浮出命令候选：{shown:?}");
+        let top_rule = shown.iter().position(|r| r.starts_with("───")).expect("有顶线");
+        let bot_rule = shown.iter().rposition(|r| r.starts_with("───")).expect("有底线");
+        assert!(top_rule >= 2 && shown[top_rule - 1].trim().is_empty() && shown[top_rule - 2].trim().is_empty(), "候选列表打开时顶线上方统一空 2 行：{shown:?}");
+        let clear_row = shown.iter().position(|r| r.contains("/clear")).expect("输入 / 后浮出命令候选");
+        assert!(clear_row > top_rule && clear_row < bot_rule, "候选列表融入两线框内：{shown:?}");
         // 名字列固定宽度：长短名字后面的说明都从同一列起（行里是纯文本，前段全 ASCII，下标＝列号）。
-        let clear = shown.iter().find(|r| r.contains("/clear")).unwrap();
+        let clear = &shown[clear_row];
         let compact = shown.iter().find(|r| r.contains("/compact")).unwrap();
         assert_eq!(clear.find('清').unwrap(), 34, "说明从固定列起（2 列提示符 + 28 列名字列 + 4 列空）：{clear:?}");
         assert_eq!(compact.find('压').unwrap(), clear.find('清').unwrap(), "长短名字后面的说明对齐：{compact:?}");
