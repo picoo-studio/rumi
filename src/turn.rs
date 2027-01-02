@@ -381,6 +381,8 @@ fn is_retryable_provider_error(msg: &str) -> bool {
         "timeout",
         "connection reset",
         "connection closed",
+        "apiconnectionerror",
+        "openaiexception",
         "broken pipe",
         "unexpected eof",
         "error sending request",
@@ -542,6 +544,9 @@ mod tests {
         assert!(is_retryable_provider_error("HTTP 502 Bad Gateway"));
         assert!(is_retryable_provider_error("connection reset by peer"));
         assert!(is_retryable_provider_error("request timed out"));
+        assert!(is_retryable_provider_error(
+            r#"ProviderResponseError: {"error": {"message": "litellm.APIConnectionError: APIConnectionError: OpenAIException - ", "type": null, "param": null, "code": "500"}}"#
+        ));
         assert!(!is_retryable_provider_error("401 Unauthorized"));
     }
 
