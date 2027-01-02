@@ -352,6 +352,12 @@ impl UiState {
         trimmed
     }
 
+    /// ↑/↓ 这两键此刻归「切 rumi-choice 选项」：活着的选项在、不在生成中、输入不是多行。
+    /// 单行时即使输入框有字也归选项（01-02 用户定：有选项时 ↑/↓ 只切选项、不翻输入历史）；多行仍给光标。
+    pub(super) fn choice_nav_live(&self) -> bool {
+        !self.running && !self.live_choices.is_empty() && !self.input.contains('\n')
+    }
+
     pub(super) fn hist_prev(&mut self) {
         if self.input_hist.is_empty() { return; }
         let next = self.hist_idx.map_or(self.input_hist.len() - 1, |i| i.saturating_sub(1));
@@ -475,11 +481,11 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
         KeyCode::End => ui.cursor = ui.input.len(),
         KeyCode::Up if !ui.candidates.is_empty() => ui.cand_step(-1),
         KeyCode::Down if !ui.candidates.is_empty() => ui.cand_step(1),
-        KeyCode::Up if ui.input.is_empty() && !ui.running && !ui.live_choices.is_empty() => {
+        KeyCode::Up if ui.choice_nav_live() => {
             let n = ui.live_choices.len();
             ui.choice_idx = (ui.choice_idx + n - 1) % n;
         }
-        KeyCode::Down if ui.input.is_empty() && !ui.running && !ui.live_choices.is_empty() => {
+        KeyCode::Down if ui.choice_nav_live() => {
             let n = ui.live_choices.len();
             ui.choice_idx = (ui.choice_idx + 1) % n;
         }
@@ -848,6 +854,27 @@ mod tests {
         strip_sgr_mouse_tail(&mut normal, &mut nc);
         assert_eq!(normal, "hello [world]m");
     }
+    #[test]
+    fn arrows_go_to_live_choices_not_input_history() {
+        let mut ui = UiState::new(crate::theme::load(), "m".into(), "/tmp".into());
+        ui.input_hist = vec!["上一句".into()];
+        ui.live_choices = vec!["A 选项".into(), "B 选项".into()];
+        // 有选项、单行：输入框有字也不翻历史，↑/↓ 仍归选项（01-02 用户定）
+        ui.input = "打了一半".into();
+        assert!(ui.choice_nav_live(), "有字也不翻历史：↑/↓ 仍归选项");
+        // 多行输入：↑/↓ 先给光标（仍不翻历史）
+        ui.input = "第一行\n第二行".into();
+        assert!(!ui.choice_nav_live(), "多行时 ↑/↓ 移光标");
+        // 生成中选项不活：↑/↓ 回输入／历史
+        ui.input = "打了一半".into();
+        ui.running = true;
+        assert!(!ui.choice_nav_live(), "生成中选项不活，↑/↓ 归输入／历史");
+        // 没选项：↑/↓ 照旧翻输入历史
+        ui.running = false;
+        ui.live_choices.clear();
+        assert!(!ui.choice_nav_live(), "没选项时 ↑/↓ 照旧翻历史");
+    }
+
     #[test]
     fn multiline_up_and_down_move_by_display_width_and_clamp_at_ends() {
         let mut ui = UiState::new(crate::theme::load(), "m".into(), "/tmp".into());
