@@ -199,7 +199,7 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             match parts {
                 Some((id, status, title, tone)) => {
                     // 单行：`#N`（固定 4 列）＋状态徽章（固定 8 列，同色系 20% 暗底＋同色系文本）＋标题（白粗，主层级）；
-                    // 徽章占位固定，所以三个状态的标题起点都在同一列（折行也缩到标题列 14）。
+                    // 徽章占位固定，所以三个状态的标题起点都在同一列（折行也缩到标题列）。状态词一律三字（已卡住／已暂停）。
                     let title_st = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD);
                     let gap = STATUS_TAG_WIDTH.saturating_sub(status.width());
                     let tag = format!("{}{}{}", " ".repeat(gap / 2), status, " ".repeat(gap - gap / 2));
@@ -535,6 +535,27 @@ mod tests {
         let green = tag(" 已完成 ").expect("已完成徽章");
         assert_eq!(green.style.fg, Some(Color::Rgb(72, 199, 116)), "已完成＝online 绿系文本");
         assert_eq!(green.style.bg, Some(Color::Rgb(18, 51, 30)), "已完成＝同色系 20% 暗底");
+    }
+
+    #[test]
+    fn blocked_and_paused_use_three_char_words_with_the_same_tone() {
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "t".into(), "/tmp".into());
+        ui.notices = vec![
+            crate::notify::Notice { from: "goal".into(), text: "#9 已卡住 · 2.16.2实践分享".into(), md: None },
+            crate::notify::Notice { from: "goal".into(), text: "#12 已暂停 · 挂起的那个".into(), md: None },
+        ];
+        let lines = notices_body(&ui, 60);
+        let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(texts, vec!["▍ goal 2", "  #9   已卡住  2.16.2实践分享", "", "  #12  已暂停  挂起的那个"],
+                   "状态词一律三字（已卡住／已暂停），徽章都占满 8 列：{texts:?}");
+        let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
+        let tag = |word: &str| flat.iter().find(|s| s.content.as_ref() == word).cloned();
+        let blocked = tag(" 已卡住 ").expect("已卡住徽章（三字正好 8 列）");
+        assert_eq!(blocked.style.fg, Some(Color::Rgb(232, 112, 112)), "已卡住＝err 红系文本");
+        assert_eq!(blocked.style.bg, Some(Color::Rgb(51, 25, 25)), "已卡住＝同色系 20% 暗底");
+        let paused = tag(" 已暂停 ").expect("已暂停徽章");
+        assert_eq!(paused.style.fg, Some(Color::Rgb(148, 150, 162)), "已暂停＝dim 灰系文本");
+        assert_eq!(paused.style.bg, Some(Color::Rgb(47, 47, 51)), "已暂停＝同色系 20% 暗底");
     }
 
     #[test]

@@ -85,12 +85,13 @@ impl Palette {
     }
 
     /// 状态词（执行器写的中文 phase）→ 色系原色：徽章的暗底与同色系文本都从它派生。
+    /// 判据是「三字版」（已卡住／已暂停，与已完成／进行中同宽），旧的两字版也认（存量通知不失效）。
     pub fn status_tone(&self, word: &str) -> Option<(u8, u8, u8)> {
         match word {
             "已完成" => Some(ONLINE),
             "进行中" => Some(ACCENT),
-            "卡住" => Some(ERR),
-            "暂停" => Some(DIM),
+            "已卡住" | "卡住" => Some(ERR),
+            "已暂停" | "暂停" => Some(DIM),
             _ => None,
         }
     }
