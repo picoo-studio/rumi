@@ -112,6 +112,7 @@ pub(super) struct UiState {
     pub(super) active_task: Option<JoinHandle<()>>,
     pub(super) panel: PanelState,
     pub(super) select: super::select::State,
+    pub(super) panel_select: super::select::State,
     pub(super) transcript_cache: TranscriptCache,
     pub(super) link_hits: Vec<LinkHit>,
     /// 回到最新按钮的命中区（row_lo, row_hi, col_lo, col_hi）；每帧重画时重建。
@@ -201,7 +202,7 @@ impl UiState {
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
-            panel: PanelState::default(), select: Default::default(),
+            panel: PanelState::default(), select: Default::default(), panel_select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
             steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, live_choices: Vec::new(), choice_idx: 0, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
@@ -430,7 +431,7 @@ fn handle_key_inner(key: KeyEvent, ui: &mut UiState, agent: &Agent, tx: &mpsc::U
     match key.code {
         KeyCode::Char('c') if ctrl => if ui.running { ui.cancel_active(); } else if ui.last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(2)) { ui.should_quit = true; } else { ui.last_ctrl_c = Some(Instant::now()); ui.push_hint("再按一次 Ctrl+C 退出"); },
         KeyCode::Char('d') if ctrl && ui.input.is_empty() && !ui.running => ui.should_quit = true,
-        KeyCode::Esc => { ui.select.clear(); if !ui.dismiss_candidates() { if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } } }
+        KeyCode::Esc => { super::select::clear(ui); if !ui.dismiss_candidates() { if ui.panel.is_open() { panel_esc(ui); } else if ui.running { ui.cancel_active(); } } }
         KeyCode::Tab => { ui.complete_candidate(); }
         KeyCode::BackTab => ui.cand_step(-1),
         KeyCode::PageUp => {

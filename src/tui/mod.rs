@@ -296,21 +296,21 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
     match kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some(btn) = ui.panel_hits.iter().find(|(y, lo, hi, _)| row == *y && col >= *lo && col < *hi).map(|h| h.3) {
-                ui.select.clear();
+                select::clear(ui);
                 match btn { detail::PanelBtn::Back => ui.panel.back(), detail::PanelBtn::Forward => ui.panel.forward(), detail::PanelBtn::Close => ui.panel.close() }
                 return true;
             }
             if ui.notice_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
-                ui.select.clear(); open_notices(ui); return true;
+                select::clear(ui); open_notices(ui); return true;
             }
             if ui.jobs_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
-                ui.select.clear(); open_jobs(ui); return true;
+                select::clear(ui); open_jobs(ui); return true;
             }
             if ui.update_hit.is_some_and(|(y, lo, hi)| row == y && col >= lo && col < hi) {
-                ui.select.clear(); ui.restart_after_update = true; spawn_update(ui, tx); return true;
+                select::clear(ui); ui.restart_after_update = true; spawn_update(ui, tx); return true;
             }
             if ui.jump_hit.is_some_and(|(r0, r1, lo, hi)| row >= r0 && row < r1 && col >= lo && col < hi) {
-                ui.select.clear(); ui.scroll_from_bottom = 0; return true;
+                select::clear(ui); ui.scroll_from_bottom = 0; return true;
             }
             select::down(col, row, ui); true
         }
@@ -318,7 +318,7 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
         // 单击（没拖过）才算点击链接：拖选不应把链接打开。
         MouseEventKind::Up(MouseButton::Left) => { if select::up(col, row, ui) { open_link(col, row, ui, tx); } true }
         MouseEventKind::ScrollUp => {
-            ui.select.clear();
+            select::clear(ui);
             if ui.panel.is_open() {
                 if ui.panel.scroll == 0 { ui.want_repaint = true; }
                 ui.panel.scroll = ui.panel.scroll.saturating_sub(WHEEL_STEP);
@@ -332,15 +332,15 @@ fn handle_mouse(kind: MouseEventKind, col: u16, row: u16, ui: &mut UiState, tx: 
             true
         }
         MouseEventKind::ScrollDown => {
-            if ui.panel.is_open() { ui.select.clear(); ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
+            if ui.panel.is_open() { select::clear(ui); ui.panel.scroll = ui.panel.scroll.saturating_add(WHEEL_STEP); true }
             else if ui.scroll_from_bottom > 0 {
-                ui.select.clear();
+                select::clear(ui);
                 if ui.scroll_from_bottom <= WHEEL_STEP { ui.want_repaint = true; }
                 ui.scroll_from_bottom = ui.scroll_from_bottom.saturating_sub(WHEEL_STEP);
                 true
             }
             // 已经贴底了还往下滚：同上，整屏重写把被终端滚走的视图拉回来。
-            else { ui.select.clear(); ui.want_repaint = true; true }
+            else { select::clear(ui); ui.want_repaint = true; true }
         }
         _ => false,
     }

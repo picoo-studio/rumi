@@ -317,11 +317,19 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &mut UiState) {
             Target::Doc(path) => path.parent(),
             Target::Closed | Target::Notices | Target::Jobs => None,
         };
-        let visible: Vec<_> = cached.view.body.iter().skip(start).take(height).enumerate().map(|(i, line)| {
+        let mut visible = Vec::with_capacity(height);
+        let mut wrapped = Vec::with_capacity(height);
+        for (i, line) in cached.view.body.iter().skip(start).take(height).enumerate() {
             super::view::line_hits(line, &palette, body_area, i, doc_dir, &ui.cwd, &mut ui.link_hits);
-            line.line.clone()
-        }).collect();
+            visible.push(line.line.clone());
+            wrapped.push(line.wrapped);
+        }
+        let _ = cached;
+        ui.panel_select.observe(body_area, &visible, &wrapped, false);
+        ui.panel_select.paint(&mut visible, &palette);
         frame.render_widget(Paragraph::new(visible), body_area);
+    } else {
+        ui.panel_select.clear();
     }
     scrollbar_always(frame, inner, total, start, &palette);
 }
@@ -449,5 +457,25 @@ mod tests {
         assert!(joined.contains("p1  running · 12s  cargo test"));
         assert!(joined.contains("running 10 tests"));
         assert!(joined.contains("p2  exited: 0  echo ok"));
+    }
+
+    #[test]
+    fn detail_panel_supports_mouse_selection_and_copy() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let mut ui = UiState::new(p, "tester".into(), "/tmp".into());
+        ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "#1 进行中：详情可复制".into(), md: None });
+        ui.panel.switch(Target::Notices);
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal.draw(|frame| draw(frame, Rect::new(0, 0, 60, 14), &mut ui)).unwrap();
+        let buf = terminal.backend().buffer();
+        let (rx, ry) = (0..14u16)
+            .find_map(|y| (0..60u16).find(|&x| buf[(x, y)].symbol() == "#").map(|x| (x, y)))
+            .expect("能找到通知列表里的 #1");
+        assert!(ui.panel_select.contains(rx, ry), "panel_select 必须覆盖右侧正文区域");
+        super::super::select::down(rx, ry, &mut ui);
+        super::super::select::drag(rx + 6, ry, &mut ui);
+        let copied = ui.panel_select.selected_text().expect("拖选后应拿到选中文字");
+        assert!(copied.contains("#1"), "选中的文字：{copied:?}");
     }
 }

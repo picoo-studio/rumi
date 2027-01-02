@@ -12,16 +12,35 @@ use crate::theme::Palette;
 use super::app::UiState;
 use super::clipboard;
 
-/// 一次鼠标事件该干什么：拖选/双击/三击选完把文字交出去，单击交回给调用方（点链接）。
-pub(super) fn down(col: u16, row: u16, ui: &mut UiState) {
-    if let Some(text) = ui.select.down(col, row) { write(ui, &text); }
+pub(super) fn clear(ui: &mut UiState) -> bool {
+    ui.select.clear() | ui.panel_select.clear()
 }
 
-pub(super) fn drag(col: u16, row: u16, ui: &mut UiState) { ui.select.drag(col, row); }
+/// 一次鼠标事件该干什么：拖选/双击/三击选完把文字交出去，单击交回给调用方（点链接）。
+/// 落在打开的右侧详情面板里就走 `panel_select`，否则走左侧对话流 `select`。
+pub(super) fn down(col: u16, row: u16, ui: &mut UiState) {
+    let text = if ui.panel.is_open() && ui.panel_select.contains(col, row) {
+        ui.select.clear();
+        ui.panel_select.down(col, row)
+    } else {
+        ui.panel_select.clear();
+        ui.select.down(col, row)
+    };
+    if let Some(text) = text { write(ui, &text); }
+}
+
+pub(super) fn drag(col: u16, row: u16, ui: &mut UiState) {
+    if ui.panel_select.is_dragging() { ui.panel_select.drag(col, row); }
+    else { ui.select.drag(col, row); }
+}
 
 /// 返回 true 表示单击（没拖过），调用方按点击链接处理。
 pub(super) fn up(col: u16, row: u16, ui: &mut UiState) -> bool {
-    let (text, click) = ui.select.up(col, row);
+    let (text, click) = if ui.panel_select.is_dragging() || (ui.panel.is_open() && ui.panel_select.contains(col, row)) {
+        ui.panel_select.up(col, row)
+    } else {
+        ui.select.up(col, row)
+    };
     if let Some(text) = text { write(ui, &text); }
     click
 }
@@ -55,6 +74,9 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn contains(&self, col: u16, row: u16) -> bool { self.rel(col, row).is_some() }
+    pub(super) fn is_dragging(&self) -> bool { self.dragging }
+
     /// 清掉选区；返回之前有没有选区（用来判断要不要重画）。
     pub(super) fn clear(&mut self) -> bool {
         let had = self.anchor.is_some();
@@ -158,7 +180,7 @@ impl State {
         self.head = Some((r1, u16::MAX));
     }
 
-    fn selected_text(&self) -> Option<String> {
+    pub(super) fn selected_text(&self) -> Option<String> {
         let (Some(a), Some(h)) = (self.anchor, self.head) else { return None };
         let (lo, hi) = order(a, h);
         let mut out = String::new();
