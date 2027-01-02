@@ -562,18 +562,24 @@ fn push_skeleton_divider(visible: &mut Vec<Line<'static>>, wrapped: &mut Vec<boo
 }
 
 /// 骨架屏与新对话之间的克制分隔线：明确告诉用户「以上是历史、下面随时可继续输入或 Esc 展开」。
+/// 横线用比 `dim` 更弱的 `code_bg`，避免连续实线视觉上压过文字。
 fn skeleton_divider_line(width: usize, palette: &Palette) -> Line<'static> {
     let label = " 以上为打开前历史 · 继续输入或 Esc 展开 ";
     let lw = UnicodeWidthStr::width(label);
     let side_pad = width.saturating_sub(lw).saturating_sub(2);
     let left_len = (side_pad / 2).min(12);
     let right_len = (side_pad.saturating_sub(side_pad / 2)).min(12);
-    let text = if left_len >= 2 && right_len >= 2 {
-        format!("{}{label}{}", "─".repeat(left_len), "─".repeat(right_len))
+    let line_st = Style::default().fg(palette.code_bg);
+    let text_st = Style::default().fg(palette.dim);
+    if left_len >= 2 && right_len >= 2 {
+        Line::from(vec![
+            Span::styled("─".repeat(left_len), line_st),
+            Span::styled(label, text_st),
+            Span::styled("─".repeat(right_len), line_st),
+        ]).centered()
     } else {
-        super::paint::fit(label.trim(), width.saturating_sub(2))
-    };
-    Line::from(Span::styled(text, Style::default().fg(palette.dim))).centered()
+        Line::from(Span::styled(super::paint::fit(label.trim(), width.saturating_sub(2)), text_st)).centered()
+    }
 }
 
 /// 右侧面板展开时左侧骨架屏色块：统一用比 `dim` 更弱化的柔和深灰 `code_bg`（`fg == bg`），退到背景里不抢焦点。
