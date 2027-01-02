@@ -55,6 +55,8 @@ fn clear_stale_socket(dir: &Path) -> bool {
 }
 
 /// 单个 socket：能连上就不动，connect 被拒（或根本不是 socket 的残留文件）就删。
+/// 注意：多线程进程里别的线程 fork 子进程的那一刻，listener fd 会被复制进子进程（exec 前 CLOEXEC 不算数），
+/// 这个微秒级窗口里 connect 会假成功；判活会误判成「活着」而留到下一次启动再清，不影响清掉的自愈。
 fn clear_one(sock: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(sock) else { return false };
     if !meta.file_type().is_socket() { return std::fs::remove_file(sock).is_ok(); }
@@ -336,6 +338,17 @@ mod tests {
         assert_eq!(args, vec!["new-session", "-A", "-s", "rumi", "-c", "/Users/x", "/usr/local/bin/rumi"], "已有会话 attach、没有就新建，并保持工作目录");
     }
 
+    /// 清到成功为止（最多 50 次、间隔 2ms）：并行跑单测时别的线程 spawn 子进程，
+    /// fork 那一瞬会把本进程的 listener fd 复制走（exec 前 CLOEXEC 还没生效），窗口里 connect 假成功 → 不动；
+    /// 等子进程 exec 后 fd 关掉，下一次就正常判成空壳清掉。
+    fn cleared(dir: &Path) -> bool {
+        for _ in 0..50 {
+            if clear_stale_socket(dir) { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        false
+    }
+
     #[test]
     fn stale_socket_is_removed_but_live_one_kept() {
         let dir = std::env::temp_dir().join(format!("rumi-tmux-sock-{}", std::process::id()));
@@ -345,16 +358,16 @@ mod tests {
         // 空壳 socket：listener 已经没了，文件还在 → connect 被拒 → 清掉。
         drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
         assert!(sock.exists(), "listener 关掉后 socket 文件还在");
-        assert!(clear_stale_socket(&dir), "空壳 socket 应被清掉");
+        assert!(cleared(&dir), "空壳 socket 应被清掉");
         assert!(!sock.exists());
         // 不是 socket 的残留文件：也清。
         std::fs::write(&sock, b"junk").unwrap();
-        assert!(clear_stale_socket(&dir), "非 socket 的残留文件应被清掉");
+        assert!(cleared(&dir), "非 socket 的残留文件应被清掉");
         // tmux 实际的 socket 在 tmux-<uid>/default（$TMUX_TMPDIR 再包一层）：同样要自愈。
         let nested = dir.join(format!("tmux-{}", std::process::id() % 1000));
         std::fs::create_dir_all(&nested).unwrap();
         drop(std::os::unix::net::UnixListener::bind(nested.join("default")).unwrap());
-        assert!(clear_stale_socket(&dir), "tmux-<uid>/default 空壳也要清");
+        assert!(cleared(&dir), "tmux-<uid>/default 空壳也要清");
         assert!(!nested.join("default").exists());
         // 活着的 listener：不能动。
         let live = std::os::unix::net::UnixListener::bind(&sock).unwrap();
