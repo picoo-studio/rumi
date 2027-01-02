@@ -79,7 +79,9 @@ impl Approval {
         let decision = rx.await.unwrap_or(Decision::Deny);
         match decision {
             Decision::AllowOnce | Decision::AllowSession => Ok(()),
-            Decision::Deny => Err(ToolExecutionError::invalid_args(format!("用户拒绝了 {title}（{detail}）"))),
+            Decision::Deny => Err(ToolExecutionError::invalid_args(format!(
+                "用户拒绝了 {title}（{detail}）——先停下：问用户要不要继续或换个办法，不要改参数再试同一条命令"
+            ))),
         }
     }
 
@@ -117,7 +119,8 @@ mod tests {
         let h = tokio::spawn(async move { b2.ask("写入文件", "z").await });
         loop { if b.current().is_some() { break; } tokio::task::yield_now().await; }
         b.answer(Decision::Deny);
-        assert!(h.await.unwrap().is_err());
+        let msg = format!("{}", h.await.unwrap().unwrap_err());
+        assert!(msg.contains("先停下"), "被拒后要给「先停下确认」的提示：{msg}");
         assert!(Approval::allow_all().ask("x", "y").await.is_ok());
         assert!(Approval::new(false).ask("x", "y").await.is_ok());
     }
