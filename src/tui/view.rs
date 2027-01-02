@@ -686,13 +686,57 @@ fn reasoning_snippet(raw: &str) -> Option<String> {
     })
 }
 
+/// 从 shell 命令行里提取 `<cmd> <arg> <target>`：跳过前置 `cd`/`export`/`set`/`env`/环境变量/`timeout`，
+/// 取第一个实际命令的 basename ＋ 最多 2 个参数/目标词（跳过重定向与后续管道）。
+fn shell_summary(raw: &str) -> String {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    for seg in first_line.split("&&").flat_map(|s| s.split(';')) {
+        let main_part = seg.split('|').next().unwrap_or("").trim();
+        let mut toks = main_part.split_whitespace().peekable();
+        let Some(&head) = toks.peek() else { continue };
+        if matches!(head, "cd" | "export" | "set" | "unset") { continue; }
+        while let Some(&t) = toks.peek() {
+            if t == "env" {
+                toks.next();
+                while toks.peek().is_some_and(|x| x.starts_with('-')) {
+                    let f = toks.next().unwrap_or("");
+                    if f == "-u" { let _ = toks.next(); }
+                }
+            } else if t == "timeout" {
+                toks.next();
+                while toks.peek().is_some_and(|x| x.starts_with('-')) { let _ = toks.next(); }
+                let _ = toks.next(); // 秒数
+            } else if t.contains('=') && !t.starts_with('-') && !t.starts_with('/') {
+                toks.next();
+            } else {
+                break;
+            }
+        }
+        let Some(cmd_raw) = toks.next() else { continue };
+        let cmd = cmd_raw.rsplit('/').next().unwrap_or(cmd_raw);
+        if cmd.is_empty() { continue; }
+        let mut out = vec![cmd.to_string()];
+        for tok in toks {
+            if tok.starts_with('>') || tok.starts_with('<') || tok.starts_with("2>") || tok.starts_with("1>") || tok == "&" { break; }
+            if tok.starts_with("<<") { out.push("<<".into()); break; }
+            let clean = tok.trim_matches(|c| c == '"' || c == '\'');
+            let short: String = if clean.chars().count() > 28 { format!("{}…", clean.chars().take(27).collect::<String>()) } else { clean.to_string() };
+            if !short.is_empty() { out.push(short); }
+            if out.len() >= 3 { break; }
+        }
+        return out.join(" ");
+    }
+    String::new()
+}
+
 fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>, reasoning: &str) -> String {
     match active {
         Some(("shell", hint)) => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
                 if s >= 15 { format!(" {s}s · 等待外部响应") } else { format!(" {s}s") }
             }).unwrap_or_default();
-            if hint.is_empty() { format!("正在执行shell{secs}") } else { format!("正在执行shell：{hint}{secs}") }
+            let summary = shell_summary(hint);
+            if summary.is_empty() { format!("正在执行shell{secs}") } else { format!("正在执行shell：{summary}{secs}") }
         }
         Some((name, hint)) => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
@@ -1210,8 +1254,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在联网搜索：rust");
         assert_eq!(status_text(Some(("read", "")), true, None, ""), "正在 read");
         assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9)), ""), "正在执行shell 9s");
-        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2)), ""), "正在执行shell：cd /tmp && python3 -B a.py 2s");
-        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None, ""), "正在执行shell：/usr/bin/git status");
+        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2)), ""), "正在执行shell：python3 -B a.py 2s");
+        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None, ""), "正在执行shell：git status");
+        assert_eq!(shell_summary("cd ~/repo && env -u NO_COLOR timeout 300 cargo test --all-targets 2>&1 | tail -5"), "cargo test --all-targets");
         assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18)), ""), "正在 aide__await_sessions（18s · 等待外部响应）");
     }
 
