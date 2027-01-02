@@ -174,14 +174,28 @@ fn used_mcp_servers(messages: &[Message]) -> Vec<String> {
     out
 }
 
-/// 后台静默恢复当前工作区历史里用过的 MCP server，避免重启后首轮调用 `<server>__<tool>` 报错。
+/// 启动时要恢复的 MCP server：历史里用过的（配置仍在）＋ `mcp.json` 里标了 `autoLoad: true` 的常驻 server；去重保序。
+fn restore_mcp_servers(used: Vec<String>, servers: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let auto = servers.iter()
+        .filter(|(_, cfg)| cfg.get("autoLoad").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        .map(|(name, _)| name.clone());
+    for name in used.into_iter().chain(auto) {
+        if servers.contains_key(&name) && !out.iter().any(|s| s == &name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// 后台静默恢复 MCP server（历史里用过的＋autoLoad 常驻的），避免重启后工具缺失、模型退回 shell。
+/// 只在 TUI 启动时调用；headless 仍按需（模型调 `mcp` 网关才加载）。
 fn spawn_mcp_restore(handle: ToolServerHandle, cwd: PathBuf) {
     tokio::spawn(async move {
         let messages = tui::history::load(&cwd).messages;
         let used = used_mcp_servers(&messages);
-        if used.is_empty() { return; }
         let servers = mcp_servers();
-        for name in used {
+        for name in restore_mcp_servers(used, &servers) {
             let prefix = format!("{name}__");
             if handle.toolset().iter().any(|(n, _)| n.starts_with(&prefix)) { continue; }
             if let Some(cfg) = servers.get(&name) {
@@ -351,6 +365,19 @@ mod tests {
             Message::Assistant(AssistantMessage::new(vec![tc("tasks__board"), tc("aide__send")])),
         ];
         assert_eq!(used_mcp_servers(&msgs), vec!["aide", "note", "tasks"]);
+    }
+
+    #[test]
+    fn restore_servers_include_autoload_and_skip_unknown() {
+        let servers = serde_json::json!({
+            "manas": {"command": "m"},
+            "aide": {"command": "a", "autoLoad": true},
+            "figma": {"command": "f"},
+        });
+        let map = servers.as_object().unwrap().clone();
+        assert_eq!(restore_mcp_servers(vec!["figma".into(), "gone".into()], &map), vec!["figma", "aide"]);
+        assert_eq!(restore_mcp_servers(vec!["aide".into()], &map), vec!["aide"], "用过的 autoLoad 不重复");
+        assert_eq!(restore_mcp_servers(vec![], &map), vec!["aide"], "没用过历史也能恢复常驻 server");
     }
 
     #[test]
