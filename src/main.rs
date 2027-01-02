@@ -296,13 +296,18 @@ async fn main() -> anyhow::Result<()> {
     let stats = turn::StatsHandle::default();
     // 基础 preamble 随二进制走（src/preamble.md），后面接工作目录与 MCP 段（没配 server 就没有）；MCP server 简介由 ContextHook 每轮追在最后。
     let name = agent_name();
-    let preamble = format!(
+    let mut preamble = format!(
         "{}\nrumi 版本：{}\n工作目录：{}{}",
         preamble_with_name(include_str!("preamble.md").trim_end(), &name),
         version_tag(),
         turn::redact_home(&cwd.to_string_lossy(), turn::home_dir().as_deref()),
         mcp_preamble(&mcp_servers()),
     );
+    // 选项链接只有 TUI 能点：只在 TUI 启动时注入写法说明，headless 不带。
+    if headless.is_none() {
+        preamble.push_str("\n\n");
+        preamble.push_str(include_str!("preamble_choice.md").trim());
+    }
     let mut builder = AgentBuilder::new(client.completion(&model_name))
         .preamble(&preamble)
         .add_hook(turn::ContextHook::new(steer.clone(), stats.clone(), preamble.clone()).with_model(current_model.clone()))

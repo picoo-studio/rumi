@@ -12,6 +12,22 @@ pub(super) fn web_url(url: &str) -> Option<&str> {
     (!authority.starts_with(['/', '?', '#']) && !authority.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())).then_some(url)
 }
 
+/// 对话内选项链接：助手写 `[选项文字](rumi-choice)`，链接文字就是点一下要发回给模型的那句话。
+/// 渲染后的目标存成 `rumi-choice:<选项文字>`，与网页/本地文档目标走同一条折行与命中链路。
+const CHOICE_SCHEME: &str = "rumi-choice";
+const CHOICE_PREFIX: &str = "rumi-choice:";
+
+pub(super) fn is_choice_dest(dest: &str) -> bool {
+    dest == CHOICE_SCHEME || dest == CHOICE_PREFIX
+}
+
+pub(super) fn choice_url(label: &str) -> Arc<str> { Arc::from(format!("{CHOICE_PREFIX}{label}")) }
+
+pub(super) fn choice_payload(url: &str) -> Option<&str> {
+    let label = url.strip_prefix(CHOICE_PREFIX)?;
+    (!label.is_empty()).then_some(label)
+}
+
 /// 认识后缀的本地图片：不走详情面板，点开交给预览.app。
 pub(super) fn is_image_path(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {

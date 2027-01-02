@@ -217,7 +217,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                         if !mark.grouped || mark.named {
                             b.push(Line::from(Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into());
                         }
-                        b.extend(render_assistant_body(ui, text, width));
+                        b.extend(render_assistant_body(ui, text, width, mark.choices_live));
                         // 回话下方空几行：只有单段回复（一段带发言名）才空 REPLY_TAIL_BLANKS 行；
                         // 折叠成一个回合的多段回复（grouped）之间仍只空 1 行（用户 01-01 定）。
                         let tail = if mark.grouped { 1 } else { REPLY_TAIL_BLANKS };
@@ -253,7 +253,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let stream_grouped = tail_group.grouped;
             if split < cache.stream_prefix_len || cache.stream_prefix_grouped != stream_grouped { cache.clear_stream(); }
             if split > cache.stream_prefix_len {
-                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width);
+                let mut prefix = render_assistant_body(ui, &ui.streaming[..split], width, false);
                 prefix.push(RenderLine::default());
                 cache.stream_prefix_len = split;
                 cache.stream_prefix_grouped = stream_grouped;
@@ -262,7 +262,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let mut stream = Vec::with_capacity(1 + cache.stream_prefix_lines.len() + 8);
             if !stream_grouped { stream.push(Line::from(Span::styled(crate::agent_name(), Style::default().fg(p.peer).add_modifier(Modifier::BOLD))).into()); }
             stream.extend(cache.stream_prefix_lines.iter().cloned());
-            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width));
+            stream.extend(render_assistant_body(ui, &ui.streaming[cache.stream_prefix_len..], width, false));
             // 与已完成的助手消息一样，在正文和状态提示之间保留一个空行。
             if ui.running { stream.push(RenderLine::default()); }
             total += stream.len();
@@ -445,9 +445,15 @@ fn reply_groups(entries: &[Entry], tail_running: bool) -> Vec<Group> {
         let mut head = true;
         for i in start..k {
             let text = matches!(entries[i], Entry::Assistant { .. });
-            out[i] = Group { grouped: true, named: text && head };
+            out[i] = Group { grouped: true, named: text && head, ..Default::default() };
             if text { head = false; }
         }
+    }
+    // 选项只活在最末一条回复、且这一轮已经收尾时：新用户消息一进来（点击或手打）旧选项就自动压灰。
+    let last_assistant = entries.iter().rposition(|e| matches!(e, Entry::Assistant { .. }));
+    let after_last_user = entries.iter().rposition(|e| matches!(e, Entry::User { .. })).map_or(0, |u| u + 1);
+    for (i, group) in out.iter_mut().enumerate() {
+        group.choices_live = !tail_running && Some(i) == last_assistant && i >= after_last_user;
     }
     out
 }
@@ -501,10 +507,10 @@ fn user_bubble_spans(text: &str, p: &Palette, dir: Option<&std::path::Path>) -> 
     spans
 }
 
-fn render_assistant_body(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
+fn render_assistant_body(ui: &UiState, text: &str, width: usize, choices_live: bool) -> Vec<RenderLine> {
     let body_w = width.min(96).saturating_sub(BODY_INDENT.len()).max(12);
     let prefix = Span::raw(BODY_INDENT);
-    markdown::render(ui, text, body_w).into_iter().map(|line| line.indent_span(prefix.clone())).collect()
+    markdown::render(ui, text, body_w, choices_live).into_iter().map(|line| line.indent_span(prefix.clone())).collect()
 }
 
 /// 按光标位置分段构造 Span（每行 O(1) 次堆分配，而非逐字符分配）。
@@ -872,7 +878,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(palette, "tester".into(), ".".into());
         let url = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
-        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14);
+        let lines = render_assistant_body(&ui, &format!("[自助餐用例整桌取消失败链接]({url})"), 14, true);
         assert!(lines.len() > 1);
         for (i, line) in lines.iter().enumerate() {
             let mut hits = Vec::new();
@@ -896,7 +902,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let target = tmp_md("bare").as_str().to_string();
-        let lines = render_assistant_body(&ui, &format!("见 {target} 尾部"), 40);
+        let lines = render_assistant_body(&ui, &format!("见 {target} 尾部"), 40, true);
         assert!(lines.len() > 1, "用例需要折行");
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
@@ -913,7 +919,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let target = tmp_md("link").as_str().to_string();
-        let lines = render_assistant_body(&ui, &format!("细节在 [名字]({target}) 尾部"), 40);
+        let lines = render_assistant_body(&ui, &format!("细节在 [名字]({target}) 尾部"), 40, true);
         assert!(lines.len() > 1, "用例需要折行");
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
@@ -931,7 +937,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let target = tmp_md("cell").as_str().to_string();
         let md = format!("| 文件 | 改了什么 |\n|---|---|\n| [本机现场]({target}) | 目标跟文本一起走，折行后每段都能点 |");
-        let lines = render_assistant_body(&ui, &md, 60);
+        let lines = render_assistant_body(&ui, &md, 60, true);
         let mut seen = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let mut hits = Vec::new();
@@ -947,7 +953,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let palette = crate::theme::load();
         let ui = UiState::new(crate::theme::load(), "t".into(), ".".into());
         let md = "见 archive/nope-does-not-exist.md 与 [名字](archive/nope.md) 以及 ./还缺.md";
-        let lines = render_assistant_body(&ui, md, 60);
+        let lines = render_assistant_body(&ui, md, 60, true);
         let mut hits = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             line_hits(l, &palette, Rect::new(0, 0, 60, 20), i, None, std::path::Path::new("."), &mut hits);
@@ -1576,5 +1582,37 @@ use crate::tui::app::TOKEN_HOLD_MS;
         ui.want_repaint = false;
         super::super::handle_mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left), 0, 0, &mut ui, &tx);
         assert!(!ui.want_repaint, "点一下不必重写");
+    }
+
+    #[test]
+    fn choice_clicks_send_the_label_only_while_the_reply_is_latest() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        let md = "要现在升级吗？\n\n- [现在升级](rumi-choice)\n- [先不升级](rumi-choice)";
+        let mut ui = UiState::new(crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor), "tester".into(), ".".into());
+        ui.entries = vec![Entry::User { text: "问".into() }, Entry::Assistant { text: md.into() }];
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let choice = ui.link_hits.iter().find(|h| h.path.as_ref() == "rumi-choice:现在升级").map(|h| (h.row, h.col)).expect("最新回复里的选项要可点");
+        assert!(ui.link_hits.iter().any(|h| h.path.as_ref() == "rumi-choice:先不升级"));
+        // 左键按下再在同一格松开（没拖动）＝一次点击：待发的就是链接文字本身。
+        super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), choice.1, choice.0, &mut ui, &tx);
+        super::super::handle_mouse(MouseEventKind::Up(MouseButton::Left), choice.1, choice.0, &mut ui, &tx);
+        assert_eq!(ui.pending_choice.as_deref(), Some("现在升级"), "点一下就把选项文字当作下一句话");
+        // 下一句已经进来（点击发送／手打回复都一样）：旧这组立即失活，压灰且不再有命中、不再排队。
+        ui.pending_choice = None;
+        ui.entries.push(Entry::User { text: "现在升级".into() });
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(ui.link_hits.iter().all(|h| !h.path.starts_with("rumi-choice:")), "选过就失活：{:?}", ui.link_hits.iter().map(|h| h.path.to_string()).collect::<Vec<_>>());
+        let cell = &terminal.backend().buffer()[(choice.1, choice.0)];
+        assert_eq!(cell.fg, ui.palette.dim, "旧选项压灰");
+        assert!(!cell.modifier.contains(Modifier::UNDERLINED), "旧选项不再带下划线");
+        // 生成中（流式输出）同样不可点、不进待发。
+        ui.running = true;
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(ui.link_hits.iter().all(|h| !h.path.starts_with("rumi-choice:")));
+        let groups = reply_groups(&ui.entries, true);
+        assert!(groups.iter().all(|g| !g.choices_live), "生成中一律不可点");
     }
 }

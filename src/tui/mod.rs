@@ -145,7 +145,12 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                         dirty = true;
                     }
                     Event::Mouse(mouse) => {
-                        if handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui, &tx) {
+                        let changed = handle_mouse(mouse.kind, mouse.column, mouse.row, &mut ui, &tx);
+                        // 点了对话里的选项：它就是用户的下一句话，照常开一轮（与回车发送同一条路径）。
+                        if let Some(prompt) = ui.pending_choice.take() {
+                            agent::start_turn(prompt, Vec::new(), &mut ui, &agent, &tx);
+                        }
+                        if changed {
                             if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
                                 frame_gap = SCROLL_FRAME_MIN;
                             } else {
@@ -314,6 +319,13 @@ fn open_link(col: u16, row: u16, ui: &mut UiState, tx: &mpsc::UnboundedSender<Ag
     let Some((raw, base_dir)) = ui.link_hits.iter()
         .find(|h| h.row == row && col >= h.col && col < h.end)
         .map(|h| (h.path.clone(), h.base_dir.clone())) else { return };
+    // `rumi-choice` 选项：点一下就把链接文字当作下一句发出去，像 AVG 一样开始下一轮；
+    // 选过的旧选项渲染时已不带目标，不再命中这里。
+    if let Some(label) = links::choice_payload(&raw) {
+        if ui.running { ui.push_hint("正在生成中，等这轮结束再点选项"); return; }
+        ui.pending_choice = Some(label.to_string());
+        return;
+    }
     if links::web_url(&raw).is_some() {
         let tx = tx.clone();
         tokio::spawn(async move {

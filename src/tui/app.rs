@@ -42,6 +42,8 @@ pub(super) enum Entry {
 pub(super) struct Group {
     pub(super) grouped: bool,
     pub(super) named: bool,
+    /// 这段是当前会话最新一条回复且不在生成中：里面的 `rumi-choice` 选项可点；其余情况选项压灰。
+    pub(super) choices_live: bool,
 }
 
 #[derive(Default)]
@@ -142,6 +144,8 @@ pub(super) struct UiState {
     pub(super) update_available: bool,
     /// 点过一次「更新后自动重启」：`UpdateDone` 成功后直接重启。
     pub(super) restart_after_update: bool,
+    /// 点了对话里 `rumi-choice` 选项后待发的下一句话，由事件循环取出开一轮。
+    pub(super) pending_choice: Option<String>,
     /// 底栏版本号的命中区（行, 列左, 列右）；有更新时每帧重画时重建。
     pub(super) update_hit: Option<(u16, u16, u16)>,
     /// 底栏 token 的保持截止时间：压缩完成后一瞬间落位，不再缓动，但要亮着停一拍（到点落回 `dim`）。
@@ -174,7 +178,7 @@ impl UiState {
             scroll_from_bottom: 0, running: false, active_task: None,
             panel: PanelState::default(), select: Default::default(),
             transcript_cache: TranscriptCache::default(), link_hits: Vec::new(), jump_hit: None, screen_width: 0, input_cursor: None,
-            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, update_hit: None, token_glow_until: None,
+            steer: Default::default(), last_ctrl_c: None, stats: Default::default(), token_anim: None, want_update: false, update_running: false, want_restart: false, should_quit: false, want_compact: None, compact_running: false, want_land: None, want_repaint: false, scroll_max: 0, resync_at: None, resync_left: 0, update_available: false, restart_after_update: false, pending_choice: None, update_hit: None, token_glow_until: None,
             candidates: Vec::new(), cand_idx: 0, cand_col: 0, cand_input: String::new(), cand_hidden: false, hosts: None,
             notices: Vec::new(), notice_hit: None, panel_hits: Vec::new(),
         }

@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::dicts;
-use super::links::{LinkSpan, RenderLine, web_url};
+use super::links::{LinkSpan, RenderLine, choice_url, is_choice_dest, web_url};
 use super::paint::{span_width, wrap_link_spans, wrap_spans_hanging};
 use super::UiState;
 
@@ -71,19 +71,25 @@ pub(super) fn wrap_link_lines(spans: Vec<LinkSpan>, width: usize, hang: usize) -
     }).collect()
 }
 
-pub(super) fn render(ui: &UiState, text: &str, width: usize) -> Vec<RenderLine> {
-    render_with(ui, text, width.max(12), false, None, None, dicts::table()).0
+/// 对话流或文档面板：只有最新回复且不在生成中时，`rumi-choice` 选项才是可点链接。
+#[derive(Clone, Copy)]
+enum RenderMode { Chat { choices_live: bool }, Doc }
+
+pub(super) fn render(ui: &UiState, text: &str, width: usize, choices_live: bool) -> Vec<RenderLine> {
+    render_with(ui, text, width.max(12), RenderMode::Chat { choices_live }, None, None, dicts::table()).0
 }
 
 /// `doc_dir`：正在读的那篇笔记所在目录——笔记里的相对 `.md` 链接按它解析（不给就按 cwd）。
 pub(super) fn render_doc(ui: &UiState, doc_name: &str, text: &str, width: usize, doc_dir: Option<&Path>) -> RenderedDoc {
     let (frontmatter, body) = strip_frontmatter(text);
-    let (lines, toc) = render_with(ui, body, width.max(1), true, Some(doc_name), doc_dir, dicts::table());
+    let (lines, toc) = render_with(ui, body, width.max(1), RenderMode::Doc, Some(doc_name), doc_dir, dicts::table());
     RenderedDoc { frontmatter, lines, toc }
 }
 
-fn render_with(ui: &UiState, text: &str, width: usize, reader: bool, skip_h1: Option<&str>, md_base: Option<&Path>, dicts: Arc<dicts::Table>) -> (Vec<RenderLine>, Vec<TocEntry>) {
-    let mut b = MdBuilder::new(ui, reader, skip_h1, width, md_base, dicts);
+fn render_with(ui: &UiState, text: &str, width: usize, mode: RenderMode, skip_h1: Option<&str>, md_base: Option<&Path>, dicts: Arc<dicts::Table>) -> (Vec<RenderLine>, Vec<TocEntry>) {
+    let reader = matches!(mode, RenderMode::Doc);
+    let choices_live = matches!(mode, RenderMode::Chat { choices_live: true });
+    let mut b = MdBuilder::new(ui, reader, skip_h1, width, md_base, dicts, choices_live);
     b.run(text);
     b.flush();
     while b.out.last().is_some_and(|l| l.line.spans.is_empty()) { b.out.pop(); }
@@ -145,17 +151,21 @@ struct MdBuilder<'a> {
     pending_gap: bool, h2_count: usize, item_kw: bool, md_base: Option<PathBuf>,
     /// 术语词表：对话流与 md 详情面板都套（`None` 就不做词条链接）。
     dicts: Option<Arc<dicts::Table>>,
+    /// 最新一段回复且不在生成中：`rumi-choice` 选项是可点的下划线链接；否则（旧回复／生成中／文档面板）只把文字压灰。
+    choices_live: bool,
+    /// 正在收集一个 `rumi-choice` 链接的可见文字（链接文字＝点击后发回的那句话）。
+    choice_label: Option<String>,
 }
 
 impl<'a> MdBuilder<'a> {
-    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>, dict: Arc<dicts::Table>) -> Self {
+    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>, dict: Arc<dicts::Table>, choices_live: bool) -> Self {
         Self {
             ui, reader, skip_h1, width, md_base: md_base.map(Path::to_path_buf), lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
-            h2_count: 0, item_kw: false, dicts: Some(dict),
+            h2_count: 0, item_kw: false, dicts: Some(dict), choices_live, choice_label: None,
         }
     }
     fn style(&self) -> Style { *self.styles.last().unwrap_or(&Style::default()) }
@@ -304,6 +314,7 @@ impl<'a> MdBuilder<'a> {
                 Event::Start(tag) => self.on_start(tag),
                 Event::End(tag) => self.on_end(tag),
                 Event::Text(t) => {
+                    if let Some(label) = self.choice_label.as_mut() { label.push_str(t.as_ref()); continue; }
                     if self.md_dest.is_some() { continue; }
                     if !t.trim().is_empty() { self.seen_body = true; }
                     let style = self.style();
@@ -322,8 +333,12 @@ impl<'a> MdBuilder<'a> {
                     }
                     self.append_text(&display, style);
                 }
-                Event::Code(c) => { self.seen_body = true; self.item_kw = false; self.append_code(c.as_ref()); }
+                Event::Code(c) => {
+                    if let Some(label) = self.choice_label.as_mut() { label.push_str(c.as_ref()); continue; }
+                    self.seen_body = true; self.item_kw = false; self.append_code(c.as_ref());
+                }
                 Event::SoftBreak | Event::HardBreak => {
+                    if let Some(label) = self.choice_label.as_mut() { label.push(' '); continue; }
                     if let Some(t) = self.table.as_mut() { t.current_cell.push(LinkSpan::raw("\n")); }
                     else { self.start_line(if self.in_code && matches!(event, Event::SoftBreak) { 0 } else { self.hang() }, false); }
                 }
@@ -358,6 +373,13 @@ impl<'a> MdBuilder<'a> {
             Tag::Link { dest_url, .. } => {
                 self.item_kw = false; self.in_link = true;
                 let d = dest_url.trim().trim_matches(|c| c == '<' || c == '>');
+                // `[选项文字](rumi-choice)`：单独收集可见文字，结束时再吐出一段选项链接，不走网页/本地文档目标。
+                if is_choice_dest(d) {
+                    self.choice_label = Some(String::new());
+                    let st = if self.choices_live { self.style().fg(p.mention).add_modifier(Modifier::UNDERLINED) } else { self.style().fg(p.dim) };
+                    self.styles.push(st);
+                    return;
+                }
                 self.url = web_url(d).map(Arc::from);
                 if self.url.is_none() {
                     if let Some(display) = md_display(d, self.md_base()) {
@@ -442,6 +464,19 @@ impl<'a> MdBuilder<'a> {
         match tag {
             TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::CodeBlock => {
                 if matches!(tag, TagEnd::Link) {
+                    if let Some(label) = self.choice_label.take() {
+                        let label = label.trim();
+                        if !label.is_empty() {
+                            let st = Style::default().fg(if self.choices_live { self.ui.palette.mention } else { self.ui.palette.dim });
+                            let span = if self.choices_live {
+                                LinkSpan::styled(label.to_string(), st.add_modifier(Modifier::UNDERLINED)).web(Some(choice_url(label)))
+                            } else {
+                                LinkSpan::styled(label.to_string(), st)
+                            };
+                            self.push_spans(vec![span]);
+                            self.seen_body = true;
+                        }
+                    }
                     if let Some(dest) = self.md_dest.take() {
                         let st = Style::default().fg(self.ui.palette.mention).add_modifier(Modifier::UNDERLINED);
                         // 目标跟文本一起走（同网页链接）：折行后每段都能点回完整路径。
@@ -821,22 +856,22 @@ mod tests {
         let a = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
         let b = "https://aide.example.test/?tenantCode=abc&sessionId=SES_99";
         let text = format!("[相同]({a}) [相同]({b}) {a}\n\n| 项目 | 链接 |\n|---|---|\n| A | [`打开会话`]({b}) |");
-        let lines = render(&ui, &text, 70);
+        let lines = render(&ui, &text, 70, true);
         let urls: Vec<_> = lines.iter().flat_map(|line| line.web.iter().map(|(_, _, url)| url.as_ref())).collect();
         assert_eq!(&urls[..3], &[a, b, a]);
         assert!(urls[3..].contains(&b));
         assert!(!join(&lines).contains("sessionId="));
         let doc = render_doc(&ui, "笔记", &text, 20, None);
         assert!(doc.lines.iter().any(|line| line.web.iter().any(|(_, _, url)| url.as_ref() == b)));
-        assert_eq!(render(&ui, &format!("- {a}"), 60).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
-        assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60).iter().all(|l| l.web.is_empty()));
+        assert_eq!(render(&ui, &format!("- {a}"), 60, true).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
+        assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60, true).iter().all(|l| l.web.is_empty()));
     }
 
     #[test]
     fn inline_code_stays_whole_and_pads_its_background() {
         let ui = truecolor_ui();
         let md = "前缀文字前缀文字前缀文字前缀文字 `#[tokio::test]` 后缀说明";
-        let lines = render(&ui, md, 40);
+        let lines = render(&ui, md, 40, true);
         let rows: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
         let code = lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("#[tokio::test]")).unwrap();
@@ -848,7 +883,7 @@ mod tests {
     fn list_item_labels_auto_bold_in_chat() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "- 角色：负责调度\n- 说明文字没有标签\n\n段落里的 角色：不该自动加粗", 60);
+        let lines = render(&ui, "- 角色：负责调度\n- 说明文字没有标签\n\n段落里的 角色：不该自动加粗", 60, true);
         let spans: Vec<_> = lines.iter().flat_map(|l| &l.line.spans).collect();
         let kw = spans.iter().find(|s| s.content == "角色：").unwrap();
         assert_eq!(kw.style.fg, Some(p.body), "对话里列表项标签也是正文色");
@@ -861,7 +896,7 @@ mod tests {
     fn only_resolvable_links_take_the_link_color() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](docs/ARCHITECTURE.md) [网页](https://a.test)", 80);
+        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](docs/ARCHITECTURE.md) [网页](https://a.test)", 80, true);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         let dead = span("view.rs:95");
         assert_eq!(dead.style.fg, Some(p.body), "本地 .rs 路径点不开，不该染链接蓝");
@@ -874,7 +909,7 @@ mod tests {
     fn luminance_tiers_rank_bold_white_over_body_over_aside() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](docs/ARCHITECTURE.md)", 80);
+        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](docs/ARCHITECTURE.md)", 80, true);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         assert_eq!(span("引用说明").style.fg, Some(p.dim), "引用块正文落最暗一档");
         assert_eq!(span("• ").style.fg, Some(p.dim), "列表标记落最暗一档");
@@ -886,14 +921,14 @@ mod tests {
         let inline = span("markdown.rs");
         assert_eq!(inline.content, " markdown.rs ", "行内代码左右各留一格背景色作间距");
         assert_eq!(inline.style.bg, Some(p.code_bg), "留白也带代码底色，背景不贴着字");
-        let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40);
+        let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40, true);
         let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
         assert_eq!(h1.style.fg, Some(p.self_corner), "聊天里的标题与加粗同为白");
         let para_bold = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("白粗")).unwrap();
         assert_eq!(para_bold.style.fg, Some(p.self_corner), "段落里的加粗才是第一档纯白");
         let li_bold = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项名")).unwrap();
         assert_eq!(li_bold.style.fg, Some(p.body), "列表项的标签用正文色（不抢纯白）");
-        let table = render(&ui, "| 项 | 值 |\n|---|---|\n| 行数 | 3,980 |", 40);
+        let table = render(&ui, "| 项 | 值 |\n|---|---|\n| 行数 | 3,980 |", 40, true);
         let head = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项")).unwrap();
         assert_eq!(head.style.fg, Some(p.body), "表头（列头）用正文色加粗");
         assert!(head.style.add_modifier.contains(Modifier::BOLD));
@@ -939,9 +974,39 @@ mod tests {
         let bracket = paint_inline(&ui, "看【判据】", &root, base, true, Some(&t));
         let b = bracket.iter().find(|s| s.content == "判据").unwrap();
         assert_eq!(b.url.as_deref().map(|u| u.to_string()), path("判据.md"), "手写【判据】也接上词条");
-        let doc = render_with(&ui, "判据 与 rumi", 40, true, None, Some(&root), Arc::new(super::dicts::load(&root)));
+        let doc = render_with(&ui, "判据 与 rumi", 40, RenderMode::Doc, None, Some(&root), Arc::new(super::dicts::load(&root)));
         let webs: Vec<_> = doc.0.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
         assert_eq!(webs, vec![root.join("判据.md").to_string_lossy().into_owned(), root.join("rumi.md").to_string_lossy().into_owned()], "md 详情面板也套词条链接");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn choice_links_are_live_underlines_then_dim_plain_text() {
+        let ui = truecolor_ui();
+        let p = ui.palette;
+        let md = "要现在升级吗？\n\n- [现在升级](rumi-choice)\n- [先不升级](rumi-choice)";
+        let live = render(&ui, md, 60, true);
+        let spans: Vec<_> = live.iter().flat_map(|l| l.line.spans.iter()).collect();
+        for label in ["现在升级", "先不升级"] {
+            let span = spans.iter().find(|s| s.content == label).expect("每个选项独立成 span");
+            assert_eq!(span.style.fg, Some(p.mention), "可点选项用链接色");
+            assert!(span.style.add_modifier.contains(Modifier::UNDERLINED), "可点选项带下划线");
+        }
+        let webs: Vec<_> = live.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
+        assert!(webs.contains(&"rumi-choice:现在升级".to_string()) && webs.contains(&"rumi-choice:先不升级".to_string()), "{webs:?}");
+        // 旧回复/生成中：压灰、无下划线、不带可点目标。
+        let dead = render(&ui, md, 60, false);
+        let spans: Vec<_> = dead.iter().flat_map(|l| l.line.spans.iter()).collect();
+        let gone = spans.iter().find(|s| s.content.ends_with("现在升级")).expect("旧选项文字仍在");
+        assert_eq!(gone.style.fg, Some(p.dim));
+        assert!(!gone.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(dead.iter().all(|l| l.web.is_empty()), "灰掉就没有命中目标");
+        // 文档面板永远不把 rumi-choice 当可点。
+        let doc = render_doc(&ui, "笔记", md, 60, None);
+        assert!(doc.lines.iter().all(|l| l.web.is_empty()));
+        // 链接文字里带强调时照常收成纯文字（点出去的是「先不升级」）。
+        let bold = render(&ui, "[**先不升级**](rumi-choice)", 60, true);
+        let webs: Vec<_> = bold.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
+        assert_eq!(webs, vec!["rumi-choice:先不升级".to_string()]);
     }
 }
