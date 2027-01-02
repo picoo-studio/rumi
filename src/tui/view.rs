@@ -415,6 +415,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
     ui.scroll_from_bottom = ui.scroll_from_bottom.min(max_scroll);
     let top = max_scroll.saturating_sub(ui.scroll_from_bottom); let bottom = top + view_h;
     let body_area = Rect { width: area.width.saturating_sub(SCROLLBAR_RESERVE), ..area };
+    // 打开面板那一刻记下历史边界：只把之前的会话渲染成骨架屏，之后的新对话（含流式输出）正常显示。
+    let skeleton_cutoff = if backdrop {
+        *ui.panel.opened_at_entry.get_or_insert(ui.entries.len())
+    } else {
+        ui.panel.opened_at_entry = None;
+        0
+    };
     let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
     let mut turns_below = 0usize; // 视口下方还藏着多少轮（Entry::User 开头的块）
     for block in blocks {
@@ -427,13 +434,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         };
         let end = cursor + slice.len();
         if cursor >= bottom && matches!(&block, BlockRef::Cached(idx) if matches!(ui.entries[*idx], Entry::User { .. })) { turns_below += 1; }
+        let is_skeleton = backdrop && matches!(&block, BlockRef::Cached(idx) if *idx < skeleton_cutoff);
         if end > top && cursor < bottom {
             let lo = top.saturating_sub(cursor);
             let hi = (bottom - cursor).min(slice.len());
             for line in &slice[lo..hi] {
                 let mut row = line.line.clone();
                 line_hits(line, &ui.palette, body_area, visible.len(), None, &ui.cwd, &mut ui.link_hits);
-                if backdrop {
+                if is_skeleton {
                     row.spans = skeleton_spans(row.spans, &ui.palette);
                 }
                 visible.push(row);
@@ -1195,6 +1203,14 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let link = cells.iter().find(|c| c.symbol() == "d").expect("链接位置还在");
         assert_eq!(link.fg, p.mention, "骨架屏：链接色块前景保留原主题色");
         assert_eq!(link.bg, p.mention, "骨架屏：链接色块背景保留原主题色");
+        // 面板开着期间新来的对话不受影响：正常显示清晰文字（fg != bg）。
+        ui.entries.push(Entry::Assistant { text: "新回复内容".into() });
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
+        let buffer2 = terminal.backend().buffer();
+        let cells2: Vec<_> = (0..12u16).flat_map(|y| (0..60u16).map(move |x| (x, y))).map(|(x, y)| buffer2[(x, y)].clone()).collect();
+        let new_ch = cells2.iter().find(|c| c.symbol() == "新").expect("新回复要画出来");
+        assert_eq!(new_ch.fg, p.body, "新对话不受骨架屏影响：前景正常");
+        assert_ne!(new_ch.bg, p.body, "新对话不受骨架屏影响：不填同色块背景");
     }
 
     #[test]

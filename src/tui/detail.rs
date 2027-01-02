@@ -62,6 +62,8 @@ fn file_stamp(target: &Target) -> Option<FileStamp> {
 #[derive(Default)]
 pub(super) struct PanelState {
     pub(super) target: Target, pub(super) scroll: usize,
+    /// 打开面板那一刻 `ui.entries.len()`：只有 `< opened_at_entry` 的历史对话变骨架屏，之后的新对话不受影响。
+    pub(super) opened_at_entry: Option<usize>,
     /// 后退/前进栈：面板里点另一篇 md 压栈，可原路退回（关闭面板即清空）。
     back: Vec<Target>, forward: Vec<Target>,
     scroll_memo: HashMap<Target, usize>, cache: Option<CachedDetail>,
@@ -96,6 +98,7 @@ impl PanelState {
     pub(super) fn close(&mut self) {
         if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
         self.target = Target::Closed; self.scroll = 0; self.cache = None;
+        self.opened_at_entry = None;
         self.back.clear(); self.forward.clear();
     }
     /// 内容来源变了（新通知到）→ 丢掉缓存，下一帧重排。
