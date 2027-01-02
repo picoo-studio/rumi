@@ -670,8 +670,8 @@ fn human_action(name: &str) -> Option<&'static str> {
     }
 }
 
-/// 从 shell 命令行里提取 `<cmd> <arg> <target>`：跳过前置 `cd`/`export`/`set`/`env`/环境变量/`timeout`，
-/// 取第一个实际命令的 basename ＋ 最多 2 个参数/目标词（跳过重定向与后续管道）。
+/// 从 shell 命令行里提取人话短摘要：跳过前置 `cd`/`env`/`timeout` 和纯开关（`-B`/`-rn`/`--all-targets`），
+/// 跑本地脚本时直接提脚本文件名（`checks.py`、`gate.sh`），路径参数只留最后一段文件名，最多 3 词。
 fn shell_summary(raw: &str) -> String {
     let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     for seg in first_line.split("&&").flat_map(|s| s.split(';')) {
@@ -699,15 +699,32 @@ fn shell_summary(raw: &str) -> String {
         let Some(cmd_raw) = toks.next() else { continue };
         let cmd = cmd_raw.rsplit('/').next().unwrap_or(cmd_raw);
         if cmd.is_empty() { continue; }
-        let mut out = vec![cmd.to_string()];
+        let mut args: Vec<String> = Vec::new();
+        let mut skip_next = false;
         for tok in toks {
             if tok.starts_with('>') || tok.starts_with('<') || tok.starts_with("2>") || tok.starts_with("1>") || tok == "&" { break; }
-            if tok.starts_with("<<") { out.push("<<".into()); break; }
+            if tok.starts_with("<<") { break; }
+            if skip_next { skip_next = false; continue; }
             let clean = tok.trim_matches(|c| c == '"' || c == '\'');
-            let short: String = if clean.chars().count() > 28 { format!("{}…", clean.chars().take(27).collect::<String>()) } else { clean.to_string() };
-            if !short.is_empty() { out.push(short); }
-            if out.len() >= 3 { break; }
+            if clean.starts_with('-') {
+                if matches!(clean, "-m" | "-c" | "-C" | "-n" | "-d" | "-p" | "-f" | "--base-id" | "--table-id" | "--records" | "--cwd") { skip_next = true; }
+                continue;
+            }
+            let tail = if clean.contains('/') && !clean.starts_with("http://") && !clean.starts_with("https://") {
+                clean.rsplit('/').next().unwrap_or(clean)
+            } else { clean };
+            let short: String = if tail.chars().count() > 28 { format!("{}…", tail.chars().take(27).collect::<String>()) } else { tail.to_string() };
+            if !short.is_empty() { args.push(short); }
+            if args.len() >= 2 { break; }
         }
+        let is_runner = matches!(cmd, "python3" | "python" | "sh" | "bash" | "node");
+        if is_runner && let Some(first) = args.first()
+            && (first.ends_with(".py") || first.ends_with(".sh") || first.ends_with(".js") || first.ends_with(".ts"))
+        {
+            return args.join(" ");
+        }
+        let mut out = vec![cmd.to_string()];
+        out.extend(args);
         return out.join(" ");
     }
     String::new()
@@ -717,10 +734,10 @@ fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Du
     match active {
         Some(("shell", hint)) => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
-                if s >= 15 { format!(" {s}s · 等待外部响应") } else { format!(" {s}s") }
+                if s >= 15 { format!("（{s}s · 等待外部响应）") } else { format!("（{s}s）") }
             }).unwrap_or_default();
             let summary = shell_summary(hint);
-            if summary.is_empty() { format!("正在执行shell{secs}") } else { format!("正在执行shell：{summary}{secs}") }
+            if summary.is_empty() { format!("正在执行 shell{secs}") } else { format!("正在执行 {summary}{secs}") }
         }
         Some((name, hint)) => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
@@ -1236,10 +1253,11 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None, ""), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在联网搜索：rust");
         assert_eq!(status_text(Some(("read", "")), true, None, ""), "正在 read");
-        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9)), ""), "正在执行shell 9s");
-        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2)), ""), "正在执行shell：python3 -B a.py 2s");
-        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None, ""), "正在执行shell：git status");
-        assert_eq!(shell_summary("cd ~/repo && env -u NO_COLOR timeout 300 cargo test --all-targets 2>&1 | tail -5"), "cargo test --all-targets");
+        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9)), ""), "正在执行 shell（9s）");
+        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B executors/manas/checks.py")), false, Some(Duration::from_secs(4)), ""), "正在执行 checks.py（4s）");
+        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None, ""), "正在执行 git status");
+        assert_eq!(shell_summary("cd ~/repo && env -u NO_COLOR timeout 300 cargo test --all-targets 2>&1 | tail -5"), "cargo test");
+        assert_eq!(shell_summary("sh scripts/gate.sh"), "gate.sh");
         assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18)), ""), "正在 aide__await_sessions（18s · 等待外部响应）");
     }
 
