@@ -84,6 +84,17 @@ impl Palette {
         }
     }
 
+    /// 状态词（执行器写的中文 phase）→ 色系原色：徽章的暗底与同色系文本都从它派生。
+    pub fn status_tone(&self, word: &str) -> Option<(u8, u8, u8)> {
+        match word {
+            "已完成" => Some(ONLINE),
+            "进行中" => Some(ACCENT),
+            "卡住" => Some(ERR),
+            "暂停" => Some(DIM),
+            _ => None,
+        }
+    }
+
     fn mapped(f: fn((u8, u8, u8)) -> Color, body: Color, code_bg: Color, reply: Color) -> Self {
         Self {
             accent: f(ACCENT), you: f(YOU), peer: f(PEER), self_corner: f(SELF_CORNER),
@@ -94,6 +105,13 @@ impl Palette {
 }
 
 fn rgb(c: (u8, u8, u8)) -> Color { Color::Rgb(c.0, c.1, c.2) }
+
+/// 同色系「明度 20%」的暗底（把 RGB 最大分量缩到 51、色相与饱和度比例不变）：配同色系原色文本当徽章底。
+pub fn shade20(c: (u8, u8, u8)) -> (u8, u8, u8) {
+    let m = c.0.max(c.1).max(c.2).max(1) as u32;
+    let f = |v: u8| ((v as u32 * 51 + m / 2) / m) as u8;
+    (f(c.0), f(c.1), f(c.2))
+}
 fn idx(c: (u8, u8, u8)) -> Color {
     const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let q = |n: u8| STEPS.iter().enumerate().min_by_key(|(_, s)| (n as i16 - **s as i16).unsigned_abs()).map_or(0, |(i, _)| i as u8);

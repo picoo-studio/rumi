@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
@@ -127,18 +127,6 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
 /// 状态徽章的固定列宽（列）：三字词正好 8 列，两字词两边各补一格对齐。
 const STATUS_TAG_WIDTH: usize = 8;
 
-/// 通知要点里的状态词（执行器写的中文 phase）→ 标签底色：绿=已完成、蓝=进行中、红=卡住、灰=暂停。
-/// 底色全用主题既有角色（`online`／`accent`／`err`／`dim`），不新开颜色。
-fn status_color(word: &str, p: &crate::theme::Palette) -> Option<Color> {
-    match word {
-        "已完成" => Some(p.online),
-        "进行中" => Some(p.accent),
-        "卡住" => Some(p.err),
-        "暂停" => Some(p.dim),
-        _ => None,
-    }
-}
-
 /// 轮次段长什么样：`184/256`（可带 ` 轮`）——旧文案里夹在状态与标题中间的那段。
 fn looks_like_rounds(s: &str) -> bool {
     let core = s.trim().strip_suffix(" 轮").unwrap_or(s.trim()).trim();
@@ -162,9 +150,9 @@ fn split_head_parts(head: &str) -> Option<(String, String, String)> {
     Some((id.to_string(), status.to_string(), title))
 }
 
-/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**主行＝`#N`（固定 4 列）＋标题（白粗，主层级）
-/// 后隔 2 格接状态徽章**（固定 8 列，字 `ink` 加粗，底用 `online`／`accent`／`err`／`dim`）、说明（dim，折行全展示，不裁剪）、
-/// `详情 →` 单起一行；
+/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**第一行＝`#N`（固定 4 列）＋标题（白粗，主层级），
+/// 第二行缩到标题列放状态徽章**（宽固定 8 列；底＝同色系压到明度 20% 的暗底，字＝同色系原色，色系取
+/// `online`／`accent`／`err`／`dim`，无色模式退化成加粗纯文字）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行；
 /// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。格式对不上的整句依旧当要点（body 粗体）。
 /// 轮次不进列表（它在详情 md 头部），所以列表每条的元信息只剩一枚徽章。
 /// 其余按四条审：对齐（主行／说明／详情同一缩进 2 格）、重复（每条同一结构）、
@@ -200,18 +188,24 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
             let w = width.max(1);
-            let parts = split_head_parts(&head).filter(|(_, s, _)| status_color(s, &p).is_some());
+            let parts = split_head_parts(&head).and_then(|(id, status, title)| {
+                let tone = p.status_tone(&status)?;       // 认得出的状态词才拆列
+                Some((id, status, title, tone))
+            });
             match parts {
-                Some((id, status, title)) => {
-                    // 主行：`#N`（固定 4 列）＋标题（白粗）＋ 隔 2 格接状态徽章；折行缩到标题列（6）。
+                Some((id, status, title, tone)) => {
+                    // 第一行：`#N`（固定 4 列）＋标题（白粗，主层级）；第二行缩到标题列：同色系暗底（明度 20%）＋同色系文本。
                     let title_st = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD);
-                    let gap = STATUS_TAG_WIDTH.saturating_sub(status.width());
-                    let tag = format!("{}{}{}", " ".repeat(gap / 2), status, " ".repeat(gap - gap / 2));
-                    let chip = Style::default().fg(p.ink).bg(status_color(&status, &p).unwrap_or(p.dim)).add_modifier(Modifier::BOLD);
                     out.extend(markdown::wrap_link_lines(vec![
                         LinkSpan::raw("  "),
                         LinkSpan::styled(format!("{id:<4}{title}"), title_st),
-                        LinkSpan::raw("  "),
+                    ], w, 6));
+                    let gap = STATUS_TAG_WIDTH.saturating_sub(status.width());
+                    let tag = format!("{}{}{}", " ".repeat(gap / 2), status, " ".repeat(gap - gap / 2));
+                    let chip = Style::default().fg(p.literal(tone)).bg(p.literal(crate::theme::shade20(tone)))
+                        .add_modifier(Modifier::BOLD);
+                    out.extend(markdown::wrap_link_lines(vec![
+                        LinkSpan::raw("      "),
                         LinkSpan::styled(tag, chip),
                     ], w, 6));
                 }
@@ -455,6 +449,7 @@ fn draw_toc_sidebar(frame: &mut Frame, palette: &crate::theme::Palette, x: u16, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
 
     #[test]
     fn panel_keeps_chat_width_and_leaves_two_column_gap() {
@@ -515,19 +510,25 @@ mod tests {
         let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert_eq!(texts, vec![
             "▍ goal 2",
-            "  #1  对齐线重构    卡住  ",
+            "  #1  对齐线重构",
+            "        卡住  ",
             "  自动收敛：无待办候选",
             "",
-            "  #7  知识内化   已完成 ",
-        ], "主行＝#N（固定 4 列）＋标题＋隔 2 格的状态徽章；说明另起一行；旧文案也认：{texts:?}");
+            "  #7  知识内化",
+            "       已完成 ",
+        ], "第一行 #N＋标题，第二行缩到标题列放状态徽章；说明另起一行；旧文案也认：{texts:?}");
         assert!(texts.iter().all(|t| !t.contains("轮")), "列表里不再有轮次：{texts:?}");
         let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
         let title = flat.iter().find(|s| s.content.as_ref() == "#1  对齐线重构").expect("编号＋标题同一条 span");
         assert!(title.style.fg == Some(ui.palette.self_corner) && title.style.add_modifier.contains(Modifier::BOLD), "编号与标题同层：白+粗");
         let tag = |word: &str| flat.iter().find(|s| s.content.as_ref() == word).cloned();
-        assert_eq!(tag("  卡住  ").and_then(|s| s.style.bg), Some(ui.palette.err), "卡住 = 错误红底");
-        assert_eq!(tag(" 已完成 ").and_then(|s| s.style.bg), Some(ui.palette.online), "已完成 = online 绿底");
-        assert!(tag("  卡住  ").is_some_and(|s| s.style.fg == Some(ui.palette.ink) && s.style.add_modifier.contains(Modifier::BOLD)), "徽章字用 ink 且加粗");
+        let red = tag("  卡住  ").expect("卡住徽章");
+        assert_eq!(red.style.fg, Some(Color::Rgb(232, 112, 112)), "徽章文本＝同色系原色（err 红）");
+        assert_eq!(red.style.bg, Some(Color::Rgb(51, 25, 25)), "徽章底＝同色系明度 20% 暗底");
+        assert!(red.style.add_modifier.contains(Modifier::BOLD));
+        let green = tag(" 已完成 ").expect("已完成徽章");
+        assert_eq!(green.style.fg, Some(Color::Rgb(72, 199, 116)), "已完成＝online 绿系文本");
+        assert_eq!(green.style.bg, Some(Color::Rgb(18, 51, 30)), "已完成＝同色系 20% 暗底");
     }
 
     #[test]
