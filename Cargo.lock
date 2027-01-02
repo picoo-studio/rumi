@@ -6013,7 +6013,7 @@ dependencies = [
 
 [[package]]
 name = "rumi"
-version = "0.32.3"
+version = "0.32.4"
 dependencies = [
  "anyhow",
  "arboard",

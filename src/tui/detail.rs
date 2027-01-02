@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::links::{LinkSpan, RenderLine};
 use super::markdown::{self, TocEntry};
@@ -118,7 +118,7 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     (sidebar, toc_w, toc_take, body_w)
 }
 
-/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——粗体要点一行、说明一行（dim，放不下按宽度裁）、
+/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——粗体要点一行、说明（dim，折行全展示，不裁剪）、
 /// `详情 →` 单起一行；组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。
 /// 其余按四条审：对齐（要点／说明／详情同一缩进 2 格）、重复（每条同一结构）、对比（要点粗体／说明 dim／详情带下划线）。
 /// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
@@ -136,7 +136,6 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
         }
     }
     for (_, v) in groups.iter_mut() { v.sort_by_key(|n| first_number(&n.text)); }
-    let room = width.max(4).saturating_sub(2);
     let mut out = Vec::new();
     for (gi, (from, items)) in groups.iter().enumerate() {
         if gi > 0 {
@@ -152,9 +151,10 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             if ii > 0 { out.push(RenderLine::from(Line::default())); } // 组内 1 行
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
-            out.push(RenderLine::linked(vec![LinkSpan::raw("  "), LinkSpan::styled(clip(&head, room), strong)]));
+            let w = width.max(1);
+            out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(head, strong)], w, 2));
             if !tail.is_empty() {
-                out.push(RenderLine::linked(vec![LinkSpan::raw("  "), LinkSpan::styled(clip(&tail, room), dim)]));
+                out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(tail, dim)], w, 2));
             }
             if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) {
                 out.push(RenderLine::linked(vec![
@@ -181,20 +181,6 @@ fn first_number(s: &str) -> u32 {
     d.parse().unwrap_or(u32::MAX)
 }
 
-/// 按显示宽度裁成一行（中文算 2 格），放不下末尾加 `…`。
-fn clip(s: &str, max: usize) -> String {
-    if s.width() <= max { return s.to_string(); }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-        if w + cw > max.saturating_sub(1) { break; }
-        w += cw;
-        out.push(ch);
-    }
-    out.push('…');
-    out
-}
 
 fn build_view(ui: &mut UiState, text_width: usize) -> (DetailView, bool, usize, usize, usize) {
     let p = ui.palette;
@@ -405,10 +391,15 @@ mod tests {
         ], "按来源分组、组头只一次、组内按编号排、要点与说明分行；组间空 2 行、组内空 1 行");
         assert!(lines[3].web.iter().any(|(_, _, u)| u.ends_with("a.md")), "详情仍要点得开");
         let mut small = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
-        small.notices = vec![crate::notify::Notice { from: "dws".into(), text: "提问未答：".to_string() + &"很长".repeat(40), md: None }];
+        let long_text = "提问未答：".to_string() + &"很长".repeat(12);
+        small.notices = vec![crate::notify::Notice { from: "dws".into(), text: long_text.clone(), md: None }];
         let long = notices_body(&small, 20);
-        let n: String = long[2].line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(n.ends_with('…'), "说明一行放不下就裁成一行加省略号：{n}");
-        assert!(n.width() <= 20, "裁后不超宽：{n}");
+        let wrapped: Vec<String> = long[2..].iter()
+            .map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        assert!(wrapped.len() > 1, "说明放不下要折行而不是裁掉：{wrapped:?}");
+        let joined: String = wrapped.iter().map(|l| l.trim_start()).collect::<String>();
+        assert_eq!(joined, long_text.split_once('：').unwrap().1, "折行不丢字：{wrapped:?}");
+        assert!(wrapped.iter().all(|l| l.starts_with("  ") && l.width() <= 20), "续行同缩进 2 格且不超宽：{wrapped:?}");
     }
 }
