@@ -348,6 +348,7 @@ mod tests {
         let block = mcp_preamble(&one);
         assert!(block.contains("MCP："), "配了就带说明段：{block}");
         assert!(block.contains("可用 MCP server：aide"), "配了就带名单：{block}");
+        assert!(block.contains("没有 `mcp__` 前缀"), "要写明工具名没有 mcp__ 前缀（模型拼错前缀会被判 unknown tool）：{block}");
     }
 
     #[test]
