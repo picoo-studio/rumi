@@ -186,7 +186,8 @@ fn tool_arg_hint(name: &str, value: &rig_core::serde_json::Map<String, rig_core:
         "subagent" => get("task").map(|t| truncate_chars(t, 42)).unwrap_or_default(),
         "shell" => get("command").map(|c| {
             let t = c.trim_start();
-            truncate_chars(t.strip_prefix("set -euo pipefail;").or_else(|| t.strip_prefix("set -e;")).or_else(|| t.strip_prefix("set -e\n")).unwrap_or(t), 72)
+            let rest = t.strip_prefix("set -euo pipefail;").or_else(|| t.strip_prefix("set -e;")).or_else(|| t.strip_prefix("set -e\n")).unwrap_or(t);
+            rest.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
         }).unwrap_or_default(),
         _ => String::new(),
     }
