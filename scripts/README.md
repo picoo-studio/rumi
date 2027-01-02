@@ -21,3 +21,4 @@
 | 文件 | 部署到 | 作用 |
 | --- | --- | --- |
 | `tmux.conf` | Mac `~/.tmux.conf` | 启用鼠标、真彩、`allow-passthrough`、`set-titles off` |
+| `gate.sh` | 不用部署（在仓库里跑） | 一轮改动的验收入口：`cargo test` 全过 + `cargo clippy --all-targets` 的 warning 不超基线（预置 14，`CLIPPY_MAX_WARN` 可盖） |

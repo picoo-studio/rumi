@@ -51,7 +51,7 @@
 - **代码量**：按 `AGENTS.md` 三条护栏管理——量**非测试代码**（截到 `#[cfg(test)]` 前、去文件尾空行；单测不计入预算，也不跑 `cargo fmt`，stable 下基线即红）；当前 `prod = 8,225` 行（核心骨架 `main+agent+app+mod+history` 合计 **1,688 / 1,000 行**，已超软上限，待抽瘦）、34 个 Rust 源文件、170 个单测（与 `cargo test` 跑的数一致）。单文件超过 ~500 行（`markdown.rs` 840、`view.rs` 707、`app.rs` 544）继续加功能前先评估抽重复或拆分。
 - **版本号**：semver，唯一事实源 `Cargo.toml` 的 `version`（经 `version_tag()` 进 `--version`、preamble 与底栏，`Cargo.lock` 随之更新）；bump 口径与打 tag 规矩见 `AGENTS.md` §6。
 - **构建缓存**：共享缓存靠各机环境变量 `CARGO_TARGET_DIR` 指向主仓 `target/`（写 shell rc），仓库内 `.cargo/config.toml` 不写机器绝对路径（cargo 不展开 `~`）；设了则 worktree 复用主仓已编译的依赖产物，不各自冷编译。
-- **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）与 `README.md`（双机部署说明）；不再有 `~/.rumi/bin` 下的钩子脚本。
+- **外部胶水脚本**：TUI 的能力（跨设备会话、跨设备剪贴板、链接远端打开）全部内置（`src/session.rs` / `src/tui/clipboard.rs` / `src/tui/links.rs`）；`scripts/` 只剩 `tmux.conf`（终端配置）、`gate.sh`（一轮改动的验收：test＋clippy）与 `README.md`（双机部署说明）；不再有 `~/.rumi/bin` 下的钩子脚本。
 - **必留功能**：右侧详情面板（TOC 侧栏、frontmatter 剥离、H1 去重、窄栏表格卡片降级）、对话与 md 详情里术语词条下划线直开（`~/.rumi` 下任一 `dicts/`，`RUMI_DICTS_DIR` 可固定）、历史持久化、截图粘贴、对话复制（鼠标拖选/双击选词 + `/copy`）、自更新、对话内可点选项（最新回复里选项句的加粗关键词带主题色下划线、文字保持正文色，点一下即把整句发回，旧选项压灰不可点）。
 - **性能结构**：工具定义每轮随请求下发，新增功能不得增加每轮固定开销（MCP 工具默认按需注册，不得启动时全量注册；仅 `mcp.json` 显式标 `autoLoad: true` 的常驻 server 在 TUI 启动时后台恢复——这就是常驻工具的固定成本，只给确实每会话都要用的 server 开）。
 - **性能底线**（热路径）：不做逐项磁盘 IO（存在性检查统一构建 `HashSet` 查表）；不每帧整篇 `clone()`（对话流与详情面板按视口切片渲染）；输入框按光标分段构造 `Span`，不做逐字符堆分配；详情面板先轻量预扫标题再定 TOC 布局，避免双倍读盘与双倍渲染；鼠标选中只映射视口可见行（O(可见行字符数)，不扫整段历史），无选区时不高亮拆 span。

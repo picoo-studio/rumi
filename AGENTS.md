@@ -31,7 +31,7 @@
 
 ## 5. 验证
 - 构建缓存共享：靠各机环境变量 `export CARGO_TARGET_DIR=$HOME/Documents/GitHub/rumi/target`（写进 shell rc），**仓库内 `.cargo/config.toml` 不写机器绝对路径**（换机即编译失败，cargo 也不展开 `~`）；设了变量则 worktree 直接复用主仓依赖产物（不再各自冷编译）；多 worktree 同时构建会在 cargo 文件锁上排队。
-- 每次改动后在 worktree 内跑 `cargo test`（全部通过）+ `cargo clippy --all-targets`（不引入新 warning）+ 核对非测试代码行数（排除 `#[cfg(test)]` 段，确认未超上限且未靠压行凑预算）；版本号已按 §6 bump 且 `Cargo.lock` 跟着改。
+- 每次改动后在 worktree 内跑 `scripts/gate.sh`（内即 `cargo test` 全过 + `cargo clippy --all-targets` 不新增 warning，基线 14，`CLIPPY_MAX_WARN` 可盖）+ 核对非测试代码行数（排除 `#[cfg(test)]` 段，确认未超上限且未靠压行凑预算）；版本号已按 §6 bump 且 `Cargo.lock` 跟着改。
 - 合入后收尾：`git worktree list` 无残留、`git branch` 只剩 `main` 与在办任务分支；`git push origin main`，确认 `origin/main` 已含该提交（`git rev-list --count origin/main..main` 为 0）才算做完；同一轮按 §6 打 tag 并推上去。
 
 ## 6. 版本号（semver，每轮自动演进）
