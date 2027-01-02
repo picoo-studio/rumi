@@ -1682,8 +1682,8 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(cell.underline_color, ui.palette.accent, "下划线用主题色");
         assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "关键词加粗高亮并带下划线");
         let rest = &terminal.backend().buffer()[(hit.1 + 4, hit.0)];
-        assert_eq!(rest.fg, ui.palette.body, "其余正文也是正文色");
-        assert!(!rest.modifier.contains(Modifier::UNDERLINED), "其余正文不带下划线");
+        assert_eq!(rest.fg, ui.palette.dim, "描述用 dim，不抢结论词焦点");
+        assert!(!rest.modifier.contains(Modifier::UNDERLINED), "描述不带下划线");
         // 点在关键词后面的普通正文上不算选项。
         super::super::handle_mouse(MouseEventKind::Down(MouseButton::Left), hit.1 + 4, hit.0, &mut ui, &tx);
         super::super::handle_mouse(MouseEventKind::Up(MouseButton::Left), hit.1 + 4, hit.0, &mut ui, &tx);
@@ -1712,11 +1712,28 @@ use crate::tui::app::TOKEN_HOLD_MS;
             .expect("能定位到已选第一项的「升」字");
         let cell = &buf[(col_x, row_y)];
         assert_eq!(cell.fg, ui.palette.body, "已选结论词保留正文色高亮");
-        assert!(cell.modifier.contains(Modifier::BOLD | Modifier::CROSSED_OUT), "已选结论词加粗并划线");
-        assert!(!cell.modifier.contains(Modifier::UNDERLINED), "已选不再带下划线");
+        assert_eq!(cell.underline_color, ui.palette.accent, "已选结论词下划线用主题色");
+        assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "已选结论词高亮且下划线");
+        assert!(!cell.modifier.contains(Modifier::CROSSED_OUT), "不再使用删除线");
         let rest_after = &buf[(col_x + 4, row_y)];
-        assert_eq!(rest_after.fg, ui.palette.dim, "已选其余正文压暗");
-        assert!(rest_after.modifier.contains(Modifier::CROSSED_OUT), "已选整项带划线");
+        assert_eq!(rest_after.fg, ui.palette.dim, "已选描述保持暗色");
+        assert!(!rest_after.modifier.contains(Modifier::UNDERLINED), "已选描述不带下划线");
+        // 未选的第二项「暂不」：灰色无下划线。
+        let (u_row, u_col) = (0..buf.area.height)
+            .find_map(|y| {
+                let mut col = 0u16;
+                while col < buf.area.width {
+                    if buf[(col, y)].symbol() == "暂" && col + 4 < buf.area.width && buf[(col + 4, y)].symbol() == "：" {
+                        return Some((y, col));
+                    }
+                    col += 1;
+                }
+                None
+            })
+            .expect("能定位到未选第二项的「暂」字");
+        let u_cell = &buf[(u_col, u_row)];
+        assert_eq!(u_cell.fg, ui.palette.dim, "未选结论词灰色");
+        assert!(!u_cell.modifier.contains(Modifier::UNDERLINED), "未选无下划线");
         // 生成中（流式输出）同样不可点、不进待发。
         ui.running = true;
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();

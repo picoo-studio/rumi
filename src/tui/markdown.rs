@@ -189,8 +189,9 @@ impl<'a> MdBuilder<'a> {
         else { parts.push(ChoicePart { text: text.to_string(), key }); }
     }
 
-    /// 一个 `rumi-choice` 链接收尾：整句是点击后发回的回答；结论词（强调段）始终正文加粗高亮；
-    /// 可点态加主题色下划线并挂命中目标；选过之后（`chosen == Some(payload)`）整项加划线标记；其余旧选项压灰。
+    /// 一个 `rumi-choice` 链接收尾：整句是点击后发回的回答；描述统一用 `dim` 暗色；
+    /// 结论词（强调段）在可点态与已选中态用正文色加粗 + 主题色下划线高亮（只有可点态挂命中目标）；
+    /// 未选中态整项灰色无下划线（结论词保留加粗区分层次）。
     fn finish_choice(&mut self) {
         let Some(parts) = self.choice_parts.take() else { return };
         self.choice_strong = 0;
@@ -198,9 +199,9 @@ impl<'a> MdBuilder<'a> {
         if payload.is_empty() { return; }
         let p = self.ui.palette;
         let has_key = parts.iter().any(|part| part.key && !part.text.trim().is_empty());
+        let plain_style = Style::default().fg(p.dim);
         if self.choices_live {
             let key_style = Style::default().fg(p.body).underline_color(p.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            let plain_style = Style::default().fg(p.body);
             let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
                 if part.key || !has_key {
                     LinkSpan::styled(part.text, key_style).web(Some(choice_url(&payload)))
@@ -210,8 +211,7 @@ impl<'a> MdBuilder<'a> {
             }).collect::<Vec<_>>();
             self.push_spans(spans);
         } else if self.chosen.is_some_and(|c| c == payload) {
-            let key_style = Style::default().fg(p.body).add_modifier(Modifier::BOLD | Modifier::CROSSED_OUT);
-            let plain_style = Style::default().fg(p.dim).add_modifier(Modifier::CROSSED_OUT);
+            let key_style = Style::default().fg(p.body).underline_color(p.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
                 let st = if part.key || !has_key { key_style } else { plain_style };
                 LinkSpan::styled(part.text, st)
@@ -219,7 +219,6 @@ impl<'a> MdBuilder<'a> {
             self.push_spans(spans);
         } else {
             let key_style = Style::default().fg(p.dim).add_modifier(Modifier::BOLD);
-            let plain_style = Style::default().fg(p.dim);
             let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
                 let st = if part.key || !has_key { key_style } else { plain_style };
                 LinkSpan::styled(part.text, st)
@@ -1068,37 +1067,40 @@ mod tests {
         assert_eq!(key.style.underline_color, Some(p.accent), "下划线用主题色");
         assert!(key.style.add_modifier.contains(Modifier::BOLD), "关键词加粗高亮");
         assert!(key.style.add_modifier.contains(Modifier::UNDERLINED), "关键词带下划线");
-        let rest = spans.iter().find(|s| s.content.contains("装好新版本")).expect("整句其余是普通正文");
-        assert_eq!(rest.style.fg, Some(p.body));
-        assert!(!rest.style.add_modifier.contains(Modifier::UNDERLINED), "其余正文不带下划线");
-        assert!(!rest.style.add_modifier.contains(Modifier::BOLD), "其余正文不加粗");
+        let rest = spans.iter().find(|s| s.content.contains("装好新版本")).expect("整句其余是暗色描述");
+        assert_eq!(rest.style.fg, Some(p.dim), "描述用 dim，不抢结论词焦点");
+        assert!(!rest.style.add_modifier.contains(Modifier::UNDERLINED), "描述不带下划线");
+        assert!(!rest.style.add_modifier.contains(Modifier::BOLD), "描述不加粗");
         let webs: Vec<_> = live.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
         assert!(webs.contains(&"rumi-choice:升级：装好新版本并重启当前会话".to_string()), "{webs:?}");
         assert!(webs.iter().all(|u| u != "rumi-choice:升级"), "点关键词发回的是整句，不是关键词本身：{webs:?}");
-        // 句中关键动词：同一句里只有加粗动词带加粗、下划线和目标，前后都是普通正文。
+        // 句中关键动词：同一句里只有加粗动词带加粗、下划线和目标，前后都是暗色描述。
         let verb = spans.iter().find(|s| s.content == "直接合入").expect("句中关键动词独立成 span");
         assert_eq!(verb.style.fg, Some(p.body));
         assert_eq!(verb.style.underline_color, Some(p.accent));
         assert!(verb.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
-        let before = spans.iter().find(|s| s.content == "风险很低，可以").expect("动词前是普通正文");
+        let before = spans.iter().find(|s| s.content.contains("风险很低，可以")).expect("动词前是暗色描述");
+        assert_eq!(before.style.fg, Some(p.dim));
         assert!(!before.style.add_modifier.contains(Modifier::UNDERLINED));
-        let after = spans.iter().find(|s| s.content.contains("main，我再推送")).expect("动词后是普通正文");
+        let after = spans.iter().find(|s| s.content.contains("main，我再推送")).expect("动词后是暗色描述");
+        assert_eq!(after.style.fg, Some(p.dim));
         assert!(!after.style.add_modifier.contains(Modifier::UNDERLINED));
         assert!(webs.contains(&"rumi-choice:风险很低，可以直接合入 main，我再推送".to_string()), "点关键动词发回整句：{webs:?}");
-        // 已选过：选中的那项加划线标记（结论词正文加粗+删除线，其余暗色+删除线）；未选的压灰但结论词保留加粗。
+        // 已选过：选中的那项结论词高亮且下划线（不带命中目标），描述 dim；未选的灰色无下划线。
         let chosen = render(&ui, md, 80, false, Some("升级：装好新版本并重启当前会话"));
         let cs: Vec<_> = chosen.iter().flat_map(|l| l.line.spans.iter()).collect();
         let c_key = cs.iter().find(|s| s.content == "升级").expect("已选结论词独立成 span");
         assert_eq!(c_key.style.fg, Some(p.body), "已选结论词保持正文高亮");
-        assert!(c_key.style.add_modifier.contains(Modifier::BOLD | Modifier::CROSSED_OUT), "已选结论词加粗并划线");
-        assert!(!c_key.style.add_modifier.contains(Modifier::UNDERLINED), "已选不再带下划线");
-        let c_rest = cs.iter().find(|s| s.content.contains("装好新版本")).expect("已选正文仍在");
+        assert_eq!(c_key.style.underline_color, Some(p.accent), "已选下划线用主题色");
+        assert!(c_key.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "已选结论词高亮且下划线");
+        assert!(!c_key.style.add_modifier.contains(Modifier::CROSSED_OUT), "不再使用删除线");
+        let c_rest = cs.iter().find(|s| s.content.contains("装好新版本")).expect("已选描述仍在");
         assert_eq!(c_rest.style.fg, Some(p.dim));
-        assert!(c_rest.style.add_modifier.contains(Modifier::CROSSED_OUT), "已选整项带划线");
+        assert!(!c_rest.style.add_modifier.contains(Modifier::UNDERLINED), "已选描述不带下划线");
         let u_key = cs.iter().find(|s| s.content == "直接合入").expect("未选结论词独立成 span");
-        assert_eq!(u_key.style.fg, Some(p.dim));
+        assert_eq!(u_key.style.fg, Some(p.dim), "未选结论词压灰");
         assert!(u_key.style.add_modifier.contains(Modifier::BOLD), "未选结论词保留加粗");
-        assert!(!u_key.style.add_modifier.contains(Modifier::CROSSED_OUT), "未选不划线");
+        assert!(!u_key.style.add_modifier.contains(Modifier::UNDERLINED), "未选无下划线");
         assert!(chosen.iter().all(|l| l.web.is_empty()), "选过就没有命中目标");
         // 旧回复/生成中（未匹配到任何选项）：整项压灰、无下划线、不带目标。
         let dead = render(&ui, md, 80, false, None);
