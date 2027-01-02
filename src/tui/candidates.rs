@@ -9,10 +9,12 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::UiState;
+use super::links::LinkSpan;
 use super::paint::{PROMPT, fit};
+use super::markdown;
 
 /// 输入框浮着的一条候选：`label` 是名（命令带用法尾巴），`detail` 是说明，`insert` 是选定后整段填回的输入。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,8 +137,8 @@ struct GoalItem {
 fn phase_label(phase: &str) -> &str {
     match phase {
         "active" => "进行中",
-        "blocked" => "卡住",
-        "paused" => "暂停",
+        "blocked" => "已卡住",
+        "paused" => "已暂停",
         "completed" => "已完成",
         "cleared" => "已清理",
         other => other,
@@ -151,12 +153,12 @@ fn goal_candidates_from(input: &str, path: &std::path::Path) -> Vec<Candidate> {
     let mut items: Vec<GoalItem> = file.goals.into_iter().filter(|g| g.id.to_string().starts_with(&typed)).collect();
     items.sort_by_key(|g| g.id);
     items.into_iter().map(|g| {
-        let state = if g.phase == "active" && g.max_rounds > 0 {
-            format!("{} · {}/{} 轮", phase_label(&g.phase), g.rounds, g.max_rounds)
-        } else {
-            phase_label(&g.phase).to_string()
-        };
-        let detail = if g.title.is_empty() { state.clone() } else { format!("{state} · {}", g.title) };
+        // 与右侧通知面板同一套写法：`{{状态}}` 出徽章、`%%…%%` 压灰（行里由 markdown::inline 解释）
+        let badge = format!("{{{{{}}}}}", phase_label(&g.phase));
+        let rounds = if g.phase == "active" && g.max_rounds > 0 {
+            format!("  %%(· {}/{} 轮)%%", g.rounds, g.max_rounds)
+        } else { String::new() };
+        let detail = if g.title.is_empty() { format!("{badge}{rounds}") } else { format!("{badge} {}{rounds}", g.title) };
         Candidate { label: format!("#{}", g.id), detail, insert: format!("{}#{} ", prefix, g.id) }
     }).collect()
 }
@@ -228,22 +230,45 @@ pub(super) fn choice_prefix(idx: usize) -> String {
 }
 
 /// 一条候选行：名字补到 `col` 列、隔 `CAND_GAP` 列后接说明（高亮那行整行 accent 底，不放下的就截断）。
-pub(super) fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, width: usize, p: &crate::theme::Palette) -> Line<'static> {
+/// 按列宽裁一把 spans（放不下的截断，不切半个字）：说明里可能有徽章／颜色段，不能按字节裁。
+fn clip_spans(spans: Vec<LinkSpan>, max_w: usize) -> Vec<LinkSpan> {
+    let (mut out, mut used) = (Vec::new(), 0usize);
+    for sp in spans {
+        let w = UnicodeWidthStr::width(sp.content.as_ref());
+        if used + w <= max_w { used += w; out.push(sp); continue; }
+        let mut cut = String::new();
+        for ch in sp.content.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > max_w { break; }
+            used += cw; cut.push(ch);
+        }
+        if !cut.is_empty() { out.push(LinkSpan::styled(cut, sp.style)); }
+        break;
+    }
+    out
+}
+
+pub(super) fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, width: usize, ui: &UiState) -> Line<'static> {
+    let p = &ui.palette;
     let bg = |s: Style| if sel { s.bg(p.accent) } else { s };
     let (label_fg, detail_fg) = if sel { (p.ink, p.ink) } else { (p.body, p.dim) };
     let label = fit(&c.label, col);
     let label_w = UnicodeWidthStr::width(label.as_str());
     let detail_x = indent + col + CAND_GAP;
-    let detail = if c.detail.is_empty() || detail_x >= width { String::new() } else { fit(&c.detail, width - detail_x) };
     let mut spans = vec![
         Span::styled(" ".repeat(indent), bg(Style::default())),
         Span::styled(label, bg(Style::default().fg(label_fg).add_modifier(Modifier::BOLD))),
         Span::styled(" ".repeat(col.saturating_sub(label_w) + CAND_GAP), bg(Style::default())),
     ];
     let mut used = detail_x;
-    if !detail.is_empty() {
-        used += UnicodeWidthStr::width(detail.as_str());
-        spans.push(Span::styled(detail, bg(Style::default().fg(detail_fg))));
+    if !c.detail.is_empty() && detail_x < width {
+        let raw = markdown::inline(ui, &c.detail, Style::default().fg(detail_fg));
+        let clipped = clip_spans(raw, width - detail_x);
+        for sp in clipped {
+            let st = if sel { bg(Style::default().fg(p.ink)) } else { sp.style };   // 选中行整行统一底色
+            used += UnicodeWidthStr::width(sp.content.as_ref());
+            spans.push(Span::styled(sp.content.to_string(), st));
+        }
     }
     if sel && used < width { spans.push(Span::styled(" ".repeat(width - used), bg(Style::default()))); }
     Line::from(spans)
@@ -253,14 +278,13 @@ pub(super) fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, widt
 /// 名字列固定宽度（`UiState::cand_col`，按整份来源清单算，不随过滤变），说明从同一列起。
 pub(super) fn draw(frame: &mut Frame, area: Rect, ui: &UiState) {
     if ui.candidates.is_empty() || area.height == 0 { return; }
-    let p = ui.palette;
     let width = area.width as usize;
     let indent = UnicodeWidthStr::width(PROMPT).min(width);
     let col = ui.cand_col.min(width.saturating_sub(indent + CAND_GAP + MIN_DETAIL_COLS));
     let start = ui.cand_idx.saturating_sub(CAND_MAX - 1).min(ui.candidates.len().saturating_sub(CAND_MAX));
     // 头一行留空（`view::draw` 给的区高度 = 列表行数 + 1），候选从第二行起。
     let mut rows = vec![Line::default()];
-    rows.extend(ui.candidates.iter().enumerate().skip(start).take(CAND_MAX).map(|(i, c)| row_line(c, i == ui.cand_idx, col, indent, width, &p)));
+    rows.extend(ui.candidates.iter().enumerate().skip(start).take(CAND_MAX).map(|(i, c)| row_line(c, i == ui.cand_idx, col, indent, width, ui)));
     frame.render_widget(Paragraph::new(rows), area);
 }
 
@@ -334,18 +358,40 @@ mod tests {
     #[test]
     fn rows_pad_the_label_column_so_details_line_up() {
         let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let ui = UiState::new(p, "m".into(), ".".into());
         let short = Candidate { label: "/clear".into(), detail: "清空对话".into(), insert: "/clear ".into() };
         let long = Candidate { label: "/land <host> [--port <端口>]".into(), detail: "落下对端".into(), insert: "/land ".into() };
         let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
         let at = |s: &str, pat: &str| UnicodeWidthStr::width(&s[..s.find(pat).unwrap()]);
         let col = UnicodeWidthStr::width(long.label.as_str());
-        let a = text(&row_line(&short, false, col, 2, 90, &p));
-        let b = text(&row_line(&long, false, col, 2, 90, &p));
+        let a = text(&row_line(&short, false, col, 2, 90, &ui));
+        let b = text(&row_line(&long, false, col, 2, 90, &ui));
         assert_eq!(at(&a, "清空对话"), 2 + col + CAND_GAP, "短名字补空格，说明落到固定列");
         assert_eq!(at(&b, "落下对端"), 2 + col + CAND_GAP, "长名字占满列宽，说明也落到同一列");
-        let sel = row_line(&short, true, col, 2, 90, &p);
+        let sel = row_line(&short, true, col, 2, 90, &ui);
         assert!(sel.spans.iter().all(|s| s.style.bg == Some(p.accent)), "选中行连补的空格也带 accent 底");
         assert_eq!(UnicodeWidthStr::width(text(&sel).as_str()), 90, "选中行补满整行");
+    }
+
+    #[test]
+    fn goal_candidate_row_renders_badge_like_the_notice_panel() {
+        use ratatui::style::Color;
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let ui = UiState::new(p, "m".into(), ".".into());
+        let c = Candidate { label: "#1".into(), detail: "{{已卡住}} 对齐线重构  %%(· 184/256 轮)%%".into(), insert: "#1 ".into() };
+        let line = row_line(&c, false, 4, 2, 80, &ui);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("已卡住") && text.contains("对齐线重构") && text.contains("184/256 轮"), "{text}");
+        assert!(!text.contains("{{") && !text.contains("%%"), "记号码不进正文：{text}");
+        let badge = line.spans.iter().find(|s| s.content.as_ref() == " 已卡住 ").expect("徽章");
+        assert_eq!(badge.style.bg, Some(Color::Rgb(51, 25, 25)), "和通知面板同一个 20% 暗底");
+        assert_eq!(badge.style.fg, Some(Color::Rgb(232, 112, 112)));
+        let rounds = line.spans.iter().find(|s| s.content.contains("184/256")).expect("轮次");
+        assert_eq!(rounds.style.fg, Some(p.dim), "轮次压灰");
+        // 选中行：整行统一 accent 底＋ink 字（徽章不抢底色）
+        let sel = row_line(&c, true, 4, 2, 80, &ui);
+        assert!(sel.spans.iter().all(|s| s.style.bg == Some(p.accent)), "选中行整行统一底色");
+        assert!(sel.spans.iter().filter(|s| !s.content.trim().is_empty()).all(|s| s.style.fg == Some(p.ink)), "选中行文字统一 ink");
     }
 
     #[test]
@@ -496,8 +542,9 @@ mod goal_tests {
         let all = goal_candidates_from("#", &p);
         let labels: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, vec!["#1", "#7", "#10"], "按编号升序");
-        assert_eq!(all[0].detail, "进行中 · 184/256 轮 · 自助餐 2.16.2 交付");
-        assert!(all[2].detail.starts_with("卡住 · 工具出口每日体检"), "卡住的也列、状态写清楚：{}", all[2].detail);
+        assert_eq!(all[0].detail, "{{进行中}} 自助餐 2.16.2 交付  %%(· 184/256 轮)%%",
+                   "说明走模板记号（徽章＋压灰轮次），与右侧通知面板同一套写法");
+        assert!(all[2].detail.starts_with("{{已卡住}} 工具出口每日体检"), "卡住的也列、状态用三字词：{}", all[2].detail);
         assert_eq!(all[0].insert, "#1 ", "补成 #编号 加尾空格");
         let one = goal_candidates_from("看看 #1", &p);
         assert_eq!(one.len(), 2, "#1 前缀命中 1、10：{one:?}");

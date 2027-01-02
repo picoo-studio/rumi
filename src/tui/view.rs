@@ -66,7 +66,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
 
     draw_rule(frame, chunks[2], ui.palette);
     if let Some(p) = &ui.pending_approval {
-        draw_approval(frame, chunks[3], p, ui.approval_idx, ui.palette);
+        draw_approval(frame, chunks[3], p, ui.approval_idx, ui);
         ui.input_cursor = None;
     } else if cand_lines > 0 {
         let parts = Layout::vertical([Constraint::Length(composer_h), Constraint::Length(cand_lines)]).split(chunks[3]);
@@ -92,8 +92,9 @@ const APPROVAL_OPTIONS: [(&str, &str); 3] = [
 
 /// 变更类工具的确认弹窗（融入两线框内，上方空 `CHOICE_TOP_GAP` 行，选项与 `@`/`#` 列表共用 `row_line`）：
 /// 无快捷键提示，用 `↑`/`↓` 选择、`Enter` 确认（`Esc` 拒绝）。
-fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, selected: usize, palette: Palette) {
+fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, selected: usize, ui: &UiState) {
     if area.height == 0 { return; }
+    let palette = ui.palette;
     let width = area.width as usize;
     let indent = UnicodeWidthStr::width(PROMPT).min(width);
     let inner_w = width.saturating_sub(indent);
@@ -117,7 +118,7 @@ fn draw_approval(frame: &mut Frame, area: Rect, p: &crate::approval::Prompt, sel
         Line::default(),
     ];
     for (i, c) in cands.iter().enumerate() {
-        lines.push(super::candidates::row_line(c, i == selected, col, indent, width, &palette));
+        lines.push(super::candidates::row_line(c, i == selected, col, indent, width, ui));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
