@@ -22,7 +22,7 @@ pub(super) const PANEL_GAP: u16 = 2;
 pub(super) const PANEL_MIN: u16 = 30;
 // 开面板的最小总宽：对话区保底 + 空隙 + 面板最小宽，三者之和（64 时面板会被挤到 22 列）。
 pub(super) const MIN_TOTAL_WIDTH: u16 = MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN;
-const CHAT_PERCENT: u16 = 40;
+const CHAT_PERCENT: u16 = 25;
 const PAD_X: u16 = 2;
 const PAD_TOP: u16 = 1;
 const TEXT_RESERVE: u16 = PAD_X + 1;
@@ -424,7 +424,8 @@ mod tests {
             assert_eq!(chat + PANEL_GAP + pw, total, "对话 + 空隙 + 面板 占满整宽");
         }
         assert_eq!(PANEL_GAP, 2, "面板与对话区之间空 2 列");
-        assert_eq!(panel_width(160), 96, "屏宽 160 时面板占 60%，对话留 62 列");
+        assert_eq!(panel_width(160), 118, "屏宽 160 时面板想要 75%（=120），被对话保底 40 列压到 118（左侧 40）");
+        assert_eq!(panel_width(180), 135, "180 列时面板 75%＝135，左侧 43 列");
         assert_eq!(panel_width(100), 58, "够窄时先让对话区保底 40 列，面板收缩");
         assert_eq!(MIN_TOTAL_WIDTH, MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN, "最小总宽＝三块之和");
     }
