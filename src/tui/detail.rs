@@ -118,26 +118,31 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     (sidebar, toc_w, toc_take, body_w)
 }
 
-/// 通知清单正文：一条一项（`• 来源：内容　详情`）。是给用户看的，不是给执行器看的：
-/// 内部路径只进「详情」链接的目标，不上屏。
+/// 通知清单正文：一条一块——来源一行（块标＋粗体来源）、正文缩进 2 格、`详情 →` 单起一行，块间空一行。
+/// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
+/// 排版按四条审（12-21 用户给的四条）：亲密性（块内紧、块间空行）、对齐（正文与详情同一缩进）、
+/// 重复（每条同一结构）、对比（来源粗体／正文常规／详情链接带下划线）。
 fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
     if ui.notices.is_empty() { return vec![RenderLine::from(Line::styled("暂无。", dim))]; }
     let link = Style::default().fg(p.mention).add_modifier(Modifier::UNDERLINED);
+    let from_style = Style::default().fg(p.body).add_modifier(Modifier::BOLD);
     let mut out = Vec::new();
-    for n in &ui.notices {
-        let mut spans = vec![
-            LinkSpan::styled("• ", dim),
-            LinkSpan::styled(n.from.clone(), Style::default().fg(p.body).add_modifier(Modifier::BOLD)),
-            LinkSpan::raw("："),
-            LinkSpan::raw(n.text.replace('\n', " ").trim().to_string()),
-        ];
+    for (i, n) in ui.notices.iter().enumerate() {
+        if i > 0 { out.push(RenderLine::from(Line::default())); }
+        out.push(RenderLine::linked(vec![
+            LinkSpan::styled("▍ ", dim),
+            LinkSpan::styled(n.from.clone(), from_style),
+        ]));
+        let body = format!("  {}", n.text.replace('\n', " ").trim());
+        out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw(body)], width.max(1), 2));
         if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) {
-            spans.push(LinkSpan::raw("　"));
-            spans.push(LinkSpan::styled("详情", link).web(Some(std::sync::Arc::from(md))));
+            out.push(RenderLine::linked(vec![
+                LinkSpan::raw("  "),
+                LinkSpan::styled("详情 →", link).web(Some(std::sync::Arc::from(md))),
+            ]));
         }
-        out.extend(markdown::wrap_link_lines(spans, width.max(1), 2));
     }
     out
 }
@@ -330,5 +335,20 @@ mod tests {
         assert_eq!(panel_width(160), 96, "屏宽 160 时面板占 60%，对话留 62 列");
         assert_eq!(panel_width(100), 58, "够窄时先让对话区保底 40 列，面板收缩");
         assert_eq!(MIN_TOTAL_WIDTH, MIN_TRANSCRIPT + PANEL_GAP + PANEL_MIN, "最小总宽＝三块之和");
+    }
+
+    #[test]
+    fn notices_body_is_one_block_per_item_with_link_on_its_own_line() {
+        let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
+        ui.notices = vec![
+            crate::notify::Notice { from: "dws".into(), text: "许倩：就 1.4".into(), md: Some("/tmp/a.md".into()) },
+            crate::notify::Notice { from: "goal".into(), text: "goal 1 进行中".into(), md: None },
+        ];
+        let lines = notices_body(&ui, 60);
+        let texts: Vec<String> = lines.iter()
+            .map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        assert_eq!(texts, vec!["▍ dws", "  许倩：就 1.4", "  详情 →", "", "▍ goal", "  goal 1 进行中"], "一条一块、块间空行、正文与详情同缩进");
+        assert!(lines[2].web.iter().any(|(_, _, u)| u.ends_with("a.md")), "详情仍要点得开");
     }
 }
