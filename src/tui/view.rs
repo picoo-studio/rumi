@@ -412,12 +412,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     Entry::Tool { name, hint, done: false, .. } => Some((name.as_str(), hint.as_str())),
                     _ => None,
                 });
-                let (main_txt, tail_txt) = status_parts(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()), &ui.reasoning_summary);
+                let state_elapsed = if active.is_none() && !ui.reasoning_summary.is_empty() {
+                    ui.reasoning_last_at.map(|t| t.elapsed())
+                } else {
+                    ui.active_since.map(|t| t.elapsed())
+                };
                 let mut spans = vec![Span::raw(BODY_INDENT)];
-                spans.extend(spotlight_spans(&p, &main_txt));
-                if !tail_txt.is_empty() {
-                    spans.push(Span::styled(tail_txt, Style::default().fg(p.dim).add_modifier(Modifier::DIM)));
-                }
+                spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), state_elapsed, &ui.reasoning_summary)));
                 let lines = wrapped_lines(wrap_lines(spans, width, BODY_INDENT.len()));
                 total += lines.len();
                 blocks.push(BlockRef::Owned(lines));
@@ -733,40 +734,30 @@ fn shell_summary(raw: &str) -> String {
     String::new()
 }
 
-fn status_parts(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>, reasoning: &str) -> (String, String) {
+fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>, reasoning: &str) -> String {
     match active {
         Some(("shell", hint)) => {
-            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
-                if s >= 15 { format!("  {s}s · 等待外部响应") } else { format!("  {s}s") }
-            }).unwrap_or_default();
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 5).map(|s| format!("  {s}s")).unwrap_or_default();
             let summary = shell_summary(hint);
             let main = if summary.is_empty() { "正在执行 shell".into() } else { format!("正在执行 {summary}") };
-            (main, secs)
+            format!("{main}{secs}")
         }
         Some((name, hint)) => {
-            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
-                if s >= 15 { format!("  {s}s · 等待外部响应") } else { format!("  {s}s") }
-            }).unwrap_or_default();
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 5).map(|s| format!("  {s}s")).unwrap_or_default();
             let prefix = match human_action(name) {
                 Some(label) => format!("正在{label}"),
                 None => format!("正在 {name}"),
             };
             let main = if hint.is_empty() { prefix } else { format!("{prefix}：{hint}") };
-            (main, secs)
+            format!("{main}{secs}")
         }
-        None if streaming => ("正在回复…".into(), String::new()),
+        None if streaming => "正在回复…".into(),
         None => {
-            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 3).map(|s| format!("  {s}s")).unwrap_or_default();
-            let main = if reasoning.is_empty() { "正在思考中".into() } else { format!("正在思考：{reasoning}") };
-            (main, secs)
+            let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 5).map(|s| format!("  {s}s")).unwrap_or_default();
+            let main = if reasoning.is_empty() { "正在琢磨".into() } else { reasoning.to_string() };
+            format!("{main}{secs}")
         }
     }
-}
-
-#[cfg(test)]
-fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>, reasoning: &str) -> String {
-    let (m, t) = status_parts(active, streaming, elapsed, reasoning);
-    format!("{m}{t}")
 }
 
 /// Spotlight sweep: 80ms per cell, bright core sweeps left-to-right across the text.
@@ -1253,20 +1244,23 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let status = rows.iter().position(|row| row.contains("正在回复…")).unwrap();
         assert_eq!(status, body + 2, "{rows:?}");
         assert!(rows[body + 1].trim().is_empty());
-        assert_eq!(status_text(None, false, None, ""), "正在思考中");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(2)), ""), "正在思考中");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(6)), ""), "正在思考中  6s");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "核对流式事件字段"), "正在思考：核对流式事件字段  4s");
+        assert_eq!(status_text(None, false, None, ""), "正在琢磨");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(2)), ""), "正在琢磨");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), ""), "正在琢磨");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(6)), ""), "正在琢磨  6s");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(3)), "核对流式事件字段"), "核对流式事件字段");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(6)), "核对流式事件字段"), "核对流式事件字段  6s");
         assert_eq!(status_text(Some(("read", "")), false, None, ""), "正在 read");
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None, ""), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在联网搜索：rust");
         assert_eq!(status_text(Some(("read", "")), true, None, ""), "正在 read");
         assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9)), ""), "正在执行 shell  9s");
-        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B executors/manas/checks.py")), false, Some(Duration::from_secs(4)), ""), "正在执行 checks.py  4s");
+        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B executors/manas/checks.py")), false, Some(Duration::from_secs(4)), ""), "正在执行 checks.py");
+        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B executors/manas/checks.py")), false, Some(Duration::from_secs(6)), ""), "正在执行 checks.py  6s");
         assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None, ""), "正在执行 git status");
         assert_eq!(shell_summary("cd ~/repo && env -u NO_COLOR timeout 300 cargo test --all-targets 2>&1 | tail -5"), "cargo test");
         assert_eq!(shell_summary("sh scripts/gate.sh"), "gate.sh");
-        assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18)), ""), "正在 aide__await_sessions  18s · 等待外部响应");
+        assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18)), ""), "正在 aide__await_sessions  18s");
     }
 
     #[test]
