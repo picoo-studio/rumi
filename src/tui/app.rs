@@ -98,6 +98,8 @@ pub(super) struct UiState {
     pub(super) cwd_label: String,
     pub(super) entries: Vec<Entry>,
     pub(super) streaming: String,
+    /// 本轮进行中的思考流临时缓冲（不落盘，只在状态行取最新一句摘要；ToolStart/Finished 清空）。
+    pub(super) reasoning: String,
     pub(super) active_tool: Option<String>,
     /// 当前正在跑的那个工具是什么时候开始的；仅用于在状态行上显示已跑秒数。
     pub(super) active_since: Option<Instant>,
@@ -199,6 +201,7 @@ impl UiState {
         *current.lock().unwrap_or_else(|e| e.into_inner()) = model_name.clone();
         Self {
             palette, model_name, models: Vec::new(), current, cwd_label: crate::turn::redact_home(&cwd.to_string_lossy(), crate::turn::home_dir().as_deref()), cwd, entries: Vec::new(), streaming: String::new(),
+            reasoning: String::new(),
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
@@ -276,6 +279,7 @@ impl UiState {
         self.steer.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !self.running { return; }
         self.running = false;
+        self.reasoning.clear();
         self.active_tool = None;
         self.active_since = None;
         for entry in &mut self.entries {

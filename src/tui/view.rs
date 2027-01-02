@@ -414,7 +414,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     _ => None,
                 });
                 let mut spans = vec![Span::raw(BODY_INDENT)];
-                spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()))));
+                spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()), &ui.reasoning)));
                 let lines = wrapped_lines(wrap_lines(spans, width, BODY_INDENT.len()));
                 total += lines.len();
                 blocks.push(BlockRef::Owned(lines));
@@ -652,7 +652,35 @@ fn stream_split_at(text: &str) -> usize {
 
 /// 末尾那一行状态：正在跑的工具有名字与参数（跑完就消失，不落行），否则是思考/回复中。
 /// 长命令（如构建）期间把已跑秒数写出来，等的人至少知道在等什么、等多久。
-fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>) -> String {
+fn human_action(name: &str) -> Option<&'static str> {
+    match name {
+        "web_search" => Some("联网搜索"),
+        "web_fetch" => Some("阅读网页"),
+        "subagent" => Some("子代理"),
+        "job_output" => Some("查看后台"),
+        "job_kill" => Some("停止后台"),
+        "manas__note_read" | "manas__note_list" | "manas__note_search" => Some("查笔记"),
+        "manas__note_write" => Some("写笔记"),
+        "manas__task_list" | "manas__task_get" | "manas__task_pull" => Some("查任务"),
+        "manas__task_create" | "manas__task_update" | "manas__task_add_node" => Some("改任务"),
+        "manas__goal_list" | "manas__goal_get" | "manas__goal_eligible" => Some("查目标"),
+        "manas__goal_create" | "manas__goal_update" => Some("改目标"),
+        "manas__dict_list" | "manas__dict_get" | "manas__dict_search" => Some("查术语"),
+        _ => None,
+    }
+}
+
+/// 从思维链流式缓冲里取最后一条有意义的短句，供状态行实时滚动（最多 38 字）。
+fn reasoning_snippet(raw: &str) -> Option<String> {
+    let frag = raw.split(['\n', '。', '；', '！', '？'])
+        .map(|s| s.trim().trim_matches(|c: char| matches!(c, '*' | '`' | '#' | '-' | ' ')))
+        .rfind(|s| s.chars().count() >= 4)?;
+    let n = frag.chars().count();
+    if n <= 38 { Some(frag.to_string()) }
+    else { Some(format!("{}…", frag.chars().take(37).collect::<String>())) }
+}
+
+fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>, reasoning: &str) -> String {
     match active {
         Some(("shell", hint)) => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
@@ -664,12 +692,16 @@ fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Du
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 2).map(|s| {
                 if s >= 15 { format!("（{s}s · 等待外部响应）") } else { format!("（{s}s）") }
             }).unwrap_or_default();
-            if hint.is_empty() { format!("正在 {name}{secs}") } else { format!("正在 {name}：{hint}{secs}") }
+            let label = human_action(name).unwrap_or(name);
+            if hint.is_empty() { format!("正在 {label}{secs}") } else { format!("正在 {label}：{hint}{secs}") }
         }
         None if streaming => "正在回复…".into(),
         None => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 3).map(|s| format!("（{s}s）")).unwrap_or_default();
-            format!("正在思考中{secs}")
+            match reasoning_snippet(reasoning) {
+                Some(snip) => format!("正在思考{secs}：{snip}"),
+                None => format!("正在思考中{secs}"),
+            }
         }
     }
 }
@@ -1158,16 +1190,18 @@ use crate::tui::app::TOKEN_HOLD_MS;
         let status = rows.iter().position(|row| row.contains("正在回复…")).unwrap();
         assert_eq!(status, body + 2, "{rows:?}");
         assert!(rows[body + 1].trim().is_empty());
-        assert_eq!(status_text(None, false, None), "正在思考中");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(2))), "正在思考中");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(6))), "正在思考中（6s）");
-        assert_eq!(status_text(Some(("read", "")), false, None), "正在 read");
-        assert_eq!(status_text(Some(("read", "src/main.rs")), false, None), "正在 read：src/main.rs");
-        assert_eq!(status_text(Some(("read", "")), true, None), "正在 read");
-        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9))), "正在执行shell 9s");
-        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2))), "正在执行shell：cd /tmp && python3 -B a.py 2s");
-        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None), "正在执行shell：/usr/bin/git status");
-        assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18))), "正在 aide__await_sessions（18s · 等待外部响应）");
+        assert_eq!(status_text(None, false, None, ""), "正在思考中");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(2)), ""), "正在思考中");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(6)), ""), "正在思考中（6s）");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "**分析**\n确认 StreamEvent 字段"), "正在思考（4s）：确认 StreamEvent 字段");
+        assert_eq!(status_text(Some(("read", "")), false, None, ""), "正在 read");
+        assert_eq!(status_text(Some(("read", "src/main.rs")), false, None, ""), "正在 read：src/main.rs");
+        assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在 联网搜索：rust");
+        assert_eq!(status_text(Some(("read", "")), true, None, ""), "正在 read");
+        assert_eq!(status_text(Some(("shell", "")), false, Some(Duration::from_secs(9)), ""), "正在执行shell 9s");
+        assert_eq!(status_text(Some(("shell", "cd /tmp && python3 -B a.py")), false, Some(Duration::from_secs(2)), ""), "正在执行shell：cd /tmp && python3 -B a.py 2s");
+        assert_eq!(status_text(Some(("shell", "/usr/bin/git status")), false, None, ""), "正在执行shell：/usr/bin/git status");
+        assert_eq!(status_text(Some(("aide__await_sessions", "")), false, Some(Duration::from_secs(18)), ""), "正在 aide__await_sessions（18s · 等待外部响应）");
     }
 
     #[test]

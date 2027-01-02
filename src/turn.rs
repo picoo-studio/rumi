@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 pub(crate) enum AgentMsg {
     TextDelta(String),
+    ReasoningDelta(String),
     ToolStart(ToolCall),
     ToolDone(ToolResult),
     Retried,
@@ -265,6 +266,11 @@ pub(crate) async fn run(agent: &Agent, user_msg: Message, history: Vec<Arc<Messa
                         step_text.push_str(&text);
                     }
                     let _ = tx.send(AgentMsg::TextDelta(text));
+                }
+                Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning { text, .. }))) => {
+                    if !text.is_empty() {
+                        let _ = tx.send(AgentMsg::ReasoningDelta(text));
+                    }
                 }
                 Ok(MultiTurnStreamItem::ToolExecutionStarted { tool_call }) => {
                     saw_tool = true;

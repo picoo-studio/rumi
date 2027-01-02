@@ -62,7 +62,7 @@ fn attach_panel_context(prompt: String, ui: &UiState) -> String {
 fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>, push_user: bool) {
     if push_user { ui.entries.push(Entry::User { text: prompt.clone() }); }
     let model_prompt = attach_panel_context(prompt, ui);
-    ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); ui.scroll_from_bottom = 0; ui.running = true;
+    ui.streaming.clear(); ui.reasoning.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); ui.scroll_from_bottom = 0; ui.running = true;
     if let Some(a) = &ui.approval { a.cancel(); }
     ui.pending_approval = None; ui.approval_reply = None;
     if let Some(u) = &ui.undo { u.begin_turn(); }
@@ -92,8 +92,16 @@ fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &
 pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
     match msg {
         AgentMsg::TextDelta(delta) => ui.streaming.push_str(&delta),
+        AgentMsg::ReasoningDelta(delta) => {
+            ui.reasoning.push_str(&delta);
+            if ui.reasoning.len() > 4096 {
+                let tail: String = ui.reasoning.chars().rev().take(1024).collect::<String>().chars().rev().collect();
+                ui.reasoning = tail;
+            }
+        }
         AgentMsg::ToolStart(call) => {
             ui.flush_streaming();
+            ui.reasoning.clear();
             let name = call.function.name.to_string(); let hint = tool_arg_hint(&name, &call.function.arguments);
             ui.active_tool = Some(name.clone()); ui.active_since = Some(Instant::now());
             ui.entries.push(Entry::Tool { call_id: Some(call.id), name, hint, done: false, is_err: false });
@@ -116,10 +124,10 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 }
             }
         }
-        AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
-        AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
+        AgentMsg::Retried => { ui.streaming.clear(); ui.reasoning.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
+        AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.reasoning.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::Finished { output, messages } => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear(); ui.want_repaint = true;
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear(); ui.reasoning.clear(); ui.want_repaint = true;
             if let Some(a) = &ui.approval { a.cancel(); }
             if let Some(u) = &ui.undo { u.commit_turn(); }
             ui.pending_approval = None;
@@ -132,7 +140,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             }
         }
         AgentMsg::Failed(err) => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming(); ui.want_repaint = true;
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.reasoning.clear(); ui.flush_streaming(); ui.want_repaint = true;
             if let Some(a) = &ui.approval { a.cancel(); }
             if let Some(u) = &ui.undo { u.commit_turn(); }
             ui.pending_approval = None;
@@ -194,6 +202,9 @@ fn tool_arg_hint(name: &str, value: &rig_core::serde_json::Map<String, rig_core:
         }).unwrap_or_default(),
         "search" => get("pattern").map(|p| truncate_chars(p, 48)).unwrap_or_default(),
         "subagent" => get("task").map(|t| truncate_chars(t, 42)).unwrap_or_default(),
+        "web_search" => get("query").map(|q| truncate_chars(q, 42)).unwrap_or_default(),
+        "web_fetch" => get("url").map(|u| truncate_chars(u, 48)).unwrap_or_default(),
+        "job_output" | "job_kill" => get("id").map(|id| id.to_string()).unwrap_or_default(),
         "shell" => get("command").map(|c| {
             let t = c.trim_start();
             let rest = t.strip_prefix("set -euo pipefail;").or_else(|| t.strip_prefix("set -e;")).or_else(|| t.strip_prefix("set -e\n")).unwrap_or(t);
