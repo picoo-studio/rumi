@@ -14,11 +14,15 @@ const KEEP_ROUNDS: usize = 10;
 const FOLD_TOOL_CHARS: usize = 2000;
 const FOLD_HEAD: usize = 300;
 /// 每条消息进摘要提示时最多保留的字符数。
-const PER_MSG_CAP: usize = 2000;
+const PER_MSG_CAP: usize = 1200;
+/// 工具结果进摘要提示时最多保留的字符数（代码/日志等占字大户只需留头）。
+const TOOL_RESULT_CAP: usize = 600;
+/// 工具调用参数进摘要提示时最多保留的字符数（避免 write 等大参数占满输入）。
+const TOOL_CALL_ARGS_CAP: usize = 300;
 /// 摘要提示里旧对话文字的总额上限（超了留头、留尾、标省略）。
-const TRANSCRIPT_CAP: usize = 200_000;
+const TRANSCRIPT_CAP: usize = 60_000;
 /// 摘要请求的输出上限。
-const SUMMARY_MAX_TOKENS: u64 = 2048;
+const SUMMARY_MAX_TOKENS: u64 = 1024;
 
 const SUMMARY_PREAMBLE: &str =
     "你是对话压缩助手。只输出 Markdown 摘要；不要调用工具，不要复述原文，不要编造没发生的事。";
@@ -86,7 +90,7 @@ pub(crate) async fn run(client: &OpenAI, model: &str, cwd: &Path, messages: Vec<
         "把下面这段较早的对话历史压缩成结构化摘要，供后续对话接着用（后面还会看到最近一段原文，所以摘要要覆盖更早的内容）。\n\
 用中文 Markdown，按这些小节写（没有就写「无」）：\n\
 ## 目标与任务\n## 用户偏好与禁忌（用户明确说过的要求 / 不要做的事）\n## 已定口径与决策\n## 做过的动作与结果（保留关键路径、commit、Issue 号、数字）\n## 在途 / 未完成 / 待定\n## 试过不行的路 / 注意的坑\n\
-要求：只写事实，不编造；不确定的写「不确定」；保留关键标识（路径、commit、Issue 号、数字）；控制在 1200 字以内。\n\n===== 较早的对话（共 {} 条消息）=====\n{}",
+要求：只写事实，不编造；不确定的写「不确定」；保留关键标识（路径、commit、Issue 号、数字）；控制在 800 字以内。\n\n===== 较早的对话（共 {} 条消息）=====\n{}",
         old.len(),
         transcript_text(old),
     );
@@ -212,9 +216,43 @@ fn cap_text(text: &str, max: usize) -> String {
     format!("{head}…（截断 {n} 字）")
 }
 
-/// 旧对话的纯文本：每条截断到 `PER_MSG_CAP`；总额超过 `TRANSCRIPT_CAP` 时留头留尾并标省略条数。
+/// 专门给摘要提示用的消息纯文本：剔除 `[思考]`（Reasoning 不进摘要），工具调用参数与工具结果按更紧的上限先截断。
+fn summary_message_text(message: &Message) -> String {
+    match message {
+        Message::System { content } => format!("[系统] {content}"),
+        Message::User { content } => content.iter().map(|c| match c {
+            UserContent::Text(t) => t.text.clone(),
+            UserContent::ToolResult(r) => {
+                let body: Vec<String> = r.content.iter().map(|c| match c {
+                    ToolResultContent::Text(t) => t.text.clone(),
+                    ToolResultContent::Json { value } => value.to_string(),
+                    ToolResultContent::Image(_) => "[图片]".into(),
+                }).collect();
+                format!("[工具结果 {}] {}", r.name, cap_text(&body.join("\n"), TOOL_RESULT_CAP))
+            }
+            UserContent::Image(_) => "[图片]".into(),
+            _ => "[其他内容]".into(),
+        }).collect::<Vec<_>>().join("\n"),
+        Message::Assistant(a) => a.content.iter().filter_map(|c| match c {
+            AssistantContent::Text(t) => Some(t.text.clone()),
+            AssistantContent::ToolCall(tc) => {
+                let args = serde_json::to_string(&tc.function.arguments).unwrap_or_default();
+                Some(format!("[调用 {}] {}", tc.function.name, cap_text(&args, TOOL_CALL_ARGS_CAP)))
+            }
+            AssistantContent::Reasoning(_) => None,
+            AssistantContent::Image(_) => Some("[图片]".into()),
+            _ => Some("[其他内容]".into()),
+        }).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// 旧对话的纯文本：剔除思考过程、压紧工具输入输出，每条截断到 `PER_MSG_CAP`；总额超过 `TRANSCRIPT_CAP` 时留头留尾并标省略条数。
 fn transcript_text(messages: &[Message]) -> String {
-    let parts: Vec<String> = messages.iter().map(|m| cap_text(&message_text(m), PER_MSG_CAP)).collect();
+    let parts: Vec<String> = messages
+        .iter()
+        .map(|m| cap_text(&summary_message_text(m), PER_MSG_CAP))
+        .filter(|s| !s.is_empty())
+        .collect();
     let total: usize = parts.iter().map(|s| s.chars().count() + 8).sum();
     if total <= TRANSCRIPT_CAP {
         return parts.join("\n");
@@ -339,5 +377,39 @@ mod tests {
         let transcript = transcript_text(&many);
         assert!(transcript.contains("中间省略"), "总额超上限要留头留尾并标省略");
         assert!(transcript.chars().count() < TRANSCRIPT_CAP + 100, "总额仍受上限约束");
+    }
+
+    #[test]
+    fn transcript_drops_reasoning_and_tightly_caps_tool_payloads() {
+        use rig_core::message::{AssistantMessage, Reasoning, Text, ToolCall, ToolFunction, ToolName, ToolResult};
+        let call_id = rig_core::message::CallId::from_wire("c1");
+        let msgs = vec![
+            Message::Assistant(AssistantMessage::new(vec![
+                AssistantContent::Reasoning(Reasoning::new("这是很长的内部思考过程")),
+                AssistantContent::ToolCall(ToolCall {
+                    id: call_id.clone(),
+                    function: ToolFunction {
+                        name: ToolName::new("write").unwrap(),
+                        arguments: serde_json::json!({"content": "a".repeat(TOOL_CALL_ARGS_CAP + 400)}).as_object().unwrap().clone(),
+                        invalid_arguments: None,
+                    },
+                    native: None,
+                }),
+                AssistantContent::text("已写入。"),
+            ])),
+            Message::User {
+                content: vec![UserContent::ToolResult(ToolResult {
+                    call: call_id,
+                    name: ToolName::new("shell").unwrap(),
+                    content: vec![ToolResultContent::Text(Text::new("r".repeat(TOOL_RESULT_CAP + 400)))],
+                    is_error: false,
+                })],
+            },
+        ];
+        let transcript = transcript_text(&msgs);
+        assert!(!transcript.contains("内部思考过程"), "摘要输入应剔除 Reasoning：{transcript}");
+        assert!(transcript.contains("已写入。"), "助手正文要保留：{transcript}");
+        assert!(transcript.contains("[调用 write]") && transcript.contains("截断"), "大工具参数要按 TOOL_CALL_ARGS_CAP 截断：{transcript}");
+        assert!(transcript.contains("[工具结果 shell]") && transcript.contains("截断"), "大工具结果要按 TOOL_RESULT_CAP 截断：{transcript}");
     }
 }
