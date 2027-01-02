@@ -42,8 +42,10 @@ pub(super) enum Entry {
 pub(super) struct Group {
     pub(super) grouped: bool,
     pub(super) named: bool,
-    /// 这段是当前会话最新一条回复且不在生成中：里面的 `rumi-choice` 选项可点；其余情况选项压灰。
+    /// 这段是当前会话最新一条回复且不在生成中：里面的 `rumi-choice` 选项可点；其余情况选项失活。
     pub(super) choices_live: bool,
+    /// 紧随这段回复之后的第一条用户消息在 `entries` 里的下标（用于给已选中的 `rumi-choice` 选项画删除线）。
+    pub(super) chosen_reply: Option<usize>,
 }
 
 #[derive(Default)]

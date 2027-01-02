@@ -74,12 +74,13 @@ pub(super) fn wrap_link_lines(spans: Vec<LinkSpan>, width: usize, hang: usize) -
     }).collect()
 }
 
-/// 对话流或文档面板：只有最新回复且不在生成中时，`rumi-choice` 选项才是可点链接。
+/// 对话流或文档面板：只有最新回复且不在生成中时，`rumi-choice` 选项才是可点链接；
+/// `chosen` 是紧随该条回复之后的用户原话（用于给已选中的那一项加划线标记）。
 #[derive(Clone, Copy)]
-enum RenderMode { Chat { choices_live: bool }, Doc }
+enum RenderMode<'a> { Chat { choices_live: bool, chosen: Option<&'a str> }, Doc }
 
-pub(super) fn render(ui: &UiState, text: &str, width: usize, choices_live: bool) -> Vec<RenderLine> {
-    render_with(ui, text, width.max(12), RenderMode::Chat { choices_live }, None, None, dicts::table()).0
+pub(super) fn render(ui: &UiState, text: &str, width: usize, choices_live: bool, chosen: Option<&str>) -> Vec<RenderLine> {
+    render_with(ui, text, width.max(12), RenderMode::Chat { choices_live, chosen }, None, None, dicts::table()).0
 }
 
 /// `doc_dir`：正在读的那篇笔记所在目录——笔记里的相对 `.md` 链接按它解析（不给就按 cwd）。
@@ -89,10 +90,8 @@ pub(super) fn render_doc(ui: &UiState, doc_name: &str, text: &str, width: usize,
     RenderedDoc { frontmatter, lines, toc }
 }
 
-fn render_with(ui: &UiState, text: &str, width: usize, mode: RenderMode, skip_h1: Option<&str>, md_base: Option<&Path>, dicts: Arc<dicts::Table>) -> (Vec<RenderLine>, Vec<TocEntry>) {
-    let reader = matches!(mode, RenderMode::Doc);
-    let choices_live = matches!(mode, RenderMode::Chat { choices_live: true });
-    let mut b = MdBuilder::new(ui, reader, skip_h1, width, md_base, dicts, choices_live);
+fn render_with(ui: &UiState, text: &str, width: usize, mode: RenderMode<'_>, skip_h1: Option<&str>, md_base: Option<&Path>, dicts: Arc<dicts::Table>) -> (Vec<RenderLine>, Vec<TocEntry>) {
+    let mut b = MdBuilder::new(ui, mode, skip_h1, width, md_base, dicts);
     b.run(text);
     b.flush();
     while b.out.last().is_some_and(|l| l.line.spans.is_empty()) { b.out.pop(); }
@@ -154,8 +153,10 @@ struct MdBuilder<'a> {
     pending_gap: bool, h2_count: usize, item_kw: bool, md_base: Option<PathBuf>,
     /// 术语词表：对话流与 md 详情面板都套（`None` 就不做词条链接）。
     dicts: Option<Arc<dicts::Table>>,
-    /// 最新一段回复且不在生成中：`rumi-choice` 选项是可点的下划线链接；否则（旧回复／生成中／文档面板）只把文字压灰。
+    /// 最新一段回复且不在生成中：`rumi-choice` 选项是可点的下划线链接；否则（旧回复／生成中／文档面板）失活。
     choices_live: bool,
+    /// 紧随该条回复之后的用户原话（trim 后）：与某个 `rumi-choice` 的完整选项句相等时，给该项加划线标记。
+    chosen: Option<&'a str>,
     /// 正在收集一个 `rumi-choice` 链接的分段文字：整段是发回的完整选项句，被加粗/强调的段是可点关键词。
     choice_parts: Option<Vec<ChoicePart>>,
     /// 选项链接里正在强调中的嵌套深度（>0 表示当前文字是关键词）。
@@ -163,14 +164,19 @@ struct MdBuilder<'a> {
 }
 
 impl<'a> MdBuilder<'a> {
-    fn new(ui: &'a UiState, reader: bool, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>, dict: Arc<dicts::Table>, choices_live: bool) -> Self {
+    fn new(ui: &'a UiState, mode: RenderMode<'a>, skip_h1: Option<&'a str>, width: usize, md_base: Option<&Path>, dict: Arc<dicts::Table>) -> Self {
+        let reader = matches!(mode, RenderMode::Doc);
+        let (choices_live, chosen) = match mode {
+            RenderMode::Chat { choices_live, chosen } => (choices_live, chosen),
+            RenderMode::Doc => (false, None),
+        };
         Self {
             ui, reader, skip_h1, width, md_base: md_base.map(Path::to_path_buf), lines: vec![MdLine::new(0)], out: Vec::new(),
             toc: Vec::new(), styles: vec![Style::default().fg(ui.palette.body)], lists: Vec::new(),
             quote_depth: 0, item_depth: 0, in_code: false, in_link: false, url: None, md_dest: None,
             at_start: true, table: None, active_h: None, pending_h1: None, seen_body: false,
             after_h: false, item_loose: Vec::new(), list_loose: Vec::new(), pending_gap: false,
-            h2_count: 0, item_kw: false, dicts: Some(dict), choices_live, choice_parts: None, choice_strong: 0,
+            h2_count: 0, item_kw: false, dicts: Some(dict), choices_live, chosen, choice_parts: None, choice_strong: 0,
         }
     }
     fn style(&self) -> Style { *self.styles.last().unwrap_or(&Style::default()) }
@@ -183,8 +189,8 @@ impl<'a> MdBuilder<'a> {
         else { parts.push(ChoicePart { text: text.to_string(), key }); }
     }
 
-    /// 一个 `rumi-choice` 链接收尾：整句是点击后发回的回答；只有强调过的词带可点下划线，
-    /// 没强调就整句可点（兼容旧写法）。历史/生成中/文档面板整段压灰，不带目标。
+    /// 一个 `rumi-choice` 链接收尾：整句是点击后发回的回答；结论词（强调段）始终正文加粗高亮；
+    /// 可点态加主题色下划线并挂命中目标；选过之后（`chosen == Some(payload)`）整项加划线标记；其余旧选项压灰。
     fn finish_choice(&mut self) {
         let Some(parts) = self.choice_parts.take() else { return };
         self.choice_strong = 0;
@@ -192,10 +198,8 @@ impl<'a> MdBuilder<'a> {
         if payload.is_empty() { return; }
         let p = self.ui.palette;
         let has_key = parts.iter().any(|part| part.key && !part.text.trim().is_empty());
-        if !self.choices_live {
-            self.push_spans(vec![LinkSpan::styled(payload, Style::default().fg(p.dim))]);
-        } else {
-            let key_style = Style::default().fg(p.body).underline_color(p.accent).add_modifier(Modifier::UNDERLINED);
+        if self.choices_live {
+            let key_style = Style::default().fg(p.body).underline_color(p.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             let plain_style = Style::default().fg(p.body);
             let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
                 if part.key || !has_key {
@@ -203,6 +207,22 @@ impl<'a> MdBuilder<'a> {
                 } else {
                     LinkSpan::styled(part.text, plain_style)
                 }
+            }).collect::<Vec<_>>();
+            self.push_spans(spans);
+        } else if self.chosen.is_some_and(|c| c == payload) {
+            let key_style = Style::default().fg(p.body).add_modifier(Modifier::BOLD | Modifier::CROSSED_OUT);
+            let plain_style = Style::default().fg(p.dim).add_modifier(Modifier::CROSSED_OUT);
+            let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
+                let st = if part.key || !has_key { key_style } else { plain_style };
+                LinkSpan::styled(part.text, st)
+            }).collect::<Vec<_>>();
+            self.push_spans(spans);
+        } else {
+            let key_style = Style::default().fg(p.dim).add_modifier(Modifier::BOLD);
+            let plain_style = Style::default().fg(p.dim);
+            let spans = parts.into_iter().filter(|part| !part.text.is_empty()).map(|part| {
+                let st = if part.key || !has_key { key_style } else { plain_style };
+                LinkSpan::styled(part.text, st)
             }).collect::<Vec<_>>();
             self.push_spans(spans);
         }
@@ -912,22 +932,22 @@ mod tests {
         let a = "https://aide.example.test/?tenantCode=abc&sessionId=SES_42#detail";
         let b = "https://aide.example.test/?tenantCode=abc&sessionId=SES_99";
         let text = format!("[相同]({a}) [相同]({b}) {a}\n\n| 项目 | 链接 |\n|---|---|\n| A | [`打开会话`]({b}) |");
-        let lines = render(&ui, &text, 70, true);
+        let lines = render(&ui, &text, 70, true, None);
         let urls: Vec<_> = lines.iter().flat_map(|line| line.web.iter().map(|(_, _, url)| url.as_ref())).collect();
         assert_eq!(&urls[..3], &[a, b, a]);
         assert!(urls[3..].contains(&b));
         assert!(!join(&lines).contains("sessionId="));
         let doc = render_doc(&ui, "笔记", &text, 20, None);
         assert!(doc.lines.iter().any(|line| line.web.iter().any(|(_, _, url)| url.as_ref() == b)));
-        assert_eq!(render(&ui, &format!("- {a}"), 60, true).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
-        assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60, true).iter().all(|l| l.web.is_empty()));
+        assert_eq!(render(&ui, &format!("- {a}"), 60, true, None).iter().flat_map(|l| &l.web).next().unwrap().2.as_ref(), a);
+        assert!(render(&ui, "[禁止](file:///tmp/other) [禁止](javascript:alert%281%29)", 60, true, None).iter().all(|l| l.web.is_empty()));
     }
 
     #[test]
     fn inline_code_stays_whole_and_pads_its_background() {
         let ui = truecolor_ui();
         let md = "前缀文字前缀文字前缀文字前缀文字 `#[tokio::test]` 后缀说明";
-        let lines = render(&ui, md, 40, true);
+        let lines = render(&ui, md, 40, true, None);
         let rows: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert!(rows.iter().any(|r| r.contains("#[tokio::test]")), "代码块被拦腰断了：{rows:?}");
         let code = lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("#[tokio::test]")).unwrap();
@@ -939,7 +959,7 @@ mod tests {
     fn list_item_labels_auto_bold_in_chat() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "- 角色：负责调度\n- 说明文字没有标签\n\n段落里的 角色：不该自动加粗", 60, true);
+        let lines = render(&ui, "- 角色：负责调度\n- 说明文字没有标签\n\n段落里的 角色：不该自动加粗", 60, true, None);
         let spans: Vec<_> = lines.iter().flat_map(|l| &l.line.spans).collect();
         let kw = spans.iter().find(|s| s.content == "角色：").unwrap();
         assert_eq!(kw.style.fg, Some(p.body), "对话里列表项标签也是正文色");
@@ -952,7 +972,7 @@ mod tests {
     fn only_resolvable_links_take_the_link_color() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](docs/ARCHITECTURE.md) [网页](https://a.test)", 80, true);
+        let lines = render(&ui, "[view.rs:95](/tmp/x.rs#L95) [文档](docs/ARCHITECTURE.md) [网页](https://a.test)", 80, true, None);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         let dead = span("view.rs:95");
         assert_eq!(dead.style.fg, Some(p.body), "本地 .rs 路径点不开，不该染链接蓝");
@@ -965,7 +985,7 @@ mod tests {
     fn luminance_tiers_rank_bold_white_over_body_over_aside() {
         let ui = truecolor_ui();
         let p = ui.palette;
-        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](docs/ARCHITECTURE.md)", 80, true);
+        let lines = render(&ui, "> 引用说明\n\n- 列表项 **重点** 正文 `markdown.rs`\n\n见 [路径](docs/ARCHITECTURE.md)", 80, true, None);
         let span = |needle: &str| lines.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("缺 {needle}"));
         assert_eq!(span("引用说明").style.fg, Some(p.dim), "引用块正文落最暗一档");
         assert_eq!(span("• ").style.fg, Some(p.dim), "列表标记落最暗一档");
@@ -977,14 +997,14 @@ mod tests {
         let inline = span("markdown.rs");
         assert_eq!(inline.content, " markdown.rs ", "行内代码左右各留一格背景色作间距");
         assert_eq!(inline.style.bg, Some(p.code_bg), "留白也带代码底色，背景不贴着字");
-        let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40, true);
+        let h = render(&ui, "## 标题\n结论 **白粗** 正文\n\n- 标签 **项名**：说明", 40, true, None);
         let h1 = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("标题")).unwrap();
         assert_eq!(h1.style.fg, Some(p.self_corner), "聊天里的标题与加粗同为白");
         let para_bold = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("白粗")).unwrap();
         assert_eq!(para_bold.style.fg, Some(p.self_corner), "段落里的加粗才是第一档纯白");
         let li_bold = h.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项名")).unwrap();
         assert_eq!(li_bold.style.fg, Some(p.body), "列表项的标签用正文色（不抢纯白）");
-        let table = render(&ui, "| 项 | 值 |\n|---|---|\n| 行数 | 3,980 |", 40, true);
+        let table = render(&ui, "| 项 | 值 |\n|---|---|\n| 行数 | 3,980 |", 40, true, None);
         let head = table.iter().flat_map(|l| &l.line.spans).find(|s| s.content.contains("项")).unwrap();
         assert_eq!(head.style.fg, Some(p.body), "表头（列头）用正文色加粗");
         assert!(head.style.add_modifier.contains(Modifier::BOLD));
@@ -1041,45 +1061,63 @@ mod tests {
         let ui = truecolor_ui();
         let p = ui.palette;
         let md = "要现在升级吗？\n\n- [**升级**：装好新版本并重启当前会话](rumi-choice)\n- [风险很低，可以**直接合入** main，我再推送](rumi-choice)";
-        let live = render(&ui, md, 80, true);
+        let live = render(&ui, md, 80, true, None);
         let spans: Vec<_> = live.iter().flat_map(|l| l.line.spans.iter()).collect();
         let key = spans.iter().find(|s| s.content == "升级").expect("句首结论词独立成 span");
         assert_eq!(key.style.fg, Some(p.body), "关键词文字是正文色，不是链接蓝");
         assert_eq!(key.style.underline_color, Some(p.accent), "下划线用主题色");
+        assert!(key.style.add_modifier.contains(Modifier::BOLD), "关键词加粗高亮");
         assert!(key.style.add_modifier.contains(Modifier::UNDERLINED), "关键词带下划线");
         let rest = spans.iter().find(|s| s.content.contains("装好新版本")).expect("整句其余是普通正文");
         assert_eq!(rest.style.fg, Some(p.body));
         assert!(!rest.style.add_modifier.contains(Modifier::UNDERLINED), "其余正文不带下划线");
+        assert!(!rest.style.add_modifier.contains(Modifier::BOLD), "其余正文不加粗");
         let webs: Vec<_> = live.iter().flat_map(|l| l.web.iter().map(|(_, _, u)| u.to_string())).collect();
         assert!(webs.contains(&"rumi-choice:升级：装好新版本并重启当前会话".to_string()), "{webs:?}");
         assert!(webs.iter().all(|u| u != "rumi-choice:升级"), "点关键词发回的是整句，不是关键词本身：{webs:?}");
-        // 句中关键动词：同一句里只有加粗动词带下划线和目标，前后都是普通正文。
+        // 句中关键动词：同一句里只有加粗动词带加粗、下划线和目标，前后都是普通正文。
         let verb = spans.iter().find(|s| s.content == "直接合入").expect("句中关键动词独立成 span");
         assert_eq!(verb.style.fg, Some(p.body));
         assert_eq!(verb.style.underline_color, Some(p.accent));
-        assert!(verb.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(verb.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
         let before = spans.iter().find(|s| s.content == "风险很低，可以").expect("动词前是普通正文");
         assert!(!before.style.add_modifier.contains(Modifier::UNDERLINED));
         let after = spans.iter().find(|s| s.content.contains("main，我再推送")).expect("动词后是普通正文");
         assert!(!after.style.add_modifier.contains(Modifier::UNDERLINED));
         assert!(webs.contains(&"rumi-choice:风险很低，可以直接合入 main，我再推送".to_string()), "点关键动词发回整句：{webs:?}");
-        // 旧回复/生成中：整项压灰、无下划线、不带目标。
-        let dead = render(&ui, md, 80, false);
+        // 已选过：选中的那项加划线标记（结论词正文加粗+删除线，其余暗色+删除线）；未选的压灰但结论词保留加粗。
+        let chosen = render(&ui, md, 80, false, Some("升级：装好新版本并重启当前会话"));
+        let cs: Vec<_> = chosen.iter().flat_map(|l| l.line.spans.iter()).collect();
+        let c_key = cs.iter().find(|s| s.content == "升级").expect("已选结论词独立成 span");
+        assert_eq!(c_key.style.fg, Some(p.body), "已选结论词保持正文高亮");
+        assert!(c_key.style.add_modifier.contains(Modifier::BOLD | Modifier::CROSSED_OUT), "已选结论词加粗并划线");
+        assert!(!c_key.style.add_modifier.contains(Modifier::UNDERLINED), "已选不再带下划线");
+        let c_rest = cs.iter().find(|s| s.content.contains("装好新版本")).expect("已选正文仍在");
+        assert_eq!(c_rest.style.fg, Some(p.dim));
+        assert!(c_rest.style.add_modifier.contains(Modifier::CROSSED_OUT), "已选整项带划线");
+        let u_key = cs.iter().find(|s| s.content == "直接合入").expect("未选结论词独立成 span");
+        assert_eq!(u_key.style.fg, Some(p.dim));
+        assert!(u_key.style.add_modifier.contains(Modifier::BOLD), "未选结论词保留加粗");
+        assert!(!u_key.style.add_modifier.contains(Modifier::CROSSED_OUT), "未选不划线");
+        assert!(chosen.iter().all(|l| l.web.is_empty()), "选过就没有命中目标");
+        // 旧回复/生成中（未匹配到任何选项）：整项压灰、无下划线、不带目标。
+        let dead = render(&ui, md, 80, false, None);
         let dead_spans: Vec<_> = dead.iter().flat_map(|l| l.line.spans.iter()).collect();
         let gone = dead_spans.iter().find(|s| s.content.contains("装好新版本")).expect("旧选项文字仍在");
         assert_eq!(gone.style.fg, Some(p.dim));
         assert!(!gone.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!gone.style.add_modifier.contains(Modifier::CROSSED_OUT));
         assert!(dead.iter().all(|l| l.web.is_empty()), "灰掉就没有命中目标");
         // 文档面板永远不把 rumi-choice 当可点。
         let doc = render_doc(&ui, "笔记", md, 80, None);
         assert!(doc.lines.iter().all(|l| l.web.is_empty()));
-        // 旧写法（整句链接、没有加粗关键词）：仍整句可点，但样式改成正文色+主题色下划线（不再整句蓝字）。
-        let legacy = render(&ui, "[先不升级](rumi-choice)", 60, true);
+        // 旧写法（整句链接、没有加粗关键词）：仍整句可点，但样式改成正文色+加粗+主题色下划线（不再整句蓝字）。
+        let legacy = render(&ui, "[先不升级](rumi-choice)", 60, true, None);
         let legacy_spans: Vec<_> = legacy.iter().flat_map(|l| l.line.spans.iter()).collect();
         let span = legacy_spans.iter().find(|s| s.content.contains("先不升级")).expect("旧写法仍在");
         assert_eq!(span.style.fg, Some(p.body), "旧写法也不再整句蓝字");
         assert_eq!(span.style.underline_color, Some(p.accent));
-        assert!(span.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(span.style.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
     }
 
 }
