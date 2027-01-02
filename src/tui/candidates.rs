@@ -275,7 +275,9 @@ pub(super) fn row_line(c: &Candidate, sel: bool, col: usize, indent: usize, widt
         let raw = markdown::inline(ui, &c.detail, Style::default().fg(detail_fg));
         let clipped = clip_spans(raw, width - detail_x);
         for sp in clipped {
-            let st = if sel { bg(Style::default().fg(p.ink)) } else { sp.style };   // 选中行整行统一底色
+            // 选中行整行 accent 底＋ink 字；但带自己底色的段（状态徽章、行内代码）保留原样式，
+            // 否则徽章底被高亮底盖掉、状态词就和背景融为一体。
+            let st = if sel && sp.style.bg.is_none() { bg(Style::default().fg(p.ink)) } else { sp.style };
             used += UnicodeWidthStr::width(sp.content.as_ref());
             spans.push(Span::styled(sp.content.to_string(), st));
         }
@@ -398,10 +400,16 @@ mod tests {
         assert_eq!(badge.style.fg, Some(Color::Rgb(232, 112, 112)));
         let rounds = line.spans.iter().find(|s| s.content.contains("184/256")).expect("轮次");
         assert_eq!(rounds.style.fg, Some(p.dim), "轮次压灰");
-        // 选中行：整行统一 accent 底＋ink 字（徽章不抢底色）
+        // 选中行：普通文字走 accent 底＋ink 字；带自己底色的段（徽章）保留原样式，
+        // 不然徽章底被高亮底盖掉、状态词就和背景融为一体了。
         let sel = row_line(&c, true, 4, 2, 80, &ui);
-        assert!(sel.spans.iter().all(|s| s.style.bg == Some(p.accent)), "选中行整行统一底色");
-        assert!(sel.spans.iter().filter(|s| !s.content.trim().is_empty()).all(|s| s.style.fg == Some(p.ink)), "选中行文字统一 ink");
+        let sel_badge = sel.spans.iter().find(|s| s.content.as_ref() == " 已卡住 ").expect("选中行的徽章");
+        assert_eq!(sel_badge.style.bg, Some(Color::Rgb(51, 25, 25)), "徽章保留自己的 20% 暗底");
+        assert_eq!(sel_badge.style.fg, Some(Color::Rgb(232, 112, 112)), "徽章字色不变");
+        assert!(sel.spans.iter().filter(|s| s.style.bg != Some(Color::Rgb(51, 25, 25)))
+                    .all(|s| s.style.bg == Some(p.accent)), "其余段仍是选中行的 accent 底");
+        assert!(sel.spans.iter().filter(|s| !s.content.trim().is_empty() && s.style.bg == Some(p.accent))
+                    .all(|s| s.style.fg == Some(p.ink)), "其余文字统一 ink");
     }
 
     #[test]
