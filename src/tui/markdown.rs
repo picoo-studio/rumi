@@ -206,11 +206,26 @@ impl<'a> MdBuilder<'a> {
         let idx = self.choice_index;
         self.choice_index += 1;
         // 第一条选项上方统一留够 CHOICE_TOP_GAP（2）行空白（直接写进 self.out，避免被 flush 折成 1 行）。
+        // 可点态（尚未回复）时，把选项前紧挨着的那句话（最后一段非空行）染成主题色，回复后自动恢复。
         if !self.reader && idx == 0 {
             let cur_line = self.lines.pop();
             let has_prev = self.lines.iter().any(|l| !l.spans.is_empty()) || self.out.iter().any(|l| !l.line.spans.is_empty());
             if has_prev {
                 self.flush();
+                if self.choices_live {
+                    let mut in_lead = false;
+                    for row in self.out.iter_mut().rev() {
+                        let empty = row.line.spans.is_empty() || row.line.spans.iter().all(|s| s.content.trim().is_empty());
+                        if empty {
+                            if in_lead { break; }
+                            continue;
+                        }
+                        in_lead = true;
+                        for span in &mut row.line.spans {
+                            span.style.fg = Some(p.accent);
+                        }
+                    }
+                }
                 let trailing = self.out.iter().rev().take_while(|l| l.line.spans.is_empty()).count();
                 for _ in trailing..super::candidates::CHOICE_TOP_GAP {
                     self.out.push(RenderLine::default());
@@ -1105,6 +1120,8 @@ mod tests {
         assert!(texts.iter().any(|t| t.starts_with("B. 风险很低")), "次项带 B. 前缀：{texts:?}");
         let first_idx = texts.iter().position(|t| t.starts_with("A. 升级")).unwrap();
         assert!(first_idx >= 2 && texts[first_idx - 1].is_empty() && texts[first_idx - 2].is_empty(), "首条选项上方空 2 行：{texts:?}");
+        let lead = live[0].line.spans.iter().find(|s| s.content.contains("要现在升级吗")).expect("选项前有引导句");
+        assert_eq!(lead.style.fg, Some(p.accent), "可点态：选项前那一句话用主题色显示");
         // 句中关键动词：同一句里只有加粗动词带加粗、下划线和目标，前后都是暗色描述。
         let verb = spans.iter().find(|s| s.content == "直接合入").expect("句中关键动词独立成 span");
         assert_eq!(verb.style.fg, Some(p.self_corner));
@@ -1120,6 +1137,8 @@ mod tests {
         // 已选过：选中的那项结论词高亮且下划线（不带命中目标），描述 dim；未选的灰色无下划线。
         let chosen = render(&ui, md, 80, false, Some("升级：装好新版本并重启当前会话"));
         let cs: Vec<_> = chosen.iter().flat_map(|l| l.line.spans.iter()).collect();
+        let chosen_lead = chosen[0].line.spans.iter().find(|s| s.content.contains("要现在升级吗")).expect("回复后引导句仍在");
+        assert_eq!(chosen_lead.style.fg, Some(p.body), "回复后：选项前那一句话恢复正文色");
         let c_key = cs.iter().find(|s| s.content == "升级").expect("已选结论词独立成 span");
         assert_eq!(c_key.style.fg, Some(p.self_corner), "已选结论词保持纯白高亮");
         assert_eq!(c_key.style.underline_color, None);
