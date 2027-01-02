@@ -109,7 +109,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
         AgentMsg::Retried => { ui.streaming.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::Finished { output, messages } => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear();
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear(); ui.want_repaint = true;
             if let Some(a) = &ui.approval { a.cancel(); }
             if let Some(u) = &ui.undo { u.commit_turn(); }
             ui.pending_approval = None;
@@ -122,7 +122,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             }
         }
         AgentMsg::Failed(err) => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming();
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.flush_streaming(); ui.want_repaint = true;
             if let Some(a) = &ui.approval { a.cancel(); }
             if let Some(u) = &ui.undo { u.commit_turn(); }
             ui.pending_approval = None;
@@ -233,5 +233,12 @@ mod tests {
         ui.notices.push(crate::notify::Notice { from: "goal".into(), text: "卡住".into(), md: None });
         let with_notices = attach_panel_context("看下通知".into(), &ui);
         assert!(with_notices.contains("[TUI 状态] 右侧详情面板正在打开：通知列表（1 条）"), "{with_notices}");
+        assert!(ui.panel.dirty_repaint, "切换右侧面板目标要触发无闪全量重画");
+        ui.panel.dirty_repaint = false;
+        ui.panel.close();
+        assert!(ui.panel.dirty_repaint, "关闭右侧面板要触发无闪全量重画");
+        ui.want_repaint = false;
+        apply_agent_msg(AgentMsg::Finished { output: "完".into(), messages: Vec::new() }, &mut ui);
+        assert!(ui.want_repaint, "轮末 Finished 要触发无闪全量重画");
     }
 }

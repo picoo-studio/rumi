@@ -67,6 +67,8 @@ pub(super) struct PanelState {
     /// 后退/前进栈：面板里点另一篇 md 压栈，可原路退回（关闭面板即清空）。
     back: Vec<Target>, forward: Vec<Target>,
     scroll_memo: HashMap<Target, usize>, cache: Option<CachedDetail>,
+    /// 面板开/关/切换目标时置 true，主循环下一帧做无闪全量重画（清宽字符残影）。
+    pub(super) dirty_repaint: bool,
 }
 
 impl PanelState {
@@ -75,6 +77,7 @@ impl PanelState {
     fn retarget(&mut self, target: Target) {
         if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
         self.scroll = self.scroll_memo.get(&target).copied().unwrap_or(0);
+        if self.target != target { self.dirty_repaint = true; }
         self.target = target; self.cache = None;
     }
     /// 打开／点链接跳到另一篇：面板本来开着就把当前这篇压进后退栈、清空前进栈。
@@ -96,7 +99,7 @@ impl PanelState {
         self.retarget(next);
     }
     pub(super) fn close(&mut self) {
-        if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); }
+        if self.target != Target::Closed { self.scroll_memo.insert(self.target.clone(), self.scroll); self.dirty_repaint = true; }
         self.target = Target::Closed; self.scroll = 0; self.cache = None;
         self.opened_at_entry = None;
         self.back.clear(); self.forward.clear();

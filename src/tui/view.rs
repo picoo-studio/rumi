@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Palette;
@@ -51,14 +51,17 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
 
     let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(box_h), Constraint::Length(1), Constraint::Length(input_h), Constraint::Length(1), Constraint::Length(1)]).split(area);
 
-    let (left_w, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
+    let (left_w, gap_area, detail_area) = if ui.panel.is_open() && chunks[0].width >= detail::MIN_TOTAL_WIDTH {
         let pw = detail::panel_width(chunks[0].width);
         let gap = detail::PANEL_GAP.min(chunks[0].width.saturating_sub(pw));
         let lw = chunks[0].width.saturating_sub(pw + gap);
-        (lw, Some(Rect { x: chunks[0].x.saturating_add(lw + gap), y: chunks[0].y, width: pw, height: chunks[0].height }))
-    } else { (chunks[0].width, None) };
+        let ga = (gap > 0).then(|| Rect { x: chunks[0].x.saturating_add(lw), y: chunks[0].y, width: gap, height: chunks[0].height });
+        let da = Rect { x: chunks[0].x.saturating_add(lw + gap), y: chunks[0].y, width: pw, height: chunks[0].height };
+        (lw, ga, Some(da))
+    } else { (chunks[0].width, None, None) };
 
     draw_transcript(frame, Rect { width: left_w, ..chunks[0] }, ui, detail_area.is_some());
+    if let Some(ga) = gap_area { frame.render_widget(Clear, ga); }
     if let Some(da) = detail_area { detail::draw(frame, da, ui); }
 
     draw_rule(frame, chunks[2], ui.palette);

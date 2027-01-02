@@ -126,7 +126,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                 // 二是把早先帧留在屏上的字真擦掉。做法：把「上一帧」缓冲填成哨兵，这一帧的 diff 就成了整屏。
                 // 只清两个缓冲不行（`0.24.4` 那样）：空格与空格相等 → diff 跳过 → 屏上旧字永远擦不掉（用户 01-01 报错位混排）；
                 // 也不能用 `terminal.clear()`：清屏是黑一帧再画，滚起来就闪（`0.24.3` 的毛病）。
-                else if std::mem::take(&mut ui.want_repaint) { force_full_cells(&mut terminal); }
+                else if std::mem::take(&mut ui.panel.dirty_repaint) || std::mem::take(&mut ui.want_repaint) { force_full_cells(&mut terminal); }
                 terminal.draw(|frame| view::draw(frame, &mut ui))?;
                 // 隐藏的终端光标仍是输入法候选框的锚点：ratatui 画完停在最后改动的格子，进行中「正在 …」行每 80ms 重画会把预编辑文字带跑，这里移回输入光标。
                 if let Some(p) = ui.input_cursor { terminal.set_cursor_position(p)?; }
