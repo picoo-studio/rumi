@@ -700,7 +700,7 @@ mod tests {
         assert!(flat.contains("通知1"), "条数挂在顶栏徽章上（通知 1）：{screen}");
         assert!(!flat.contains("共1条"), "不再另起一行「共 N 条」：{screen}");
         assert!(!flat.contains("行尾") && !flat.contains("当前"), "不再有两遍计数/操作提示：{screen}");
-        assert!(flat.contains("dws") && flat.contains("许倩：就1.4"), "来源一行、正文另起一块：{screen}");
+        assert!(flat.contains("dws") && flat.contains("许倩") && flat.contains("就1.4"), "来源成组头、要点与说明分行：{screen}");
         assert!(!screen.contains("latest.md"), "内部路径不进屏幕：{screen}");
         assert!(flat.contains("详情→"), "详情单起一行、可点：{screen}");
         assert!(ui.link_hits.iter().any(|h| h.path.ends_with("latest.md")), "「详情」要点得开：{:?}", ui.link_hits.iter().map(|h| h.path.to_string()).collect::<Vec<_>>());

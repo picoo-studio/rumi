@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::links::{LinkSpan, RenderLine};
 use super::markdown::{self, TocEntry};
@@ -118,32 +118,77 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
     (sidebar, toc_w, toc_take, body_w)
 }
 
-/// 通知清单正文：一条一块——来源一行（块标＋粗体来源）、正文缩进 2 格、`详情 →` 单起一行，块间空一行。
+/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——粗体要点一行、说明一行（dim，放不下按宽度裁）、
+/// `详情 →` 单起一行；组间空一行，组内不空（亲密性：组内紧、组间松）。
+/// 其余按四条审：对齐（要点／说明／详情同一缩进 2 格）、重复（每条同一结构）、对比（要点粗体／说明 dim／详情带下划线）。
 /// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
-/// 排版按四条审（12-21 用户给的四条）：亲密性（块内紧、块间空行）、对齐（正文与详情同一缩进）、
-/// 重复（每条同一结构）、对比（来源粗体／正文常规／详情链接带下划线）。
 fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
     let p = ui.palette;
     let dim = Style::default().fg(p.dim);
     if ui.notices.is_empty() { return vec![RenderLine::from(Line::styled("暂无。", dim))]; }
     let link = Style::default().fg(p.mention).add_modifier(Modifier::UNDERLINED);
-    let from_style = Style::default().fg(p.body).add_modifier(Modifier::BOLD);
-    let mut out = Vec::new();
-    for (i, n) in ui.notices.iter().enumerate() {
-        if i > 0 { out.push(RenderLine::from(Line::default())); }
-        out.push(RenderLine::linked(vec![
-            LinkSpan::styled("▍ ", dim),
-            LinkSpan::styled(n.from.clone(), from_style),
-        ]));
-        let body = format!("  {}", n.text.replace('\n', " ").trim());
-        out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw(body)], width.max(1), 2));
-        if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) {
-            out.push(RenderLine::linked(vec![
-                LinkSpan::raw("  "),
-                LinkSpan::styled("详情 →", link).web(Some(std::sync::Arc::from(md))),
-            ]));
+    let strong = Style::default().fg(p.body).add_modifier(Modifier::BOLD);
+    let mut groups: Vec<(String, Vec<&crate::notify::Notice>)> = Vec::new();
+    for n in &ui.notices {
+        match groups.iter_mut().find(|(f, _)| *f == n.from) {
+            Some((_, v)) => v.push(n),
+            None => groups.push((n.from.clone(), vec![n])),
         }
     }
+    for (_, v) in groups.iter_mut() { v.sort_by_key(|n| first_number(&n.text)); }
+    let room = width.max(4).saturating_sub(2);
+    let mut out = Vec::new();
+    for (gi, (from, items)) in groups.iter().enumerate() {
+        if gi > 0 { out.push(RenderLine::from(Line::default())); }
+        out.push(RenderLine::linked(vec![
+            LinkSpan::styled("▍ ", dim),
+            LinkSpan::styled(from.clone(), strong),
+            LinkSpan::styled(format!(" {}", items.len()), dim),
+        ]));
+        for n in items {
+            let flat = n.text.replace('\n', " ").trim().to_string();
+            let (head, tail) = split_head(&flat);
+            out.push(RenderLine::linked(vec![LinkSpan::raw("  "), LinkSpan::styled(clip(&head, room), strong)]));
+            if !tail.is_empty() {
+                out.push(RenderLine::linked(vec![LinkSpan::raw("  "), LinkSpan::styled(clip(&tail, room), dim)]));
+            }
+            if let Some(md) = n.md.as_deref().filter(|m| !m.is_empty()) {
+                out.push(RenderLine::linked(vec![
+                    LinkSpan::raw("  "),
+                    LinkSpan::styled("详情 →", link).web(Some(std::sync::Arc::from(md))),
+                ]));
+            }
+        }
+    }
+    out
+}
+
+/// 首行要点与说明：按第一个全角冒号切（`goal 1 卡住：自动收敛…` → `goal 1 卡住` ／ `自动收敛…`）；没有冒号就整句是要点。
+fn split_head(s: &str) -> (String, String) {
+    match s.split_once('：') {
+        Some((h, t)) => (h.trim().to_string(), t.trim().to_string()),
+        None => (s.trim().to_string(), String::new()),
+    }
+}
+
+/// 同来源内按正文里第一个数字排（`goal 7` 在 `goal 10` 前）；没有数字的排最后也稳。
+fn first_number(s: &str) -> u32 {
+    let d = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect::<String>();
+    d.parse().unwrap_or(u32::MAX)
+}
+
+/// 按显示宽度裁成一行（中文算 2 格），放不下末尾加 `…`。
+fn clip(s: &str, max: usize) -> String {
+    if s.width() <= max { return s.to_string(); }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if w + cw > max.saturating_sub(1) { break; }
+        w += cw;
+        out.push(ch);
+    }
+    out.push('…');
     out
 }
 
@@ -338,17 +383,27 @@ mod tests {
     }
 
     #[test]
-    fn notices_body_is_one_block_per_item_with_link_on_its_own_line() {
+    fn notices_body_groups_by_source_with_bold_head_line_and_clipped_note() {
         let mut ui = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
         ui.notices = vec![
-            crate::notify::Notice { from: "dws".into(), text: "许倩：就 1.4".into(), md: Some("/tmp/a.md".into()) },
-            crate::notify::Notice { from: "goal".into(), text: "goal 1 进行中".into(), md: None },
+            crate::notify::Notice { from: "dws".into(), text: "提问未答 1/7 条（10:43，群）：<@x>".into(), md: Some("/tmp/a.md".into()) },
+            crate::notify::Notice { from: "goal".into(), text: "goal 10 进行中：已完成 3/256 轮".into(), md: None },
+            crate::notify::Notice { from: "goal".into(), text: "goal 7 进行中：已完成 12/256 轮，上轮成功".into(), md: None },
         ];
-        let lines = notices_body(&ui, 60);
+        let lines = notices_body(&ui, 40);
         let texts: Vec<String> = lines.iter()
             .map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
             .collect();
-        assert_eq!(texts, vec!["▍ dws", "  许倩：就 1.4", "  详情 →", "", "▍ goal", "  goal 1 进行中"], "一条一块、块间空行、正文与详情同缩进");
-        assert!(lines[2].web.iter().any(|(_, _, u)| u.ends_with("a.md")), "详情仍要点得开");
+        assert_eq!(texts, vec![
+            "▍ dws 1", "  提问未答 1/7 条（10:43，群）", "  <@x>", "  详情 →",
+            "", "▍ goal 2", "  goal 7 进行中", "  已完成 12/256 轮，上轮成功", "  goal 10 进行中", "  已完成 3/256 轮",
+        ], "按来源分组、组头只一次、组内按编号排、要点与说明分行");
+        assert!(lines[3].web.iter().any(|(_, _, u)| u.ends_with("a.md")), "详情仍要点得开");
+        let mut small = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
+        small.notices = vec![crate::notify::Notice { from: "dws".into(), text: "提问未答：".to_string() + &"很长".repeat(40), md: None }];
+        let long = notices_body(&small, 20);
+        let n: String = long[2].line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(n.ends_with('…'), "说明一行放不下就裁成一行加省略号：{n}");
+        assert!(n.width() <= 20, "裁后不超宽：{n}");
     }
 }
