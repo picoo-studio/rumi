@@ -96,13 +96,26 @@ pub(super) fn at_stage(input: &str) -> Option<(String, String)> {
     Some((input[..tok_start].to_string(), rest.to_string()))
 }
 
-/// 当前正在打的是不是一段 `#编号`（末尾 token 以 `#` 开头、后面只打了数字、还没空格）：返回（前缀文本, 数字）。
+/// 当前正在打的是不是一段目标编号：返回（前缀文本, 数字）。
+/// 两种写法都认：`#9`（`#` 后只打了数字）与 `9#`（数字后紧跟 `#`、`#` 在 token 末尾）；
+/// 中文输入不带空格，`#` 常直接贴在文字后面（`按#1 做`／`把1#`），所以看的是最后一个 token 里的 `#`，不是 token 开头。
 pub(super) fn hash_stage(input: &str) -> Option<(String, String)> {
     if input.contains('\n') { return None; }
     let tok_start = input.rfind(char::is_whitespace).map_or(0, |i| i + input[i..].chars().next().map_or(1, |c| c.len_utf8()));
-    let rest = input[tok_start..].strip_prefix('#')?;
-    if rest.contains(char::is_whitespace) || !rest.chars().all(|c| c.is_ascii_digit()) { return None; }
-    Some((input[..tok_start].to_string(), rest.to_string()))
+    let tok = &input[tok_start..];
+    let at = tok.rfind('#')?;
+    let rest = &tok[at + 1..];
+    if rest.is_empty() {
+        // `1#`：`#` 在末尾，往前收一串数字当编号（`把12#` → 前缀「把」、数字「12」）；前面没数字（`#`／`按#`）＝刚开始打
+        let rev: String = tok[..at].chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+        if !rev.is_empty() {
+            let digits: String = rev.chars().rev().collect();
+            return Some((input[..tok_start + at - digits.len()].to_string(), digits));
+        }
+        return Some((input[..tok_start + at].to_string(), String::new()));
+    }
+    if !rest.chars().all(|c| c.is_ascii_digit()) { return None; }
+    Some((input[..tok_start + at].to_string(), rest.to_string()))
 }
 
 /// `#` 目标名册（`config::goals_file()` 指的那份；manas 的 `goals_board.py` 写）。
@@ -452,8 +465,16 @@ mod goal_tests {
         assert_eq!(hash_stage("#"), Some((String::new(), String::new())));
         assert_eq!(hash_stage("#9"), Some((String::new(), "9".into())));
         assert_eq!(hash_stage("看看 #1"), Some(("看看 ".into(), "1".into())), "前面有字也行");
+        assert_eq!(hash_stage("按#1"), Some(("按".into(), "1".into())), "中文不带空格：文字后面直接跟 # 也要浮");
+        assert_eq!(hash_stage("按#"), Some(("按".into(), String::new())), "刚打 # 就浮全量");
+        assert_eq!(hash_stage("1#"), Some((String::new(), "1".into())), "1# 也认（数字在前 # 在后）");
+        assert_eq!(hash_stage("把12#"), Some(("把".into(), "12".into())), "中文贴着 1# 也认");
+        assert_eq!(hash_stage("把#1"), Some(("把".into(), "1".into())), "把#1 也认");
+        assert_eq!(hash_stage("#"), Some((String::new(), String::new())));
+        assert_eq!(hash_stage("把#7和#1"), Some(("把#7和".into(), "1".into())), "认当前 token 里最后一个 #");
         assert!(hash_stage("#9 那个").is_none(), "打完有空格的就不浮");
         assert!(hash_stage("#1a").is_none(), "# 后面只认数字");
+        assert!(hash_stage("# 标题").is_none(), "markdown 的井号加空格不算");
         assert!(hash_stage("hello").is_none());
     }
 
@@ -472,6 +493,13 @@ mod goal_tests {
         assert!(typed.is_empty(), "没这个编号就没有候选");
         let with_prefix = goal_candidates_from("问下 #7", &p);
         assert_eq!(with_prefix[0].insert, "问下 #7 ", "前缀原样保留");
+        let attached = goal_candidates_from("按#1", &p);
+        assert_eq!(attached[0].insert, "按#1 ", "紧贴文字也补回原处，不加空格隔开");
+        let reversed = goal_candidates_from("1#", &p);
+        assert_eq!(reversed.len(), 2, "1# 命中 1、10：{reversed:?}");
+        assert_eq!(reversed[0].insert, "#1 ", "1# 补成标准 #1");
+        let reversed_prefix = goal_candidates_from("把7#", &p);
+        assert_eq!(reversed_prefix[0].insert, "把#7 ", "前缀保留");
         let _ = std::fs::remove_file(&p);
     }
 
