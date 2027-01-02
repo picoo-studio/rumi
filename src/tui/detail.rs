@@ -150,9 +150,9 @@ fn split_head_parts(head: &str) -> Option<(String, String, String)> {
     Some((id.to_string(), status.to_string(), title))
 }
 
-/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**第一行＝`#N`（固定 4 列）＋标题（白粗，主层级），
-/// 第二行缩到标题列放状态徽章**（宽固定 8 列；底＝同色系压到明度 20% 的暗底，字＝同色系原色，色系取
-/// `online`／`accent`／`err`／`dim`，无色模式退化成加粗纯文字）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行；
+/// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——**主行＝`#N`（固定 4 列）＋状态徽章（固定 8 列）
+/// ＋标题（白粗，主层级）**（徽章底＝同色系压到明度 20% 的暗底，字＝同色系原色，色系取 `online`／`accent`／`err`／`dim`，
+/// 无色模式退化成加粗纯文字；徽章占位固定所以标题起点对齐）、说明（dim，折行全展示，不裁剪）、`详情 →` 单起一行；
 /// 组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。格式对不上的整句依旧当要点（body 粗体）。
 /// 轮次不进列表（它在详情 md 头部），所以列表每条的元信息只剩一枚徽章。
 /// 其余按四条审：对齐（主行／说明／详情同一缩进 2 格）、重复（每条同一结构）、
@@ -194,20 +194,20 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
             });
             match parts {
                 Some((id, status, title, tone)) => {
-                    // 第一行：`#N`（固定 4 列）＋标题（白粗，主层级）；第二行缩到标题列：同色系暗底（明度 20%）＋同色系文本。
+                    // 单行：`#N`（固定 4 列）＋状态徽章（固定 8 列，同色系 20% 暗底＋同色系文本）＋标题（白粗，主层级）；
+                    // 徽章占位固定，所以三个状态的标题起点都在同一列（折行也缩到标题列 14）。
                     let title_st = Style::default().fg(p.self_corner).add_modifier(Modifier::BOLD);
-                    out.extend(markdown::wrap_link_lines(vec![
-                        LinkSpan::raw("  "),
-                        LinkSpan::styled(format!("{id:<4}{title}"), title_st),
-                    ], w, 6));
                     let gap = STATUS_TAG_WIDTH.saturating_sub(status.width());
                     let tag = format!("{}{}{}", " ".repeat(gap / 2), status, " ".repeat(gap - gap / 2));
                     let chip = Style::default().fg(p.literal(tone)).bg(p.literal(crate::theme::shade20(tone)))
                         .add_modifier(Modifier::BOLD);
                     out.extend(markdown::wrap_link_lines(vec![
-                        LinkSpan::raw("      "),
+                        LinkSpan::raw("  "),
+                        LinkSpan::styled(format!("{id:<4}"), title_st),
                         LinkSpan::styled(tag, chip),
-                    ], w, 6));
+                        LinkSpan::raw(" "),
+                        LinkSpan::styled(title, title_st),
+                    ], w, 14));
                 }
                 None => out.extend(markdown::wrap_link_lines(vec![LinkSpan::raw("  "), LinkSpan::styled(head, strong)], w, 2)),
             }
@@ -510,17 +510,17 @@ mod tests {
         let texts: Vec<String> = lines.iter().map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert_eq!(texts, vec![
             "▍ goal 2",
-            "  #1  对齐线重构",
-            "        卡住  ",
+            "  #1    卡住   对齐线重构",
             "  自动收敛：无待办候选",
             "",
-            "  #7  知识内化",
-            "       已完成 ",
-        ], "第一行 #N＋标题，第二行缩到标题列放状态徽章；说明另起一行；旧文案也认：{texts:?}");
+            "  #7   已完成  知识内化",
+        ], "单行：`#N` ＋固定 8 列状态徽章 ＋ 标题（徽章占位固定，标题起点对齐）；旧文案也认：{texts:?}");
         assert!(texts.iter().all(|t| !t.contains("轮")), "列表里不再有轮次：{texts:?}");
         let flat: Vec<_> = lines.iter().flat_map(|l| l.line.spans.iter()).collect();
-        let title = flat.iter().find(|s| s.content.as_ref() == "#1  对齐线重构").expect("编号＋标题同一条 span");
-        assert!(title.style.fg == Some(ui.palette.self_corner) && title.style.add_modifier.contains(Modifier::BOLD), "编号与标题同层：白+粗");
+        for word in ["#1  ", "对齐线重构"] {
+            let sp = flat.iter().find(|s| s.content.as_ref() == word).unwrap_or_else(|| panic!("缺 span：{word}"));
+            assert!(sp.style.fg == Some(ui.palette.self_corner) && sp.style.add_modifier.contains(Modifier::BOLD), "{word} 该是白+粗");
+        }
         let tag = |word: &str| flat.iter().find(|s| s.content.as_ref() == word).cloned();
         let red = tag("  卡住  ").expect("卡住徽章");
         assert_eq!(red.style.fg, Some(Color::Rgb(232, 112, 112)), "徽章文本＝同色系原色（err 红）");
