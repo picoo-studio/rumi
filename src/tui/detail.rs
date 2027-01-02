@@ -119,7 +119,7 @@ fn toc_layout(has_toc: bool, text_width: usize) -> (bool, usize, usize, usize) {
 }
 
 /// 通知清单正文：按来源分组（组头只写一次，带条数），组内一条一块——粗体要点一行、说明一行（dim，放不下按宽度裁）、
-/// `详情 →` 单起一行；组间空一行，组内不空（亲密性：组内紧、组间松）。
+/// `详情 →` 单起一行；组间空 2 行，组内条目间空 1 行（亲密性：组内紧、组间松）。
 /// 其余按四条审：对齐（要点／说明／详情同一缩进 2 格）、重复（每条同一结构）、对比（要点粗体／说明 dim／详情带下划线）。
 /// 是给用户看的，不是给执行器看的：内部路径只进「详情」链接的目标，不上屏。
 fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
@@ -139,13 +139,17 @@ fn notices_body(ui: &UiState, width: usize) -> Vec<RenderLine> {
     let room = width.max(4).saturating_sub(2);
     let mut out = Vec::new();
     for (gi, (from, items)) in groups.iter().enumerate() {
-        if gi > 0 { out.push(RenderLine::from(Line::default())); }
+        if gi > 0 {
+            out.push(RenderLine::from(Line::default()));
+            out.push(RenderLine::from(Line::default())); // 组间 2 行
+        }
         out.push(RenderLine::linked(vec![
             LinkSpan::styled("▍ ", dim),
             LinkSpan::styled(from.clone(), strong),
             LinkSpan::styled(format!(" {}", items.len()), dim),
         ]));
-        for n in items {
+        for (ii, n) in items.iter().enumerate() {
+            if ii > 0 { out.push(RenderLine::from(Line::default())); } // 组内 1 行
             let flat = n.text.replace('\n', " ").trim().to_string();
             let (head, tail) = split_head(&flat);
             out.push(RenderLine::linked(vec![LinkSpan::raw("  "), LinkSpan::styled(clip(&head, room), strong)]));
@@ -396,8 +400,9 @@ mod tests {
             .collect();
         assert_eq!(texts, vec![
             "▍ dws 1", "  提问未答 1/7 条（10:43，群）", "  <@x>", "  详情 →",
-            "", "▍ goal 2", "  goal 7 进行中", "  已完成 12/256 轮，上轮成功", "  goal 10 进行中", "  已完成 3/256 轮",
-        ], "按来源分组、组头只一次、组内按编号排、要点与说明分行");
+            "", "", "▍ goal 2", "  goal 7 进行中", "  已完成 12/256 轮，上轮成功",
+            "", "  goal 10 进行中", "  已完成 3/256 轮",
+        ], "按来源分组、组头只一次、组内按编号排、要点与说明分行；组间空 2 行、组内空 1 行");
         assert!(lines[3].web.iter().any(|(_, _, u)| u.ends_with("a.md")), "详情仍要点得开");
         let mut small = UiState::new(crate::theme::load(), "tester".into(), "/tmp".into());
         small.notices = vec![crate::notify::Notice { from: "dws".into(), text: "提问未答：".to_string() + &"很长".repeat(40), md: None }];
