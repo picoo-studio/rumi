@@ -670,14 +670,26 @@ fn human_action(name: &str) -> Option<&'static str> {
     }
 }
 
-/// 从思维链流式缓冲里取最后一条有意义的短句，供状态行实时滚动（最多 38 字）。
+/// 从思维链流式缓冲里取最后一条**已经写完**的有意义短句（避免半句随 token 逐字跳闪），最多 36 字。
 fn reasoning_snippet(raw: &str) -> Option<String> {
-    let frag = raw.split(['\n', '。', '；', '！', '？'])
-        .map(|s| s.trim().trim_matches(|c: char| matches!(c, '*' | '`' | '#' | '-' | ' ')))
-        .rfind(|s| s.chars().count() >= 4)?;
+    // 只看到最后一个句子/行结束符为止：正在吐的半句还没封口，先不切过去，防止每帧狂跳。
+    let end = raw.rfind(['\n', '。', '；', '！', '？'])?;
+    let done = &raw[..end];
+    let clean = |s: &str| -> String {
+        let mut t = s.trim();
+        // 剥掉列表前缀（1. / 2) / - / • ）与 Markdown 装饰符号。
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("• ")) { t = rest.trim(); }
+        else if let Some(dot) = t.find(". ").filter(|&i| i > 0 && i <= 3 && t[..i].bytes().all(|b| b.is_ascii_digit())) {
+            t = t[dot + 2..].trim();
+        }
+        t.replace("**", "").replace('`', "").trim_matches(|c: char| matches!(c, '*' | '#' | '-' | ' ')).to_string()
+    };
+    let frag = done.split(['\n', '。', '；', '！', '？'])
+        .map(clean)
+        .rfind(|s| s.chars().count() >= 6 && !s.ends_with(':') && !s.ends_with('：'))?;
     let n = frag.chars().count();
-    if n <= 38 { Some(frag.to_string()) }
-    else { Some(format!("{}…", frag.chars().take(37).collect::<String>())) }
+    if n <= 36 { Some(frag) }
+    else { Some(format!("{}…", frag.chars().take(35).collect::<String>())) }
 }
 
 fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Duration>, reasoning: &str) -> String {
@@ -1193,7 +1205,9 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status_text(None, false, None, ""), "正在思考中");
         assert_eq!(status_text(None, false, Some(Duration::from_secs(2)), ""), "正在思考中");
         assert_eq!(status_text(None, false, Some(Duration::from_secs(6)), ""), "正在思考中（6s）");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "**分析**\n确认 StreamEvent 字段"), "正在思考（4s）：确认 StreamEvent 字段");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "**分析**\n确认 StreamEvent 字段"), "正在思考中（4s）");
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "**分析**\n1. 确认 **StreamEvent** `Reasoning` 字段。\n正在继续"), "正在思考（4s）：确认 StreamEvent Reasoning 字段");
+        assert_eq!(reasoning_snippet("第一步：\n短\n"), None);
         assert_eq!(status_text(Some(("read", "")), false, None, ""), "正在 read");
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None, ""), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在 联网搜索：rust");
