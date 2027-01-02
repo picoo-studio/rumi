@@ -100,6 +100,11 @@ pub(super) struct UiState {
     pub(super) streaming: String,
     /// 本轮进行中的思考流临时缓冲（不落盘，只在状态行取最新一句摘要；ToolStart/Finished 清空）。
     pub(super) reasoning: String,
+    pub(super) reasoning_summary: String,
+    pub(super) reasoning_gen: u64,
+    pub(super) reasoning_sent_len: usize,
+    pub(super) reasoning_last_at: Option<Instant>,
+    pub(super) reasoning_inflight: bool,
     pub(super) active_tool: Option<String>,
     /// 当前正在跑的那个工具是什么时候开始的；仅用于在状态行上显示已跑秒数。
     pub(super) active_since: Option<Instant>,
@@ -201,7 +206,7 @@ impl UiState {
         *current.lock().unwrap_or_else(|e| e.into_inner()) = model_name.clone();
         Self {
             palette, model_name, models: Vec::new(), current, cwd_label: crate::turn::redact_home(&cwd.to_string_lossy(), crate::turn::home_dir().as_deref()), cwd, entries: Vec::new(), streaming: String::new(),
-            reasoning: String::new(),
+            reasoning: String::new(), reasoning_summary: String::new(), reasoning_gen: 0, reasoning_sent_len: 0, reasoning_last_at: None, reasoning_inflight: false,
             active_tool: None, active_since: None, history: Vec::new(), input: String::new(), cursor: 0,
             pending_images: Vec::new(), input_hist: Vec::new(), hist_idx: None,
             scroll_from_bottom: 0, running: false, active_task: None,
@@ -227,6 +232,15 @@ impl UiState {
     pub(super) fn push_hint(&mut self, msg: impl Into<String>) {
         self.entries.push(Entry::Hint { text: msg.into() });
         self.scroll_from_bottom = 0;
+    }
+
+    pub(super) fn reset_reasoning(&mut self) {
+        self.reasoning.clear();
+        self.reasoning_summary.clear();
+        self.reasoning_sent_len = 0;
+        self.reasoning_last_at = None;
+        self.reasoning_inflight = false;
+        self.reasoning_gen = self.reasoning_gen.wrapping_add(1);
     }
 
     /// 通知清单照磁盘重读：不进对话流，只留给底栏徽标/右侧面板；变了才返回 true。
@@ -279,7 +293,7 @@ impl UiState {
         self.steer.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !self.running { return; }
         self.running = false;
-        self.reasoning.clear();
+        self.reset_reasoning();
         self.active_tool = None;
         self.active_since = None;
         for entry in &mut self.entries {

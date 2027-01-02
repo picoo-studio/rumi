@@ -62,7 +62,7 @@ fn attach_panel_context(prompt: String, ui: &UiState) -> String {
 fn begin_turn(prompt: String, attached: Vec<PathBuf>, ui: &mut UiState, agent: &Agent, tx: &mpsc::UnboundedSender<AgentMsg>, push_user: bool) {
     if push_user { ui.entries.push(Entry::User { text: prompt.clone() }); }
     let model_prompt = attach_panel_context(prompt, ui);
-    ui.streaming.clear(); ui.reasoning.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); ui.scroll_from_bottom = 0; ui.running = true;
+    ui.streaming.clear(); ui.reset_reasoning(); ui.active_tool = None; ui.active_since = Some(Instant::now()); ui.scroll_from_bottom = 0; ui.running = true;
     if let Some(a) = &ui.approval { a.cancel(); }
     ui.pending_approval = None; ui.approval_reply = None;
     if let Some(u) = &ui.undo { u.begin_turn(); }
@@ -99,9 +99,15 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 ui.reasoning = tail;
             }
         }
+        AgentMsg::ReasoningSummary { seq, text } => {
+            ui.reasoning_inflight = false;
+            if seq == ui.reasoning_gen && ui.running && ui.active_tool.is_none() && ui.streaming.is_empty() && !text.is_empty() {
+                ui.reasoning_summary = text;
+            }
+        }
         AgentMsg::ToolStart(call) => {
             ui.flush_streaming();
-            ui.reasoning.clear();
+            ui.reset_reasoning();
             let name = call.function.name.to_string(); let hint = tool_arg_hint(&name, &call.function.arguments);
             ui.active_tool = Some(name.clone()); ui.active_since = Some(Instant::now());
             ui.entries.push(Entry::Tool { call_id: Some(call.id), name, hint, done: false, is_err: false });
@@ -124,10 +130,10 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
                 }
             }
         }
-        AgentMsg::Retried => { ui.streaming.clear(); ui.reasoning.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
-        AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.reasoning.clear(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
+        AgentMsg::Retried => { ui.streaming.clear(); ui.reset_reasoning(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
+        AgentMsg::SegmentFlush => { ui.flush_streaming(); ui.reset_reasoning(); ui.active_tool = None; ui.active_since = Some(Instant::now()); }
         AgentMsg::Finished { output, messages } => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear(); ui.reasoning.clear(); ui.want_repaint = true;
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.streaming.clear(); ui.reset_reasoning(); ui.want_repaint = true;
             if let Some(a) = &ui.approval { a.cancel(); }
             if let Some(u) = &ui.undo { u.commit_turn(); }
             ui.pending_approval = None;
@@ -140,7 +146,7 @@ pub(super) fn apply_agent_msg(msg: AgentMsg, ui: &mut UiState) {
             }
         }
         AgentMsg::Failed(err) => {
-            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.reasoning.clear(); ui.flush_streaming(); ui.want_repaint = true;
+            ui.running = false; ui.active_task = None; ui.active_tool = None; ui.active_since = None; ui.reset_reasoning(); ui.flush_streaming(); ui.want_repaint = true;
             if let Some(a) = &ui.approval { a.cancel(); }
             if let Some(u) = &ui.undo { u.commit_turn(); }
             ui.pending_approval = None;

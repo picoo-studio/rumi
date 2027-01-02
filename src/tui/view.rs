@@ -414,7 +414,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
                     _ => None,
                 });
                 let mut spans = vec![Span::raw(BODY_INDENT)];
-                spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()), &ui.reasoning)));
+                spans.extend(spotlight_spans(&p, &status_text(active, !ui.streaming.is_empty(), ui.active_since.map(|t| t.elapsed()), &ui.reasoning_summary)));
                 let lines = wrapped_lines(wrap_lines(spans, width, BODY_INDENT.len()));
                 total += lines.len();
                 blocks.push(BlockRef::Owned(lines));
@@ -670,22 +670,6 @@ fn human_action(name: &str) -> Option<&'static str> {
     }
 }
 
-/// 只认思维链里已经换行封口、整行就是 `**阶段小标题**` 的独立行（4–18 字，不含标点与代码符号）；
-/// 没写出合规小标题就返回 `None`，宁可回退「正在思考中」也不截碎碎念。
-fn reasoning_snippet(raw: &str) -> Option<String> {
-    let end = raw.rfind('\n')?;
-    raw[..end].lines().rev().find_map(|line| {
-        let t = line.trim();
-        let inner = t.strip_prefix("**")?.strip_suffix("**")?.trim();
-        let len = inner.chars().count();
-        if !(4..=18).contains(&len) { return None; }
-        if inner.contains("**") || inner.chars().any(|c| matches!(c, '`' | ':' | '：' | '。' | '；' | '！' | '？' | '/' | '(' | ')')) {
-            return None;
-        }
-        Some(inner.to_string())
-    })
-}
-
 /// 从 shell 命令行里提取 `<cmd> <arg> <target>`：跳过前置 `cd`/`export`/`set`/`env`/环境变量/`timeout`，
 /// 取第一个实际命令的 basename ＋ 最多 2 个参数/目标词（跳过重定向与后续管道）。
 fn shell_summary(raw: &str) -> String {
@@ -751,9 +735,10 @@ fn status_text(active: Option<(&str, &str)>, streaming: bool, elapsed: Option<Du
         None if streaming => "正在回复…".into(),
         None => {
             let secs = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 3).map(|s| format!("（{s}s）")).unwrap_or_default();
-            match reasoning_snippet(reasoning) {
-                Some(snip) => format!("正在思考{secs}：{snip}"),
-                None => format!("正在思考中{secs}"),
+            if reasoning.is_empty() {
+                format!("正在思考中{secs}")
+            } else {
+                format!("正在思考{secs}：{reasoning}")
             }
         }
     }
@@ -1246,9 +1231,7 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(status_text(None, false, None, ""), "正在思考中");
         assert_eq!(status_text(None, false, Some(Duration::from_secs(2)), ""), "正在思考中");
         assert_eq!(status_text(None, false, Some(Duration::from_secs(6)), ""), "正在思考中（6s）");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "**正在核对流式字段**"), "正在思考中（4s）");
-        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "**正在核对流式字段**\n普通思考碎碎念。"), "正在思考（4s）：正在核对流式字段");
-        assert_eq!(reasoning_snippet("**第一步：**\n**短**\n普通句子。\n"), None);
+        assert_eq!(status_text(None, false, Some(Duration::from_secs(4)), "核对流式事件字段"), "正在思考（4s）：核对流式事件字段");
         assert_eq!(status_text(Some(("read", "")), false, None, ""), "正在 read");
         assert_eq!(status_text(Some(("read", "src/main.rs")), false, None, ""), "正在 read：src/main.rs");
         assert_eq!(status_text(Some(("web_search", "rust")), false, None, ""), "正在联网搜索：rust");

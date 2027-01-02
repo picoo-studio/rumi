@@ -211,6 +211,7 @@ pub async fn run(agent: Agent, steer: SteerQueue, ctl: crate::models::ModelCtl, 
                     let cur = a.current();
                     if ui.pending_approval != cur { ui.pending_approval = cur; ui.approval_idx = 0; }
                 }
+                maybe_summarize_reasoning(&mut ui, &client, &tx);
                 dirty = true;
             }
             _ = notice_poll.tick() => {
@@ -382,6 +383,41 @@ fn open_jobs(ui: &mut UiState) {
     }
     if let Some(svc) = ui.jobs.as_ref() { ui.job_items = svc.snapshot(); }
     ui.panel.switch(detail::Target::Jobs);
+}
+
+const THINK_SIDE_MODEL: &str = "llm/sh-Qwen3.8-Flash-Next-FP8";
+
+fn maybe_summarize_reasoning(ui: &mut UiState, client: &rig::providers::openai::OpenAI, tx: &mpsc::UnboundedSender<AgentMsg>) {
+    if !ui.running || ui.active_tool.is_some() || !ui.streaming.is_empty() || ui.reasoning_inflight { return; }
+    let total = ui.reasoning.chars().count();
+    if total.saturating_sub(ui.reasoning_sent_len) < 120 { return; }
+    if ui.reasoning_last_at.is_some_and(|t| t.elapsed() < Duration::from_millis(2500)) { return; }
+    let snippet: String = ui.reasoning.chars().rev().take(500).collect::<String>().chars().rev().collect();
+    ui.reasoning_inflight = true;
+    ui.reasoning_sent_len = total;
+    ui.reasoning_last_at = Some(Instant::now());
+    let seq = ui.reasoning_gen;
+    let client = client.clone();
+    let tx = tx.clone();
+    let model = std::env::var("RUMI_THINK_MODEL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| THINK_SIDE_MODEL.to_string());
+    tokio::spawn(async move {
+        let prompt = format!("把下面这段思考片段概括成一句 6–14 字的中文进行中状态（如：核对流式事件字段）。只输出这一句短语，不加「正在」，不加引号、句号或解释。\n\n{snippet}");
+        let req = rig_core::completion::CompletionRequest::new(prompt.as_str()).max_tokens(Some(32));
+        let text = match tokio::time::timeout(Duration::from_secs(5), client.completion(&model).call(req)).await {
+            Ok(Ok(resp)) => clean_think_summary(&resp.text()),
+            _ => String::new(),
+        };
+        let _ = tx.send(AgentMsg::ReasoningSummary { seq, text });
+    });
+}
+
+fn clean_think_summary(raw: &str) -> String {
+    let s = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let s = s.trim_matches(['"', '\'', '“', '”', '「', '」', '*', '`']);
+    let s = s.strip_prefix("正在").unwrap_or(s).trim();
+    let s = s.trim_end_matches(['。', '.', '！', '？', '…', '：', ':']);
+    if s.chars().count() < 3 { return String::new(); }
+    if s.chars().count() <= 18 { s.to_string() } else { format!("{}…", s.chars().take(17).collect::<String>()) }
 }
 
 /// 网页交给系统浏览器；本地文档优先相对于来源目录解析。

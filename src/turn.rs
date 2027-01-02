@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 pub(crate) enum AgentMsg {
     TextDelta(String),
     ReasoningDelta(String),
+    ReasoningSummary { seq: u64, text: String },
     ToolStart(ToolCall),
     ToolDone(ToolResult),
     Retried,
