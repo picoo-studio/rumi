@@ -385,8 +385,6 @@ fn open_jobs(ui: &mut UiState) {
     ui.panel.switch(detail::Target::Jobs);
 }
 
-const THINK_SIDE_MODEL: &str = "llm/sh-Qwen3.8-Flash-Next-FP8";
-
 fn maybe_summarize_reasoning(ui: &mut UiState, client: &rig::providers::openai::OpenAI, tx: &mpsc::UnboundedSender<AgentMsg>) {
     if !ui.running || ui.active_tool.is_some() || !ui.streaming.is_empty() || ui.reasoning_inflight { return; }
     let total = ui.reasoning.chars().count();
@@ -399,7 +397,7 @@ fn maybe_summarize_reasoning(ui: &mut UiState, client: &rig::providers::openai::
     let seq = ui.reasoning_gen;
     let client = client.clone();
     let tx = tx.clone();
-    let model = std::env::var("RUMI_THINK_MODEL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| THINK_SIDE_MODEL.to_string());
+    let model = crate::models::think_model().to_string();
     tokio::spawn(async move {
         let prompt = format!("把下面这段思考片段概括成一句 6–14 字的中文进行中状态（如：核对流式事件字段）。只输出这一句短语，不加「正在」，不加引号、句号或解释。\n\n{snippet}");
         let req = rig_core::completion::CompletionRequest::new(prompt.as_str()).max_tokens(Some(32));
