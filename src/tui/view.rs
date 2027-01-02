@@ -423,6 +423,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
         0
     };
     let mut visible = Vec::with_capacity(view_h); let mut wrapped = Vec::with_capacity(view_h); let mut cursor = 0usize;
+    let mut prev_skeleton_bar = false;
     let mut turns_below = 0usize; // 视口下方还藏着多少轮（Entry::User 开头的块）
     for block in blocks {
         let slice: &[RenderLine] = match &block {
@@ -439,11 +440,40 @@ fn draw_transcript(frame: &mut Frame, area: Rect, ui: &mut UiState, backdrop: bo
             let lo = top.saturating_sub(cursor);
             let hi = (bottom - cursor).min(slice.len());
             for line in &slice[lo..hi] {
-                let mut row = line.line.clone();
-                line_hits(line, &ui.palette, body_area, visible.len(), None, &ui.cwd, &mut ui.link_hits);
+                if visible.len() >= view_h { break; }
                 if is_skeleton {
-                    row.spans = skeleton_spans(row.spans, &ui.palette);
+                    let is_bar = line.line.spans.iter().any(|s| !s.content.trim().is_empty());
+                    if is_bar {
+                        // 骨架屏行与行之间多隔 1 行空白。
+                        if prev_skeleton_bar && visible.len() < view_h {
+                            visible.push(Line::default());
+                            wrapped.push(false);
+                        }
+                        if visible.len() >= view_h { break; }
+                        let mut row = line.line.clone();
+                        row.spans = skeleton_spans(row.spans, &ui.palette);
+                        visible.push(row);
+                        wrapped.push(line.wrapped);
+                        prev_skeleton_bar = true;
+                    } else {
+                        // 段落空行：隔开 2 行空白。
+                        if prev_skeleton_bar {
+                            for _ in 0..2 {
+                                if visible.len() >= view_h { break; }
+                                visible.push(Line::default());
+                                wrapped.push(false);
+                            }
+                            prev_skeleton_bar = false;
+                        } else {
+                            visible.push(Line::default());
+                            wrapped.push(false);
+                        }
+                    }
+                    continue;
                 }
+                prev_skeleton_bar = false;
+                let row = line.line.clone();
+                line_hits(line, &ui.palette, body_area, visible.len(), None, &ui.cwd, &mut ui.link_hits);
                 visible.push(row);
                 wrapped.push(line.wrapped);
             }
@@ -1892,6 +1922,24 @@ use crate::tui::app::TOKEN_HOLD_MS;
         assert_eq!(sk[1].style.bg, Some(palette.code_bg), "中间空格不断开，画成一整条");
         assert_eq!(UnicodeWidthStr::width(sk[1].content.as_ref()), 10, "宽度等于「你好 world」显示宽");
         assert_eq!(sk[2].style.bg, None, "行尾留白不填色");
+    }
+
+    #[test]
+    fn skeleton_adds_one_blank_between_lines_and_two_between_paragraphs() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let p = crate::theme::Palette::resolve(crate::theme::ColorLevel::TrueColor);
+        let mut ui = UiState::new(p, "t".into(), ".".into());
+        ui.entries = vec![Entry::Assistant { text: "第一行\n第二行\n\n新段第一行".into() }];
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| draw_transcript(frame, frame.area(), &mut ui, true)).unwrap();
+        let buf = terminal.backend().buffer();
+        let is_bar = |y: u16| (0..40u16).any(|x| buf[(x, y)].bg == p.code_bg);
+        let bar_rows: Vec<u16> = (0..14u16).filter(|&y| is_bar(y)).collect();
+        // 预期：[发言人名, 空1, 第一行, 空1, 第二行, 空2, 新段第一行]
+        assert!(bar_rows.len() >= 4, "至少画出 4 条骨架条：{bar_rows:?}");
+        assert_eq!(bar_rows[1] - bar_rows[0], 2, "行与行之间隔 1 行空白：{bar_rows:?}");
+        assert_eq!(bar_rows[2] - bar_rows[1], 2, "行与行之间隔 1 行空白：{bar_rows:?}");
+        assert_eq!(bar_rows[3] - bar_rows[2], 3, "段落之间隔 2 行空白：{bar_rows:?}");
     }
 
 }
